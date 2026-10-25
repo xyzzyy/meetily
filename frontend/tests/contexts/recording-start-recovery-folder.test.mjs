@@ -24,7 +24,7 @@ async function startRecording(payload) {
   const records = new Map();
   let onStarted;
   const compiled = ts.transpileModule(
-    `let unlistenRecordingStarted, unlistenRecordingStopped; const setup = ${initializer}; setup;`,
+    `let unlistenRecordingStarted, unlistenRecordingStopped, cancelled = false; const setup = ${initializer}; setup;`,
     { compilerOptions: { module: ts.ModuleKind.CommonJS } },
   ).outputText;
   const setup = vm.runInNewContext(compiled, {
