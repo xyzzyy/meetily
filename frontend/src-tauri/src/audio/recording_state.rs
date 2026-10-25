@@ -603,6 +603,6 @@ mod timing_tests {
         state.start_recording().unwrap();
         assert_eq!(state.get_total_pause_duration(), 0.0);
         assert!(!state.is_paused());
-        assert!(state.get_recording_duration().unwrap() < 0.02);
+        assert!(state.recording_end.lock().unwrap().is_none());
     }
 }

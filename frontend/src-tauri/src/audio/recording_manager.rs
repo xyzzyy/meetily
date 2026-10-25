@@ -40,15 +40,11 @@ pub(crate) struct RecordingStopOutcome {
     pub capture_warning: Option<anyhow::Error>,
 }
 
-#[derive(Clone)]
-pub(crate) struct RecordingMetrics {
-    pub duration: Option<f64>,
-    pub active_duration: Option<f64>,
-    pub pause_duration: f64,
-    pub stats: super::recording_state::RecordingStats,
-    pub had_fatal_error: bool,
-    pub microphone_name: Option<String>,
-    pub system_name: Option<String>,
+struct RecordingMetrics {
+    duration: Option<f64>,
+    active_duration: Option<f64>,
+    pause_duration: f64,
+    stats: super::recording_state::RecordingStats,
 }
 
 // ============================================================================
@@ -415,9 +411,6 @@ impl RecordingManager {
     pub(crate) async fn stop_streams_and_force_flush(&mut self) -> RecordingStopOutcome {
         info!("🚀 Stopping recording streams with IMMEDIATE pipeline flush");
 
-        // Keep pause state and device names before stop clears them.
-        let mut metrics = self.get_metrics();
-
         // CRITICAL: Stop device monitor FIRST to prevent continuous WASAPI polling on Windows
         // This fixes the slow shutdown issue where device enumeration runs for 90+ seconds
         if let Some(ref mut monitor) = self.device_monitor {
@@ -428,13 +421,6 @@ impl RecordingManager {
         // Stop recording state first - this clears device references
         #[cfg(not(target_os = "linux"))]
         self.state.stop_recording();
-
-        if self.stopped_metrics.is_none() {
-            // stop_recording freezes timing at the capture admission cutoff.
-            metrics.duration = self.state.get_recording_duration();
-            metrics.active_duration = self.state.get_active_recording_duration();
-            metrics.pause_duration = self.state.get_total_pause_duration();
-        }
 
         // Stop capture and drain the pipeline even when either step fails.
         // Linux workers deliver their final audio before recording state stops.
@@ -466,13 +452,15 @@ impl RecordingManager {
             (capture, pipeline) => capture.or(pipeline),
         };
 
-        // CRITICAL: Full cleanup to release all Arc references and resources
-        // This ensures microphone is released even if Drop is delayed
+        // Each platform freezes timing when its capture state stops. Read
+        // statistics after drain so they include the last accepted chunks.
         if self.stopped_metrics.is_none() {
-            // Include chunks and errors produced while the pipeline drained.
-            metrics.stats = self.state.get_stats();
-            metrics.had_fatal_error |= self.state.has_fatal_error();
-            self.stopped_metrics = Some(metrics);
+            self.stopped_metrics = Some(RecordingMetrics {
+                duration: self.state.get_recording_duration(),
+                active_duration: self.state.get_active_recording_duration(),
+                pause_duration: self.state.get_total_pause_duration(),
+                stats: self.state.get_stats(),
+            });
         }
         self.state.cleanup();
 
@@ -592,35 +580,22 @@ impl RecordingManager {
 
     /// Get recording statistics
     pub fn get_stats(&self) -> super::recording_state::RecordingStats {
-        self.get_metrics().stats
-    }
-
-    pub(crate) fn get_metrics(&self) -> RecordingMetrics {
-        self.stopped_metrics.clone().unwrap_or_else(|| RecordingMetrics {
-            duration: self.state.get_recording_duration(),
-            active_duration: self.state.get_active_recording_duration(),
-            pause_duration: self.state.get_total_pause_duration()
-                + self.state.get_current_pause_duration().unwrap_or(0.0),
-            stats: self.state.get_stats(),
-            had_fatal_error: self.state.has_fatal_error(),
-            microphone_name: self.state.get_microphone_device().map(|device| device.name.clone()),
-            system_name: self.state.get_system_device().map(|device| device.name.clone()),
-        })
+        self.stopped_metrics.as_ref().map_or_else(|| self.state.get_stats(), |m| m.stats.clone())
     }
 
     /// Get recording duration
     pub fn get_recording_duration(&self) -> Option<f64> {
-        self.get_metrics().duration
+        self.stopped_metrics.as_ref().map_or_else(|| self.state.get_recording_duration(), |m| m.duration)
     }
 
     /// Get active recording duration (excluding pauses)
     pub fn get_active_recording_duration(&self) -> Option<f64> {
-        self.get_metrics().active_duration
+        self.stopped_metrics.as_ref().map_or_else(|| self.state.get_active_recording_duration(), |m| m.active_duration)
     }
 
     /// Get total pause duration
     pub fn get_total_pause_duration(&self) -> f64 {
-        self.get_metrics().pause_duration
+        self.stopped_metrics.as_ref().map_or_else(|| self.state.get_total_pause_duration(), |m| m.pause_duration)
     }
 
     /// Get current pause duration if paused
@@ -831,17 +806,28 @@ mod stop_tests {
     async fn an_error_stop_preserves_the_final_pause_before_manager_cleanup() {
         let mut manager = RecordingManager::new();
         manager.state.start_recording().unwrap();
+        let microphone = Arc::new(AudioDevice::new(
+            "Test microphone".into(), super::super::devices::DeviceType::Input,
+        ));
+        let system = Arc::new(AudioDevice::new(
+            "Test speakers".into(), super::super::devices::DeviceType::Output,
+        ));
+        let microphone_reference = Arc::downgrade(&microphone);
+        let system_reference = Arc::downgrade(&system);
+        manager.state.set_microphone_device(microphone);
+        manager.state.set_system_device(system);
         manager.state.pause_recording().unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         manager.state.report_error(super::super::recording_state::AudioError::ChannelClosed);
+        assert!(microphone_reference.upgrade().is_none());
+        assert!(system_reference.upgrade().is_none());
         let duration = manager.state.get_recording_duration();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         manager.stop_streams_and_force_flush().await;
-        let metrics = manager.get_metrics();
+        let metrics = manager.stopped_metrics.as_ref().unwrap();
         assert_eq!(metrics.duration, duration);
         assert!(metrics.pause_duration >= 0.02);
         assert!(metrics.active_duration.unwrap() < metrics.pause_duration);
-        assert!(metrics.had_fatal_error);
     }
 
     #[tokio::test]
@@ -854,7 +840,7 @@ mod stop_tests {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             })));
             manager.stop_streams_and_force_flush().await;
-            let metrics = manager.get_metrics();
+            let metrics = manager.stopped_metrics.as_ref().unwrap();
             assert!(metrics.duration.unwrap() >= 0.05);
             if paused {
                 assert!(metrics.pause_duration >= 0.05);
@@ -885,11 +871,11 @@ mod stop_tests {
         manager.state.pause_recording().unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         manager.stop_streams_and_force_flush().await;
-        let metrics = manager.get_metrics();
+        let metrics = manager.stopped_metrics.as_ref().unwrap();
+        let expected = (metrics.duration, metrics.active_duration, metrics.pause_duration);
         assert!(metrics.duration.unwrap() >= 0.02);
         assert!(metrics.pause_duration >= 0.02);
         assert!(metrics.active_duration.unwrap() < metrics.pause_duration);
-        assert_eq!(metrics.microphone_name.as_deref(), Some("Test microphone"));
         assert_eq!(metrics.stats.chunks_processed, 1);
         assert!(device.upgrade().is_none(), "metrics must not retain audio devices");
         assert_eq!(manager.state.get_stats().chunks_processed, 0);
@@ -898,9 +884,9 @@ mod stop_tests {
         assert!(!manager.state.is_paused());
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         manager.stop_streams_and_force_flush().await;
-        assert_eq!(manager.get_recording_duration(), metrics.duration);
-        assert_eq!(manager.get_active_recording_duration(), metrics.active_duration);
-        assert_eq!(manager.get_total_pause_duration(), metrics.pause_duration);
+        assert_eq!(manager.get_recording_duration(), expected.0);
+        assert_eq!(manager.get_active_recording_duration(), expected.1);
+        assert_eq!(manager.get_total_pause_duration(), expected.2);
     }
 
     #[tokio::test]
