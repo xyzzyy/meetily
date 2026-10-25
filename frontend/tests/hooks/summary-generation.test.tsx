@@ -15,6 +15,8 @@ afterAll(() => {
 mock.module('next/navigation', () => ({ usePathname: () => '/meeting-details', useRouter: () => ({}) }));
 mock.module('../../src/contexts/RecordingStateContext', () => ({ useRecordingState: () => ({ isRecording: false }) }));
 const notify = mock(() => {});
+const confirmReplacement = mock(async () => false);
+mock.module('@tauri-apps/plugin-dialog', () => ({ confirm: confirmReplacement }));
 mock.module('sonner', () => ({ toast: { info: notify, error: notify, success: notify, warning: notify } }));
 let startProcess: () => Promise<{ process_id: string }>;
 let getSummary: (meetingId: string) => Promise<SummaryProcessResponse>;
@@ -41,6 +43,7 @@ const response = (overrides: Partial<SummaryProcessResponse> = {}): SummaryProce
   meeting_id: 'meeting-a', status: 'pending', start: 'attempt-a', end: null,
   data: null, error: null, meetingName: 'Meeting A', ...overrides,
 });
+let isSummaryDirty = false;
 let state: ReturnType<typeof useSummaryGeneration>;
 function Status({ initialSummary, meetingId = 'meeting-a' }: {
   initialSummary: SummaryProcessResponse; meetingId?: string;
@@ -51,7 +54,7 @@ function Status({ initialSummary, meetingId = 'meeting-a' }: {
     meeting: { id: meetingId, created_at: '2026-09-01T00:00:00Z' },
     transcripts: [], modelConfig: { provider: 'ollama', model: 'test', whisperModel: 'base' },
     isModelConfigLoading: false, selectedTemplate: 'daily_standup',
-    setAiSummary, updateMeetingTitle, initialSummary,
+    setAiSummary, updateMeetingTitle, initialSummary, isSummaryDirty,
   });
   return <output>{state.summaryStatus}:{state.summaryError}:{title}:{JSON.stringify(summary)}</output>;
 }
@@ -68,6 +71,9 @@ beforeEach(() => {
     value: Object.assign(new EventTarget(), { visibilityState: 'visible' }),
   });
   renderer = undefined as unknown as ReactTestRenderer;
+  isSummaryDirty = false;
+  confirmReplacement.mockReset();
+  confirmReplacement.mockResolvedValue(false);
   timers.clear(); notify.mockClear(); invoke.mockClear();
   getSummary = async () => response();
   startProcess = async () => ({ process_id: 'attempt-a' });
@@ -95,6 +101,47 @@ async function tick() {
 }
 
 describe('summary state restored when returning to a meeting', () => {
+  for (const entry of ['handleGenerateSummary', 'handleRegenerateSummary'] as const) {
+    test(`${entry} keeps unsaved edits when replacement is cancelled`, async () => {
+      isSummaryDirty = true;
+      await show(response({ status: 'completed', data: { markdown: 'Unsaved notes' } }));
+      invoke.mockClear();
+      await act(async () => { await state[entry](); });
+      expect(confirmReplacement).toHaveBeenCalledTimes(1);
+      expect(invoke.mock.calls.some(([command]) => command === 'api_process_transcript')).toBe(false);
+      expect(text()).toContain('Unsaved notes');
+    });
+
+    test(`${entry} can continue after the user confirms replacement`, async () => {
+      isSummaryDirty = true;
+      confirmReplacement.mockResolvedValue(true);
+      await show(response({ status: 'completed', data: { markdown: 'Unsaved notes' } }));
+      await act(async () => { await state[entry](); });
+      expect(confirmReplacement).toHaveBeenCalledTimes(1);
+      expect(invoke.mock.calls.some(([command]) => command === 'api_process_transcript')).toBe(true);
+    });
+  }
+
+  test('a generated heading cannot replace the saved meeting title', async () => {
+    await show(response());
+    getSummary = async () => response({
+      status: 'completed', data: { markdown: 'Finished summary', MeetingName: 'Generated heading' },
+      meetingName: 'Custom saved title',
+    });
+    await tick();
+    expect(text()).toContain('Custom saved title');
+    expect(text()).not.toContain('completed:null:Generated heading');
+  });
+
+  test('a failed confirmation keeps edits and does not start generation', async () => {
+    isSummaryDirty = true;
+    confirmReplacement.mockRejectedValue(new Error('Dialog unavailable'));
+    await show(response({ status: 'completed', data: { markdown: 'Unsaved notes' } }));
+    await act(async () => { await state.handleRegenerateSummary(); });
+    expect(text()).toContain('Unsaved notes');
+    expect(invoke.mock.calls.some(([command]) => command === 'api_process_transcript')).toBe(false);
+  });
+
   test('repeated recovery read failures end regeneration and retain visible notes', async () => {
     await show(response({ data: { markdown: 'Previous summary' } }));
     getSummary = async () => { throw new Error('Database unavailable'); };
