@@ -78,6 +78,33 @@ mod pending_save_tests {
         saves.finish(&current);
         assert!(!saves.has_pending());
     }
+
+    #[test]
+    fn a_failed_completion_releases_its_token_and_keeps_other_saves_blocked() {
+        let saves = PendingRecordingSaves::default();
+        let failed = saves.begin();
+        let current = saves.begin();
+        let result = saves.send_completion(&failed, || Err("Event delivery failed".into()));
+        assert_eq!(result, Err("Event delivery failed".into()));
+        assert!(saves.has_pending(), "a failed event must not release a different save");
+        saves.finish(&current);
+        assert!(!saves.has_pending(), "the failed event must not leave its own token pending");
+    }
+
+    #[test]
+    fn a_successful_completion_keeps_exit_blocked_until_the_frontend_acknowledges() {
+        let saves = PendingRecordingSaves::default();
+        let token = saves.begin();
+        let delivered = std::cell::Cell::new(false);
+        saves.send_completion(&token, || {
+            delivered.set(true);
+            Ok(())
+        }).unwrap();
+        assert!(delivered.get());
+        assert!(saves.has_pending());
+        saves.finish(&token);
+        assert!(!saves.has_pending());
+    }
 }
 
 impl PendingRecordingSaves {
@@ -93,6 +120,17 @@ impl PendingRecordingSaves {
 
     fn has_pending(&self) -> bool {
         !self.0.lock().unwrap().is_empty()
+    }
+
+    fn send_completion(
+        &self,
+        token: &str,
+        send: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        send().map_err(|error| {
+            self.finish(token);
+            error
+        })
     }
 }
 
@@ -1049,6 +1087,14 @@ pub async fn stop_recording<R: Runtime>(
     stop_recording_session(app, None, None, None).await
 }
 
+/// Tray stops dispatch their completion while the owning save token is in scope.
+pub(crate) async fn stop_recording_from_tray<R: Runtime>(
+    app: AppHandle<R>,
+    _args: RecordingArgs,
+) -> Result<StopOutcome, String> {
+    stop_recording_session(app, None, None, Some(true)).await
+}
+
 /// `complete_event` is the `recording-stop-complete` payload this stop sends
 /// itself: `None` when the caller handles post-processing, `Some(false)` to
 /// keep a failed recording out of the database, `Some(true)` to save it.
@@ -1428,16 +1474,18 @@ async fn stop_recording_session<R: Runtime>(
         error!("{error}");
         // Tray and fatal-worker error paths do not call the frontend handler.
         // Finish recovery work and acknowledge the exit token there as well.
-        if let Err(notification_error) = app.emit("recording-stop-complete", false) {
-            PENDING_RECORDING_SAVES.finish(&save_token);
+        if let Err(notification_error) = PENDING_RECORDING_SAVES.send_completion(&save_token, || {
+            app.emit("recording-stop-complete", false).map_err(|error| error.to_string())
+        }) {
             warn!("Could not notify frontend about the failed stop: {notification_error}");
         }
         return Err(error);
     }
     if let Some(call_api) = complete_event {
-        app.emit("recording-stop-complete", call_api).map_err(|error| {
-            PENDING_RECORDING_SAVES.finish(&save_token);
-            error.to_string()
+        // Dispatch completion while the owning save token is tracked; release it if delivery fails.
+        PENDING_RECORDING_SAVES.send_completion(&save_token, || {
+            app.emit("recording-stop-complete", call_api)
+                .map_err(|error| error.to_string())
         })?;
     }
     if transcript_warning.is_some() {
