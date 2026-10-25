@@ -173,6 +173,7 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
 
   return {
     metadata, segments, transcripts, isLoading, isLoadingMore, hasMore, totalCount,
-    loadedCount: transcripts.length, error, loadMore, reset, refetch,
+    loadedCount: transcripts.length, loadMore, reset, refetch,
+    error: activeMeetingIdRef.current === meetingId ? error : null,
   };
 }
