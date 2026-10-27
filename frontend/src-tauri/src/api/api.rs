@@ -1381,11 +1381,8 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
     temperature: Option<f32>,
     top_p: Option<f32>,
 ) -> Result<serde_json::Value, String> {
-    log_info!(
-        "Custom OpenAI config save requested; endpoint_origin={}, model={}",
-        url_origin_for_log(&endpoint),
-        model
-    );
+    // Endpoints are not logged: a URL can carry a user name, password or token.
+    log_info!("Custom OpenAI config save requested; model={}", model);
 
     // Validate required fields
     if endpoint.trim().is_empty() {
@@ -1430,10 +1427,7 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
 
     match SettingsRepository::save_custom_openai_config(pool, &config).await {
         Ok(()) => {
-            log_info!(
-                "Custom OpenAI config saved; endpoint_origin={}",
-                url_origin_for_log(&config.endpoint)
-            );
+            log_info!("Custom OpenAI config saved");
             Ok(serde_json::json!({
                 "status": "success",
                 "message": "Custom OpenAI configuration saved successfully"
@@ -1459,11 +1453,7 @@ pub async fn api_get_custom_openai_config<R: Runtime>(
     match SettingsRepository::get_custom_openai_config(pool).await {
         Ok(config) => {
             if let Some(config) = &config {
-                log_info!(
-                    "Custom OpenAI config loaded; endpoint_origin={}, model={}",
-                    url_origin_for_log(&config.endpoint),
-                    config.model
-                );
+                log_info!("Custom OpenAI config loaded; model={}", config.model);
             } else {
                 log_info!("No custom OpenAI config found");
             }
@@ -1485,12 +1475,15 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
     api_key: Option<String>,
     model: String,
 ) -> Result<serde_json::Value, String> {
-    let endpoint_origin = url_origin_for_log(&endpoint);
-    log_info!(
-        "Custom OpenAI connection test requested; endpoint_origin={}, model={}",
-        endpoint_origin,
-        model
-    );
+    test_custom_openai_connection(endpoint, api_key, model).await
+}
+
+async fn test_custom_openai_connection(
+    endpoint: String,
+    api_key: Option<String>,
+    model: String,
+) -> Result<serde_json::Value, String> {
+    log_info!("Custom OpenAI connection test requested; model={}", model);
 
     if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
         return Err("Endpoint must start with http:// or https://".to_string());
@@ -1505,7 +1498,12 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|error| format!("Failed to create HTTP client: {}", error))?;
+        .map_err(|e| {
+            format!(
+                "Failed to create HTTP client: {}",
+                crate::http_error::request_error(&e)
+            )
+        })?;
     let mut request = client
         .post(&url)
         .header("Content-Type", "application/json")
@@ -1520,31 +1518,27 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
             let status = response.status();
             let response_text = response.text().await.unwrap_or_default();
             log_info!(
-                "Custom OpenAI connection response; endpoint_origin={}, status={}, response_bytes={}",
-                endpoint_origin,
+                "Custom OpenAI connection response; status={}, response_bytes={}",
                 status,
                 response_text.len()
             );
 
             if status.is_success() {
                 match serde_json::from_str::<serde_json::Value>(&response_text) {
-                    Ok(json) if json
-                        .get("choices")
-                        .and_then(serde_json::Value::as_array)
-                        .and_then(|choices| choices.first())
-                        .and_then(|choice| choice.get("message"))
-                        .and_then(|message| {
-                            message
-                                .get("content")
-                                .or_else(|| message.get("reasoning_content"))
-                        })
-                        .is_some() =>
+                    Ok(json)
+                        if json
+                            .get("choices")
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|choices| choices.first())
+                            .and_then(|choice| choice.get("message"))
+                            .and_then(|message| {
+                                message
+                                    .get("content")
+                                    .or_else(|| message.get("reasoning_content"))
+                            })
+                            .is_some() =>
                     {
-                        log_info!(
-                            "Custom OpenAI connection validated; endpoint_origin={}, status={}",
-                            endpoint_origin,
-                            status
-                        );
+                        log_info!("Custom OpenAI connection validated; status={}", status);
                         Ok(serde_json::json!({
                             "status": "success",
                             "message": "Connection successful and response validated",
@@ -1552,45 +1546,97 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
                         }))
                     }
                     Ok(_) => {
-                        log_warn!(
-                            "Custom OpenAI response is not compatible; endpoint_origin={}, status={}",
-                            endpoint_origin,
-                            status
-                        );
+                        log_warn!("Custom OpenAI response is not compatible; status={}", status);
                         Err("Endpoint is reachable but doesn't appear to be OpenAI-compatible. Response is missing 'choices' array or 'message.content' / 'message.reasoning_content' field.".to_string())
                     }
-                    Err(error) => {
-                        log_warn!(
-                            "Custom OpenAI response is invalid JSON; endpoint_origin={}, status={}",
-                            endpoint_origin,
-                            status
-                        );
-                        Err(format!("Endpoint is reachable but returned invalid JSON: {}. Response: {}", error, response_text))
+                    Err(_) => {
+                        log_warn!("Custom OpenAI response is invalid JSON; status={}", status);
+                        Err("Endpoint is reachable but returned invalid JSON.".to_string())
                     }
                 }
             } else {
-                log_warn!(
-                    "Custom OpenAI connection failed; endpoint_origin={}, status={}",
-                    endpoint_origin,
-                    status
-                );
-                Err(format!("Connection failed with status {}: {}", status, response_text))
+                let message = crate::http_error::status_error(status);
+                log_warn!("Custom OpenAI connection test failed: {}", message);
+                Err(message)
             }
         }
         Err(error) => {
+            let message = crate::http_error::request_error(&error);
             log_error!(
-                "Custom OpenAI connection request failed; endpoint_origin={}, error_class={}",
-                endpoint_origin,
-                reqwest_error_class(&error)
+                "Custom OpenAI connection test failed; error_class={}: {}",
+                reqwest_error_class(&error),
+                message
             );
-            if error.is_timeout() {
-                Err("Connection timed out. Please check the endpoint URL.".to_string())
-            } else if error.is_connect() {
-                Err("Could not connect to endpoint. Please verify the URL is correct and the server is running.".to_string())
-            } else {
-                Err(format!("Connection failed: {}", error))
+            Err(message.to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod connection_privacy_tests {
+    use super::*;
+    use crate::http_error::test_support::{assert_private, closed_endpoint, respond_once};
+    use std::sync::{Mutex, Once};
+
+    struct CapturedLogs;
+    static LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static LOGGER: CapturedLogs = CapturedLogs;
+    static INITIALIZE: Once = Once::new();
+
+    impl log::Log for CapturedLogs {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.target() == "app_lib::api::api"
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                LOGS.lock().unwrap().push(record.args().to_string());
             }
         }
+        fn flush(&self) {}
+    }
+
+    #[tokio::test]
+    async fn failed_connection_tests_keep_credentials_out_of_results_and_logs() {
+        INITIALIZE.call_once(|| {
+            log::set_logger(&LOGGER).unwrap();
+            log::set_max_level(log::LevelFilter::Info);
+        });
+        let error = test_custom_openai_connection(
+            closed_endpoint(),
+            Some("review-header-secret".into()),
+            "model".into(),
+        )
+        .await
+        .unwrap_err();
+        assert_private(&error);
+        for (status, body) in [
+            (
+                "401 Unauthorized",
+                "review-password review-query-secret review-header-secret",
+            ),
+            ("200 OK", "invalid JSON review-header-secret"),
+            ("200 OK", r#"{"unexpected":"review-header-secret"}"#),
+        ] {
+            let (endpoint, server) = respond_once(status, body).await;
+            let error = test_custom_openai_connection(
+                endpoint,
+                Some("review-header-secret".into()),
+                "model".into(),
+            )
+            .await
+            .unwrap_err();
+            server.await.unwrap();
+            assert_private(&error);
+            if status.starts_with("401") {
+                assert!(error.contains("HTTP 401"));
+            }
+        }
+        let logs = LOGS.lock().unwrap().join("\n");
+        assert!(
+            logs.contains("connection test failed"),
+            "the real error log must be captured"
+        );
+        assert_private(&logs);
     }
 }
 
