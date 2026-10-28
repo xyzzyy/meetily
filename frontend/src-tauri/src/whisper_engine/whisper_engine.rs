@@ -387,11 +387,14 @@ impl WhisperEngine {
             &["ah"],
         ];
 
-        let words: Vec<String> = text
+        let mut words: Vec<String> = text
             .split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty())
             .map(str::to_lowercase)
             .collect();
+        // Normalize stutters only for classification. Keep sentence boundaries
+        // and the original spelling in the transcript that we return.
+        words.dedup();
         // covered[i] is true when the first i words split into known phrases.
         let mut covered = vec![false; words.len() + 1];
         covered[0] = true;
@@ -412,8 +415,6 @@ impl WhisperEngine {
 
         text.len() > 10 && text.chars().collect::<HashSet<_>>().len() <= 3
     }
-
-    // Enhanced word repetition removal
 
     // Enhanced phrase repetition removal with variable length detection
     fn remove_phrase_repetitions<'a>(words: &'a [&'a str]) -> Vec<&'a str> {
@@ -1077,6 +1078,41 @@ mod tests {
             "thank you thank you for watching",
         ] {
             assert_eq!(WhisperEngine::clean_repetitive_text(text), "", "{text}");
+        }
+    }
+
+    #[test]
+    fn cleaning_case_and_punctuation_stutters_leaves_nothing() {
+        let inputs = [
+            "Thank - thank you for watching",
+            "thank … thank you for watching",
+            "thank — thank you for watching",
+            "Thank thank you for watching",
+            "Thanks thanks for watching",
+            "thank, thank you for watching",
+            "thank you for watching, watching",
+        ];
+        let outputs: Vec<_> = inputs
+            .iter()
+            .map(|text| WhisperEngine::clean_repetitive_text(text))
+            .collect();
+        assert_eq!(outputs, vec![""; inputs.len()]);
+    }
+
+    #[test]
+    fn cleaning_normalized_stutters_preserves_real_speech() {
+        for text in [
+            "I like it. It is good.",
+            "I met John. John was late.",
+            "Thank thank you for watching Alice",
+            "Thanks thanks for watching Alice",
+            "thank, thank you for watching Alice",
+            "thank you for watching, watching Alice",
+            "We're were the words he used.",
+            "The values are 1.5 15 and 150.",
+            "The pauses are , ; and :",
+        ] {
+            assert_eq!(WhisperEngine::clean_repetitive_text(text), text);
         }
     }
 
