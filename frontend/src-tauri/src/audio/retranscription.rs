@@ -73,6 +73,15 @@ pub struct RetranscriptionError {
     pub meeting_id: String,
     pub error: String,
     pub cancelled: bool,
+    /// The run was a trim and the recording was already replaced.
+    pub trimmed: bool,
+}
+
+/// A trim that runs before the transcription, in the same job.
+struct Trim<'a> {
+    range: super::trim::TrimRange,
+    /// Set when the saved audio was replaced, even if a later step fails.
+    replaced: &'a mut bool,
 }
 
 /// Check if retranscription is currently in progress
@@ -86,7 +95,7 @@ pub fn cancel_retranscription() {
 }
 
 /// Start retranscription of a meeting's audio
-pub async fn start_retranscription<R: Runtime>(
+async fn start_retranscription<R: Runtime>(
     app: AppHandle<R>,
     meeting_id: String,
     meeting_folder_path: String,
@@ -95,6 +104,7 @@ pub async fn start_retranscription<R: Runtime>(
     provider: Option<String>,
     assign_speakers: bool,
     preserve_speakers: bool,
+    trim: Option<Trim<'_>>,
 ) -> Result<RetranscriptionResult> {
     let _speaker_operation = crate::diarization::operations::try_meeting_edit(&meeting_id)
         .map_err(|error| anyhow!(error))?;
@@ -117,22 +127,74 @@ pub async fn start_retranscription<R: Runtime>(
         None
     };
     let batch_engine = super::common::BatchEngine::from_provider(provider.as_deref());
-    let result = run_retranscription(
-        app.clone(),
-        meeting_id.clone(),
-        meeting_folder_path,
-        language,
-        model,
-        provider,
-        assign_speakers,
-        preserve_speakers,
-    )
+    let trimming = trim.is_some();
+    let result = async {
+        let meeting_folder_path = match trim {
+            Some(trim) => trim_saved_audio(&app, &meeting_id, trim).await?,
+            None => meeting_folder_path,
+        };
+        let result = run_retranscription(
+            app.clone(),
+            meeting_id.clone(),
+            meeting_folder_path,
+            language,
+            model,
+            provider,
+            assign_speakers,
+            preserve_speakers,
+        )
+        .await;
+        if !trimming {
+            return result;
+        }
+        match result {
+            Ok(result) => {
+                // The text before this run was removed, so Undo has nothing to restore.
+                let state = app.state::<AppState>();
+                if let Err(error) =
+                    super::trim::forget_reviews(state.speaker_store.pool(), &meeting_id).await
+                {
+                    warn!("Could not remove the Undo record after a trim: {error}");
+                }
+                emit_speaker_refresh(&app, &meeting_id);
+                Ok(result)
+            }
+            Err(error) => Err(anyhow!(
+                "The recording was trimmed. New transcription did not finish: {error}. Use Enhance to try transcription again."
+            )),
+        }
+    }
     .await;
 
     // Unload the engine after the batch job (success, failure, or cancellation)
     super::common::unload_engine_after_batch(batch_engine).await;
 
     result
+}
+
+/// Replace the saved audio with the selected range and return the recording folder.
+async fn trim_saved_audio<R: Runtime>(
+    app: &AppHandle<R>,
+    meeting_id: &str,
+    trim: Trim<'_>,
+) -> Result<String> {
+    emit_progress(app, meeting_id, "trimming", 0, "Saving the selected audio range...");
+    let state = app.state::<AppState>();
+    let result = super::trim::trim_recording(
+        state.db_manager.pool(),
+        state.speaker_store.pool(),
+        meeting_id,
+        trim.range,
+        &RETRANSCRIPTION_CANCELLED,
+    )
+    .await;
+    // A pending trim means the replacement started and finishes after a restart.
+    if result.is_ok() || super::trim::check_ready(meeting_id).is_err() {
+        *trim.replaced = true;
+        let _ = app.emit("recording-trimmed", serde_json::json!({ "meeting_id": meeting_id }));
+        emit_speaker_refresh(app, meeting_id);
+    }
+    Ok(result?.to_string_lossy().into_owned())
 }
 
 /// Find audio file in meeting folder
@@ -162,6 +224,9 @@ fn find_audio_file(folder: &Path) -> Result<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(folder) {
         for entry in entries.flatten() {
             let path = entry.path();
+            if path.file_name().and_then(|name| name.to_str()) == Some(super::trim::STAGED_AUDIO) {
+                continue;
+            }
             if let Some(ext) = path.extension() {
                 let ext = ext.to_string_lossy().to_lowercase();
                 if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
@@ -1022,6 +1087,7 @@ fn write_retranscription_metadata(
         let existing = std::fs::read_to_string(&metadata_path)?;
         let mut value: serde_json::Value = serde_json::from_str(&existing)?;
         if let Some(obj) = value.as_object_mut() {
+            obj.insert("audio_file".to_string(), serde_json::json!(audio_filename));
             obj.insert(
                 "duration_seconds".to_string(),
                 serde_json::json!(duration_seconds),
@@ -1079,6 +1145,58 @@ pub async fn start_retranscription_command<R: Runtime>(
     assign_speakers: Option<bool>,
     preserve_speakers: Option<bool>,
 ) -> Result<RetranscriptionStarted, String> {
+    start_job(
+        app,
+        meeting_id,
+        meeting_folder_path,
+        language,
+        model,
+        provider,
+        assign_speakers.unwrap_or(false),
+        preserve_speakers.unwrap_or(false),
+        None,
+    )
+    .await
+}
+
+/// Trim the saved recording, then transcribe it. The audio folder comes from
+/// the meeting database, never from an IPC deletion path.
+#[tauri::command]
+pub async fn trim_and_retranscribe_command<R: Runtime>(
+    app: AppHandle<R>,
+    meeting_id: String,
+    range: super::trim::TrimRange,
+    language: Option<String>,
+    model: Option<String>,
+    provider: Option<String>,
+    assign_speakers: Option<bool>,
+) -> Result<RetranscriptionStarted, String> {
+    start_job(
+        app,
+        meeting_id,
+        String::new(),
+        language,
+        model,
+        provider,
+        assign_speakers.unwrap_or(false),
+        false,
+        Some(range),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_job<R: Runtime>(
+    app: AppHandle<R>,
+    meeting_id: String,
+    meeting_folder_path: String,
+    language: Option<String>,
+    model: Option<String>,
+    provider: Option<String>,
+    assign_speakers: bool,
+    preserve_speakers: bool,
+    trim_range: Option<super::trim::TrimRange>,
+) -> Result<RetranscriptionStarted, String> {
     // Recording startup uses this same lock until its engine and state are ready.
     let admission = super::common::acquire_engine_lifecycle_lock().await;
     if super::recording_commands::is_recording().await {
@@ -1086,6 +1204,11 @@ pub async fn start_retranscription_command<R: Runtime>(
     }
     let batch_guard = super::common::try_batch_processing()?;
     let guard = RetranscriptionGuard::acquire(&meeting_id)?;
+    // A trim waits for summary work, and blocks new summary work until it ends.
+    let summary_guard = match trim_range {
+        Some(_) => Some(super::trim::try_trim(&meeting_id)?),
+        None => None,
+    };
     RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
     drop(admission);
 
@@ -1094,6 +1217,7 @@ pub async fn start_retranscription_command<R: Runtime>(
 
     // Spawn the retranscription in a background task
     tauri::async_runtime::spawn(async move {
+        let mut trimmed = false;
         let result = start_retranscription(
             app.clone(),
             meeting_id_clone.clone(),
@@ -1101,10 +1225,12 @@ pub async fn start_retranscription_command<R: Runtime>(
             language,
             model,
             provider,
-            assign_speakers.unwrap_or(false),
-            preserve_speakers.unwrap_or(false),
+            assign_speakers,
+            preserve_speakers,
+            trim_range.map(|range| Trim { range, replaced: &mut trimmed }),
         )
         .await;
+        drop(summary_guard);
 
         let cancelled = result.is_err() && RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst);
         let outcome = if result.is_ok() { "completed" } else if cancelled { "cancelled" } else { "failed" };
@@ -1122,6 +1248,7 @@ pub async fn start_retranscription_command<R: Runtime>(
                     "language": res.language,
                     "review_id": res.review_id,
                     "warning": res.warning,
+                    "trimmed": trimmed,
                 }));
             }
             Err(e) => {
@@ -1129,6 +1256,7 @@ pub async fn start_retranscription_command<R: Runtime>(
                     meeting_id: meeting_id_clone,
                     error: e.to_string(),
                     cancelled,
+                    trimmed,
                 });
                 error!("Retranscription failed: {}", e);
             }

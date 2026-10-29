@@ -39,6 +39,7 @@ interface RetranscriptionResult {
   duration_seconds: number;
   language: string | null;
   warning?: string | null;
+  trimmed?: boolean;
 }
 
 interface EnhancementReview {
@@ -190,6 +191,13 @@ export function RetranscribeDialog({
         'retranscription-complete',
         async (event) => {
           if (event.payload.meeting_id === meetingId) {
+            // A trim keeps no review: the removed text cannot come back.
+            if (event.payload.trimmed) {
+              if (event.payload.warning) toast.warning(event.payload.warning);
+              else toast.success('The recording was trimmed and transcribed.');
+              onOpenChangeRef.current(false);
+              return;
+            }
             try {
               const proposed = await invoke<EnhancementReview | null>('get_enhancement_review', { meetingId });
               if (event.payload.warning) toast.warning(event.payload.warning);

@@ -462,6 +462,7 @@ pub async fn api_get_meeting<R: Runtime>(
     state: tauri::State<'_, AppState>,
     _auth_token: Option<String>,
 ) -> Result<MeetingDetails, String> {
+    crate::audio::trim::check_ready(&meeting_id)?;
     let mut meeting = MeetingsRepository::get_meeting(state.db_manager.pool(), &meeting_id)
         .await
         .map_err(|e| {
@@ -479,6 +480,7 @@ pub async fn api_get_meeting_metadata<R: Runtime>(
     meeting_id: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<MeetingMetadata, String> {
+    crate::audio::trim::check_ready(&meeting_id)?;
     let meeting = MeetingsRepository::get_meeting_metadata(state.db_manager.pool(), &meeting_id)
         .await
         .map_err(|e| format!("Failed to retrieve meeting metadata: {}", e))?
@@ -500,6 +502,7 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
     offset: i64,
     state: tauri::State<'_, AppState>,
 ) -> Result<PaginatedTranscriptsResponse, String> {
+    crate::audio::trim::check_ready(&meeting_id)?;
     let (transcripts, total_count) =
         MeetingsRepository::get_meeting_transcripts_paginated(state.db_manager.pool(), &meeting_id, limit, offset)
             .await

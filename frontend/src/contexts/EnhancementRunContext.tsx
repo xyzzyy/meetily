@@ -130,21 +130,32 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
           // Also picks up a run the app did not start, such as after a window reload.
           setRun({ meetingId: progress.meeting_id, status: 'running', progress, error: null });
         }),
-        listen<{ meeting_id: string; warning?: string | null }>('retranscription-complete', event => {
-          const { meeting_id: meetingId, warning } = event.payload;
+        listen<{ meeting_id: string; warning?: string | null; trimmed?: boolean }>('retranscription-complete', event => {
+          const { meeting_id: meetingId, warning, trimmed } = event.payload;
           const cancelled = finishCancelled(meetingId);
           setRun(current => current?.meetingId === meetingId ? null : current);
           if (cancelled || popupShows(meetingId)) return;
+          if (trimmed) {
+            // A trim has no result to review or undo, so View only shows the meeting.
+            toast.success('Trim finished', {
+              ...reachableNotice,
+              description: warning || 'The recording was trimmed and transcribed. A trim cannot be undone.',
+              action: { label: 'View', onClick: () => router.push(`/meeting-details?id=${meetingId}`) },
+            });
+            return;
+          }
           toast.success('Enhancement finished', {
             ...reachableNotice,
             description: warning || 'The enhanced transcript was applied. Undo is available.',
             action: { label: 'View', onClick: () => viewMeetingRef.current(meetingId) },
           });
         }),
-        listen<{ meeting_id: string; error: string; cancelled?: boolean }>('retranscription-error', event => {
-          const { meeting_id: meetingId, error, cancelled } = event.payload;
+        listen<{ meeting_id: string; error: string; cancelled?: boolean; trimmed?: boolean }>('retranscription-error', event => {
+          const { meeting_id: meetingId, error, cancelled, trimmed } = event.payload;
           if (finishCancelled(meetingId) || cancelled === true) {
             setRun(current => current?.meetingId === meetingId ? null : current);
+            // Cancelling cannot restore the removed audio, so say what happened.
+            if (trimmed) toast.info('Transcription cancelled', { ...reachableNotice, description: error });
             return;
           }
           // An open popup shows the error itself, so only a minimized run keeps it.
