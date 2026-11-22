@@ -102,7 +102,7 @@ jobs:
       matrix:
         include:
           - name: Build guard tests
-            test: .github/verify-portable-ggml.test.cjs
+            test: .github/verify-portable-ggml.test.cjs .github/verify-playwright-container.test.cjs
           - name: Issue workflow tests
             test: .github/scripts/issue-workflows.test.cjs
           - name: PR template tests
@@ -118,7 +118,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node --test '${{ matrix.test }}'
+      - run: node --test ${{ matrix.test }}
 
   benchmark-tests:
     name: Diarization benchmark tests
@@ -209,6 +209,9 @@ jobs:
     env:
       RUN_TESTS: ${{ needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs' }}
     runs-on: ubuntu-24.04
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --ipc=host
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -226,9 +229,6 @@ jobs:
         with:
           name: frontend-build
           path: frontend/out
-      - if: env.RUN_TESTS == 'true'
-        working-directory: frontend
-        run: pnpm exec playwright install --with-deps ${{ matrix.browser }}
       - if: env.RUN_TESTS == 'true'
         working-directory: frontend
         run: pnpm test:release --project=${{ matrix.browser }}
