@@ -103,3 +103,28 @@ for (const [saved, systemDark, blocked, expected] of [
     await act(async () => renderer.unmount());
   });
 }
+
+test('the global boundary retries with a full page reload', async () => {
+  let reloads = 0;
+  let resets = 0;
+  const { module } = load('app/global-error.tsx', { browser: {
+    window: {
+      location: { reload() { reloads += 1; } },
+      localStorage: { getItem() { return 'light'; } },
+      matchMedia() { return { matches: false }; },
+    },
+    document: { documentElement: { style: {}, classList: { toggle() {} } } },
+  } });
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(module.exports.default, {
+      error: new Error('root crash'),
+      reset() { resets += 1; },
+    }));
+  });
+  const buttons = renderer.root.findAllByType('button');
+  await act(async () => buttons.find(button => button.props.children === 'Try again').props.onClick());
+  assert.equal(reloads, 1);
+  assert.equal(resets, 0);
+  await act(async () => renderer.unmount());
+});

@@ -6,8 +6,10 @@ import { ErrorScreen } from '@/components/ErrorScreen';
 import { isTheme, SYSTEM_THEME_QUERY, THEME_STORAGE_KEY, type Theme } from '@/lib/theme';
 
 // Last resort when the root layout itself crashes. It replaces the layout, so it
-// supplies its own document and the saved theme.
-export default function GlobalError({ error, reset }: { error: Error & { digest?: string }; reset: () => void }) {
+// supplies its own document and the saved theme. Next.js 14's global reset()
+// crashes when remounting AppRouter after initialParallelRoutes is cleared, so
+// retry reloads the page instead.
+export default function GlobalError({ error }: { error: Error & { digest?: string } }) {
   useEffect(() => {
     // React does not run inline scripts when it replaces the document.
     let theme: Theme = 'system';
@@ -24,7 +26,7 @@ export default function GlobalError({ error, reset }: { error: Error & { digest?
     <html lang="en" suppressHydrationWarning>
       <head />
       <body className="font-sans antialiased">
-        <ErrorScreen error={error} reset={reset} />
+        <ErrorScreen error={error} reset={() => window.location.reload()} />
       </body>
     </html>
   );
