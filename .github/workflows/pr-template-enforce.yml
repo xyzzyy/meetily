@@ -1,0 +1,35 @@
+name: PR template
+
+on:
+  pull_request:
+    types: [opened, reopened, edited, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-template-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  enforce:
+    name: PR template check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out PR template validator
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Validate PR description
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const path = require("path");
+            const { enforce } = require(
+              path.join(process.env.GITHUB_WORKSPACE, ".github/scripts/pr-template.js")
+            );
+            await enforce({ context, core });
