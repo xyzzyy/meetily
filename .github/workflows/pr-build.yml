@@ -60,6 +60,8 @@ jobs:
             test: .github/verify-portable-ggml.test.cjs
           - name: Issue workflow tests
             test: .github/scripts/issue-workflows.test.cjs
+          - name: PR template tests
+            test: .github/scripts/pr-template.test.cjs
           - name: PR scope selector tests
             test: .github/scripts/pr-scope.test.cjs
     steps:
