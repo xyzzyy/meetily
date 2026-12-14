@@ -278,7 +278,7 @@ class IndexedDBService {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
-    if (this.flushInFlight) {
+    while (this.flushInFlight) {
       await this.flushInFlight;
     }
     if (this.pendingTranscripts.length === 0) {
@@ -340,10 +340,10 @@ class IndexedDBService {
           })
         );
 
-        await Promise.all([...addPromises, ...metadataPromises]);
-        if (txDone) {
-          await txDone;
-        }
+        const allPromises = txDone
+          ? [...addPromises, ...metadataPromises, txDone]
+          : [...addPromises, ...metadataPromises];
+        await Promise.all(allPromises);
         this.lastFlushAt = Date.now();
       } catch (error) {
         // Restore uncommitted batch at the front of the queue so a later flush can retry.

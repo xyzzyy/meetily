@@ -337,6 +337,9 @@ async fn run_retranscription<R: Runtime>(
     }
     let op_cancelled_for_speakers = op_cancelled.clone();
     let op_cancelled_for_vad = op_cancelled.clone();
+    let first_failure = std::sync::Arc::new(Mutex::new(None::<&'static str>));
+    let first_failure_for_speakers = first_failure.clone();
+    let first_failure_for_vad = first_failure.clone();
 
     let speakers_fut = async {
         let res = if assign_speakers {
@@ -353,6 +356,12 @@ async fn run_retranscription<R: Runtime>(
             Ok::<_, anyhow::Error>(None)
         };
         if res.is_err() {
+            let mut slot = first_failure_for_speakers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some("speakers");
+            }
             op_cancelled_for_speakers.store(true, Ordering::SeqCst);
         }
         res
@@ -390,6 +399,12 @@ async fn run_retranscription<R: Runtime>(
         .map_err(|e| anyhow!("VAD task panicked: {}", e))
         .and_then(|inner| inner.map_err(|e| anyhow!("VAD processing failed: {}", e)));
         if res.is_err() {
+            let mut slot = first_failure_for_vad
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some("vad");
+            }
             op_cancelled.store(true, Ordering::SeqCst);
         }
         res
@@ -397,8 +412,16 @@ async fn run_retranscription<R: Runtime>(
 
     let (speakers_res, vad_res) = tokio::join!(speakers_fut, vad_fut);
     drop(_active_op_guard);
-    let speaker_analysis = speakers_res?;
-    let speech_segments = vad_res?;
+    let (speaker_analysis, speech_segments) =
+        if *first_failure.lock().unwrap_or_else(|e| e.into_inner()) == Some("vad") {
+            let speech_segments = vad_res?;
+            let speaker_analysis = speakers_res?;
+            (speaker_analysis, speech_segments)
+        } else {
+            let speaker_analysis = speakers_res?;
+            let speech_segments = vad_res?;
+            (speaker_analysis, speech_segments)
+        };
 
     let total_segments = speech_segments.len();
     info!(

@@ -217,24 +217,31 @@ impl ContinuousVadProcessor {
 
         observe(&resampled_audio);
         self.buffer.extend_from_slice(&resampled_audio);
-        let mut completed_segments = Vec::new();
+        self.drain_buffered_frames(|this, frame| this.process_chunk(frame))
+    }
 
+    fn drain_buffered_frames(
+        &mut self,
+        mut on_frame: impl FnMut(&mut Self, &[f32]) -> Result<()>,
+    ) -> Result<Vec<SpeechSegment>> {
+        let mut completed_segments = Vec::new();
         // Advance with a read cursor and compact once after the loop (O(N) instead of O(N^2) drain).
-        // Always compact consumed frames (including a failing frame) so a persistent error
-        // cannot replay old frames or grow `self.buffer` unboundedly.
+        // On error, discard all remaining complete frames (keeping only the trailing partial frame)
+        // so a persistent VAD error can never replay old frames or grow `self.buffer` unboundedly.
         let mut offset = 0;
         let mut chunk_error = None;
         while offset + self.chunk_size <= self.buffer.len() {
             let mut frame = [0.0f32; 480];
             let step_result = if self.chunk_size == frame.len() {
                 frame.copy_from_slice(&self.buffer[offset..offset + self.chunk_size]);
-                self.process_chunk(&frame)
+                on_frame(self, &frame)
             } else {
                 let chunk = self.buffer[offset..offset + self.chunk_size].to_vec();
-                self.process_chunk(&chunk)
+                on_frame(self, &chunk)
             };
             offset += self.chunk_size;
             if let Err(err) = step_result {
+                offset = self.buffer.len() - (self.buffer.len() % self.chunk_size);
                 chunk_error = Some(err);
                 break;
             }
@@ -905,5 +912,34 @@ mod tests {
             processor.flush().expect("second flush failed").is_empty(),
             "flush() must not emit the same forced segment twice"
         );
+    }
+
+    #[test]
+    fn persistent_vad_error_discards_complete_frames_and_bounds_buffer() {
+        let mut processor = ContinuousVadProcessor::new(16_000, 500)
+            .expect("VAD processor should initialize");
+        let window = vec![0.1f32; 9_637]; // 600ms (20 frames) + 37 trailing samples
+        let mut calls = 0usize;
+        for round in 0..5 {
+            processor.buffer.extend_from_slice(&window);
+            let res = processor.drain_buffered_frames(|_, _| {
+                calls += 1;
+                if round == 0 && calls <= 2 {
+                    Ok(())
+                } else {
+                    Err(anyhow!("synthetic VAD error"))
+                }
+            });
+            assert!(res.is_err());
+            assert!(
+                processor.buffer.len() < processor.chunk_size,
+                "round {round}: buffer grew to {} samples (>= chunk_size {})",
+                processor.buffer.len(),
+                processor.chunk_size
+            );
+        }
+        // Round 0 ran 2 OK frames + 1 failing frame; rounds 1..5 each failed on frame 1
+        // without replaying previously consumed or discarded frames.
+        assert_eq!(calls, 7);
     }
 }
