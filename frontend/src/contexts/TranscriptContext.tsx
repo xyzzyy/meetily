@@ -24,8 +24,19 @@ interface TranscriptContextType {
 
 const TranscriptContext = createContext<TranscriptContextType | undefined>(undefined);
 
+interface TranscriptStoreState {
+  items: Transcript[];
+  seenIds: Set<number>;
+}
+
+const EMPTY_TRANSCRIPT_STORE: TranscriptStoreState = {
+  items: [],
+  seenIds: new Set(),
+};
+
 export function TranscriptProvider({ children }: { children: ReactNode }) {
-  const [transcripts, setTranscripts] = useState<Transcript[]>([]);
+  const [transcriptStore, setTranscriptStore] = useState<TranscriptStoreState>(EMPTY_TRANSCRIPT_STORE);
+  const transcripts = transcriptStore.items;
   const [meetingTitle, setMeetingTitle] = useState('+ New Call');
   const [currentMeetingId, setCurrentMeetingId] = useState<string | null>(null);
 
@@ -35,7 +46,6 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   // Refs for transcript management
   const transcriptsRef = useRef<Transcript[]>(transcripts);
   const currentMeetingIdRef = useRef<string | null>(currentMeetingId);
-  const seenSequenceIdsRef = useRef<Set<number>>(new Set());
   const isUserAtBottomRef = useRef<boolean>(true);
   const transcriptContainerRef = useRef<HTMLDivElement>(null);
   const finalFlushRef = useRef<(() => void) | null>(null);
@@ -248,22 +258,27 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       const allNewTranscripts = [...sortedTranscripts, ...sortedRecentTranscripts, ...sortedStaleTranscripts, ...sortedForceFlushTranscripts];
 
       if (allNewTranscripts.length > 0) {
-        setTranscripts(prev => {
-          const seen = seenSequenceIdsRef.current;
+        setTranscriptStore(prev => {
           const uniqueNewTranscripts: Transcript[] = [];
+          let nextSeen: Set<number> | null = null;
           for (const transcript of allNewTranscripts) {
-            if (transcript.sequence_id !== undefined && !seen.has(transcript.sequence_id)) {
-              seen.add(transcript.sequence_id);
+            if (transcript.sequence_id === undefined) continue;
+            const alreadySeen = nextSeen
+              ? nextSeen.has(transcript.sequence_id)
+              : prev.seenIds.has(transcript.sequence_id);
+            if (!alreadySeen) {
+              if (!nextSeen) nextSeen = new Set(prev.seenIds);
+              nextSeen.add(transcript.sequence_id);
               uniqueNewTranscripts.push(transcript);
             }
           }
 
-          if (uniqueNewTranscripts.length === 0) {
+          if (uniqueNewTranscripts.length === 0 || !nextSeen) {
             return prev;
           }
 
           // O(1) append fast path when incoming segments are already chronologically ordered
-          const lastPrev = prev.length > 0 ? prev[prev.length - 1] : null;
+          const lastPrev = prev.items.length > 0 ? prev.items[prev.items.length - 1] : null;
           let inOrder = true;
           let prevChunk = lastPrev ? (lastPrev.chunk_start_time || 0) : -Infinity;
           let prevSeq = lastPrev ? (lastPrev.sequence_id || 0) : -Infinity;
@@ -278,16 +293,16 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             prevSeq = s;
           }
 
-          const combined = [...prev, ...uniqueNewTranscripts];
-          if (inOrder) {
-            return combined;
+          const combined = [...prev.items, ...uniqueNewTranscripts];
+          if (!inOrder) {
+            combined.sort((a, b) => {
+              const chunkTimeDiff = (a.chunk_start_time || 0) - (b.chunk_start_time || 0);
+              if (chunkTimeDiff !== 0) return chunkTimeDiff;
+              return (a.sequence_id || 0) - (b.sequence_id || 0);
+            });
           }
 
-          return combined.sort((a, b) => {
-            const chunkTimeDiff = (a.chunk_start_time || 0) - (b.chunk_start_time || 0);
-            if (chunkTimeDiff !== 0) return chunkTimeDiff;
-            return (a.sequence_id || 0) - (b.sequence_id || 0);
-          });
+          return { items: combined, seenIds: nextSeen };
         });
       }
     };
@@ -418,10 +433,14 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             diarization_confidence: segment.diarization_confidence,
           }));
 
-          seenSequenceIdsRef.current = new Set(
-            formattedTranscripts.map(t => t.sequence_id).filter((id): id is number => id !== undefined)
-          );
-          setTranscripts(formattedTranscripts);
+          setTranscriptStore({
+            items: formattedTranscripts,
+            seenIds: new Set(
+              formattedTranscripts
+                .map(t => t.sequence_id)
+                .filter((id): id is number => id !== undefined)
+            ),
+          });
           console.log('[Reload Sync] ✅ Transcript history synced successfully');
 
           // Fetch meeting name from backend
@@ -472,30 +491,23 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       diarization_confidence: update.diarization_confidence,
     };
 
-    setTranscripts(prev => {
-      console.log('📊 Current transcripts count before update:', prev.length);
-
+    setTranscriptStore(prev => {
       // Check if this transcript already exists
-      const exists = prev.some(
+      const exists = prev.items.some(
         t => t.text === update.text && t.timestamp === update.timestamp
       );
       if (exists) {
-        console.log('🚫 Duplicate transcript detected, skipping:', update.text.substring(0, 30) + '...');
         return prev;
       }
 
-      // Add new transcript and sort by sequence_id to maintain order
-      const updated = [...prev, newTranscript];
-      const sorted = updated.sort((a, b) => (a.sequence_id || 0) - (b.sequence_id || 0));
+      const updated = [...prev.items, newTranscript];
+      updated.sort((a, b) => (a.sequence_id || 0) - (b.sequence_id || 0));
+      const nextSeen = new Set(prev.seenIds);
+      if (newTranscript.sequence_id !== undefined) {
+        nextSeen.add(newTranscript.sequence_id);
+      }
 
-      console.log('✅ Added new transcript. New count:', sorted.length);
-      console.log('📝 Latest transcript:', {
-        id: newTranscript.id,
-        text: newTranscript.text.substring(0, 30) + '...',
-        sequence_id: newTranscript.sequence_id
-      });
-
-      return sorted;
+      return { items: updated, seenIds: nextSeen };
     });
   }, []);
 
@@ -534,8 +546,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
   // Clear transcripts (used when starting new recording)
   const clearTranscripts = useCallback(() => {
-    seenSequenceIdsRef.current.clear();
-    setTranscripts([]);
+    setTranscriptStore(EMPTY_TRANSCRIPT_STORE);
     // Don't clear currentMeetingId here - it will be set by recording-started event
   }, []);
 

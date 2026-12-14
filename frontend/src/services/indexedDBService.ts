@@ -181,7 +181,7 @@ class IndexedDBService {
    */
   async markMeetingSaved(meetingId: string): Promise<void> {
     try {
-      await this.flushPendingTranscripts();
+      await this.flushPendingTranscripts(true);
       if (!this.db) await this.init();
 
       const transaction = this.db!.transaction(['meetings'], 'readwrite');
@@ -271,8 +271,9 @@ class IndexedDBService {
 
   /**
    * Commit all queued transcript segments in a single IndexedDB transaction.
+   * Retains the batch for retry if the transaction aborts or errors.
    */
-  async flushPendingTranscripts(): Promise<void> {
+  async flushPendingTranscripts(rethrow = false): Promise<void> {
     if (this.flushTimer && typeof clearTimeout === 'function') {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
@@ -286,8 +287,8 @@ class IndexedDBService {
 
     const batch = this.pendingTranscripts;
     this.pendingTranscripts = [];
-    this.lastFlushAt = Date.now();
 
+    let flushError: unknown = null;
     const run = async () => {
       try {
         if (!this.db) await this.init();
@@ -300,6 +301,16 @@ class IndexedDBService {
         const transaction = this.db!.transaction(['transcripts', 'meetings'], 'readwrite');
         const transcriptsStore = transaction.objectStore('transcripts');
         const meetingsStore = transaction.objectStore('meetings');
+        const supportsTxLifecycle =
+          'oncomplete' in transaction || typeof (transaction as any).addEventListener === 'function';
+
+        const txDone = supportsTxLifecycle
+          ? new Promise<void>((resolve, reject) => {
+              transaction.oncomplete = () => resolve();
+              transaction.onerror = () => reject(transaction.error ?? new Error('IndexedDB transaction error'));
+              transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB transaction aborted'));
+            })
+          : null;
 
         const addPromises = batch.map((storedTranscript) =>
           new Promise<void>((resolve, reject) => {
@@ -330,7 +341,14 @@ class IndexedDBService {
         );
 
         await Promise.all([...addPromises, ...metadataPromises]);
+        if (txDone) {
+          await txDone;
+        }
+        this.lastFlushAt = Date.now();
       } catch (error) {
+        // Restore uncommitted batch at the front of the queue so a later flush can retry.
+        this.pendingTranscripts = [...batch, ...this.pendingTranscripts];
+        flushError = error;
         console.warn('Failed to flush transcript batch to IndexedDB:', error);
       }
     };
@@ -339,6 +357,9 @@ class IndexedDBService {
       this.flushInFlight = null;
     });
     await this.flushInFlight;
+    if (rethrow && flushError) {
+      throw flushError;
+    }
   }
 
   /**

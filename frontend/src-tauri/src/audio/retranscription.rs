@@ -23,6 +23,9 @@ static RETRANSCRIPTION_OUTCOMES: LazyLock<Mutex<HashMap<String, &'static str>>> 
 /// Global flag to signal cancellation
 static RETRANSCRIPTION_CANCELLED: AtomicBool = AtomicBool::new(false);
 
+/// Active per-operation cancellation token for concurrent prepare/VAD stages.
+static ACTIVE_OP_CANCELLED: Mutex<Option<std::sync::Arc<AtomicBool>>> = Mutex::new(None);
+
 /// Keep the active meeting until the background job ends, including on failure.
 struct RetranscriptionGuard;
 
@@ -83,6 +86,13 @@ pub fn is_retranscription_in_progress() -> bool {
 /// Cancel ongoing retranscription
 pub fn cancel_retranscription() {
     RETRANSCRIPTION_CANCELLED.store(true, Ordering::SeqCst);
+    if let Some(op) = ACTIVE_OP_CANCELLED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+    {
+        op.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Start retranscription of a meeting's audio
@@ -299,27 +309,61 @@ async fn run_retranscription<R: Runtime>(
     let redemption_time_ms = ENHANCEMENT_VAD_REDEMPTION_TIME_MS;
     let known_speech = original.clone();
     let decoded_for_vad = decoded.clone();
+    // Per-operation cancellation flag so either branch failing (or cancel_retranscription)
+    // stops the other branch immediately, and `tokio::join!` waits for both workers
+    // before releasing the retranscription processing lock.
+    let op_cancelled = std::sync::Arc::new(AtomicBool::new(
+        RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst),
+    ));
+    {
+        let mut slot = ACTIVE_OP_CANCELLED
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *slot = Some(op_cancelled.clone());
+    }
+    struct ActiveOpCancelGuard;
+    impl Drop for ActiveOpCancelGuard {
+        fn drop(&mut self) {
+            let mut slot = ACTIVE_OP_CANCELLED
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *slot = None;
+        }
+    }
+    let _active_op_guard = ActiveOpCancelGuard;
+    // Re-check after publishing to avoid missing a concurrent cancel_retranscription().
+    if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
+        op_cancelled.store(true, Ordering::SeqCst);
+    }
+    let op_cancelled_for_speakers = op_cancelled.clone();
+    let op_cancelled_for_vad = op_cancelled.clone();
 
     let speakers_fut = async {
-        if assign_speakers {
-            Ok(Some(
-                crate::diarization::finalize::prepare_enhancement(
-                    &app,
-                    &meeting_id,
-                    &folder_path,
-                    use_mixed,
-                    &RETRANSCRIPTION_CANCELLED,
-                )
-                .await?,
-            ))
+        let res = if assign_speakers {
+            crate::diarization::finalize::prepare_enhancement(
+                &app,
+                &meeting_id,
+                &folder_path,
+                use_mixed,
+                &op_cancelled_for_speakers,
+            )
+            .await
+            .map(Some)
         } else {
             Ok::<_, anyhow::Error>(None)
+        };
+        if res.is_err() {
+            op_cancelled_for_speakers.store(true, Ordering::SeqCst);
         }
+        res
     };
 
     let vad_fut = async {
-        tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             let on_progress = |vad_progress, segments_found| {
+                if op_cancelled_for_vad.load(Ordering::SeqCst) {
+                    return false;
+                }
                 let overall_progress = 20 + (vad_progress as f32 * 0.05) as u32;
                 emit_progress(
                     &app_for_vad,
@@ -331,22 +375,30 @@ async fn run_retranscription<R: Runtime>(
                         vad_progress, segments_found
                     ),
                 );
-                !RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst)
+                !op_cancelled_for_vad.load(Ordering::SeqCst)
             };
-            super::enhancement::recognition_inputs(
+            super::enhancement::recognition_inputs_with_mode(
                 &decoded_for_vad,
                 batch_engine,
                 redemption_time_ms,
                 &known_speech,
+                use_mixed,
                 on_progress,
             )
         })
         .await
-        .map_err(|e| anyhow!("VAD task panicked: {}", e))?
-        .map_err(|e| anyhow!("VAD processing failed: {}", e))
+        .map_err(|e| anyhow!("VAD task panicked: {}", e))
+        .and_then(|inner| inner.map_err(|e| anyhow!("VAD processing failed: {}", e)));
+        if res.is_err() {
+            op_cancelled.store(true, Ordering::SeqCst);
+        }
+        res
     };
 
-    let (speaker_analysis, speech_segments) = tokio::try_join!(speakers_fut, vad_fut)?;
+    let (speakers_res, vad_res) = tokio::join!(speakers_fut, vad_fut);
+    drop(_active_op_guard);
+    let speaker_analysis = speakers_res?;
+    let speech_segments = vad_res?;
 
     let total_segments = speech_segments.len();
     info!(

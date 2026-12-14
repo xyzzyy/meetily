@@ -426,8 +426,10 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
             1,
         ) {
             let chunk_size = fft_resampler.input_frames_max();
-            let expected_out = ((input.len() as f64) * ratio).ceil() as usize + chunk_size;
-            let mut output = Vec::with_capacity(expected_out);
+            let delay = fft_resampler.output_delay();
+            let target_len = ((input.len() as f64) * ratio).round() as usize;
+            let needed_len = delay + target_len;
+            let mut output = Vec::with_capacity(needed_len + chunk_size);
             let mut pos = 0;
             let mut failed = false;
             while pos + chunk_size <= input.len() {
@@ -446,16 +448,23 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
                     Err(_) => failed = true,
                 }
             }
-            if !failed && !output.is_empty() {
-                // Trim FFT startup delay so output timestamps stay aligned.
-                let delay = fft_resampler.output_delay().min(output.len());
+            // Flush buffered FFT filter state with zero-padded frames until all target samples emerge.
+            let mut flush_rounds = 0;
+            while !failed && output.len() < needed_len && flush_rounds < 8 {
+                match fft_resampler.process_partial(None::<&[&[f32]]>, None) {
+                    Ok(out) => output.extend_from_slice(&out[0]),
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+                flush_rounds += 1;
+            }
+            if !failed && output.len() >= needed_len {
                 if delay > 0 {
                     output.drain(..delay);
                 }
-                let target_len = ((input.len() as f64) * ratio).round() as usize;
-                if output.len() > target_len {
-                    output.truncate(target_len);
-                }
+                output.truncate(target_len);
                 return Ok(output);
             }
         }
@@ -647,6 +656,22 @@ mod terminal_drain_tests {
         for length in [1, 127, 480, 1457] {
             let input = vec![0.25; length];
             assert_eq!(normalizer.normalize_loudness(&input).len(), length);
+        }
+    }
+
+    #[test]
+    fn fft_resample_preserves_full_length_and_tail_for_exact_and_partial_blocks() {
+        for len in [4096usize, 5000, 9600, 48000] {
+            let input: Vec<f32> = (0..len)
+                .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48000.0).sin() * 0.5)
+                .collect();
+            let output = resample(&input, 48000, 16000).unwrap();
+            let expected = ((len as f64) * (16000.0 / 48000.0)).round() as usize;
+            assert_eq!(output.len(), expected, "length mismatch for input len={len}");
+            // Verify tail energy is preserved (not truncated/zeroed by un-flushed FFT delay).
+            let tail = &output[output.len() - 64..];
+            let tail_rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
+            assert!(tail_rms > 0.2, "tail was dropped for input len={len}, rms={tail_rms}");
         }
     }
 }

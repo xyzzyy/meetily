@@ -415,6 +415,18 @@ pub(crate) fn recognition_inputs(
     engine: super::common::BatchEngine,
     pause_ms: u32,
     known_speech: &[Transcript],
+    progress: impl FnMut(u32, usize) -> bool,
+) -> Result<Vec<RecognitionInput>> {
+    let use_mixed = use_mixed_capture(audio);
+    recognition_inputs_with_mode(audio, engine, pause_ms, known_speech, use_mixed, progress)
+}
+
+pub(crate) fn recognition_inputs_with_mode(
+    audio: &EnhancementAudio,
+    engine: super::common::BatchEngine,
+    pause_ms: u32,
+    known_speech: &[Transcript],
+    use_mixed: bool,
     mut progress: impl FnMut(u32, usize) -> bool,
 ) -> Result<Vec<RecognitionInput>> {
     let policy = engine.enhancement_input_policy();
@@ -430,7 +442,7 @@ pub(crate) fn recognition_inputs(
         .map(RecognitionInput::mixed)
         .collect())
     };
-    if use_mixed_capture(audio) {
+    if use_mixed {
         return mixed_inputs(&mut progress);
     }
     let mut inputs = Vec::new();

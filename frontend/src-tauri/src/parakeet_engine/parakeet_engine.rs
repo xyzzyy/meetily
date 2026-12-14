@@ -748,7 +748,8 @@ impl ParakeetEngine {
         tokio::select! {
             biased;
             _ = active_download.cancellation.cancelled() => Err(DownloadCancelled.into()),
-            response = request.send() => response
+            response = tokio::time::timeout(Duration::from_secs(30), request.send()) => response
+                .map_err(|_| anyhow!("Download timed out waiting for response headers for {}", file_url))?
                 .map_err(|error| anyhow!("Failed to start download for {}: {}", file_url, error)),
         }
     }

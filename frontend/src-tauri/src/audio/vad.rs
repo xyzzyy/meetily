@@ -220,18 +220,24 @@ impl ContinuousVadProcessor {
         let mut completed_segments = Vec::new();
 
         // Advance with a read cursor and compact once after the loop (O(N) instead of O(N^2) drain).
+        // Always compact consumed frames (including a failing frame) so a persistent error
+        // cannot replay old frames or grow `self.buffer` unboundedly.
         let mut offset = 0;
+        let mut chunk_error = None;
         while offset + self.chunk_size <= self.buffer.len() {
-            // Copy one 480-sample frame onto the stack to satisfy `&mut self` borrow cleanly.
             let mut frame = [0.0f32; 480];
-            if self.chunk_size == frame.len() {
+            let step_result = if self.chunk_size == frame.len() {
                 frame.copy_from_slice(&self.buffer[offset..offset + self.chunk_size]);
-                self.process_chunk(&frame)?;
+                self.process_chunk(&frame)
             } else {
                 let chunk = self.buffer[offset..offset + self.chunk_size].to_vec();
-                self.process_chunk(&chunk)?;
-            }
+                self.process_chunk(&chunk)
+            };
             offset += self.chunk_size;
+            if let Err(err) = step_result {
+                chunk_error = Some(err);
+                break;
+            }
 
             while let Some(segment) = self.speech_segments.pop_front() {
                 completed_segments.push(segment);
@@ -241,6 +247,9 @@ impl ContinuousVadProcessor {
             let remaining = self.buffer.len() - offset;
             self.buffer.copy_within(offset.., 0);
             self.buffer.truncate(remaining);
+        }
+        if let Some(err) = chunk_error {
+            return Err(err);
         }
 
         Ok(completed_segments)

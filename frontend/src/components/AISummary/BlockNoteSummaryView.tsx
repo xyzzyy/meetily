@@ -232,6 +232,34 @@ const ActiveBlockNoteEditor = forwardRef<BlockNoteSummaryViewRef, ActiveBlockNot
 
 ActiveBlockNoteEditor.displayName = 'ActiveBlockNoteEditor';
 
+const LegacySummaryView = forwardRef<BlockNoteSummaryViewRef, {
+  summary: Summary;
+  status: 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
+  error: string | null;
+  onSummaryChange: (summary: Summary) => void;
+  onRegenerateSummary: () => void;
+  meeting?: { id: string; title: string; created_at: string };
+}>(({ summary, status, error, onSummaryChange, onRegenerateSummary, meeting }, ref) => {
+  useImperativeHandle(ref, () => ({
+    saveSummary: async () => {},
+    getMarkdown: async () => '',
+    isDirty: false,
+  }), []);
+
+  return (
+    <AISummary
+      summary={summary}
+      status={status}
+      error={error}
+      onSummaryChange={onSummaryChange}
+      onRegenerateSummary={onRegenerateSummary}
+      meeting={meeting}
+    />
+  );
+});
+
+LegacySummaryView.displayName = 'LegacySummaryView';
+
 export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNoteSummaryViewProps>(({
   summaryData,
   onSave,
@@ -245,16 +273,10 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
 }, ref) => {
   const { format, data } = detectSummaryFormat(summaryData);
 
-  // Expose no-op ref methods for legacy format so parent ref stays valid.
-  useImperativeHandle(ref, () => ({
-    saveSummary: async () => {},
-    getMarkdown: async () => '',
-    isDirty: false,
-  }), []);
-
   if (format === 'legacy') {
     return (
-      <AISummary
+      <LegacySummaryView
+        ref={ref}
         summary={summaryData as Summary}
         status={status}
         error={error}

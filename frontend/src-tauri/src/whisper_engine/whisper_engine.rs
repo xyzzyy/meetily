@@ -1026,7 +1026,8 @@ impl WhisperEngine {
         let response = tokio::select! {
             biased;
             _ = active_download.cancellation.cancelled() => return Err(DownloadCancelled.into()),
-            response = client.get(model_url).send() => response
+            response = tokio::time::timeout(Duration::from_secs(30), client.get(model_url).send()) => response
+                .map_err(|_| anyhow!("Download timed out waiting for response headers"))?
                 .map_err(|e| anyhow!("Failed to start download: {}", e))?,
         };
 

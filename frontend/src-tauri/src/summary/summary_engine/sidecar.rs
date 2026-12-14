@@ -59,6 +59,9 @@ pub struct SidecarManager {
 
     /// Idle timeout in seconds (configurable via env var)
     idle_timeout_secs: u64,
+
+    /// Only the owning manager cancels background loops on Drop; background task clones do not.
+    is_owner: bool,
 }
 
 /// RAII guard for tracking active requests
@@ -110,6 +113,7 @@ impl SidecarManager {
             helper_binary_path,
             current_model_path: Arc::new(RwLock::new(None)),
             idle_timeout_secs,
+            is_owner: true,
         })
     }
 
@@ -577,6 +581,7 @@ impl SidecarManager {
             helper_binary_path: self.helper_binary_path.clone(),
             current_model_path: self.current_model_path.clone(),
             idle_timeout_secs: self.idle_timeout_secs,
+            is_owner: false,
         }
     }
 
@@ -657,6 +662,9 @@ impl SidecarManager {
 
 impl Drop for SidecarManager {
     fn drop(&mut self) {
+        if !self.is_owner {
+            return;
+        }
         self.should_shutdown.store(true, Ordering::SeqCst);
         if let Ok(guard) = self.loop_cancel.lock() {
             guard.cancel();

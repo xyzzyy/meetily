@@ -65,3 +65,16 @@ test('a newly mounted BlockNote editor still reports its own clean state', async
   t.after(() => renderer.unmount());
   assert.deepEqual(changes, [false]);
 });
+
+test('BlockNoteSummaryView forwards ref methods from the active BlockNote editor', async t => {
+  const View = loadSummaryView();
+  const ref = React.createRef();
+  let renderer;
+  await act(async () => { renderer = create(React.createElement(View, {
+    ref,
+    summaryData: { summary_json: [], markdown: '# Saved summary' },
+  })); });
+  t.after(() => renderer.unmount());
+  assert.ok(ref.current);
+  assert.equal(await ref.current.getMarkdown(), '# Saved summary');
+});
