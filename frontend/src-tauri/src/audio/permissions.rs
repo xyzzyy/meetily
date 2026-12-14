@@ -97,7 +97,7 @@ pub fn trigger_system_audio_permission() -> Result<bool> {
 
     // Starting the aggregate device requests permission. A tap can be created
     // even if permission was denied. Discard the samples as soon as we check them.
-    let mut stream = crate::audio::capture::CoreAudioCapture::new()?.stream()?;
+    let stream = crate::audio::capture::CoreAudioCapture::new()?.stream()?;
     let verified = tokio::runtime::Handle::current().block_on(async {
         tokio::time::timeout(
             Duration::from_secs(5),

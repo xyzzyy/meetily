@@ -62,8 +62,10 @@ struct SidecarInterval {
     start: f64,
     end: f64,
     confidence: f64,
+    #[allow(dead_code)]
     #[serde(default)]
     is_overlap: bool,
+    #[allow(dead_code)]
     #[serde(default)]
     candidate_speaker_ids: Vec<String>,
 }
@@ -1946,6 +1948,7 @@ fn hash_json(value: &str) -> String {
 struct InterruptedRun {
     id: String,
     meeting_id: String,
+    #[allow(dead_code)]
     transcript_backup: String,
     proposed_transcripts: String,
     proposed_speaker_metadata: String,

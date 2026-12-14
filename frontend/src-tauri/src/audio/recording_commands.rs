@@ -1156,58 +1156,44 @@ static MIC_SWAP_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::
 static MIC_FALLBACK_FAILED_ATTEMPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const MAX_MIC_FALLBACK_ATTEMPTS: u32 = 3;
 
-/// Perform mic hot-swap using phased locking — never holds RECORDING_MANAGER during I/O
-/// except the brief mic-stream stop in Phase 1.
-/// If CPAL hangs during stream creation, only this task blocks; stop flow stays unblocked.
 async fn perform_mic_hot_swap_task<R: Runtime>(
     new_device_name: String,
     expected_device_name: &str,
     session: &Arc<super::RecordingState>,
     app: AppHandle<R>,
 ) -> Result<bool, String> {
-    info!("[HOT_SWAP] Starting mic hot-swap to '{}'", new_device_name);
-
-    match do_mic_swap(&new_device_name, expected_device_name, session).await {
-        Ok(false) => Ok(false),
-        Ok(true) => {
-            info!("[HOT_SWAP] Mic switched to '{}'", new_device_name);
-            let _ = app.emit("mic-device-switched", serde_json::json!({
-                "device_name": new_device_name,
-                "device_label": super::devices::device_label(&new_device_name),
-            }));
-            Ok(true)
-        }
-        Err(e) => {
+    info!("[HOT_SWAP] Starting mic hot-swap to '{new_device_name}'");
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
             if !session_live(session) {
-                return Err(e);
+                return Err(last_err);
             }
-            warn!("[HOT_SWAP] First attempt failed: {} — retrying in 500ms", e);
+            warn!("[HOT_SWAP] First attempt failed: {last_err} — retrying in 500ms");
             tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
-            match do_mic_swap(&new_device_name, expected_device_name, session).await {
-                Ok(false) => Ok(false),
-                Ok(true) => {
-                    info!("[HOT_SWAP] Mic switched to '{}' on retry", new_device_name);
-                    let _ = app.emit("mic-device-switched", serde_json::json!({
-                        "device_name": new_device_name,
-                        "device_label": super::devices::device_label(&new_device_name),
-                    }));
-                    Ok(true)
-                }
-                Err(e) => {
-                    error!("[HOT_SWAP] Mic swap failed after retry: {}", e);
-                    if session_live(session) {
-                        let _ = app.emit("mic-swap-failed", serde_json::json!({
-                            "error": e,
-                            "device_name": new_device_name,
-                            "device_label": super::devices::device_label(&new_device_name),
-                        }));
-                    }
-                    Err(e)
-                }
+        }
+        match do_mic_swap(&new_device_name, expected_device_name, session).await {
+            Ok(false) => return Ok(false),
+            Ok(true) => {
+                info!("[HOT_SWAP] Mic switched to '{new_device_name}'");
+                let _ = app.emit("mic-device-switched", serde_json::json!({
+                    "device_name": new_device_name,
+                    "device_label": super::devices::device_label(&new_device_name),
+                }));
+                return Ok(true);
             }
+            Err(e) => last_err = e,
         }
     }
+    error!("[HOT_SWAP] Mic swap failed after retry: {last_err}");
+    if session_live(session) {
+        let _ = app.emit("mic-swap-failed", serde_json::json!({
+            "error": last_err,
+            "device_name": new_device_name,
+            "device_label": super::devices::device_label(&new_device_name),
+        }));
+    }
+    Err(last_err)
 }
 
 /// Phased mic swap — lock is never held during async I/O.
@@ -1649,43 +1635,53 @@ async fn repair_linux_stream<R: Runtime>(
     }
 }
 
-/// Disconnect fallback: swap the active mic to the system default input
-/// device. Triggered from the background device event processor after the
-/// device monitor's polling threshold (3 × 2s) fires `DeviceDisconnected`
-/// for the active microphone.
-///
-/// `disconnected_name` is the device that just died. We keep it to detect
-/// the edge case where macOS hasn't yet updated the system default input
-/// away from the dead device — we wait and retry in that case rather than
-/// swapping back to the same broken device.
-///
-/// This function takes the MIC_SWAP_IN_PROGRESS guard itself; the caller
-/// must NOT already hold it. If a swap is somehow already running this
-/// returns immediately.
+fn record_mic_fallback_failure<R: Runtime>(
+    app: &AppHandle<R>,
+    disconnected_name: &str,
+    swap_failed_error: Option<String>,
+) {
+    let label = super::devices::device_label(disconnected_name);
+    if let Some(error) = swap_failed_error {
+        let _ = app.emit("mic-swap-failed", serde_json::json!({
+            "error": error,
+            "device_name": disconnected_name,
+            "device_label": label,
+        }));
+    }
+    let n = MIC_FALLBACK_FAILED_ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1;
+    if n == MAX_MIC_FALLBACK_ATTEMPTS {
+        let _ = app.emit("mic-recovery-exhausted", serde_json::json!({
+            "device_name": disconnected_name,
+            "device_label": label,
+        }));
+    }
+}
+
+async fn query_default_input_device() -> Result<super::AudioDevice> {
+    #[cfg(target_os = "linux")]
+    { linux_default_device(true).await }
+    #[cfg(not(target_os = "linux"))]
+    { default_input_device() }
+}
+
 async fn trigger_mic_fallback_to_default<R: Runtime>(
     app: AppHandle<R>,
     disconnected_name: String,
     session: Arc<super::RecordingState>,
 ) {
     if !session_live(&session) {
-        info!(
-            "[MIC_FALLBACK] Not recording — skipping fallback for '{}'",
-            disconnected_name
-        );
         return;
     }
 
     #[cfg(target_os = "linux")]
-    if session.get_microphone_device().as_ref().map(|d| d.name.as_str()) != Some(disconnected_name.as_str()) {
-        return;
-    }
-    #[cfg(target_os = "linux")]
     {
+        if session.get_microphone_device().as_ref().map(|d| d.name.as_str()) != Some(disconnected_name.as_str()) {
+            return;
+        }
         let working = {
             let guard = RECORDING_MANAGER.lock().unwrap();
             guard.as_ref().is_some_and(|m| Arc::ptr_eq(m.get_state(), &session) && m.has_working_stream(true))
         };
-        // Preserve the legacy CPAL inventory check on Linux.
         if working {
             match linux_device_query(super::capture::list_pulse_sources).await {
                 Ok(sources) if sources.iter().any(|s| s.source_name == disconnected_name) => return,
@@ -1699,26 +1695,15 @@ async fn trigger_mic_fallback_to_default<R: Runtime>(
     }
 
     if MIC_FALLBACK_FAILED_ATTEMPTS.load(Ordering::SeqCst) >= MAX_MIC_FALLBACK_ATTEMPTS {
-        warn!(
-            "[MIC_FALLBACK] {} failed attempts reached — giving up on '{}' (terminal event already announced)",
-            MAX_MIC_FALLBACK_ATTEMPTS, disconnected_name
-        );
         return;
     }
-
     if MIC_SWAP_IN_PROGRESS
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        info!(
-            "[MIC_FALLBACK] Swap already in progress — skipping fallback for '{}'",
-            disconnected_name
-        );
         return;
     }
 
-    // Guard that clears MIC_SWAP_IN_PROGRESS on any return path below so a
-    // panic or early return can't leave the flag stuck.
     struct SwapGuard;
     impl Drop for SwapGuard {
         fn drop(&mut self) {
@@ -1727,191 +1712,76 @@ async fn trigger_mic_fallback_to_default<R: Runtime>(
     }
     let _guard = SwapGuard;
 
-    info!(
-        "[MIC_FALLBACK] Starting fallback from disconnected device '{}'",
-        disconnected_name
-    );
-
-    // Let macOS finish swapping the system default input away from the dead
-    // device. 150ms is enough in practice for the built-in mic to become the
-    // default when an explicitly-selected BT device disconnects.
+    info!("[MIC_FALLBACK] Starting fallback from disconnected device '{disconnected_name}'");
     tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
-
-    // A Stop-A/Start-B during the sleep swapped our session out. Bail silently —
-    // emitting or spending the recovery budget here would fire against B with
-    // A's device. Covers the default_input_device() error branch below.
     if !session_live(&session) {
-        info!("[MIC_FALLBACK] Session no longer live after wait — aborting fallback for '{}'", disconnected_name);
         return;
     }
 
-    // Query the current system default input. If it still reports the
-    // disconnected device, back off once more and re-query — this handles
-    // the edge case where the OS hasn't propagated the change yet.
-    #[cfg(target_os = "linux")]
-    let fallback = linux_default_device(true).await;
-    #[cfg(not(target_os = "linux"))]
-    let fallback = default_input_device();
-    #[cfg(target_os = "linux")]
-    if !session_live(&session) { return; }
-    let fallback_name = match fallback {
-        Ok(dev) => dev.name,
-        Err(e) => {
-            error!("[MIC_FALLBACK] Failed to query default input device: {}", e);
-            let _ = app.emit(
-                "mic-swap-failed",
-                serde_json::json!({
-                    "error": format!("Failed to query default input: {}", e),
-                    "device_name": disconnected_name,
-                    "device_label": super::devices::device_label(&disconnected_name),
-                }),
-            );
-            let n = MIC_FALLBACK_FAILED_ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1;
-            if n == MAX_MIC_FALLBACK_ATTEMPTS {
-                let _ = app.emit(
-                    "mic-recovery-exhausted",
-                    serde_json::json!({ "device_name": disconnected_name, "device_label": super::devices::device_label(&disconnected_name) }),
-                );
-            }
-            return;
-        }
-    };
-
-    let fallback_name = if fallback_name == disconnected_name {
-        warn!(
-            "[MIC_FALLBACK] Default input still reports disconnected device '{}' — retrying after 300ms",
-            disconnected_name
-        );
-        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
-        if !session_live(&session) {
-            info!("[MIC_FALLBACK] Session no longer live after retry wait — aborting fallback for '{}'", disconnected_name);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        let fallback = linux_default_device(true).await;
-        #[cfg(not(target_os = "linux"))]
-        let fallback = default_input_device();
-        #[cfg(target_os = "linux")]
-        if !session_live(&session) { return; }
-        match fallback {
-            Ok(dev) if dev.name != disconnected_name => dev.name,
-            Ok(dev) => {
-                error!(
-                    "[MIC_FALLBACK] Default input still '{}' after retry — aborting fallback",
-                    dev.name
-                );
-                let _ = app.emit(
-                    "mic-swap-failed",
-                    serde_json::json!({
-                        "error": "System default input still reports disconnected device after retry",
-                        "device_name": disconnected_name,
-                        "device_label": super::devices::device_label(&disconnected_name),
-                    }),
-                );
-                let n = MIC_FALLBACK_FAILED_ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == MAX_MIC_FALLBACK_ATTEMPTS {
-                    let _ = app.emit(
-                        "mic-recovery-exhausted",
-                        serde_json::json!({ "device_name": disconnected_name, "device_label": super::devices::device_label(&disconnected_name) }),
-                    );
-                }
-                return;
-            }
-            Err(e) => {
-                error!("[MIC_FALLBACK] Failed to re-query default input device: {}", e);
-                let _ = app.emit(
-                    "mic-swap-failed",
-                    serde_json::json!({
-                        "error": format!("Failed to re-query default input: {}", e),
-                        "device_name": disconnected_name,
-                        "device_label": super::devices::device_label(&disconnected_name),
-                    }),
-                );
-                let n = MIC_FALLBACK_FAILED_ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == MAX_MIC_FALLBACK_ATTEMPTS {
-                    let _ = app.emit(
-                        "mic-recovery-exhausted",
-                        serde_json::json!({ "device_name": disconnected_name, "device_label": super::devices::device_label(&disconnected_name) }),
-                    );
-                }
-                return;
-            }
-        }
-    } else {
-        fallback_name
-    };
-
-    info!(
-        "[MIC_FALLBACK] Falling back '{}' → '{}'",
-        disconnected_name, fallback_name
-    );
-
-    // macOS Core Audio pre-wake for the hot-swap path — before we call the
-    // rebuild path (which internally calls `AudioDeviceStart` on the new
-    // mic), play 150ms of digital silence through the current system
-    // output device to force the Core Audio hardware unit out of its idle
-    // power state. Without this, `AudioDeviceStart` can return `noErr` but
-    // the IO proc will not fire for 10-30 seconds until some other audio
-    // nudges the hardware awake — the "backend idle until you play YouTube"
-    // symptom from earlier testing.
-    //
-    // `wake_audio_connection_for_swap` has a built-in fallback: if the
-    // current system device name doesn't enumerate (e.g. the BT output just
-    // disappeared), it plays through `default_output_device()` instead,
-    // which on macOS will now be the built-in speakers — exactly the
-    // hardware unit we want to wake for the fallback mic.
-    //
-    // Non-fatal: on error we log and proceed to the swap anyway. A failed
-    // wake is strictly better than no wake.
-    #[cfg(target_os = "macos")]
-    {
-        // Read from the captured session directly (no manager lock) — this
-        // stays correct even if the global manager has since been swapped by
-        // a Stop/Start of a different session.
-        let sys_device_name = session.get_system_device().map(|d| d.name.clone());
-        if let Some(name) = sys_device_name {
-            match super::recording_manager::wake_audio_connection_for_swap(&name).await {
-                Ok(()) => info!("[MIC_FALLBACK] Pre-swap audio wake completed"),
-                Err(e) => warn!(
-                    "[MIC_FALLBACK] Pre-swap audio wake failed: {} — proceeding anyway",
-                    e
-                ),
-            }
-        } else {
-            log::debug!("[MIC_FALLBACK] No system device recorded — skipping pre-swap wake");
-        }
-    }
-
-    // Stop may have started during the sleeps above — bail before touching
-    // the (possibly already taken) manager.
+    let first = query_default_input_device().await;
     if !session_live(&session) {
-        info!("[MIC_FALLBACK] Recording stopping — aborting fallback for '{}'", disconnected_name);
         return;
     }
-
-    // perform_mic_hot_swap_task performs its own retry-once logic on failure
-    // and emits the mic-device-switched / mic-swap-failed events, so we can
-    // just delegate here. It does NOT touch MIC_SWAP_IN_PROGRESS internally.
-    match perform_mic_hot_swap_task(fallback_name.clone(), &disconnected_name, &session, app.clone()).await {
-        Ok(false) => {},
-        Ok(true) => {
-            info!(
-                "[MIC_FALLBACK] Fallback complete: now recording via '{}'",
-                fallback_name
-            );
-            MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst);
-        }
-        Err(e) => {
-            error!("[MIC_FALLBACK] Fallback swap failed: {}", e);
+    let fallback_name = match first {
+        Ok(dev) if dev.name != disconnected_name => dev.name,
+        Ok(_) => {
+            warn!("[MIC_FALLBACK] Default input still reports '{disconnected_name}' — retrying after 300ms");
+            tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
             if !session_live(&session) {
                 return;
             }
-            let n = MIC_FALLBACK_FAILED_ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1;
-            if n == MAX_MIC_FALLBACK_ATTEMPTS {
-                let _ = app.emit(
-                    "mic-recovery-exhausted",
-                    serde_json::json!({ "device_name": disconnected_name, "device_label": super::devices::device_label(&disconnected_name) }),
-                );
+            let second = query_default_input_device().await;
+            if !session_live(&session) {
+                return;
+            }
+            match second {
+                Ok(dev) if dev.name != disconnected_name => dev.name,
+                Ok(dev) => {
+                    error!("[MIC_FALLBACK] Default input still '{}' after retry — aborting", dev.name);
+                    record_mic_fallback_failure(
+                        &app,
+                        &disconnected_name,
+                        Some("System default input still reports disconnected device after retry".to_string()),
+                    );
+                    return;
+                }
+                Err(e) => {
+                    error!("[MIC_FALLBACK] Failed to re-query default input device: {e}");
+                    record_mic_fallback_failure(&app, &disconnected_name, Some(format!("Failed to re-query default input: {e}")));
+                    return;
+                }
+            }
+        }
+        Err(e) => {
+            error!("[MIC_FALLBACK] Failed to query default input device: {e}");
+            record_mic_fallback_failure(&app, &disconnected_name, Some(format!("Failed to query default input: {e}")));
+            return;
+        }
+    };
+
+    info!("[MIC_FALLBACK] Falling back '{disconnected_name}' → '{fallback_name}'");
+
+    #[cfg(target_os = "macos")]
+    if let Some(name) = session.get_system_device().map(|d| d.name.clone()) {
+        if let Err(e) = super::recording_manager::wake_audio_connection_for_swap(&name).await {
+            warn!("[MIC_FALLBACK] Pre-swap audio wake failed: {e} — proceeding anyway");
+        }
+    }
+
+    if !session_live(&session) {
+        return;
+    }
+
+    match perform_mic_hot_swap_task(fallback_name.clone(), &disconnected_name, &session, app.clone()).await {
+        Ok(false) => {}
+        Ok(true) => {
+            info!("[MIC_FALLBACK] Fallback complete: now recording via '{fallback_name}'");
+            MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst);
+        }
+        Err(e) => {
+            error!("[MIC_FALLBACK] Fallback swap failed: {e}");
+            if session_live(&session) {
+                record_mic_fallback_failure(&app, &disconnected_name, None);
             }
         }
     }

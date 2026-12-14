@@ -400,82 +400,53 @@ impl AudioStream {
         })
     }
 
+    fn build_converted_stream<T: cpal::SizedSample>(
+        device: &Device,
+        config: &SupportedStreamConfig,
+        capture: AudioCapture,
+        to_f32: impl Fn(T) -> f32 + Send + 'static,
+    ) -> Result<Stream> {
+        let err_capture = capture.clone();
+        let mut scratch = Vec::with_capacity(4096);
+        Ok(device.build_input_stream(
+            &config.clone().into(),
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                scratch.clear();
+                scratch.extend(data.iter().map(|&s| to_f32(s)));
+                capture.process_audio_data(&scratch);
+            },
+            move |err| err_capture.handle_stream_error(err),
+            None,
+        )?)
+    }
+
     /// Build stream based on sample format
     fn build_stream(
         device: &Device,
         config: &SupportedStreamConfig,
         capture: AudioCapture,
     ) -> Result<Stream> {
-        let config_copy = config.clone();
-
-        let stream = match config.sample_format() {
+        match config.sample_format() {
             cpal::SampleFormat::F32 => {
-                let capture_clone = capture.clone();
-                device.build_input_stream(
-                    &config_copy.into(),
-                    move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                        capture.process_audio_data(data);
-                    },
-                    move |err| {
-                        capture_clone.handle_stream_error(err);
-                    },
+                let err_capture = capture.clone();
+                Ok(device.build_input_stream(
+                    &config.clone().into(),
+                    move |data: &[f32], _: &cpal::InputCallbackInfo| capture.process_audio_data(data),
+                    move |err| err_capture.handle_stream_error(err),
                     None,
-                )?
+                )?)
             }
             cpal::SampleFormat::I16 => {
-                let capture_clone = capture.clone();
-                device.build_input_stream(
-                    &config_copy.into(),
-                    move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                        let f32_data: Vec<f32> = data.iter()
-                            .map(|&sample| sample as f32 / i16::MAX as f32)
-                            .collect();
-                        capture.process_audio_data(&f32_data);
-                    },
-                    move |err| {
-                        capture_clone.handle_stream_error(err);
-                    },
-                    None,
-                )?
+                Self::build_converted_stream::<i16>(device, config, capture, |s| s as f32 / i16::MAX as f32)
             }
             cpal::SampleFormat::I32 => {
-                let capture_clone = capture.clone();
-                device.build_input_stream(
-                    &config_copy.into(),
-                    move |data: &[i32], _: &cpal::InputCallbackInfo| {
-                        let f32_data: Vec<f32> = data.iter()
-                            .map(|&sample| sample as f32 / i32::MAX as f32)
-                            .collect();
-                        capture.process_audio_data(&f32_data);
-                    },
-                    move |err| {
-                        capture_clone.handle_stream_error(err);
-                    },
-                    None,
-                )?
+                Self::build_converted_stream::<i32>(device, config, capture, |s| s as f32 / i32::MAX as f32)
             }
             cpal::SampleFormat::I8 => {
-                let capture_clone = capture.clone();
-                device.build_input_stream(
-                    &config_copy.into(),
-                    move |data: &[i8], _: &cpal::InputCallbackInfo| {
-                        let f32_data: Vec<f32> = data.iter()
-                            .map(|&sample| sample as f32 / i8::MAX as f32)
-                            .collect();
-                        capture.process_audio_data(&f32_data);
-                    },
-                    move |err| {
-                        capture_clone.handle_stream_error(err);
-                    },
-                    None,
-                )?
+                Self::build_converted_stream::<i8>(device, config, capture, |s| s as f32 / i8::MAX as f32)
             }
-            _ => {
-                return Err(anyhow::anyhow!("Unsupported sample format: {:?}", config.sample_format()));
-            }
-        };
-
-        Ok(stream)
+            fmt => Err(anyhow::anyhow!("Unsupported sample format: {fmt:?}")),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -786,16 +757,8 @@ impl AudioStreamManager {
         self.has_working_stream(true) || self.has_working_stream(false)
     }
 
-    /// Get stream count
     pub fn active_stream_count(&self) -> usize {
-        let mut count = 0;
-        if self.microphone_stream.is_some() {
-            count += 1;
-        }
-        if self.system_stream.is_some() {
-            count += 1;
-        }
-        count
+        usize::from(self.microphone_stream.is_some()) + usize::from(self.system_stream.is_some())
     }
 
     /// Check if any streams are active

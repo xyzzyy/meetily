@@ -298,6 +298,16 @@ pub async fn start_import<R: Runtime>(
     result
 }
 
+fn check_import_cancelled(cleanup_folder: Option<&Path>) -> Result<()> {
+    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
+        if let Some(folder) = cleanup_folder {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+        return Err(anyhow!("Import cancelled"));
+    }
+    Ok(())
+}
+
 /// Internal function to run import
 async fn run_import<R: Runtime>(
     app: AppHandle<R>,
@@ -308,131 +318,65 @@ async fn run_import<R: Runtime>(
     provider: Option<String>,
 ) -> Result<ImportResult> {
     let source = PathBuf::from(&source_path);
-
-    // Validate source file
     if !source.exists() {
         return Err(anyhow!("Source file not found: {}", source.display()));
     }
 
-    info!(
-        "Starting import for '{}' from {} with language {:?}, model {:?}, provider {:?}",
-        title, source_path, language, model, provider
-    );
-
-    // Determine which provider to use (default to whisper)
+    info!("Starting import for '{title}' from {source_path} (lang={language:?}, model={model:?}, provider={provider:?})");
     let batch_engine = super::common::BatchEngine::from_provider(provider.as_deref());
-
     emit_progress(&app, "copying", 5, "Creating meeting folder...");
+    check_import_cancelled(None)?;
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Import cancelled"));
-    }
-
-    // Create meeting folder
-    let base_folder = get_default_recordings_folder();
-    let meeting_folder = create_meeting_folder(&base_folder, &title, false)?;
-
-    // Copy audio file to meeting folder
+    let meeting_folder = create_meeting_folder(&get_default_recordings_folder(), &title, false)?;
     emit_progress(&app, "copying", 10, "Copying audio file...");
 
-    let dest_filename = format!(
-        "audio.{}",
-        source.extension().and_then(|e| e.to_str()).unwrap_or("mp4")
-    );
+    let dest_filename = format!("audio.{}", source.extension().and_then(|e| e.to_str()).unwrap_or("mp4"));
     let dest_path = meeting_folder.join(&dest_filename);
-
-    let src = source.clone();
-    let dst = dest_path.clone();
+    let (src, dst) = (source.clone(), dest_path.clone());
     tokio::task::spawn_blocking(move || std::fs::copy(&src, &dst))
         .await
-        .map_err(|e| anyhow!("Copy task join error: {}", e))?
-        .map_err(|e| anyhow!("Failed to copy audio file: {}", e))?;
+        .map_err(|e| anyhow!("Copy task join error: {e}"))?
+        .map_err(|e| anyhow!("Failed to copy audio file: {e}"))?;
 
-    info!("Copied audio to: {}", dest_path.display());
-
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        // Cleanup: remove the meeting folder
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
-
+    check_import_cancelled(Some(&meeting_folder))?;
     emit_progress(&app, "decoding", 15, "Decoding audio file...");
 
-    // Decode the audio file with progress updates
     let app_for_decode = app.clone();
     let decode_progress = Box::new(move |progress: u32, msg: &str| {
-        // Map decode progress: 15% + (progress * 0.05) to go from 15% to 20%
-        let overall_progress = 15 + ((progress as f32 * 0.05) as u32);
-        emit_progress(&app_for_decode, "decoding", overall_progress, msg);
+        emit_progress(&app_for_decode, "decoding", 15 + ((progress as f32 * 0.05) as u32), msg);
     });
-
     let path_for_decode = dest_path.clone();
     let decoded = tokio::task::spawn_blocking(move || {
         super::decoder::decode_audio_to_16k_mono(&path_for_decode, Some(decode_progress))
     })
     .await
-    .map_err(|e| anyhow!("Decode task join error: {}", e))??;
+    .map_err(|e| anyhow!("Decode task join error: {e}"))??;
     let duration_seconds = decoded.duration_seconds;
 
-    info!(
-        "Decoded audio to 16kHz mono: {:.2}s ({} samples)",
-        duration_seconds,
-        decoded.samples.len()
-    );
-
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
-
-    let audio_samples = decoded.samples;
+    check_import_cancelled(Some(&meeting_folder))?;
     emit_progress(&app, "vad", 25, "Detecting speech segments...");
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
-
-    // Use VAD to find speech segments
+    let audio_samples = decoded.samples;
     let app_for_vad = app.clone();
-
     let speech_segments = tokio::task::spawn_blocking(move || {
-        get_speech_chunks_with_progress(
-            &audio_samples,
-            VAD_REDEMPTION_TIME_MS,
-            |vad_progress, segments_found| {
-                let overall_progress = 25 + (vad_progress as f32 * 0.05) as u32;
-                emit_progress(
-                    &app_for_vad,
-                    "vad",
-                    overall_progress,
-                    &format!(
-                        "Detecting speech segments... {}% ({} found)",
-                        vad_progress, segments_found
-                    ),
-                );
-                !IMPORT_CANCELLED.load(Ordering::SeqCst)
-            },
-        )
+        get_speech_chunks_with_progress(&audio_samples, VAD_REDEMPTION_TIME_MS, |vad_progress, found| {
+            emit_progress(
+                &app_for_vad,
+                "vad",
+                25 + (vad_progress as f32 * 0.05) as u32,
+                &format!("Detecting speech segments... {vad_progress}% ({found} found)"),
+            );
+            !IMPORT_CANCELLED.load(Ordering::SeqCst)
+        })
     })
     .await
-    .map_err(|e| anyhow!("VAD task panicked: {}", e))?
-    .map_err(|e| anyhow!("VAD processing failed: {}", e))?;
+    .map_err(|e| anyhow!("VAD task panicked: {e}"))?
+    .map_err(|e| anyhow!("VAD processing failed: {e}"))?;
 
     let total_segments = speech_segments.len();
-    info!(
-        "VAD detected {} speech segments (redemption_time={}ms)",
-        total_segments, VAD_REDEMPTION_TIME_MS
-    );
     log_vad_stats(&speech_segments.iter().collect::<Vec<_>>(), duration_seconds);
-
     if total_segments == 0 {
         warn!("No speech detected in audio");
-
-        // Emit warning to frontend
         let _ = app.emit(
             "import-warning",
             ImportWarning {
@@ -444,28 +388,18 @@ async fn run_import<R: Runtime>(
                 ),
             },
         );
-        // Still create the meeting, just with no transcripts
     }
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
-
+    check_import_cancelled(Some(&meeting_folder))?;
     emit_progress(&app, "transcribing", 30, "Loading transcription engine...");
 
-    // Initialize the appropriate engine
     let transcriber = if total_segments > 0 {
-        Some(
-            BatchTranscriber::init(&app, batch_engine, model.as_deref(), language.as_deref(), false)
-                .await?,
-        )
+        Some(BatchTranscriber::init(&app, batch_engine, model.as_deref(), language.as_deref(), false).await?)
     } else {
         None
     };
 
-    const MAX_SEGMENT_SAMPLES: usize = 25 * 16000; // 25 seconds at 16kHz
+    const MAX_SEGMENT_SAMPLES: usize = 25 * 16000;
     let mut processable_segments = Vec::new();
     for segment in &speech_segments {
         if segment.samples.len() > MAX_SEGMENT_SAMPLES {
@@ -476,31 +410,20 @@ async fn run_import<R: Runtime>(
     }
 
     let processable_count = processable_segments.len();
-    info!("Processing {} segments (after splitting)", processable_count);
-
     let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new();
     let mut total_confidence = 0.0f32;
 
     for (i, segment) in processable_segments.iter().enumerate() {
-        if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-            let _ = std::fs::remove_dir_all(&meeting_folder);
-            return Err(anyhow!("Import cancelled"));
-        }
+        check_import_cancelled(Some(&meeting_folder))?;
 
         let progress = 30 + ((i as f32 / processable_count.max(1) as f32) * 50.0) as u32;
-        let segment_duration_sec = (segment.end_timestamp_ms - segment.start_timestamp_ms) / 1000.0;
+        let dur_sec = (segment.end_timestamp_ms - segment.start_timestamp_ms) / 1000.0;
         emit_progress(
             &app,
             "transcribing",
             progress,
-            &format!(
-                "Transcribing segment {} of {} ({:.1}s)...",
-                i + 1,
-                processable_count,
-                segment_duration_sec
-            ),
+            &format!("Transcribing segment {} of {processable_count} ({dur_sec:.1}s)...", i + 1),
         );
-
         if segment.samples.len() < 1600 {
             continue;
         }
@@ -550,34 +473,14 @@ async fn run_import<R: Runtime>(
         }
     }
 
-    let transcribed_count = all_transcripts.len();
-    let avg_confidence = if transcribed_count > 0 {
-        total_confidence / transcribed_count as f32
-    } else {
-        0.0
-    };
+    let avg_conf = if all_transcripts.is_empty() { 0.0 } else { total_confidence / all_transcripts.len() as f32 };
+    info!("Transcription complete: {}/{processable_count} segments, avg confidence: {avg_conf:.2}", all_transcripts.len());
 
-    info!(
-        "Transcription complete: {} segments transcribed out of {}, avg confidence: {:.2}",
-        transcribed_count, processable_count, avg_confidence
-    );
-
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
-
+    check_import_cancelled(Some(&meeting_folder))?;
     emit_progress(&app, "saving", 85, "Creating meeting...");
 
-    // Create transcript segments
     let segments = create_transcript_segments(&all_transcripts);
-
-    // Save to database
-    let app_state = app
-        .try_state::<AppState>()
-        .ok_or_else(|| anyhow!("App state not available"))?;
-
+    let app_state = app.try_state::<AppState>().ok_or_else(|| anyhow!("App state not available"))?;
     let meeting_id = create_meeting_with_transcripts(
         app_state.db_manager.pool(),
         &title,
@@ -586,32 +489,16 @@ async fn run_import<R: Runtime>(
     )
     .await?;
 
-    // Write transcripts.json and metadata.json to the meeting folder
     emit_progress(&app, "saving", 90, "Writing transcript files...");
-
     if let Err(e) = write_transcripts_json(&meeting_folder, &segments) {
-        warn!("Failed to write transcripts.json: {}", e);
+        warn!("Failed to write transcripts.json: {e}");
     }
-
-    if let Err(e) = write_import_metadata(
-        &meeting_folder,
-        &meeting_id,
-        &title,
-        duration_seconds,
-        &dest_filename,
-        "import",
-    ) {
-        warn!("Failed to write metadata.json: {}", e);
+    if let Err(e) = write_import_metadata(&meeting_folder, &meeting_id, &title, duration_seconds, &dest_filename, "import") {
+        warn!("Failed to write metadata.json: {e}");
     }
 
     emit_progress(&app, "complete", 100, "Import complete");
-
-    Ok(ImportResult {
-        meeting_id,
-        title,
-        segments_count: segments.len(),
-        duration_seconds,
-    })
+    Ok(ImportResult { meeting_id, title, segments_count: segments.len(), duration_seconds })
 }
 
 /// Emit progress event

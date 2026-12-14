@@ -178,22 +178,15 @@ async fn has_legacy_feature_schema(pool: &SqlitePool) -> Result<bool, String> {
 }
 
 async fn copy_legacy_feature_data(core: &SqlitePool, feature: &SqlitePool) -> Result<(), String> {
-    if table_exists(core, "diarization_settings").await? {
-        copy_rows(
-            core,
-            feature,
-            "SELECT id, enabled, mode, show_provisional_labels, post_call_refinement_enabled, overlap_handling, speaker_review_enabled, updated_at FROM diarization_settings",
-            "INSERT OR REPLACE INTO diarization_settings (id, enabled, mode, show_provisional_labels, post_call_refinement_enabled, overlap_handling, speaker_review_enabled, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        ).await?;
-    }
-    if table_exists(core, "meeting_diarization_status").await? {
-        copy_table_via_json(core, feature, "meeting_diarization_status").await?;
-    }
-    if table_exists(core, "speaker_segments").await? {
-        copy_table_via_json(core, feature, "speaker_segments").await?;
-    }
-    if table_exists(core, "speaker_profiles").await? {
-        copy_table_via_json(core, feature, "speaker_profiles").await?;
+    for table in [
+        "diarization_settings",
+        "meeting_diarization_status",
+        "speaker_segments",
+        "speaker_profiles",
+    ] {
+        if table_exists(core, table).await? {
+            copy_table_via_json(core, feature, table).await?;
+        }
     }
     if table_exists(core, "diarization_runs").await? {
         copy_legacy_runs(core, feature).await?;
@@ -475,18 +468,15 @@ async fn feature_counts(pool: &SqlitePool) -> Result<BTreeMap<String, i64>, Stri
 
 async fn expected_legacy_feature_counts(pool: &SqlitePool) -> Result<BTreeMap<String, i64>, String> {
     let mut counts = BTreeMap::new();
-    for (target, source) in [
-        ("speaker_segments", "speaker_segments"),
-        ("speaker_profiles", "speaker_profiles"),
-        ("diarization_runs", "diarization_runs"),
-        ("meeting_diarization_status", "meeting_diarization_status"),
-    ] {
-        let value = if table_exists(pool, source).await? { count(pool, source).await? } else { 0 };
-        counts.insert(target.to_string(), value);
+    for table in ["speaker_segments", "speaker_profiles", "diarization_runs", "meeting_diarization_status"] {
+        let value = if table_exists(pool, table).await? { count(pool, table).await? } else { 0 };
+        counts.insert(table.to_string(), value);
     }
-    let transcript_count = if table_columns(pool, "transcripts").await?.iter().any(|column| column == "speaker_id") {
+    let transcript_count = if table_columns(pool, "transcripts").await?.iter().any(|c| c == "speaker_id") {
         count(pool, "transcripts").await?
-    } else { 0 };
+    } else {
+        0
+    };
     counts.insert("transcript_speakers".to_string(), transcript_count);
     Ok(counts)
 }
@@ -503,12 +493,6 @@ async fn table_exists(pool: &SqlitePool, table: &str) -> Result<bool, String> {
 async fn table_columns(pool: &SqlitePool, table: &str) -> Result<Vec<String>, String> {
     let rows = sqlx::query(&format!("PRAGMA table_info({table})")).fetch_all(pool).await.map_err(stringify)?;
     rows.into_iter().map(|row| row.try_get::<String, _>("name").map_err(stringify)).collect()
-}
-
-async fn copy_rows(_core: &SqlitePool, _feature: &SqlitePool, _select: &str, _insert: &str) -> Result<(), String> {
-    // diarization_settings is covered by the generic copier; this signature is
-    // retained only to keep the call site explicit about the singleton row.
-    copy_table_via_json(_core, _feature, "diarization_settings").await
 }
 
 fn hash_file(path: &Path) -> Result<String, String> {

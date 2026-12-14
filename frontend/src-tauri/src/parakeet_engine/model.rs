@@ -113,26 +113,13 @@ impl ParakeetModel {
 
         let providers = vec![CPUExecutionProvider::default().build()];
 
-        // Try quantized version first if requested, fallback to regular version
         let model_filename = if try_quantized {
-            let quantized_name = format!("{}.int8.onnx", model_name);
-            let quantized_path = model_dir.as_ref().join(&quantized_name);
-            if quantized_path.exists() {
-                log::info!("Loading quantized Parakeet model from {}...", quantized_name);
-                quantized_name
-            } else {
-                let regular_name = format!("{}.onnx", model_name);
-                log::info!(
-                    "Quantized model not found, loading regular Parakeet model from {}...",
-                    regular_name
-                );
-                regular_name
-            }
+            let q = format!("{model_name}.int8.onnx");
+            if model_dir.as_ref().join(&q).exists() { q } else { format!("{model_name}.onnx") }
         } else {
-            let regular_name = format!("{}.onnx", model_name);
-            log::info!("Loading Parakeet model from {}...", regular_name);
-            regular_name
+            format!("{model_name}.onnx")
         };
+        log::info!("Loading Parakeet model from {model_filename}...");
 
         let mut builder = Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
@@ -246,91 +233,19 @@ impl ParakeetModel {
     }
 
     pub fn create_decoder_state(&self) -> Result<DecoderState, ParakeetError> {
-        // Get input shapes from decoder model
-        let inputs = &self.decoder_joint.inputs;
-
-        let state1_shape = inputs
-            .iter()
-            .find(|input| input.name == "input_states_1")
-            .ok_or_else(|| ParakeetError::InputNotFound("input_states_1".to_string()))?
-            .input_type
-            .tensor_shape()
-            .ok_or_else(|| ParakeetError::TensorShape("input_states_1".to_string()))?;
-
-        let state2_shape = inputs
-            .iter()
-            .find(|input| input.name == "input_states_2")
-            .ok_or_else(|| ParakeetError::InputNotFound("input_states_2".to_string()))?
-            .input_type
-            .tensor_shape()
-            .ok_or_else(|| ParakeetError::TensorShape("input_states_2".to_string()))?;
-
-        // Create zero states with batch_size=1
-        // Shape is [2, -1, 640] so we use [2, 1, 640] for batch_size=1
-        let state1 = Array::zeros((
-            state1_shape[0] as usize,
-            1, // batch_size = 1
-            state1_shape[2] as usize,
-        ));
-
-        let state2 = Array::zeros((
-            state2_shape[0] as usize,
-            1, // batch_size = 1
-            state2_shape[2] as usize,
-        ));
-
-        Ok((state1, state2))
-    }
-
-    pub fn decode_step(
-        &mut self,
-        prev_tokens: &[i32],
-        prev_state: &DecoderState,
-        encoder_out: &ArrayViewD<f32>, // [time_steps, 1024]
-    ) -> Result<(ArrayD<f32>, DecoderState), ParakeetError> {
-
-        // Get last token or blank_idx if empty
-        let target_token = prev_tokens.last().copied().unwrap_or(self.blank_idx);
-
-        // Prepare inputs matching Python: encoder_out[None, :, None] -> [1, time_steps, 1]
-        let encoder_outputs = encoder_out
-            .to_owned()
-            .insert_axis(ndarray::Axis(0))
-            .insert_axis(ndarray::Axis(2));
-        let targets = Array2::from_shape_vec((1, 1), vec![target_token])?;
-        let target_length = Array1::from_vec(vec![1]);
-
-        let inputs = inputs![
-            "encoder_outputs" => TensorRef::from_array_view(encoder_outputs.view())?,
-            "targets" => TensorRef::from_array_view(targets.view())?,
-            "target_length" => TensorRef::from_array_view(target_length.view())?,
-            "input_states_1" => TensorRef::from_array_view(prev_state.0.view())?,
-            "input_states_2" => TensorRef::from_array_view(prev_state.1.view())?,
-        ];
-
-        let outputs = self.decoder_joint.run(inputs)?;
-
-        let logits = outputs
-            .get("outputs")
-            .ok_or_else(|| ParakeetError::OutputNotFound("outputs".to_string()))?
-            .try_extract_array()?;
-        let state1 = outputs
-            .get("output_states_1")
-            .ok_or_else(|| ParakeetError::OutputNotFound("output_states_1".to_string()))?
-            .try_extract_array()?;
-        let state2 = outputs
-            .get("output_states_2")
-            .ok_or_else(|| ParakeetError::OutputNotFound("output_states_2".to_string()))?
-            .try_extract_array()?;
-
-        // Squeeze outputs like Python (remove batch dimension)
-        let logits = logits.remove_axis(ndarray::Axis(0));
-
-        // Convert ArrayD back to Array3 to match expected return type
-        let state1_3d = state1.to_owned().into_dimensionality::<ndarray::Ix3>()?;
-        let state2_3d = state2.to_owned().into_dimensionality::<ndarray::Ix3>()?;
-
-        Ok((logits.to_owned(), (state1_3d, state2_3d)))
+        let zero_state = |name: &str| -> Result<Array3<f32>, ParakeetError> {
+            let shape = self
+                .decoder_joint
+                .inputs
+                .iter()
+                .find(|input| input.name == name)
+                .ok_or_else(|| ParakeetError::InputNotFound(name.to_string()))?
+                .input_type
+                .tensor_shape()
+                .ok_or_else(|| ParakeetError::TensorShape(name.to_string()))?;
+            Ok(Array::zeros((shape[0] as usize, 1, shape[2] as usize)))
+        };
+        Ok((zero_state("input_states_1")?, zero_state("input_states_2")?))
     }
 
     pub fn recognize_batch(

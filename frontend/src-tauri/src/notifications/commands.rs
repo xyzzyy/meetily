@@ -1,462 +1,319 @@
 use crate::notifications::{
-    types::Notification,
-    settings::NotificationSettings,
     manager::NotificationManager,
+    settings::{ConsentManager, NotificationSettings},
+    types::Notification,
 };
-
 use anyhow::Result;
-use log::{info as log_info, error as log_error};
-use tauri::{State, AppHandle, Runtime, Wry};
-use tauri_plugin_notification::NotificationExt;
+use log::{error as log_error, info as log_info};
 use std::sync::Arc;
+use tauri::{AppHandle, Runtime, State, Wry};
+use tauri_plugin_notification::NotificationExt;
 use tokio::sync::RwLock;
 
-/// Shared notification manager state
 pub type NotificationManagerState<R> = Arc<RwLock<Option<NotificationManager<R>>>>;
 
-/// Initialize the notification manager (called during app setup)
+const NOT_INITIALIZED: &str = "Notification manager not initialized";
+
+macro_rules! with_manager {
+    ($state:expr, |$m:ident| $body:expr) => {{
+        let lock = $state.read().await;
+        match lock.as_ref() {
+            Some($m) => $body,
+            None => Err(NOT_INITIALIZED.to_string()),
+        }
+    }};
+}
+
+async fn show_fallback_notification<R: Runtime>(
+    app_handle: &AppHandle<R>,
+    kind: &str,
+    enabled: impl FnOnce(&NotificationSettings) -> bool,
+    body: String,
+) -> Result<()> {
+    let settings = ConsentManager::new(app_handle.clone())?
+        .load_settings()
+        .await
+        .unwrap_or_default();
+    if !enabled(&settings) {
+        log_info!("Notification skipped; type={kind}, enabled=false");
+        return Ok(());
+    }
+    log_info!("Notification fallback; type={kind}, outcome=attempting");
+    app_handle
+        .notification()
+        .builder()
+        .title("Meetily")
+        .body(body)
+        .show()
+        .map(|_| log_info!("Notification fallback; type={kind}, outcome=shown"))
+        .map_err(|e| {
+            log_error!("Notification fallback; type={kind}, outcome=failed");
+            anyhow::anyhow!("Failed to show notification: {e}")
+        })
+}
+
 pub async fn initialize_notification_manager<R: Runtime>(
     app_handle: AppHandle<R>,
 ) -> Result<NotificationManager<R>> {
     log_info!("Initializing notification manager...");
-
     let manager = NotificationManager::new(app_handle).await?;
     manager.initialize().await?;
-
     log_info!("Notification manager initialized successfully");
     Ok(manager)
 }
 
-/// Get notification settings
 #[tauri::command]
 pub async fn get_notification_settings(
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<NotificationSettings, String> {
-    log_info!("Getting notification settings");
-
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        Ok(manager.get_settings().await)
-    } else {
-        Err("Notification manager not initialized".to_string())
-    }
+    with_manager!(manager_state, |m| Ok(m.get_settings().await))
 }
 
-/// Set notification settings
 #[tauri::command]
 pub async fn set_notification_settings(
     settings: NotificationSettings,
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<(), String> {
-    log_info!("Setting notification settings");
-
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        manager.update_settings(settings).await
-            .map_err(|e| format!("Failed to update settings: {}", e))
-    } else {
-        Err("Notification manager not initialized".to_string())
-    }
+    with_manager!(manager_state, |m| {
+        m.update_settings(settings)
+            .await
+            .map_err(|e| format!("Failed to update settings: {e}"))
+    })
 }
 
-/// Request notification permission from the system
 #[tauri::command]
 pub async fn request_notification_permission(
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<bool, String> {
-    log_info!("Requesting notification permission");
-
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        manager.request_permission().await
-            .map_err(|e| format!("Failed to request permission: {}", e))
-    } else {
-        Err("Notification manager not initialized".to_string())
-    }
+    with_manager!(manager_state, |m| {
+        m.request_permission()
+            .await
+            .map_err(|e| format!("Failed to request permission: {e}"))
+    })
 }
 
-/// Show a custom notification
 #[tauri::command]
 pub async fn show_notification(
     notification: Notification,
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<(), String> {
     log_info!(
         "Notification requested; type={}, outcome=attempting",
         notification.notification_type.log_label()
     );
-
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        manager.show_notification(notification).await
-            .map_err(|e| format!("Failed to show notification: {}", e))
-    } else {
-        Err("Notification manager not initialized".to_string())
-    }
+    with_manager!(manager_state, |m| {
+        m.show_notification(notification)
+            .await
+            .map_err(|e| format!("Failed to show notification: {e}"))
+    })
 }
 
-/// Show a test notification
 #[tauri::command]
 pub async fn show_test_notification(
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<(), String> {
-    log_info!("Showing test notification");
-
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        manager.show_test_notification().await
-            .map_err(|e| format!("Failed to show test notification: {}", e))
-    } else {
-        Err("Notification manager not initialized".to_string())
-    }
+    with_manager!(manager_state, |m| {
+        m.show_test_notification()
+            .await
+            .map_err(|e| format!("Failed to show test notification: {e}"))
+    })
 }
 
-/// Check if Do Not Disturb is active
 #[tauri::command]
 pub async fn is_dnd_active(
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<bool, String> {
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        Ok(manager.is_dnd_active().await)
-    } else {
-        Err("Notification manager not initialized".to_string())
-    }
+    with_manager!(manager_state, |m| Ok(m.is_dnd_active().await))
 }
 
-/// Get system Do Not Disturb status
 #[tauri::command]
 pub async fn get_system_dnd_status(
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<bool, String> {
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        Ok(manager.get_system_dnd_status().await)
-    } else {
-        Err("Notification manager not initialized".to_string())
-    }
+    with_manager!(manager_state, |m| Ok(m.get_system_dnd_status().await))
 }
 
-/// Set manual Do Not Disturb mode
 #[tauri::command]
 pub async fn set_manual_dnd(
     enabled: bool,
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<(), String> {
-    log_info!("Setting manual DND mode: {}", enabled);
-
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        manager.set_manual_dnd(enabled).await
-            .map_err(|e| format!("Failed to set manual DND: {}", e))
-    } else {
-        Err("Notification manager not initialized".to_string())
-    }
+    with_manager!(manager_state, |m| {
+        m.set_manual_dnd(enabled)
+            .await
+            .map_err(|e| format!("Failed to set manual DND: {e}"))
+    })
 }
 
-/// Set user consent for notifications
 #[tauri::command]
 pub async fn set_notification_consent(
     consent: bool,
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<(), String> {
-    log_info!("Setting notification consent: {}", consent);
-
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        manager.set_consent(consent).await
-            .map_err(|e| format!("Failed to set consent: {}", e))
-    } else {
-        Err("Notification manager not initialized".to_string())
-    }
+    with_manager!(manager_state, |m| {
+        m.set_consent(consent)
+            .await
+            .map_err(|e| format!("Failed to set consent: {e}"))
+    })
 }
 
-/// Clear all notifications
 #[tauri::command]
 pub async fn clear_notifications(
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<(), String> {
-    log_info!("Clearing all notifications");
-
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        manager.clear_notifications().await
-            .map_err(|e| format!("Failed to clear notifications: {}", e))
-    } else {
-        Err("Notification manager not initialized".to_string())
-    }
+    with_manager!(manager_state, |m| {
+        m.clear_notifications()
+            .await
+            .map_err(|e| format!("Failed to clear notifications: {e}"))
+    })
 }
 
-/// Check if notification system is ready
 #[tauri::command]
 pub async fn is_notification_system_ready(
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<bool, String> {
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        Ok(manager.is_ready().await)
-    } else {
-        Ok(false)
-    }
+    let lock = manager_state.read().await;
+    Ok(match lock.as_ref() {
+        Some(manager) => manager.is_ready().await,
+        None => false,
+    })
 }
 
-/// Initialize notification manager manually (for testing and ensuring it's ready)
 #[tauri::command]
 pub async fn initialize_notification_manager_manual(
     app: AppHandle<Wry>,
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<(), String> {
-    log_info!("Manual initialization of notification manager requested");
-
-    let manager_lock = manager_state.read().await;
-    if manager_lock.is_some() {
-        return Ok(()); // Already initialized
+    if manager_state.read().await.is_some() {
+        return Ok(());
     }
-    drop(manager_lock);
-
-    // Initialize the manager
-    match initialize_notification_manager(app).await {
-        Ok(manager) => {
-            let mut state = manager_state.write().await;
-            *state = Some(manager);
-            log_info!("Notification manager initialized successfully via manual command");
-            Ok(())
-        }
-        Err(e) => {
-            log_error!("Failed to initialize notification manager manually: {}", e);
-            Err(format!("Failed to initialize notification manager: {}", e))
-        }
-    }
+    let manager = initialize_notification_manager(app).await.map_err(|e| {
+        log_error!("Failed to initialize notification manager manually: {e}");
+        format!("Failed to initialize notification manager: {e}")
+    })?;
+    *manager_state.write().await = Some(manager);
+    Ok(())
 }
 
-/// Test notification with automatic consent for development/testing
 #[tauri::command]
 pub async fn test_notification_with_auto_consent(
     app: AppHandle<Wry>,
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<(), String> {
-    log_info!("Testing notification with automatic consent");
-
-    // First ensure manager is initialized
-    let manager_lock = manager_state.read().await;
-    if manager_lock.is_none() {
-        drop(manager_lock);
-        if let Err(e) = initialize_notification_manager_manual(app.clone(), manager_state.clone()).await {
-            return Err(format!("Failed to initialize manager: {}", e));
-        }
-    } else {
-        drop(manager_lock);
+    if manager_state.read().await.is_none() {
+        initialize_notification_manager_manual(app, manager_state.clone())
+            .await
+            .map_err(|e| format!("Failed to initialize manager: {e}"))?;
     }
-
-    // Get the manager again
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        // Set consent and permissions automatically for testing
-        if let Err(e) = manager.set_consent(true).await {
-            log_error!("Failed to set consent: {}", e);
-        }
-        if let Err(e) = manager.request_permission().await {
-            log_error!("Failed to request permission: {}", e);
-        }
-
-        // Show test notification
-        manager.show_test_notification().await
-            .map_err(|e| format!("Failed to show test notification: {}", e))
-    } else {
-        Err("Manager still not initialized".to_string())
-    }
+    with_manager!(manager_state, |m| {
+        let _ = m.set_consent(true).await;
+        let _ = m.request_permission().await;
+        m.show_test_notification()
+            .await
+            .map_err(|e| format!("Failed to show test notification: {e}"))
+    })
 }
 
-/// Get notification system statistics
 #[tauri::command]
 pub async fn get_notification_stats(
-    manager_state: State<'_, NotificationManagerState<Wry>>
+    manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<serde_json::Value, String> {
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        let stats = manager.get_stats().await;
-        serde_json::to_value(stats)
-            .map_err(|e| format!("Failed to serialize stats: {}", e))
-    } else {
-        Err("Notification manager not initialized".to_string())
-    }
+    with_manager!(manager_state, |m| {
+        serde_json::to_value(m.get_stats().await)
+            .map_err(|e| format!("Failed to serialize stats: {e}"))
+    })
 }
 
-// Helper functions for showing specific notification types
-// These are used internally by the app and don't need to be Tauri commands
-
-/// Show recording started notification (internal use)
 pub async fn show_recording_started_notification<R: Runtime>(
-    app_handle: &tauri::AppHandle<R>,
+    app_handle: &AppHandle<R>,
     manager_state: &NotificationManagerState<R>,
     meeting_name: Option<String>,
 ) -> Result<()> {
     log_info!("Notification attempt; type=recording_started");
-
-    // Check if manager is initialized
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        log_info!("Notification manager; type=recording_started, outcome=available");
-        manager.show_recording_started(meeting_name).await
-    } else {
-        drop(manager_lock);
-        log_info!("Notification manager unavailable; type=recording_started, outcome=initializing");
-
-        // Try to initialize the manager first
-        match initialize_notification_manager(app_handle.clone()).await {
-            Ok(manager) => {
-                // Store the manager in the state
-                let mut state_lock = manager_state.write().await;
-                *state_lock = Some(manager);
-                drop(state_lock);
-
-                log_info!("Notification manager; type=recording_started, outcome=initialized");
-
-                // Now use the initialized manager
-                let manager_lock = manager_state.read().await;
-                if let Some(manager) = manager_lock.as_ref() {
-                    manager.show_recording_started(meeting_name).await
-                } else {
-                    log_error!("Notification unavailable; type=recording_started");
-                    Ok(())
-                }
-            }
-            Err(_) => {
-                log_error!("Notification initialization failed; type=recording_started");
-
-                // Check settings before showing fallback notification
-                use crate::notifications::settings::ConsentManager;
-                let consent_manager = ConsentManager::new(app_handle.clone())?;
-                let settings = consent_manager.load_settings().await.unwrap_or_default();
-
-                if !settings.notification_preferences.show_recording_started {
-                    log_info!("Notification skipped; type=recording_started, enabled=false");
-                    return Ok(());
-                }
-
-                // Fallback: Use Tauri's notification API directly
-                let title = "Meetily";
-                let body = match meeting_name {
-                    Some(name) => format!("Recording started for meeting: {}", name),
-                    None => "Recording has started. Please inform others in the meeting that you are recording.".to_string(),
-                };
-
-                log_info!("Notification fallback; type=recording_started, outcome=attempting");
-
-                match app_handle.notification().builder()
-                    .title(title)
-                    .body(body)
-                    .show()
-                {
-                    Ok(_) => {
-                        log_info!("Notification fallback; type=recording_started, outcome=shown");
-                        Ok(())
-                    }
-                    Err(_e) => {
-                        log_error!("Notification fallback; type=recording_started, outcome=failed");
-                        Err(anyhow::anyhow!("Failed to show notification: {}", _e))
-                    }
-                }
-            }
-        }
+    if let Some(manager) = manager_state.read().await.as_ref() {
+        return manager.show_recording_started(meeting_name).await;
     }
-}
 
-/// Show recording stopped notification (internal use)
-pub async fn show_recording_stopped_notification<R: Runtime>(
-    app_handle: &tauri::AppHandle<R>,
-    manager_state: &NotificationManagerState<R>,
-) -> Result<()> {
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        manager.show_recording_stopped().await
-    } else {
-        drop(manager_lock);
-        log_info!("Notification fallback; type=recording_stopped, outcome=manager_unavailable");
-
-        // Check settings before showing fallback notification
-        use crate::notifications::settings::ConsentManager;
-        let consent_manager = ConsentManager::new(app_handle.clone())?;
-        let settings = consent_manager.load_settings().await.unwrap_or_default();
-
-        if !settings.notification_preferences.show_recording_stopped {
-            log_info!("Notification skipped; type=recording_stopped, enabled=false");
-            return Ok(());
-        }
-
-        // Use direct Tauri notification as fallback for stop notification
-        let title = "Meetily";
-        let body = "Recording has stopped";
-
-        log_info!("Notification fallback; type=recording_stopped, outcome=attempting");
-
-        match app_handle.notification().builder()
-            .title(title)
-            .body(body)
-            .show()
-        {
-            Ok(_) => {
-                log_info!("Notification fallback; type=recording_stopped, outcome=shown");
+    match initialize_notification_manager(app_handle.clone()).await {
+        Ok(manager) => {
+            *manager_state.write().await = Some(manager);
+            if let Some(manager) = manager_state.read().await.as_ref() {
+                manager.show_recording_started(meeting_name).await
+            } else {
                 Ok(())
             }
-            Err(e) => {
-                log_error!("Notification fallback; type=recording_stopped, outcome=failed");
-                Err(anyhow::anyhow!("Failed to show notification: {}", e))
-            }
+        }
+        Err(_) => {
+            log_error!("Notification initialization failed; type=recording_started");
+            let body = match meeting_name {
+                Some(name) => format!("Recording started for meeting: {name}"),
+                None => "Recording has started. Please inform others in the meeting that you are recording.".to_string(),
+            };
+            show_fallback_notification(
+                app_handle,
+                "recording_started",
+                |s| s.notification_preferences.show_recording_started,
+                body,
+            )
+            .await
         }
     }
 }
 
-/// Show recording paused notification (internal use)
+pub async fn show_recording_stopped_notification<R: Runtime>(
+    app_handle: &AppHandle<R>,
+    manager_state: &NotificationManagerState<R>,
+) -> Result<()> {
+    if let Some(manager) = manager_state.read().await.as_ref() {
+        return manager.show_recording_stopped().await;
+    }
+    show_fallback_notification(
+        app_handle,
+        "recording_stopped",
+        |s| s.notification_preferences.show_recording_stopped,
+        "Recording has stopped".to_string(),
+    )
+    .await
+}
+
 pub async fn show_recording_paused_notification(
     manager_state: &NotificationManagerState<Wry>,
 ) -> Result<()> {
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
+    if let Some(manager) = manager_state.read().await.as_ref() {
         manager.show_recording_paused().await
     } else {
-        log_error!("Notification unavailable; type=recording_paused");
         Ok(())
     }
 }
 
-/// Show recording resumed notification (internal use)
 pub async fn show_recording_resumed_notification(
     manager_state: &NotificationManagerState<Wry>,
 ) -> Result<()> {
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
+    if let Some(manager) = manager_state.read().await.as_ref() {
         manager.show_recording_resumed().await
     } else {
-        log_error!("Notification unavailable; type=recording_resumed");
         Ok(())
     }
 }
 
-/// Show transcription complete notification (internal use)
 pub async fn show_transcription_complete_notification(
     manager_state: &NotificationManagerState<Wry>,
     file_path: Option<String>,
 ) -> Result<()> {
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
+    if let Some(manager) = manager_state.read().await.as_ref() {
         manager.show_transcription_complete(file_path).await
     } else {
-        log_error!("Notification unavailable; type=transcription_complete");
         Ok(())
     }
 }
 
-/// Show system error notification (internal use)
 pub async fn show_system_error_notification(
     manager_state: &NotificationManagerState<Wry>,
     error: String,
 ) -> Result<()> {
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
+    if let Some(manager) = manager_state.read().await.as_ref() {
         manager.show_system_error(error).await
     } else {
-        log_error!("Notification unavailable; type=system_error");
         Ok(())
     }
 }
