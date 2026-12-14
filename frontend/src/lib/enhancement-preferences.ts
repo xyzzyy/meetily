@@ -6,7 +6,7 @@ import { LANGUAGES } from '@/constants/languages';
 const KEY = 'enhancementPreferences';
 export interface EnhancementPreferences {
   autoEnhance: boolean;
-  provider: 'whisper' | 'parakeet' | 'funasr' | 'nemotron' | '';
+  provider: 'whisper' | 'parakeet' | 'funasr' | 'nemotron' | 'cohere' | '';
   model: string;
 }
 const defaults: EnhancementPreferences = { autoEnhance: false, provider: '', model: '' };
@@ -14,7 +14,7 @@ const defaults: EnhancementPreferences = { autoEnhance: false, provider: '', mod
 export function readEnhancementPreferences(): EnhancementPreferences {
   try {
     const value = JSON.parse(window.localStorage.getItem(KEY) || 'null');
-    if (!value || !['', 'whisper', 'parakeet', 'funasr', 'nemotron'].includes(value.provider)
+    if (!value || !['', 'whisper', 'parakeet', 'funasr', 'nemotron', 'cohere'].includes(value.provider)
       || typeof value.model !== 'string') return { ...defaults };
     return { provider: value.provider, model: value.model, autoEnhance: value.autoEnhance === true };
   } catch { return { ...defaults }; }

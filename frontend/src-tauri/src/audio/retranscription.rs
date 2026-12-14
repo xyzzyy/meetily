@@ -417,6 +417,15 @@ async fn run_retranscription<R: Runtime>(
     } else {
         None
     };
+    let cohere_provider = if batch_engine == super::common::BatchEngine::Cohere {
+        Some(
+            crate::cohere::configured_provider(&app, model.as_deref())
+                .await
+                .map_err(anyhow::Error::msg)?,
+        )
+    } else {
+        None
+    };
 
     // Transcribe complete speech spans before assigning speakers. A change on
     // one track can occur during speech on the other track; cutting the mixed
@@ -484,6 +493,33 @@ async fn run_retranscription<R: Runtime>(
                 .transcribe_words(&segment.samples, language.as_deref())
                 .await
                 .map_err(|e| anyhow!("Nemotron transcription failed on segment {i}: {e}"))?;
+            let words = words
+                .into_iter()
+                .map(|(text, start, end)| {
+                    (
+                        text,
+                        segment.start_timestamp_ms + start,
+                        segment.start_timestamp_ms + end,
+                    )
+                })
+                .collect();
+            (
+                super::enhancement::nemotron_rows(
+                    words,
+                    speaker_analysis.as_ref(),
+                    segment.source.as_deref(),
+                ),
+                0.9f32,
+            )
+        } else if let Some(provider) = cohere_provider.as_ref() {
+            let words = provider
+                .transcribe_words(
+                    &segment.samples,
+                    language.as_deref(),
+                    Some(&RETRANSCRIPTION_CANCELLED),
+                )
+                .await
+                .map_err(|e| anyhow!("Cohere Transcribe 2 failed on segment {i}: {e}"))?;
             let words = words
                 .into_iter()
                 .map(|(text, start, end)| {
@@ -1552,6 +1588,9 @@ mod tests {
                 }
                 super::super::common::BatchEngine::Nemotron => {
                     unreachable!("Nemotron uses its dedicated native-server regression test")
+                }
+                super::super::common::BatchEngine::Cohere => {
+                    unreachable!("Cohere uses its dedicated native-server test")
                 }
             });
         let language = std::env::var("MEETILY_BENCHMARK_LANGUAGE")

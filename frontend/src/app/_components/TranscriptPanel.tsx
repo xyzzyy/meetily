@@ -79,7 +79,8 @@ export function TranscriptPanel({
                 )}
                 {(transcriptModelConfig.provider === "localWhisper" ||
                   transcriptModelConfig.provider === "funasr" ||
-                  transcriptModelConfig.provider === "nemotron") &&
+                  transcriptModelConfig.provider === "nemotron" ||
+                  transcriptModelConfig.provider === "cohere") &&
                   <Button
                     variant="outline"
                     size="sm"

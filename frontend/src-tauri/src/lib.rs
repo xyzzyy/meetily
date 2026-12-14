@@ -55,6 +55,7 @@ pub mod openrouter;
 pub mod parakeet_engine;
 pub mod funasr_engine;
 pub mod nemotron;
+pub mod cohere;
 pub mod state;
 pub mod storage_safety;
 pub mod summary;
@@ -847,6 +848,13 @@ pub fn run() {
             nemotron::nemotron_init,
             nemotron::nemotron_get_available_models,
             nemotron::nemotron_has_available_models,
+            // Cohere Transcribe 2 local runtime commands
+            cohere::cohere_download_model,
+            cohere::cohere_cancel_download,
+            cohere::cohere_delete_model,
+            cohere::cohere_init,
+            cohere::cohere_get_available_models,
+            cohere::cohere_has_available_models,
             // FUN-ASR engine commands
             funasr_engine::commands::funasr_init,
             funasr_engine::commands::funasr_get_available_models,

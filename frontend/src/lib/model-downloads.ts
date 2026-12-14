@@ -38,6 +38,8 @@ export const downloadProviders: DownloadProvider[] = [
     progress: 'funasr-model-download-progress', complete: 'funasr-model-download-complete', error: 'funasr-model-download-error' },
   { id: 'nemotron', label: 'Transcription Model (Nemotron)', list: 'nemotron_get_available_models',
     progress: 'nemotron-download-progress', finished: 'nemotron-download-finished' },
+  { id: 'cohere', label: 'Transcription Model (Cohere)', list: 'cohere_get_available_models',
+    progress: 'cohere-download-progress', finished: 'cohere-download-finished' },
   { id: 'builtin', label: 'Summary Model', list: 'builtin_ai_list_models', progress: 'builtin-ai-download-progress' },
   { id: 'ollama', label: 'Ollama Model', list: 'get_ollama_download_status', statusFormat: 'worker',
     progress: 'ollama-model-download-progress', complete: 'ollama-model-download-complete', error: 'ollama-model-download-error' },

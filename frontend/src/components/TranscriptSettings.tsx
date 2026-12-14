@@ -9,12 +9,13 @@ import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
 import { FunAsrModelManager } from './FunAsrModelManager';
 import { NemotronModelManager } from './NemotronModelManager';
+import { CohereModelManager } from './CohereModelManager';
 import { EnhancementSettings } from './EnhancementSettings';
 import { SpeakerDiarizationSettings } from './SpeakerDiarizationSettings';
 
 
 export interface TranscriptModelProps {
-    provider: '' | 'localWhisper' | 'parakeet' | 'funasr' | 'nemotron' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
+    provider: '' | 'localWhisper' | 'parakeet' | 'funasr' | 'nemotron' | 'cohere' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
     model: string;
     apiKey?: string | null;
 }
@@ -26,14 +27,15 @@ export interface TranscriptSettingsProps {
 }
 
 /** Providers that run on this device and manage their own models. */
-const LOCAL_PROVIDERS = new Set(['localWhisper', 'parakeet', 'funasr', 'nemotron']);
+const LOCAL_PROVIDERS = new Set(['localWhisper', 'parakeet', 'funasr', 'nemotron', 'cohere']);
 const isLocalProvider = (provider: string) => LOCAL_PROVIDERS.has(provider);
-type LocalProvider = 'localWhisper' | 'parakeet' | 'funasr' | 'nemotron';
+type LocalProvider = 'localWhisper' | 'parakeet' | 'funasr' | 'nemotron' | 'cohere';
 
 /** What sets each local engine apart, shown above its models. */
 const LOCAL_ENGINE_NOTES: Record<LocalProvider, string> = {
     localWhisper: 'Runs on this device and uses GPU acceleration when available. Larger models are more accurate but slower and need more disk space.',
     parakeet: 'Runs on this device and is fast enough for real-time transcription. Precise is larger and more accurate; Lightning and Compact are smaller and faster.',
+    cohere: 'Runs on this device with the native CrispASR runtime (Metal on Apple silicon, CPU elsewhere). Supports 14 languages with auto-detection and native 10 ms word timestamps. Nano is smaller and faster; 2B Q5_K and Q8_0 are more accurate.',
     nemotron: 'Runs on Apple silicon with NVIDIA\'s native NeMo-Speech.cpp runtime. Q2_0_M needs about 15.2 GB of disk space and a Mac with at least 24 GB of unified memory; IQ4_NL needs about 21.4 GB and at least 32 GB. Loading the model can take a minute or more.',
     funasr: 'Runs on this device on the CPU (no GPU acceleration yet). Supports auto-detect, English, Chinese and Japanese. Needs a one-time download of about 950 MB: a shared speech encoder plus the decoder you choose.',
 };
@@ -72,6 +74,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
         parakeet: [], // Model selection handled by ParakeetModelManager component
         funasr: [], // Model selection handled by FunAsrModelManager component
         nemotron: [],
+        cohere: [],
         deepgram: ['nova-2-phonecall'],
         elevenLabs: ['eleven_multilingual_v2'],
         groq: ['llama-3.3-70b-versatile'],
@@ -133,6 +136,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                     <SelectItem value="parakeet">⚡ Parakeet (Recommended - Real-time / Accurate)</SelectItem>
                                     <SelectItem value="localWhisper">🏠 Local Whisper (High Accuracy)</SelectItem>
                                     <SelectItem value="funasr">🌏 FUN-ASR Nano (English, Chinese, Japanese)</SelectItem>
+                                    <SelectItem value="cohere">Cohere Transcribe 2 (14 languages, local)</SelectItem>
                                     <SelectItem value="nemotron">Nemotron 3.5 Transcribe (Apple silicon)</SelectItem>
                                     {/* <SelectItem value="deepgram">☁️ Deepgram (Backup)</SelectItem>
                                     <SelectItem value="elevenLabs">☁️ ElevenLabs</SelectItem>
@@ -176,6 +180,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                             </p>
                             {uiProvider === 'localWhisper' && <ModelManager {...localManagerProps('localWhisper')} />}
                             {uiProvider === 'parakeet' && <ParakeetModelManager {...localManagerProps('parakeet')} />}
+                            {uiProvider === 'cohere' && <CohereModelManager {...localManagerProps('cohere')} />}
                             {uiProvider === 'nemotron' && <NemotronModelManager {...localManagerProps('nemotron')} />}
                             {uiProvider === 'funasr' && <FunAsrModelManager {...localManagerProps('funasr')} />}
                         </div>

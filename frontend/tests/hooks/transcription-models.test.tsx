@@ -48,7 +48,7 @@ test('shows initialization errors without selecting a different provider', async
   };
   await show({ provider: 'funasr', model: 'test' });
   await act(async () => { await state.fetchModels(); });
-  expect(state.availableModels.length).toBe(3);
+  expect(state.availableModels.length).toBe(4);
   expect(state.selectedModelKey).toBe('');
   expect(state.modelNotice).toContain('model directory unavailable');
 });
@@ -79,4 +79,14 @@ test('lists and restores the downloaded local Nemotron model', async () => {
   await act(async () => { await state.fetchModels(); });
   expect(state.selectedModelKey).toBe('nemotron:nemotron-3.5-transcribe-q2_0_m');
   expect(state.availableModels.find(m => m.provider === 'nemotron')?.displayName).toContain('Nemotron 3.5 Transcribe');
+});
+
+test('lists and restores the downloaded local Cohere Transcribe 2 model', async () => {
+  respond = command => command.endsWith('_init') ? undefined : command.startsWith('cohere_')
+    ? [{ name: 'cohere-transcribe-2-nano-q8_0', display_name: 'Cohere Transcribe 2 Nano · Q8_0', size_mb: 524, status: 'Available' }]
+    : models;
+  await show({ provider: 'cohere', model: 'cohere-transcribe-2-nano-q8_0' });
+  await act(async () => { await state.fetchModels(); });
+  expect(state.selectedModelKey).toBe('cohere:cohere-transcribe-2-nano-q8_0');
+  expect(state.availableModels.find(m => m.provider === 'cohere')?.displayName).toContain('Cohere Transcribe 2 Nano');
 });

@@ -33,6 +33,7 @@ pub(crate) enum BatchEngine {
     Parakeet,
     FunAsr,
     Nemotron,
+    Cohere,
 }
 
 /// Input policy belongs to the backend, not to the shared Enhance workflow.
@@ -67,6 +68,12 @@ impl BatchEngine {
                 context_target_ms: 8_000.0,
                 max_input_samples: 300 * 16_000,
             },
+            // Cohere Transcribe 2 chunks internally in 35 s windows and
+            // supplies native 10 ms word timestamps.
+            Self::Cohere => EnhancementInputPolicy {
+                context_target_ms: 8_000.0,
+                max_input_samples: 300 * 16_000,
+            },
             // Respect the actual helper protocol. FUN-ASR returns no word
             // times, so each input becomes one row; longer context made rows
             // coarser without better words on the checked recording.
@@ -83,6 +90,7 @@ impl BatchEngine {
             Some("parakeet") => Self::Parakeet,
             Some("funasr") => Self::FunAsr,
             Some("nemotron") => Self::Nemotron,
+            Some("cohere") => Self::Cohere,
             _ => Self::Whisper,
         }
     }
@@ -110,7 +118,7 @@ pub(crate) async fn unload_engine_after_batch(engine: BatchEngine) {
                 e.unload_model().await;
             }
         }
-        BatchEngine::FunAsr | BatchEngine::Nemotron => {
+        BatchEngine::FunAsr | BatchEngine::Nemotron | BatchEngine::Cohere => {
             // Batch helpers belong to the job and stop when its provider drops.
             // Never unload the global recording engine here.
         }

@@ -523,6 +523,8 @@ async fn run_import<R: Runtime>(
         Some(Box::new(crate::audio::transcription::FunAsrProvider::new(engine)) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
     } else if batch_engine == super::common::BatchEngine::Nemotron && total_segments > 0 {
         Some(Box::new(crate::nemotron::configured_provider(&app, model.as_deref()).await.map_err(anyhow::Error::msg)?) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
+    } else if batch_engine == super::common::BatchEngine::Cohere && total_segments > 0 {
+        Some(Box::new(crate::cohere::configured_provider(&app, model.as_deref()).await.map_err(anyhow::Error::msg)?) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
     } else {
         None
     };
