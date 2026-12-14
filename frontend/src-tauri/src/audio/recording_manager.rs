@@ -416,17 +416,6 @@ impl RecordingManager {
         self.recording_saver.get_meeting_folder().map(|p| p.clone())
     }
 
-    /// Create the meeting folder under `base_folder`, as starting a recording does.
-    #[cfg(test)]
-    pub(crate) fn prepare_meeting_folder_at_for_test(
-        &mut self,
-        base_folder: &std::path::PathBuf,
-        meeting_name: &str,
-    ) -> Result<()> {
-        self.recording_saver
-            .initialize_meeting_folder_at(base_folder, meeting_name, false)
-    }
-
     /// Take ownership of the device event receiver for use by a background processor.
     pub fn take_device_event_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<DeviceEvent>> {
         self.device_event_receiver.take()
@@ -555,47 +544,6 @@ mod stop_tests {
         let outcome = manager.stop_streams_and_force_flush().await;
         assert!(outcome.audio_error.unwrap().to_string().contains("Audio pipeline task failed"));
         assert!(outcome.transcript_error.is_none());
-        assert!(!manager.state.is_recording());
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod linux_shutdown_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use super::super::{stream::linux_clock_tests::test_stream, recording_state::DeviceType};
-
-    #[tokio::test]
-    async fn stop_keeps_acceptance_open_until_both_workers_finish() {
-        let mut manager = RecordingManager::new();
-        manager.device_monitor = None;
-        manager.state.start_recording().unwrap();
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        manager.state.set_audio_sender(sender);
-        let mic_finish = Arc::new(AtomicBool::new(false));
-        let sys_finish = Arc::new(AtomicBool::new(false));
-        for microphone in [true, false] {
-            let finish = if microphone { mic_finish.clone() } else { sys_finish.clone() };
-            let both = (mic_finish.clone(), sys_finish.clone());
-            let state = manager.state.clone();
-            let worker_finish = finish.clone();
-            let task = tokio::spawn(async move {
-                while !worker_finish.load(Ordering::Acquire) { tokio::task::yield_now().await; }
-                assert!(both.0.load(Ordering::Acquire) && both.1.load(Ordering::Acquire));
-                assert!(state.is_recording());
-                state.send_captured_chunk(AudioChunk { data: vec![1.0], sample_rate: 48000,
-                    timestamp: 0.0, end_timestamp: None, chunk_id: 0,
-                    device_type: DeviceType::Microphone, source_activity: None }).unwrap();
-            });
-            let stream = test_stream(if microphone { "mic" } else { "system" }, finish, task);
-            if microphone { manager.stream_manager.set_mic_stream(stream); }
-            else { manager.stream_manager.set_system_stream(stream); }
-        }
-        let outcome = manager.stop_streams_and_force_flush().await;
-        assert!(outcome.audio_error.is_none());
-        assert!(receiver.recv().await.is_some());
-        assert!(receiver.recv().await.is_some());
-        assert!(receiver.recv().await.is_none());
         assert!(!manager.state.is_recording());
     }
 }

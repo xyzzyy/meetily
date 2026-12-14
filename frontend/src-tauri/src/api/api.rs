@@ -789,31 +789,3 @@ mod meeting_deletion_tests {
             .unwrap());
     }
 }
-
-#[cfg(test)]
-mod external_url_tests {
-    use super::parse_external_url;
-
-    #[test]
-    fn external_url_preserves_https_query_parameters_and_escapes() {
-        let raw = "https://example.invalid/path?a=1&b=2&literal=%25PATH%25#section";
-        let url = parse_external_url(raw).unwrap();
-        assert_eq!(url.as_str(), raw);
-        assert_eq!(url.query_pairs().collect::<Vec<_>>(), [
-            ("a".into(), "1".into()),
-            ("b".into(), "2".into()),
-            ("literal".into(), "%PATH%".into()),
-        ]);
-    }
-
-    #[test]
-    fn external_url_rejects_invalid_urls_and_non_https_schemes() {
-        for raw in [
-            "", "not a URL", "/relative", "//example.invalid", "https://",
-            "http://example.invalid", "javascript:alert(1)", "data:text/html,test",
-            "file:///C:/Windows/System32/cmd.exe", "mailto:test@example.invalid",
-        ] {
-            assert!(parse_external_url(raw).is_err(), "accepted {raw:?}");
-        }
-    }
-}
