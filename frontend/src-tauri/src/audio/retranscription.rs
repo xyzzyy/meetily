@@ -1,17 +1,14 @@
 // Retranscription module - allows re-processing stored audio with different settings
 
-use super::common::{create_transcript_segments, write_transcripts_json};
+use super::common::{create_transcript_segments, log_vad_stats, write_transcripts_json, BatchTranscriber};
 use super::constants::AUDIO_EXTENSIONS;
-use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_WHISPER_MODEL};
-use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
-use crate::whisper_engine::WhisperEngine;
 use anyhow::{anyhow, Result};
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex};
 use std::collections::HashMap;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
@@ -203,9 +200,7 @@ async fn run_retranscription<R: Runtime>(
     )
     .await?;
 
-    // Determine which provider to use (default to whisper)
     let batch_engine = super::common::BatchEngine::from_provider(provider.as_deref());
-    let use_parakeet = batch_engine == super::common::BatchEngine::Parakeet;
     let use_nemotron = batch_engine == super::common::BatchEngine::Nemotron;
 
     info!(
@@ -428,42 +423,7 @@ async fn run_retranscription<R: Runtime>(
         "VAD detected {} speech segments (redemption_time={}ms)",
         total_segments, redemption_time_ms
     );
-
-    // Diagnostic: log segment duration distribution
-    if !speech_segments.is_empty() {
-        let durations_ms: Vec<f64> = speech_segments
-            .iter()
-            .map(|s| s.end_timestamp_ms - s.start_timestamp_ms)
-            .collect();
-        let total_speech_ms: f64 = durations_ms.iter().sum();
-        let avg_duration = total_speech_ms / durations_ms.len() as f64;
-        let min_duration = durations_ms.iter().cloned().fold(f64::INFINITY, f64::min);
-        let max_duration = durations_ms
-            .iter()
-            .cloned()
-            .fold(f64::NEG_INFINITY, f64::max);
-        info!(
-            "VAD segment stats: avg={:.0}ms, min={:.0}ms, max={:.0}ms, total_speech={:.1}s/{:.1}s ({:.0}%)",
-            avg_duration, min_duration, max_duration,
-            total_speech_ms / 1000.0, duration_seconds,
-            (total_speech_ms / 1000.0 / duration_seconds) * 100.0
-        );
-        // Log first 10 segments for detailed inspection
-        for (i, seg) in speech_segments.iter().take(10).enumerate() {
-            let dur = seg.end_timestamp_ms - seg.start_timestamp_ms;
-            debug!(
-                "  Segment {}: {:.0}ms-{:.0}ms ({:.0}ms, {} samples)",
-                i,
-                seg.start_timestamp_ms,
-                seg.end_timestamp_ms,
-                dur,
-                seg.samples.len()
-            );
-        }
-        if total_segments > 10 {
-            debug!("  ... and {} more segments", total_segments - 10);
-        }
-    }
+    log_vad_stats(&speech_segments, duration_seconds);
 
     if total_segments == 0 {
         warn!("No speech detected in audio");
@@ -478,47 +438,10 @@ async fn run_retranscription<R: Runtime>(
         "Loading transcription engine...",
     );
 
-    // Initialize the appropriate engine once (not per-segment)
-    let whisper_engine = if batch_engine == super::common::BatchEngine::Whisper {
-        Some(get_or_init_whisper(&app, model.as_deref()).await?)
-    } else {
-        None
-    };
-    let parakeet_engine = if batch_engine == super::common::BatchEngine::Parakeet {
-        Some(get_or_init_parakeet(&app, model.as_deref()).await?)
-    } else {
-        None
-    };
-    let funasr_provider = if batch_engine == super::common::BatchEngine::FunAsr {
-        let engine =
-            super::common::get_or_init_funasr(&app, model.as_deref(), language.as_deref()).await?;
-        Some(crate::audio::transcription::FunAsrProvider::new(engine))
-    } else {
-        None
-    };
+    let transcriber =
+        BatchTranscriber::init(&app, batch_engine, model.as_deref(), language.as_deref(), true)
+            .await?;
 
-    let nemotron_provider = if use_nemotron {
-        Some(
-            crate::nemotron::configured_provider(&app, model.as_deref())
-                .await
-                .map_err(anyhow::Error::msg)?,
-        )
-    } else {
-        None
-    };
-    let cohere_provider = if batch_engine == super::common::BatchEngine::Cohere {
-        Some(
-            crate::cohere::configured_provider(&app, model.as_deref())
-                .await
-                .map_err(anyhow::Error::msg)?,
-        )
-    } else {
-        None
-    };
-
-    // Transcribe complete speech spans before assigning speakers. A change on
-    // one track can occur during speech on the other track; cutting the mixed
-    // audio at that estimate can remove word context on both sides of the cut.
     let mut processable_segments = Vec::new();
     for segment in &speech_segments {
         processable_segments.extend(
@@ -535,23 +458,17 @@ async fn run_retranscription<R: Runtime>(
     }
 
     let processable_count = processable_segments.len();
-    info!(
-        "Processing {} segments (after splitting)",
-        processable_count
-    );
+    info!("Processing {} segments (after splitting)", processable_count);
 
-    // Process each speech segment with progress updates
-    let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new(); // (text, start_ms, end_ms)
+    let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new();
     let mut total_confidence = 0.0f32;
     let mut transcript_sources = Vec::new();
 
     for (i, segment) in processable_segments.iter().enumerate() {
-        // Check for cancellation before each segment
         if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
             return Err(anyhow!("Retranscription cancelled"));
         }
 
-        // Calculate progress (25% to 80% range for transcription)
         let progress = 25 + ((i as f32 / processable_count as f32) * 55.0) as u32;
         let segment_duration_sec = (segment.end_timestamp_ms - segment.start_timestamp_ms) / 1000.0;
         emit_progress(
@@ -567,22 +484,12 @@ async fn run_retranscription<R: Runtime>(
             ),
         );
 
-        // Skip very short segments (< 100ms of audio = 1600 samples at 16kHz)
         if segment.samples.len() < 1600 {
-            debug!(
-                "Skipping short segment {} with {} samples",
-                i,
-                segment.samples.len()
-            );
             continue;
         }
 
-        let (rows, confidence) = if let Some(provider) = nemotron_provider.as_ref() {
-            let words = provider
-                .transcribe_words(&segment.samples, language.as_deref())
-                .await
-                .map_err(|e| anyhow!("Nemotron transcription failed on segment {i}: {e}"))?;
-            let words = words
+        let offset_words = |words: Vec<(String, f64, f64)>| {
+            let shifted = words
                 .into_iter()
                 .map(|(text, start, end)| {
                     (
@@ -592,93 +499,86 @@ async fn run_retranscription<R: Runtime>(
                     )
                 })
                 .collect();
-            (
-                super::enhancement::nemotron_rows(
-                    words,
-                    speaker_analysis.as_ref(),
-                    segment.source.as_deref(),
-                ),
-                0.9f32,
+            super::enhancement::nemotron_rows(
+                shifted,
+                speaker_analysis.as_ref(),
+                segment.source.as_deref(),
             )
-        } else if let Some(provider) = cohere_provider.as_ref() {
-            let words = provider
-                .transcribe_words(
-                    &segment.samples,
-                    language.as_deref(),
-                    Some(&RETRANSCRIPTION_CANCELLED),
-                )
-                .await
-                .map_err(|e| anyhow!("Cohere Transcribe 2 failed on segment {i}: {e}"))?;
-            let words = words
-                .into_iter()
-                .map(|(text, start, end)| {
-                    (
-                        text,
-                        segment.start_timestamp_ms + start,
-                        segment.start_timestamp_ms + end,
+        };
+
+        let (rows, confidence) = match &transcriber {
+            BatchTranscriber::Nemotron(provider) => {
+                let words = provider
+                    .transcribe_words(&segment.samples, language.as_deref())
+                    .await
+                    .map_err(|e| anyhow!("Nemotron transcription failed on segment {i}: {e}"))?;
+                (offset_words(words), 0.9f32)
+            }
+            BatchTranscriber::Cohere(provider) => {
+                let words = provider
+                    .transcribe_words(
+                        &segment.samples,
+                        language.as_deref(),
+                        Some(&RETRANSCRIPTION_CANCELLED),
                     )
-                })
-                .collect();
-            (
-                super::enhancement::nemotron_rows(
-                    words,
-                    speaker_analysis.as_ref(),
-                    segment.source.as_deref(),
-                ),
-                0.9f32,
-            )
-        } else if let Some(provider) = funasr_provider.as_ref() {
-            use crate::audio::transcription::TranscriptionProvider;
-            let result = provider
-                .transcribe(segment.samples.clone(), language.clone())
-                .await
-                .map_err(|e| anyhow!("FUN-ASR transcription failed on segment {}: {}", i, e))?;
-            // FUN-ASR has no word times. Keep the complete VAD spans
-            // selected above, without changing Parakeet's token-timed rows.
-            let rows = super::enhancement::untimed_row(
-                result.text,
-                segment.start_timestamp_ms,
-                segment.end_timestamp_ms,
-            )
-            .into_iter()
-            .collect();
-            (rows, 0.9f32)
-        } else if use_parakeet {
-            let result = parakeet_engine
-                .as_ref()
-                .unwrap()
-                .transcribe_audio_timed(segment.samples.clone())
-                .await
-                .map_err(|error| {
-                    anyhow!("Parakeet transcription failed on segment {i}: {error}")
-                })?;
-            let rows = if result.text.trim().is_empty() {
-                Vec::new()
-            } else {
-                super::enhancement::parakeet_rows(
-                    &result,
+                    .await
+                    .map_err(|e| anyhow!("Cohere Transcribe 2 failed on segment {i}: {e}"))?;
+                (offset_words(words), 0.9f32)
+            }
+            BatchTranscriber::FunAsr(provider) => {
+                use crate::audio::transcription::TranscriptionProvider;
+                let result = provider
+                    .transcribe(segment.samples.clone(), language.clone())
+                    .await
+                    .map_err(|e| anyhow!("FUN-ASR transcription failed on segment {i}: {e}"))?;
+                let rows = super::enhancement::untimed_row(
+                    result.text,
                     segment.start_timestamp_ms,
-                    segment.end_timestamp_ms - segment.start_timestamp_ms,
-                    speaker_analysis.as_ref(),
-                    segment.source.as_deref(),
-                )?
-            };
-            (rows, 0.9f32)
-        } else {
-            let (text, confidence, _) = whisper_engine
-                .as_ref()
-                .unwrap()
-                .transcribe_batch_audio_with_confidence(segment.samples.clone(), language.clone())
-                .await
-                .map_err(|error| anyhow!("Whisper transcription failed on segment {i}: {error}"))?;
-            let rows: Vec<_> = super::enhancement::untimed_row(
-                text,
-                segment.start_timestamp_ms,
-                segment.end_timestamp_ms,
-            )
-            .into_iter()
-            .collect();
-            (rows, confidence)
+                    segment.end_timestamp_ms,
+                )
+                .into_iter()
+                .collect();
+                (rows, 0.9f32)
+            }
+            BatchTranscriber::Parakeet(engine) => {
+                let result = engine
+                    .transcribe_audio_timed(segment.samples.clone())
+                    .await
+                    .map_err(|error| {
+                        anyhow!("Parakeet transcription failed on segment {i}: {error}")
+                    })?;
+                let rows = if result.text.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    super::enhancement::parakeet_rows(
+                        &result,
+                        segment.start_timestamp_ms,
+                        segment.end_timestamp_ms - segment.start_timestamp_ms,
+                        speaker_analysis.as_ref(),
+                        segment.source.as_deref(),
+                    )?
+                };
+                (rows, 0.9f32)
+            }
+            BatchTranscriber::Whisper(engine) => {
+                let (text, confidence, _) = engine
+                    .transcribe_batch_audio_with_confidence(
+                        segment.samples.clone(),
+                        language.clone(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        anyhow!("Whisper transcription failed on segment {i}: {error}")
+                    })?;
+                let rows: Vec<_> = super::enhancement::untimed_row(
+                    text,
+                    segment.start_timestamp_ms,
+                    segment.end_timestamp_ms,
+                )
+                .into_iter()
+                .collect();
+                (rows, confidence)
+            }
         };
         total_confidence += confidence * rows.len() as f32;
         transcript_sources.extend(std::iter::repeat(segment.source.clone()).take(rows.len()));
@@ -703,13 +603,7 @@ async fn run_retranscription<R: Runtime>(
         transcribed_count, processable_count, avg_confidence
     );
 
-    let effective_model = if let Some(engine) = whisper_engine.as_ref() {
-        engine.get_current_model().await
-    } else if let Some(engine) = parakeet_engine.as_ref() {
-        engine.get_current_model().await
-    } else {
-        model
-    };
+    let effective_model = transcriber.effective_model(model).await;
     save_retranscription(
         &app,
         meeting_id,
@@ -864,235 +758,6 @@ fn emit_progress<R: Runtime>(
             message: message.to_string(),
         },
     );
-}
-
-/// Get or initialize the Whisper engine, auto-loading the model if needed
-/// If `requested_model` is provided, ensures that specific model is loaded
-async fn get_or_init_whisper<R: Runtime>(
-    app: &AppHandle<R>,
-    requested_model: Option<&str>,
-) -> Result<Arc<WhisperEngine>> {
-    use crate::whisper_engine::commands::WHISPER_ENGINE;
-
-    let engine = {
-        let guard = WHISPER_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().cloned()
-    };
-
-    match engine {
-        Some(e) => {
-            // Determine which model to use
-            let target_model = match requested_model {
-                Some(model) => model.to_string(),
-                None => get_configured_whisper_model(app).await?,
-            };
-
-            // Check if the correct model is already loaded
-            let current_model = e.get_current_model().await;
-            let needs_load = match &current_model {
-                Some(loaded) => loaded != &target_model,
-                None => true,
-            };
-
-            if needs_load {
-                info!(
-                    "Loading Whisper model '{}' (current: {:?})",
-                    target_model, current_model
-                );
-
-                // Discover available models first (populates the internal cache)
-                info!("Discovering available Whisper models...");
-                if let Err(discover_err) = e.discover_models().await {
-                    warn!(
-                        "Error during model discovery (continuing anyway): {}",
-                        discover_err
-                    );
-                }
-
-                match e.load_model(&target_model).await {
-                    Ok(_) => {
-                        info!("Whisper model '{}' loaded successfully", target_model);
-                        Ok(e)
-                    }
-                    Err(load_err) => {
-                        error!(
-                            "Failed to load Whisper model '{}': {}",
-                            target_model, load_err
-                        );
-                        Err(anyhow!(
-                            "Failed to load Whisper model '{}': {}",
-                            target_model,
-                            load_err
-                        ))
-                    }
-                }
-            } else {
-                info!("Whisper model '{}' already loaded", target_model);
-                Ok(e)
-            }
-        }
-        None => Err(anyhow!("Whisper engine not initialized")),
-    }
-}
-
-/// Get the configured Whisper model name from the database
-async fn get_configured_whisper_model<R: Runtime>(app: &AppHandle<R>) -> Result<String> {
-    debug!("Getting configured Whisper model from database...");
-
-    let app_state = app.try_state::<AppState>().ok_or_else(|| {
-        error!("App state not available");
-        anyhow!("App state not available")
-    })?;
-
-    debug!("Querying transcript_settings table...");
-
-    // Query the transcript settings from the database - get both provider and model
-    let result: Option<(String, String)> =
-        sqlx::query_as("SELECT provider, model FROM transcript_settings WHERE id = '1'")
-            .fetch_optional(app_state.db_manager.pool())
-            .await
-            .map_err(|e| {
-                error!("Failed to query transcript config: {}", e);
-                anyhow!("Failed to query transcript config: {}", e)
-            })?;
-
-    match result {
-        Some((provider, model)) => {
-            info!(
-                "Found transcript config: provider={}, model={}",
-                provider, model
-            );
-
-            // Check if provider is Whisper-based
-            if provider == "localWhisper" || provider == "whisper" {
-                Ok(model)
-            } else {
-                error!(
-                    "Retranscription requires Whisper provider, but configured provider is: {}",
-                    provider
-                );
-                Err(anyhow!("Retranscription requires Whisper. Current provider '{}' does not support retranscription with language selection.", provider))
-            }
-        }
-        None => {
-            // Default to configured Whisper model if no config exists
-            warn!(
-                "No transcript config found, using default model '{}'",
-                DEFAULT_WHISPER_MODEL
-            );
-            Ok(DEFAULT_WHISPER_MODEL.to_string())
-        }
-    }
-}
-
-/// Get or initialize the Parakeet engine, auto-loading the model if needed
-async fn get_or_init_parakeet<R: Runtime>(
-    app: &AppHandle<R>,
-    requested_model: Option<&str>,
-) -> Result<Arc<ParakeetEngine>> {
-    use crate::parakeet_engine::commands::PARAKEET_ENGINE;
-
-    let engine = {
-        let guard = PARAKEET_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().cloned()
-    };
-
-    match engine {
-        Some(e) => {
-            // Determine which model to use
-            let target_model = match requested_model {
-                Some(model) => model.to_string(),
-                None => get_configured_parakeet_model(app).await?,
-            };
-
-            // Check if the correct model is already loaded
-            let current_model = e.get_current_model().await;
-            let needs_load = match &current_model {
-                Some(loaded) => loaded != &target_model,
-                None => true,
-            };
-
-            if needs_load {
-                info!(
-                    "Loading Parakeet model '{}' (current: {:?})",
-                    target_model, current_model
-                );
-
-                // Discover available models first
-                info!("Discovering available Parakeet models...");
-                if let Err(discover_err) = e.discover_models().await {
-                    warn!(
-                        "Error during Parakeet model discovery (continuing anyway): {}",
-                        discover_err
-                    );
-                }
-
-                match e.load_model(&target_model).await {
-                    Ok(_) => {
-                        info!("Parakeet model '{}' loaded successfully", target_model);
-                        Ok(e)
-                    }
-                    Err(load_err) => {
-                        error!(
-                            "Failed to load Parakeet model '{}': {}",
-                            target_model, load_err
-                        );
-                        Err(anyhow!(
-                            "Failed to load Parakeet model '{}': {}",
-                            target_model,
-                            load_err
-                        ))
-                    }
-                }
-            } else {
-                info!("Parakeet model '{}' already loaded", target_model);
-                Ok(e)
-            }
-        }
-        None => Err(anyhow!("Parakeet engine not initialized")),
-    }
-}
-
-/// Get the configured Parakeet model name from the database
-async fn get_configured_parakeet_model<R: Runtime>(app: &AppHandle<R>) -> Result<String> {
-    debug!("Getting configured Parakeet model from database...");
-
-    let app_state = app.try_state::<AppState>().ok_or_else(|| {
-        error!("App state not available");
-        anyhow!("App state not available")
-    })?;
-
-    // Query the transcript settings from the database
-    let result: Option<(String, String)> =
-        sqlx::query_as("SELECT provider, model FROM transcript_settings WHERE id = '1'")
-            .fetch_optional(app_state.db_manager.pool())
-            .await
-            .map_err(|e| {
-                error!("Failed to query transcript config: {}", e);
-                anyhow!("Failed to query transcript config: {}", e)
-            })?;
-
-    match result {
-        Some((provider, model)) => {
-            info!(
-                "Found transcript config: provider={}, model={}",
-                provider, model
-            );
-
-            if provider == "parakeet" {
-                Ok(model)
-            } else {
-                // Default to configured Parakeet model
-                warn!("Configured provider is not Parakeet, using default model");
-                Ok(DEFAULT_PARAKEET_MODEL.to_string())
-            }
-        }
-        None => {
-            // Default to configured Parakeet model if no config exists
-            warn!("No transcript config found, using default Parakeet model");
-            Ok(DEFAULT_PARAKEET_MODEL.to_string())
-        }
-    }
 }
 
 /// Write or update metadata.json for retranscription (preserves existing fields, adds retranscribed_at)
@@ -1377,6 +1042,8 @@ pub async fn get_retranscription_outcome(meeting_id: String) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parakeet_engine::ParakeetEngine;
+    use crate::whisper_engine::WhisperEngine;
 
     #[tokio::test]
     async fn command_reports_a_busy_meeting_before_worker_start() {

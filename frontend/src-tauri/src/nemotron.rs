@@ -5,6 +5,11 @@
 //! key. The server returns word times and speaker labels, so Enhance can send
 //! whole recordings and still split rows where the speaker changes.
 use crate::audio::transcription::{TranscriptResult, TranscriptionError, TranscriptionProvider};
+use crate::gguf_server::{
+    file_ready, gguf, last_log_line, number, run, wait_for, wav,
+    words_on_timeline as map_words_on_timeline, Word,
+};
+use crate::http::{partial, Artifact};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -22,8 +27,7 @@ use tokio::{
 #[path = "nemotron_artifacts.rs"]
 mod artifacts;
 use artifacts::{
-    Artifact, Decoder, DECODERS, ENCODER, REPO, REVISION, RUNTIME, RUNTIME_DIR, RUNTIME_URL,
-    RUNTIME_VERSION,
+    Decoder, DECODERS, ENCODER, REPO, REVISION, RUNTIME, RUNTIME_DIR, RUNTIME_URL, RUNTIME_VERSION,
 };
 
 /// The model being downloaded, if any.
@@ -32,8 +36,6 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static INSTALL_LOCK: Mutex<()> = Mutex::const_new(());
 
-/// A connection that sends nothing for this long has failed.
-const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Nemotron writes text nobody said on long requests. On a 17 minute meeting,
 /// one 5 minute piece came back as an invented talk about database sharding,
 /// and with a language hint another became a Python tutorial. Its alignment
@@ -69,16 +71,6 @@ fn runtime_ready(path: &Path) -> bool {
         .map(|version| version == RUNTIME_VERSION)
         .unwrap_or(false)
         && binary(path).is_file()
-}
-fn gguf(path: &Path, artifact: &Artifact) -> PathBuf {
-    path.join("gguf").join(artifact.name)
-}
-/// Files are only renamed into place after their SHA-256 matched.
-fn file_ready(path: &Path, artifact: &Artifact) -> bool {
-    gguf(path, artifact)
-        .metadata()
-        .map(|m| m.len() == artifact.size)
-        .unwrap_or(false)
 }
 fn ready(path: &Path, decoder: &Decoder) -> bool {
     runtime_ready(path) && file_ready(path, &ENCODER) && file_ready(path, &decoder.file)
@@ -130,67 +122,25 @@ pub async fn nemotron_has_available_models<R: Runtime>(app: AppHandle<R>) -> Res
     let path = root(&app)?;
     Ok(supported() && DECODERS.iter().any(|decoder| ready(&path, decoder)))
 }
-fn cancelled() -> Result<(), String> {
-    if CANCEL.load(Ordering::SeqCst) {
-        Err("Download cancelled.".into())
-    } else {
-        Ok(())
-    }
-}
 fn progress<R: Runtime>(app: &AppHandle<R>, model: &str, phase: &str, percent: u64) {
     let _ = app.emit(
         "nemotron-download-progress",
         json!({"model":model,"phase":phase,"percent":percent}),
     );
 }
-fn partial(dest: &Path) -> PathBuf {
-    let mut name = dest.file_name().unwrap_or_default().to_os_string();
-    name.push(".part");
-    dest.with_file_name(name)
-}
-/// Downloads one file to `dest`. An unfinished `.part` file is resumed with an
-/// HTTP range request. The file is hashed as it arrives and is only renamed
-/// into place when its size and SHA-256 match.
 async fn fetch(
     url: &str,
     dest: &Path,
     artifact: &Artifact,
     on_progress: impl Fn(u64),
 ) -> Result<(), String> {
-    cancelled()?;
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    crate::http::fetch_verified_artifact(
-        url,
-        dest,
-        artifact.name,
-        artifact.size,
-        artifact.sha256,
-        STALL_TIMEOUT,
-        cancelled,
-        on_progress,
-    )
-    .await
+    crate::http::fetch_verified_artifact(url, dest, artifact, &CANCEL, on_progress).await
 }
 fn model_url(artifact: &Artifact) -> String {
     format!(
         "https://huggingface.co/{REPO}/resolve/{REVISION}/{}",
         artifact.name
     )
-}
-async fn run(command: &mut Command) -> Result<(), String> {
-    let status = command
-        .kill_on_drop(true)
-        .status()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("Runtime setup failed ({status})."));
-    }
-    Ok(())
 }
 /// Unpacks the runtime archive into `runtime/`.
 async fn install_runtime(path: &Path, archive: &Path) -> Result<(), String> {
@@ -388,35 +338,6 @@ pub async fn nemotron_delete_model<R: Runtime>(
     delete(&root(&app)?, decoder).await
 }
 
-/// 16 kHz mono 16-bit PCM WAV.
-fn wav(audio: &[f32]) -> Vec<u8> {
-    let data = (audio.len() * 2) as u32;
-    let mut bytes = Vec::with_capacity(44 + data as usize);
-    bytes.extend_from_slice(b"RIFF");
-    bytes.extend_from_slice(&(36 + data).to_le_bytes());
-    bytes.extend_from_slice(b"WAVEfmt ");
-    bytes.extend_from_slice(&16u32.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&16000u32.to_le_bytes());
-    bytes.extend_from_slice(&32000u32.to_le_bytes());
-    bytes.extend_from_slice(&2u16.to_le_bytes());
-    bytes.extend_from_slice(&16u16.to_le_bytes());
-    bytes.extend_from_slice(b"data");
-    bytes.extend_from_slice(&data.to_le_bytes());
-    for sample in audio {
-        bytes.extend_from_slice(&((sample.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
-    }
-    bytes
-}
-
-/// A word with times in seconds from the start of the request audio.
-#[derive(Debug, Clone, PartialEq)]
-struct Word {
-    text: String,
-    start: f64,
-    end: f64,
-}
 /// One stretch of speaker activity, in seconds from the start of the request audio.
 #[derive(Debug, Clone, PartialEq)]
 struct Turn {
@@ -429,9 +350,6 @@ struct Reply {
     text: String,
     words: Vec<Word>,
     turns: Vec<Turn>,
-}
-fn number(value: &Value, key: &str) -> Option<f64> {
-    value.get(key).and_then(Value::as_f64)
 }
 fn parse_reply(body: &Value) -> Result<Reply, String> {
     let text = body
@@ -599,15 +517,6 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
     }
-}
-fn last_log_line(path: &Path) -> String {
-    let log = std::fs::read_to_string(path).unwrap_or_default();
-    let line = log.lines().rev().find(|line| !line.trim().is_empty());
-    line.unwrap_or("no details")
-        .trim()
-        .chars()
-        .take(300)
-        .collect()
 }
 // Language names from NeMo-Speech.cpp v0.3.0 salm_policy.cpp.
 // Custom instructions bypass the runtime's language hint, so speaker requests
@@ -885,11 +794,6 @@ pub async fn configured_provider<R: Runtime>(
     let server = Server::spawn(&path, decoder).await?;
     Ok(NemotronProvider::new(path, decoder, Some(server)))
 }
-async fn wait_for(flag: &AtomicBool) {
-    while !flag.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
 impl NemotronProvider {
     /// Sends audio in pieces cut at quiet points. Each part is the request's
     /// reply and its offset in seconds. Cancelling stops the server.
@@ -997,30 +901,14 @@ impl NemotronProvider {
     }
 }
 
-/// Moves request words onto one timeline in milliseconds, in order and
-/// inside the audio.
 fn words_on_timeline(parts: Vec<(Reply, f64)>, duration_ms: f64) -> Vec<(String, f64, f64)> {
-    let mut words: Vec<(String, f64, f64)> = Vec::new();
-    let mut previous = 0.0;
-    for (reply, offset) in parts {
-        // Separate independently decoded clips, as the text-only path does.
-        // Within each clip, the plain words carry the transcript's spacing.
-        if !reply.text.is_empty() {
-            if let Some(last) = words.last_mut() {
-                last.0.push(' ');
-            }
-        }
-        for word in reply.words {
-            if !word.start.is_finite() || !word.end.is_finite() {
-                continue;
-            }
-            let start = ((offset + word.start) * 1000.0).clamp(previous, duration_ms);
-            let end = ((offset + word.end) * 1000.0).clamp(start, duration_ms);
-            words.push((word.text, start, end));
-            previous = start;
-        }
-    }
-    words
+    map_words_on_timeline(
+        parts
+            .into_iter()
+            .map(|(reply, offset)| (reply.text, reply.words, offset))
+            .collect(),
+        duration_ms,
+    )
 }
 
 /// Gives `words` the times of the same words in `timed`, matched in order.

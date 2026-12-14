@@ -53,32 +53,55 @@ pub fn loopback_client() -> &'static reqwest::Client {
 /// Default buffered write capacity for model downloads (4 MiB).
 pub const DOWNLOAD_WRITE_BUFFER: usize = 4 * 1024 * 1024;
 
+/// Pinned downloadable artifact with expected byte length and SHA-256 digest.
+pub(crate) struct Artifact {
+    pub name: &'static str,
+    pub size: u64,
+    pub sha256: &'static str,
+}
+
+pub(crate) fn partial(dest: &std::path::Path) -> std::path::PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    dest.with_file_name(name)
+}
+
 /// Download an artifact with HTTP Range resume, 4 MiB buffered async disk writes,
 /// off-executor resume hashing, inline streaming SHA-256, stall timeout, and cancellation.
-pub async fn fetch_verified_artifact<F, C>(
+pub(crate) async fn fetch_verified_artifact<F>(
     url: &str,
     dest: &std::path::Path,
-    name: &str,
-    expected_size: u64,
-    expected_sha256: &str,
-    stall_timeout: Duration,
-    mut check_cancelled: C,
+    artifact: &Artifact,
+    cancel: &std::sync::atomic::AtomicBool,
     mut on_progress: F,
 ) -> Result<(), String>
 where
     F: FnMut(u64),
-    C: FnMut() -> Result<(), String>,
 {
     use futures_util::StreamExt;
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
 
-    let part = dest.with_file_name(format!(
-        "{}.part",
-        dest.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("download")
-    ));
+    let check_cancelled = || {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            Err("Download cancelled.".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    check_cancelled()?;
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let stall_timeout = Duration::from_secs(30);
+    let Artifact {
+        name,
+        size: expected_size,
+        sha256: expected_sha256,
+    } = *artifact;
+    let part = partial(dest);
     let mut have = tokio::fs::metadata(&part)
         .await
         .map(|m| m.len())

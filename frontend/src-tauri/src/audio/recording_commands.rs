@@ -416,7 +416,7 @@ async fn prepare_audio_for_recording(
 
 /// Start recording with default devices
 pub async fn start_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    start_recording_with_meeting_name(app, None).await
+    start_recording_impl(app, None, None).await
 }
 
 /// Start recording with default devices and optional meeting name
@@ -424,210 +424,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     app: AppHandle<R>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
-    info!(
-        "Starting recording with default devices; meeting_name_configured={}",
-        meeting_name.is_some()
-    );
-
-    #[cfg(target_os = "linux")]
-    let start_generation = START_GENERATION.load(Ordering::SeqCst);
-    let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
-    if super::common::batch_processing_active() {
-        return Err("Wait for audio processing to finish or cancel it before starting a recording.".into());
-    }
-    #[cfg(target_os = "linux")]
-    if START_GENERATION.load(Ordering::SeqCst) != start_generation { return Err("Recording startup cancelled".into()); }
-
-    // Check if already recording
-    let current_recording_state = IS_RECORDING.load(Ordering::SeqCst);
-    info!("🔍 IS_RECORDING state check: {}", current_recording_state);
-    if current_recording_state || IS_RECORDING_STOPPING.load(Ordering::SeqCst) {
-        return Err("Recording already in progress".to_string());
-    }
-
-    if let Err(error) = crate::ensure_onnx_runtime_available() {
-        return Err(map_recording_start_error(
-            &app,
-            RecordingStartError::TranscriptionRuntime(error),
-        ));
-    }
-
-    // Validate that transcription models are available before starting recording
-    info!("🔍 Validating transcription model availability before starting recording...");
-    if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
-        error!("Model validation failed: {}", validation_error);
-
-        // Emit error event for frontend - actionable: false to show toast instead of modal
-        // (download progress is already shown in top-right toast)
-        let _ = app.emit("transcription-error", serde_json::json!({
-            "error": validation_error,
-            "userMessage": format!("Recording cannot start: {}", validation_error),
-            "actionable": false,
-            "phase": "startup"
-        }));
-
-        return Err(validation_error);
-    }
-    info!("✅ Transcription model validation passed");
-
-    // Notify frontend that startup has begun (surfaces STARTING state)
-    app.emit("recording-starting", serde_json::json!({
-        "message": "Recording initialization started"
-    })).map_err(|e| e.to_string())?;
-
-    // Load recording preferences to get auto_save AND device preferences
-    let (auto_save, preferred_mic_name, preferred_system_name) =
-        match super::recording_preferences::load_recording_preferences(&app).await {
-            Ok(prefs) => {
-                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}",
-                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device);
-                let (mic, system) = prefs.start_device_selection(
-                    prefs.preferred_mic_device.clone(),
-                    prefs.preferred_system_device.clone(),
-                    cfg!(target_os = "linux"),
-                )?;
-                (prefs.auto_save, mic, system)
-            }
-            Err(e) => {
-                return Err(format!("Failed to load recording preferences: {}", e));
-            }
-        };
-
-    #[cfg(target_os = "linux")]
-    let (microphone_device, system_device) = resolve_linux_devices_for_start(&app, preferred_mic_name.as_deref(), preferred_system_name.as_deref()).await?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let microphone_device = resolve_mic_or_default(&app, preferred_mic_name.as_deref());
-
-    #[cfg(not(target_os = "linux"))]
-    let system_device = resolve_system_for_start(&app, preferred_system_name.as_deref());
-
-    #[cfg(target_os = "macos")]
-    prepare_audio_for_recording(system_device.as_deref()).await?;
-
-    #[cfg(target_os = "macos")]
-    let microphone_device = resolve_mic_or_default(&app, preferred_mic_name.as_deref());
-
-    // Async-first approach - no more blocking operations!
-    info!("🚀 Starting async recording initialization");
-
-    // Create new recording manager only after startup validation succeeds
-    let mut manager = RecordingManager::new();
-    let diarization_enabled = crate::diarization::commands::diarization_enabled_for_app(&app).await;
-    manager.set_diarization_enabled(diarization_enabled);
-
-    // Always ensure a meeting name is set so incremental saver initializes
-    let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
-        // Example: Meeting 2025-10-03_08-25-23
-        let now = chrono::Local::now();
-        format!("Meeting {}", now.format("%Y-%m-%d_%H-%M-%S"))
-    });
-    manager.set_meeting_name(Some(effective_meeting_name));
-
-    #[cfg(target_os = "linux")]
-    {
-        let cancel = Arc::new(AtomicBool::new(START_GENERATION.load(Ordering::SeqCst) != start_generation));
-        *START_CANCEL.lock().unwrap() = Some(cancel.clone());
-        *manager.get_state().capture_cancel.lock().unwrap() = cancel;
-    }
-    // Set up error callback
-    let app_for_error = app.clone();
-    manager.set_error_callback(move |error| {
-        let _ = app_for_error.emit("recording-error", error.user_message());
-        #[cfg(target_os = "linux")]
-        let _ = app_for_error.emit("linux-audio-notice", serde_json::json!({"error": true, "message": error.user_message()}));
-    });
-
-    // Start recording with resolved devices (replaces start_recording_with_defaults_and_auto_save call)
-    let transcription_receiver = manager
-        .start_recording(microphone_device, system_device, auto_save)
-        .await
-        .map_err(|error| map_recording_start_error(&app, error))?;
-
-    #[cfg(target_os = "linux")]
-    if START_GENERATION.load(Ordering::SeqCst) != start_generation {
-        manager.cleanup_without_save().await;
-        return Err("Recording startup cancelled".into());
-    }
-    #[cfg(target_os = "linux")]
-    if let (Some(requested), Some(active)) = (preferred_system_name.as_deref(), manager.get_state().get_system_device()) {
-        if requested != active.name {
-            let _ = app.emit("linux-audio-notice", serde_json::json!({"error": false, "message": format!("System audio switched to {} for this meeting.", super::devices::device_label(&active.name))}));
-        }
-    }
-    #[cfg(target_os = "linux")]
-    if let (Some(requested), Some(active)) = (preferred_mic_name.as_deref(), manager.get_state().get_microphone_device()) {
-        if requested != active.name {
-            let _ = app.emit("mic-device-switched", serde_json::json!({"device_name": active.name, "device_label": super::devices::device_label(&active.name)}));
-        }
-    }
-    // Take the device event receiver BEFORE storing manager globally.
-    // A background task will process device events (hot-swap) without frontend polling.
-    let device_event_receiver = manager.take_device_event_receiver();
-    let session = manager.get_state().clone();
-
-    // Store the manager globally to keep it alive
-    {
-        let mut global_manager = RECORDING_MANAGER.lock().unwrap();
-        *global_manager = Some(manager);
-    }
-
-    // Spawn background device event processor (mic-disconnect fallback).
-    if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session.clone(), (preferred_mic_name.is_none(), preferred_system_name.is_none()));
-    }
-
-    // Flip recording live + reset per-session flags (speech-detected latch,
-    // mic-recovery budget). Shared with the other start path — see helper.
-    finalize_recording_start();
-
-    // CRITICAL: Listen for transcript-update events and save to recording manager
-    // This enables transcript history persistence for page reload sync
-    // Store listener ID for cleanup during stop_recording to ensure microphone is released
-    {
-        use tauri::Listener;
-        let listener_id = app.listen("transcript-update", move |event: tauri::Event| {
-            // Parse the transcript update from the event payload
-            if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
-                // Create structured transcript segment
-                let segment = update.into();
-
-                // Save to recording manager
-                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
-                    if let Some(manager) = manager_guard.as_ref() {
-                        manager.add_transcript_segment(segment);
-                    }
-                }
-            }
-        });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
-        info!("✅ Transcript-update event listener registered for history persistence");
-    }
-
-    // Emit success event
-    let start_event_result = app.emit(
-        "recording-started",
-        recording_started_payload(
-            &RECORDING_MANAGER,
-            "Recording started successfully with parallel processing",
-            ["Default Microphone".to_string(), "Default System Audio".to_string()],
-        ),
-    )
-    .map_err(|e| e.to_string());
-
-    // Update tray menu to reflect recording state
-    crate::tray::update_tray_menu(&app);
-
-    // Keep every resource under shutdown control before returning a start error.
-    start_managed_transcription(app.clone(), transcription_receiver, session.clone());
-    drop(engine_lifecycle_guard);
-    complete_recording_start(start_event_result, || {
-        stop_recording_session(app, Some(session), None, Some(false))
-    }).await?;
-
-    info!("✅ Recording started successfully with async-first approach");
-
-    Ok(())
+    start_recording_impl(app, None, meeting_name).await
 }
 
 /// Start recording with specific devices
@@ -636,7 +433,7 @@ pub async fn start_recording_with_devices<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
 ) -> Result<(), String> {
-    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None).await
+    start_recording_impl(app, Some((mic_device_name, system_device_name)), None).await
 }
 
 /// Start recording with specific devices and optional meeting name
@@ -646,10 +443,19 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     system_device_name: Option<String>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
+    start_recording_impl(app, Some((mic_device_name, system_device_name)), meeting_name).await
+}
+
+/// Shared recording startup path used by both default-device and custom-device commands.
+async fn start_recording_impl<R: Runtime>(
+    app: AppHandle<R>,
+    explicit_devices: Option<(Option<String>, Option<String>)>,
+    meeting_name: Option<String>,
+) -> Result<(), String> {
+    let is_custom = explicit_devices.is_some();
     info!(
-        "Starting recording with specific devices; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
-        mic_device_name.is_some(),
-        system_device_name.is_some(),
+        "Starting recording (custom_devices={}, meeting_name_configured={})",
+        is_custom,
         meeting_name.is_some()
     );
 
@@ -660,12 +466,11 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         return Err("Wait for audio processing to finish or cancel it before starting a recording.".into());
     }
     #[cfg(target_os = "linux")]
-    if START_GENERATION.load(Ordering::SeqCst) != start_generation { return Err("Recording startup cancelled".into()); }
+    if START_GENERATION.load(Ordering::SeqCst) != start_generation {
+        return Err("Recording startup cancelled".into());
+    }
 
-    // Check if already recording
-    let current_recording_state = IS_RECORDING.load(Ordering::SeqCst);
-    info!("🔍 IS_RECORDING state check: {}", current_recording_state);
-    if current_recording_state || IS_RECORDING_STOPPING.load(Ordering::SeqCst) {
+    if IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst) {
         return Err("Recording already in progress".to_string());
     }
 
@@ -676,36 +481,43 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         ));
     }
 
-    // Validate that transcription models are available before starting recording
-    info!("🔍 Validating transcription model availability before starting recording...");
     if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
         error!("Model validation failed: {}", validation_error);
-
-        // Emit error event for frontend - actionable: false to show toast instead of modal
-        // (download progress is already shown in top-right toast)
         let _ = app.emit("transcription-error", serde_json::json!({
             "error": validation_error,
             "userMessage": format!("Recording cannot start: {}", validation_error),
             "actionable": false,
             "phase": "startup"
         }));
-
         return Err(validation_error);
     }
-    info!("✅ Transcription model validation passed");
 
-    // Notify frontend that startup has begun (surfaces STARTING state)
     app.emit("recording-starting", serde_json::json!({
         "message": "Recording initialization started"
     })).map_err(|e| e.to_string())?;
 
-    let prefs = super::recording_preferences::load_recording_preferences(&app).await
+    let prefs = super::recording_preferences::load_recording_preferences(&app)
+        .await
         .map_err(|e| format!("Failed to load recording preferences: {}", e))?;
-    let (mic_device_name, system_device_name) = super::recording_preferences::resolve_start_devices(&prefs, mic_device_name, system_device_name).await?;
     let auto_save = prefs.auto_save;
+    let (mic_device_name, system_device_name) = match explicit_devices {
+        Some((mic, sys)) => {
+            super::recording_preferences::resolve_start_devices(&prefs, mic, sys).await?
+        }
+        None => prefs.start_device_selection(
+            prefs.preferred_mic_device.clone(),
+            prefs.preferred_system_device.clone(),
+            cfg!(target_os = "linux"),
+        )?,
+    };
 
     #[cfg(target_os = "linux")]
-    let (mic_device, system_device) = resolve_linux_devices_for_start(&app, mic_device_name.as_deref(), system_device_name.as_deref()).await?;
+    let (mic_device, system_device) = resolve_linux_devices_for_start(
+        &app,
+        mic_device_name.as_deref(),
+        system_device_name.as_deref(),
+    )
+    .await?;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let mic_device = resolve_mic_or_default(&app, mic_device_name.as_deref());
 
@@ -718,18 +530,12 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     #[cfg(target_os = "macos")]
     let mic_device = resolve_mic_or_default(&app, mic_device_name.as_deref());
 
-    // Async-first approach for custom devices - no more blocking operations!
-    info!("🚀 Starting async recording initialization with custom devices");
-
-    // Create new recording manager
     let mut manager = RecordingManager::new();
     let diarization_enabled = crate::diarization::commands::diarization_enabled_for_app(&app).await;
     manager.set_diarization_enabled(diarization_enabled);
 
-    // Always ensure a meeting name is set so incremental saver initializes
-    let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
-        let now = chrono::Local::now();
-        format!("Meeting {}", now.format("%Y-%m-%d_%H-%M-%S"))
+    let effective_meeting_name = meeting_name.unwrap_or_else(|| {
+        format!("Meeting {}", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"))
     });
     manager.set_meeting_name(Some(effective_meeting_name));
 
@@ -739,7 +545,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         *START_CANCEL.lock().unwrap() = Some(cancel.clone());
         *manager.get_state().capture_cancel.lock().unwrap() = cancel;
     }
-    // Set up error callback
+
     let app_for_error = app.clone();
     manager.set_error_callback(move |error| {
         let _ = app_for_error.emit("recording-error", error.user_message());
@@ -747,7 +553,6 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         let _ = app_for_error.emit("linux-audio-notice", serde_json::json!({"error": true, "message": error.user_message()}));
     });
 
-    // Start recording with specified devices and auto_save setting
     let transcription_receiver = manager
         .start_recording(mic_device, system_device, auto_save)
         .await
@@ -770,38 +575,31 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
             let _ = app.emit("mic-device-switched", serde_json::json!({"device_name": active.name, "device_label": super::devices::device_label(&active.name)}));
         }
     }
-    // Take the device event receiver BEFORE storing manager globally.
-    // A background task will process device events (hot-swap) without frontend polling.
+
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
 
-    // Store the manager globally to keep it alive
     {
         let mut global_manager = RECORDING_MANAGER.lock().unwrap();
         *global_manager = Some(manager);
     }
 
-    // Spawn background device event processor (mic-disconnect fallback).
     if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session.clone(), (mic_device_name.is_none(), system_device_name.is_none()));
+        spawn_device_event_processor(
+            app.clone(),
+            receiver,
+            session.clone(),
+            (mic_device_name.is_none(), system_device_name.is_none()),
+        );
     }
 
-    // Flip recording live + reset per-session flags (speech-detected latch,
-    // mic-recovery budget). Shared with the other start path — see helper.
     finalize_recording_start();
 
-    // CRITICAL: Listen for transcript-update events and save to recording manager
-    // This enables transcript history persistence for page reload sync
-    // Store listener ID for cleanup during stop_recording to ensure microphone is released
     {
         use tauri::Listener;
         let listener_id = app.listen("transcript-update", move |event: tauri::Event| {
-            // Parse the transcript update from the event payload
             if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
-                // Create structured transcript segment
                 let segment = update.into();
-
-                // Save to recording manager
                 if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
                     if let Some(manager) = manager_guard.as_ref() {
                         manager.add_transcript_segment(segment);
@@ -809,36 +607,37 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
                 }
             }
         });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
-        info!("✅ Transcript-update event listener registered for history persistence");
+        *TRANSCRIPT_LISTENER_ID.lock().unwrap() = Some(listener_id);
     }
 
-    // Emit success event
-    let start_event_result = app.emit(
-        "recording-started",
-        recording_started_payload(
-            &RECORDING_MANAGER,
+    let (started_msg, device_labels) = if is_custom {
+        (
             "Recording started with custom devices and parallel processing",
             [
                 mic_device_name.unwrap_or_else(|| "Default Microphone".to_string()),
                 system_device_name.unwrap_or_else(|| "Default System Audio".to_string()),
             ],
-        ),
-    )
-    .map_err(|e| e.to_string());
+        )
+    } else {
+        (
+            "Recording started successfully with parallel processing",
+            ["Default Microphone".to_string(), "Default System Audio".to_string()],
+        )
+    };
+    let start_event_result = app
+        .emit(
+            "recording-started",
+            recording_started_payload(&RECORDING_MANAGER, started_msg, device_labels),
+        )
+        .map_err(|e| e.to_string());
 
-    // Update tray menu to reflect recording state
     crate::tray::update_tray_menu(&app);
-
-    // Keep every resource under shutdown control before returning a start error.
     start_managed_transcription(app.clone(), transcription_receiver, session.clone());
     drop(engine_lifecycle_guard);
     complete_recording_start(start_event_result, || {
         stop_recording_session(app, Some(session), None, Some(false))
-    }).await?;
-
-    info!("✅ Recording started with custom devices using async-first approach");
+    })
+    .await?;
 
     Ok(())
 }

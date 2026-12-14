@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::fs::{self, OpenOptions};
@@ -481,29 +480,15 @@ impl ModelManager {
             0
         };
 
-        // Download the file with optimized client settings
-        let client = Client::builder()
-            .tcp_nodelay(true) // Disable Nagle's algorithm for faster streaming
-            .pool_max_idle_per_host(1) // Keep connection alive
-            .timeout(Duration::from_secs(3600)) // 1 hour timeout for large files
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| anyhow!("Failed to create HTTP client: {}", e))?;
-
-        // Build request with Range header if resuming
+        let client = crate::http::download_client();
         let mut request = client.get(&model_def.download_url);
         if existing_size > 0 {
-            log::info!(
-                "Resuming download from byte {} ({:.1} MB)",
-                existing_size,
-                existing_size as f64 / (1024.0 * 1024.0)
-            );
             request = request.header("Range", format!("bytes={}-", existing_size));
         }
 
-        let response = request
-            .send()
+        let response = timeout(Duration::from_secs(30), request.send())
             .await
+            .map_err(|_| anyhow!("Download timeout - No response headers received for 30 seconds"))?
             .map_err(|e| anyhow!("Failed to start download: {}", e))?;
 
         // Check response status - 200 OK (full download) or 206 Partial Content (resume)

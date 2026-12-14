@@ -116,10 +116,6 @@ impl AudioStream {
             return Self::create_core_audio_stream(device, state, device_type, recording_sender).await;
         }
 
-        // Linux system audio always goes through the native PipeWire/PulseAudio
-        // path instead of cpal's ALSA host — no backend toggle needed, unlike
-        // macOS's ScreenCaptureKit/CoreAudio choice, since there's only one way
-        // to capture system audio natively on Linux.
         #[cfg(target_os = "linux")]
         if device_type == DeviceType::System {
             info!("🎵 Stream: Using native PulseAudio/PipeWire backend for system audio");
@@ -134,7 +130,7 @@ impl AudioStream {
         if device_type == DeviceType::Microphone {
             match linux_device_query(|| Ok(list_pulse_sources())).await? {
                 Ok(_) => {
-                    return Self::create_pulse_mic_stream(
+                    return Self::create_pulse_stream(
                         device,
                         state,
                         device_type,
@@ -308,7 +304,7 @@ impl AudioStream {
         })
     }
 
-    /// Create a native PulseAudio/PipeWire stream (Linux only)
+    /// Create a native PulseAudio/PipeWire stream for system audio or microphone (Linux only)
     #[cfg(target_os = "linux")]
     async fn create_pulse_stream(
         device: Arc<AudioDevice>,
@@ -317,20 +313,23 @@ impl AudioStream {
         recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
         delivering: bool,
     ) -> Result<Self> {
-        info!("🔊 Stream: Creating PulseAudio stream for device: {}", device.name);
+        info!("🔊 Stream: Creating PulseAudio {:?} stream for device: {}", device_type, device.name);
 
         let name = device.name.clone();
-        let sink = linux_device_query(move || find_sink_by_name(&name)).await?;
-
-        let capture_impl = PulseCapture::new_system(&sink.monitor_source_name)
-            .map_err(|e| anyhow::anyhow!("Failed to open PulseAudio record stream: {}", e))?;
+        let capture_impl = if device_type == DeviceType::System {
+            let sink = linux_device_query(move || find_sink_by_name(&name)).await?;
+            PulseCapture::new_system(&sink.monitor_source_name)
+        } else {
+            let source = linux_device_query(move || find_source_by_name(&name)).await?;
+            PulseCapture::new_microphone(&source.source_name)
+        }
+        .map_err(|e| anyhow::anyhow!("Failed to open PulseAudio record stream: {}", e))?;
 
         let sample_rate = capture_impl.sample_rate();
         let channels = capture_impl.channels();
         let should_stop = capture_impl.stop_handle();
         let should_finish = capture_impl.finish_handle();
 
-        // Create audio capture processor for pipeline integration
         let capture = AudioCapture::new(
             device.clone(),
             state.clone(),
@@ -346,7 +345,7 @@ impl AudioStream {
         let worker_stop = should_stop.clone();
         let worker_error = Arc::new(std::sync::Mutex::new(None));
         let worker_error_out = worker_error.clone();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel();
         let device_name = device.name.clone();
         let worker_capture = capture.clone();
         let task = tokio::task::spawn_blocking(move || {
@@ -370,117 +369,6 @@ impl AudioStream {
             info!("⚠️ Stream: PulseAudio capture thread ended for {}", device_name);
         });
 
-        let mut ready_rx = ready_rx;
-        loop {
-            tokio::select! {
-                ready = &mut ready_rx => {
-                    if ready.is_err() {
-                        let _ = task.await;
-                        return Err(anyhow::anyhow!(worker_error.lock().unwrap().clone().unwrap_or_else(|| "Audio startup cancelled".into())));
-                    }
-                    break;
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
-                    if session_cancel.load(std::sync::atomic::Ordering::Acquire) {
-                        worker_stop.store(true, std::sync::atomic::Ordering::Release);
-                        let _ = task.await;
-                        return Err(anyhow::anyhow!("Audio startup cancelled"));
-                    }
-                }
-            }
-        }
-        info!("✅ Stream: PulseAudio stream fully initialized for device: {}", device.name);
-
-        Ok(Self {
-            device: device.clone(),
-            capture,
-            delivery: Some(delivery),
-            backend: StreamBackend::Pulse {
-                should_finish,
-                worker_error,
-                should_stop,
-                task: Some(task),
-            },
-        })
-    }
-
-    /// Create a native PulseAudio/PipeWire microphone stream (Linux only)
-    #[cfg(target_os = "linux")]
-    async fn create_pulse_mic_stream(
-        device: Arc<AudioDevice>,
-        state: Arc<RecordingState>,
-        device_type: DeviceType,
-        recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
-        delivering: bool,
-    ) -> Result<Self> {
-        info!(
-            "🔊 Stream: Creating PulseAudio microphone stream for device: {}",
-            device.name
-        );
-
-        let name = device.name.clone();
-        let source = linux_device_query(move || find_source_by_name(&name)).await?;
-
-        let capture_impl = PulseCapture::new_microphone(&source.source_name)
-            .map_err(|e| anyhow::anyhow!("Failed to open PulseAudio record stream: {}", e))?;
-
-        let sample_rate = capture_impl.sample_rate();
-        let channels = capture_impl.channels();
-        let should_stop = capture_impl.stop_handle();
-        let should_finish = capture_impl.finish_handle();
-
-        // Create audio capture processor for pipeline integration
-        let capture = AudioCapture::new(
-            device.clone(),
-            state.clone(),
-            sample_rate,
-            channels,
-            device_type,
-            recording_sender,
-        );
-
-        let delivery = Arc::new(AtomicBool::new(delivering));
-        let worker_delivery = delivery.clone();
-        let session_cancel = state.capture_cancel.lock().unwrap().clone();
-        let worker_stop = should_stop.clone();
-        let worker_error = Arc::new(std::sync::Mutex::new(None));
-        let worker_error_out = worker_error.clone();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let device_name = device.name.clone();
-        let worker_capture = capture.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            info!(
-                "✅ Stream: PulseAudio microphone capture thread started for {}",
-                device_name
-            );
-            let epoch = std::cell::Cell::new(0.0);
-            if let Err(e) = capture_impl.run_timed_ready(|samples, first_frame| {
-                if worker_delivery.load(std::sync::atomic::Ordering::Acquire) && !state.is_paused() {
-                    let timestamp = linux_sample_timestamp(epoch.get(), first_frame, state.get_total_pause_duration());
-                    worker_capture.process_audio_data_at(samples, timestamp);
-                }
-            }, || {
-                epoch.set(state.get_recording_duration().unwrap_or(0.0));
-                let _ = ready_tx.send(());
-            }) {
-                warn!("Linux capture failed: {}", e);
-                *worker_error_out.lock().unwrap() = Some(e.to_string());
-                if !state.capture_cancel.lock().unwrap().load(std::sync::atomic::Ordering::Acquire) {
-                    state.report_error(super::recording_state::AudioError::LinuxCapture(e.to_string()));
-                }
-            }
-            info!(
-                "⚠️ Stream: PulseAudio microphone capture thread ended for {}",
-                device_name
-            );
-        });
-
-        info!(
-            "✅ Stream: PulseAudio microphone stream fully initialized for device: {}",
-            device.name
-        );
-
-        let mut ready_rx = ready_rx;
         loop {
             tokio::select! {
                 ready = &mut ready_rx => {
@@ -600,8 +488,7 @@ impl AudioStream {
 
     #[cfg(target_os = "linux")]
     pub async fn prepare_linux(device: Arc<AudioDevice>, state: Arc<RecordingState>, role: DeviceType) -> Result<Self> {
-        if role == DeviceType::System { Self::create_pulse_stream(device, state, role, None, false).await }
-        else { Self::create_pulse_mic_stream(device, state, role, None, false).await }
+        Self::create_pulse_stream(device, state, role, None, false).await
     }
     #[cfg(target_os = "linux")]
     pub fn set_delivery(&self, enabled: bool) {

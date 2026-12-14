@@ -1938,16 +1938,6 @@ fn check_cancelled_flag(cancelled: &AtomicBool) -> Result<()> {
     }
 }
 
-fn format_timestamp(seconds: f64) -> String {
-    let total = seconds.max(0.0) as u64;
-    format!(
-        "{:02}:{:02}:{:02}",
-        total / 3600,
-        (total % 3600) / 60,
-        total % 60
-    )
-}
-
 fn hash_json(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }

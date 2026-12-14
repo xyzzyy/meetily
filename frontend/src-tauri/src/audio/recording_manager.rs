@@ -637,14 +637,6 @@ impl RecordingManager {
         self.diarization_enabled = enabled;
     }
 
-    async fn finalize_diarization_stems(&mut self) {
-        if let Some(mut saver) = self.stem_saver.take() {
-            if let Err(error) = saver.finalize().await {
-                warn!("Diarization stem finalization failed; recording remains usable: {error}");
-            }
-        }
-    }
-
     /// Add a structured transcript segment to be saved later
     pub fn add_transcript_segment(&self, segment: super::recording_saver::TranscriptSegment) {
         self.recording_saver.add_transcript_segment(segment);

@@ -43,6 +43,7 @@ pub mod config;
 pub mod custom_openai;
 pub mod database;
 pub mod diarization;
+mod gguf_server;
 pub mod http;
 pub mod model_storage;
 pub mod doodle;
@@ -272,54 +273,12 @@ async fn start_recording<R: Runtime>(
     system_device_name: Option<String>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
-    log_info!(
-        "Recording start requested; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
-        mic_device_name.is_some(),
-        system_device_name.is_some(),
-        meeting_name.is_some()
-    );
-
     if is_recording().await {
         return Err("Recording already in progress".to_string());
     }
-
-    // Call the actual audio recording system with meeting name
-    match audio::recording_commands::start_recording_with_devices_and_meeting(
-        app.clone(),
-        mic_device_name,
-        system_device_name,
-        meeting_name.clone(),
-    )
-    .await
-    {
-        Ok(_) => {
-            RECORDING_FLAG.store(true, Ordering::SeqCst);
-            tray::update_tray_menu(&app);
-
-            log_info!("Recording started successfully");
-
-            // Show recording started notification through NotificationManager
-            // This respects user's notification preferences
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_started_notification(
-                &app,
-                &notification_manager_state,
-                meeting_name.clone(),
-            )
-            .await
-            {
-                log_error!("Failed to show recording started notification: {}", e);
-            } else {
-                log_info!("Successfully showed recording started notification");
-            }
-
-            Ok(())
-        }
-        Err(e) => {
-            log_error!("Failed to start audio recording: {}", e);
-            Err(format!("Failed to start recording: {}", e))
-        }
-    }
+    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, meeting_name)
+        .await
+        .map_err(|e| format!("Failed to start recording: {e}"))
 }
 
 /// Stop one recording. Only the `Stopped` outcome owns the stop; callers must
@@ -512,21 +471,19 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
 
     match recording_result {
         Ok(_) => {
+            RECORDING_FLAG.store(true, Ordering::SeqCst);
+            tray::update_tray_menu(&app);
             log_info!("Recording started successfully via tauri command");
-
-            // Show recording started notification through NotificationManager
-            // This respects user's notification preferences
             let notification_manager_state = app.state::<NotificationManagerState<R>>();
             if let Err(e) = notifications::commands::show_recording_started_notification(
                 &app,
                 &notification_manager_state,
-                meeting_name_for_notification.clone(),
+                meeting_name_for_notification,
             )
             .await
             {
                 log_error!("Failed to show recording started notification: {}", e);
             }
-
             Ok(())
         }
         Err(e) => {
