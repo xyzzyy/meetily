@@ -1,8 +1,24 @@
-use sqlx::{migrate::MigrateDatabase, Result, Sqlite, SqlitePool, Transaction};
+use sqlx::{
+    migrate::MigrateDatabase,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+    Result, Sqlite, SqlitePool, Transaction,
+};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use super::recovery;
+
+pub(crate) fn tuned_sqlite_options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(Duration::from_secs(5))
+        .pragma("cache_size", "-32000")
+        .pragma("temp_store", "MEMORY")
+        .pragma("mmap_size", "268435456")
+}
 
 #[derive(Clone)]
 pub struct DatabaseManager {
@@ -45,7 +61,9 @@ impl DatabaseManager {
             .await
             .map_err(sqlx::Error::Protocol)?;
 
-        let pool = SqlitePool::connect(tauri_db_path).await?;
+        let pool = SqlitePoolOptions::new()
+            .connect_with(tuned_sqlite_options(Path::new(tauri_db_path)))
+            .await?;
 
         if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
             // Close before returning so no connection still has the file open if

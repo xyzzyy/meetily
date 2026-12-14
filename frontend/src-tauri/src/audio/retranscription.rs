@@ -268,71 +268,85 @@ async fn run_retranscription<R: Runtime>(
         .await;
     }
 
-    let speaker_analysis = if assign_speakers {
+    if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
+        return Err(anyhow!("Retranscription cancelled"));
+    }
+
+    // Compute mixed-capture decision once off the async thread, then run speaker
+    // diarization and VAD concurrently because they are independent.
+    let decoded = std::sync::Arc::new(decoded);
+    let decoded_for_mixed = decoded.clone();
+    let use_mixed = tokio::task::spawn_blocking(move || {
+        super::enhancement::use_mixed_capture(&decoded_for_mixed)
+    })
+    .await
+    .map_err(|e| anyhow!("Capture check panicked: {}", e))?;
+
+    if assign_speakers {
         emit_progress(
             &app,
             &meeting_id,
             "speakers",
             18,
-            "Identifying speakers in the recording...",
+            "Identifying speakers and detecting speech...",
         );
-        Some(
-            crate::diarization::finalize::prepare_enhancement(
-                &app,
-                &meeting_id,
-                &folder_path,
-                super::enhancement::use_mixed_capture(&decoded),
-                &RETRANSCRIPTION_CANCELLED,
-            )
-            .await?,
-        )
     } else {
-        None
-    };
-
-    emit_progress(&app, &meeting_id, "vad", 20, "Detecting speech segments...");
-
-    // Check for cancellation
-    if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Retranscription cancelled"));
+        emit_progress(&app, &meeting_id, "vad", 20, "Detecting speech segments...");
     }
 
-    // Use VAD to find natural speech boundaries (same approach as live transcription)
-    // IMPORTANT: Run VAD in a blocking task to avoid blocking the async runtime
-    // For large files (35+ minutes), VAD processing can take several minutes
     let app_for_vad = app.clone();
     let meeting_id_for_vad = meeting_id.clone();
-
-    // Speaker estimates describe output labels, not safe cuts in the audio.
-    // Keep the same speech context with or without speaker assignment.
     let redemption_time_ms = ENHANCEMENT_VAD_REDEMPTION_TIME_MS;
     let known_speech = original.clone();
-    let speech_segments = tokio::task::spawn_blocking(move || {
-        let on_progress = |vad_progress, segments_found| {
-            let overall_progress = 20 + (vad_progress as f32 * 0.05) as u32;
-            emit_progress(
-                &app_for_vad,
-                &meeting_id_for_vad,
-                "vad",
-                overall_progress,
-                &format!(
-                    "Detecting speech segments... {}% ({} found)",
-                    vad_progress, segments_found
-                ),
-            );
-            !RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst)
-        };
-        super::enhancement::recognition_inputs(
-            &decoded,
-            batch_engine,
-            redemption_time_ms,
-            &known_speech,
-            on_progress,
-        )
-    })
-    .await
-    .map_err(|e| anyhow!("VAD task panicked: {}", e))?
-    .map_err(|e| anyhow!("VAD processing failed: {}", e))?;
+    let decoded_for_vad = decoded.clone();
+
+    let speakers_fut = async {
+        if assign_speakers {
+            Ok(Some(
+                crate::diarization::finalize::prepare_enhancement(
+                    &app,
+                    &meeting_id,
+                    &folder_path,
+                    use_mixed,
+                    &RETRANSCRIPTION_CANCELLED,
+                )
+                .await?,
+            ))
+        } else {
+            Ok::<_, anyhow::Error>(None)
+        }
+    };
+
+    let vad_fut = async {
+        tokio::task::spawn_blocking(move || {
+            let on_progress = |vad_progress, segments_found| {
+                let overall_progress = 20 + (vad_progress as f32 * 0.05) as u32;
+                emit_progress(
+                    &app_for_vad,
+                    &meeting_id_for_vad,
+                    "vad",
+                    overall_progress,
+                    &format!(
+                        "Detecting speech segments... {}% ({} found)",
+                        vad_progress, segments_found
+                    ),
+                );
+                !RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst)
+            };
+            super::enhancement::recognition_inputs(
+                &decoded_for_vad,
+                batch_engine,
+                redemption_time_ms,
+                &known_speech,
+                on_progress,
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("VAD task panicked: {}", e))?
+        .map_err(|e| anyhow!("VAD processing failed: {}", e))
+    };
+
+    let (speaker_analysis, speech_segments) = tokio::try_join!(speakers_fut, vad_fut)?;
 
     let total_segments = speech_segments.len();
     info!(

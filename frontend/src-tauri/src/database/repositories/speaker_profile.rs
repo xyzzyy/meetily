@@ -395,11 +395,24 @@ impl SpeakerProfilesRepository {
         name: &str,
     ) -> Result<Option<SpeakerProfile>, SqlxError> {
         let wanted = name.trim().to_lowercase();
-        Ok(Self::list(pool)
-            .await?
-            .into_iter()
-            .filter(|profile| profile.name.trim().to_lowercase() == wanted)
-            .max_by(|a, b| a.speech_seconds.total_cmp(&b.speech_seconds)))
+        let row = sqlx::query_as::<_, SpeakerProfileRow>(
+            "SELECT id, name, embedding, model_version, sample_count, speech_seconds
+             FROM speaker_profiles
+             WHERE LOWER(TRIM(name)) = ?
+             ORDER BY speech_seconds DESC
+             LIMIT 1",
+        )
+        .bind(&wanted)
+        .fetch_optional(pool)
+        .await?;
+        Ok(row.map(|row| SpeakerProfile {
+            id: row.id,
+            name: row.name,
+            embedding: blob_to_embedding(&row.embedding),
+            model_version: row.model_version,
+            sample_count: row.sample_count,
+            speech_seconds: row.speech_seconds,
+        }))
     }
 
     /// Merge remembered voices that share a name (ignoring case and spacing)
@@ -410,6 +423,17 @@ impl SpeakerProfilesRepository {
     /// sample records move to the surviving profile. Returns how many
     /// duplicate profiles were removed.
     pub async fn merge_duplicate_names(pool: &SqlitePool) -> Result<usize, SqlxError> {
+        let has_duplicates: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM speaker_profiles
+             GROUP BY LOWER(TRIM(name)), model_version
+             HAVING COUNT(*) > 1
+             LIMIT 1",
+        )
+        .fetch_optional(pool)
+        .await?;
+        if has_duplicates.is_none() {
+            return Ok(0);
+        }
         let mut groups = std::collections::BTreeMap::<(String, String), Vec<SpeakerProfile>>::new();
         for profile in Self::list(pool).await? {
             groups

@@ -40,7 +40,9 @@ pub fn embedding_model_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, S
 
 pub fn is_embedding_model_present<R: Runtime>(app: &AppHandle<R>) -> bool {
     embedding_model_path(app)
-        .map(|p| validate_model_file(&p).is_ok())
+        .ok()
+        .and_then(|p| std::fs::metadata(&p).ok())
+        .map(|m| m.is_file() && m.len() == EMBEDDING_MODEL_SIZE)
         .unwrap_or(false)
 }
 
@@ -80,13 +82,7 @@ pub async fn download_embedding_model<R: Runtime>(app: &AppHandle<R>) -> Result<
         "Downloading diarization embedding model from {}",
         EMBEDDING_MODEL_URL
     );
-    // A stalled download would otherwise hold the speaker processing slot
-    // until the app restarts. Same limits as the Parakeet downloader.
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .timeout(std::time::Duration::from_secs(3600))
-        .build()
-        .map_err(|e| format!("Failed to prepare the download: {}", e))?;
+    let client = crate::http::download_client();
     let response = client
         .get(EMBEDDING_MODEL_URL)
         .send()
@@ -100,10 +96,15 @@ pub async fn download_embedding_model<R: Runtime>(app: &AppHandle<R>) -> Result<
     let total_bytes = response.content_length().unwrap_or(0);
     let mut downloaded: u64 = 0;
     let mut last_emitted_percent: i64 = -1;
+    let mut hasher = Sha256::new();
 
-    let mut file = tokio::fs::File::create(&tmp_path)
+    let raw_file = tokio::fs::File::create(&tmp_path)
         .await
         .map_err(|e| format!("Failed to create temp file: {}", e))?;
+    let mut file = tokio::io::BufWriter::with_capacity(
+        crate::http::DOWNLOAD_WRITE_BUFFER,
+        raw_file,
+    );
 
     let mut stream = response.bytes_stream();
     loop {
@@ -120,6 +121,7 @@ pub async fn download_embedding_model<R: Runtime>(app: &AppHandle<R>) -> Result<
         tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
             .await
             .map_err(|e| format!("Failed to write model file: {}", e))?;
+        hasher.update(&chunk);
         downloaded += chunk.len() as u64;
 
         let percent = if total_bytes > 0 {
@@ -144,9 +146,16 @@ pub async fn download_embedding_model<R: Runtime>(app: &AppHandle<R>) -> Result<
         .map_err(|e| format!("Failed to flush model file: {}", e))?;
     drop(file);
 
-    if let Err(error) = validate_model_file(&tmp_path) {
+    let digest = format!("{:x}", hasher.finalize());
+    if downloaded != EMBEDDING_MODEL_SIZE {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(error);
+        return Err(format!(
+            "Diarization model size mismatch: expected {EMBEDDING_MODEL_SIZE}, got {downloaded}"
+        ));
+    }
+    if digest != EMBEDDING_MODEL_SHA256 {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("Diarization model checksum mismatch".to_string());
     }
 
     std::fs::rename(&tmp_path, &final_path)

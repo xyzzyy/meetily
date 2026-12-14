@@ -1,7 +1,6 @@
 // Audio file import module - allows importing external audio files as new meetings
 
 use crate::api::TranscriptSegment;
-use crate::audio::decoder::{decode_audio_file, decode_audio_file_with_progress};
 use crate::audio::vad::get_speech_chunks_with_progress;
 use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_WHISPER_MODEL};
 use crate::parakeet_engine::ParakeetEngine;
@@ -160,20 +159,24 @@ pub fn validate_audio_file(path: &Path) -> Result<AudioFileInfo> {
         .unwrap_or("Imported Audio")
         .to_string();
 
-    // Try fast metadata-only validation first
+    // Try fast metadata-only validation first (Symphonia, then lightweight FFmpeg header probe)
     let duration_seconds = match extract_duration_from_metadata(path) {
         Ok(duration) => {
             debug!("Got duration from metadata: {:.2}s (fast path)", duration);
             duration
         }
         Err(e) => {
-            // Fallback to full decode if metadata unavailable
-            warn!(
-                "Metadata extraction failed: {}, falling back to full decode",
-                e
-            );
-            let decoded = decode_audio_file(path)?;
-            decoded.duration_seconds
+            if let Some(duration) = super::decoder::probe_duration_with_ffmpeg(path) {
+                debug!("Got duration from FFmpeg header probe: {:.2}s", duration);
+                duration
+            } else {
+                warn!(
+                    "Metadata extraction failed: {}, falling back to full decode",
+                    e
+                );
+                let decoded = super::decoder::decode_audio_to_16k_mono(path, None)?;
+                decoded.duration_seconds
+            }
         }
     };
 
@@ -368,43 +371,24 @@ async fn run_import<R: Runtime>(
 
     let path_for_decode = dest_path.clone();
     let decoded = tokio::task::spawn_blocking(move || {
-        decode_audio_file_with_progress(&path_for_decode, Some(decode_progress))
+        super::decoder::decode_audio_to_16k_mono(&path_for_decode, Some(decode_progress))
     })
     .await
     .map_err(|e| anyhow!("Decode task join error: {}", e))??;
     let duration_seconds = decoded.duration_seconds;
 
     info!(
-        "Decoded audio: {:.2}s, {}Hz, {} channels",
-        duration_seconds, decoded.sample_rate, decoded.channels
+        "Decoded audio to 16kHz mono: {:.2}s ({} samples)",
+        duration_seconds,
+        decoded.samples.len()
     );
 
-    emit_progress(&app, "resampling", 20, "Converting audio format...");
-
-    // Check for cancellation
     if IMPORT_CANCELLED.load(Ordering::SeqCst) {
         let _ = std::fs::remove_dir_all(&meeting_folder);
         return Err(anyhow!("Import cancelled"));
     }
 
-    // Convert to 16kHz mono format with progress updates
-    let app_for_resample = app.clone();
-    let resample_progress = Box::new(move |progress: u32, msg: &str| {
-        // Map resample progress: 20% + (progress * 0.05) to go from 20% to 25%
-        let overall_progress = 20 + ((progress as f32 * 0.05) as u32);
-        emit_progress(&app_for_resample, "resampling", overall_progress, msg);
-    });
-
-    let audio_samples = tokio::task::spawn_blocking(move || {
-        decoded.to_whisper_format_with_progress(Some(resample_progress))
-    })
-    .await
-    .map_err(|e| anyhow!("Resample task join error: {}", e))?;
-    info!(
-        "Converted to 16kHz mono format: {} samples",
-        audio_samples.len()
-    );
-
+    let audio_samples = decoded.samples;
     emit_progress(&app, "vad", 25, "Detecting speech segments...");
 
     // Check for cancellation

@@ -257,6 +257,9 @@ fn build_request(
     request.extend_from_slice(&(language_bytes.len() as u16).to_le_bytes());
     request.extend_from_slice(&(audio.len() as u32).to_le_bytes());
     request.extend_from_slice(language_bytes);
+    #[cfg(target_endian = "little")]
+    request.extend_from_slice(bytemuck::cast_slice(audio));
+    #[cfg(target_endian = "big")]
     for sample in audio {
         request.extend_from_slice(&sample.to_le_bytes());
     }

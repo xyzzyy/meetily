@@ -84,11 +84,11 @@ private enum MeetilyDiarizationSidecar {
                 intervals: intervals,
                 error: nil
             )
+            let data = try encoded(response)
             if let path = request.outputPath {
-                let data = try encoded(response)
                 try data.write(to: URL(fileURLWithPath: path), options: .atomic)
             }
-            try emit(response)
+            emitData(data)
         } catch {
             let response = Response(
                 ok: false,
@@ -127,9 +127,13 @@ private enum MeetilyDiarizationSidecar {
         return try encoder.encode(response)
     }
 
-    private static func emit(_ response: Response) throws {
-        FileHandle.standardOutput.write(try encoded(response))
+    private static func emitData(_ data: Data) {
+        FileHandle.standardOutput.write(data)
         FileHandle.standardOutput.write(Data([0x0A]))
+    }
+
+    private static func emit(_ response: Response) throws {
+        emitData(try encoded(response))
     }
 }
 

@@ -1,4 +1,4 @@
-use super::encode::encode_single_audio;
+use super::encode::encode_single_audio_with_options;
 use super::recording_state::AudioChunk;
 use anyhow::{anyhow, Context, Result};
 use log::{error, info, warn};
@@ -83,54 +83,105 @@ impl IncrementalAudioSaver {
         Ok(())
     }
 
+    /// Async variant of `add_chunk` that runs FFmpeg checkpoint encoding on a
+    /// blocking thread pool so Tokio async workers are never stalled.
+    pub async fn add_chunk_async(&mut self, chunk: AudioChunk) -> Result<()> {
+        self.samples_since_checkpoint_attempt += chunk.data.len();
+        self.checkpoint_buffer.push(AudioData { data: chunk.data });
+
+        if self.samples_since_checkpoint_attempt >= self.checkpoint_interval_samples {
+            self.samples_since_checkpoint_attempt = 0;
+            self.save_checkpoint_async().await?;
+            self.checkpoint_buffer.clear();
+        }
+        Ok(())
+    }
+
+    fn collect_buffered_samples(&self) -> Vec<f32> {
+        let total_samples: usize = self.checkpoint_buffer.iter().map(|c| c.data.len()).sum();
+        let mut audio_data = Vec::with_capacity(total_samples);
+        for chunk in &self.checkpoint_buffer {
+            audio_data.extend_from_slice(&chunk.data);
+        }
+        audio_data
+    }
+
+    fn encode_checkpoint_blocking(
+        checkpoints_dir: &std::path::Path,
+        checkpoint_count: u32,
+        sample_rate: u32,
+        audio_data: &[f32],
+    ) -> Result<()> {
+        let checkpoint_path = checkpoints_dir.join(format!("audio_chunk_{:03}.mp4", checkpoint_count));
+        let temporary_path = tempfile::Builder::new()
+            .prefix(".audio_chunk_")
+            .suffix(".tmp")
+            .tempfile_in(checkpoints_dir)?
+            .into_temp_path();
+        std::fs::remove_file(&temporary_path)?;
+        encode_single_audio_with_options(
+            bytemuck::cast_slice(audio_data),
+            sample_rate,
+            1,
+            &temporary_path.to_path_buf(),
+            false,
+        )?;
+        temporary_path
+            .persist(&checkpoint_path)
+            .with_context(|| format!("Failed to save checkpoint at {}", checkpoint_path.display()))?;
+        Ok(())
+    }
+
     /// Save current buffer as a checkpoint file
     fn save_checkpoint(&mut self) -> Result<()> {
-        // Concatenate all chunks in buffer
-        let audio_data: Vec<f32> = self
-            .checkpoint_buffer
-            .iter()
-            .flat_map(|c| &c.data)
-            .cloned()
-            .collect();
-
+        let audio_data = self.collect_buffered_samples();
         if audio_data.is_empty() {
             warn!("Attempted to save empty checkpoint, skipping");
             return Ok(());
         }
-
-        // Generate checkpoint filename
-        let checkpoint_path = self
-            .checkpoints_dir
-            .join(format!("audio_chunk_{:03}.mp4", self.checkpoint_count));
-
-        // Encode to a new path. A failed attempt must not leave a partial
-        // checkpoint that prevents the next retry or replaces a complete file.
-        let temporary_path = tempfile::Builder::new()
-            .prefix(".audio_chunk_")
-            .suffix(".tmp")
-            .tempfile_in(&self.checkpoints_dir)?
-            .into_temp_path();
-        // FFmpeg expects an unused output path. TempPath still owns cleanup.
-        std::fs::remove_file(&temporary_path)?;
-        encode_single_audio(
-            bytemuck::cast_slice(&audio_data),
+        Self::encode_checkpoint_blocking(
+            &self.checkpoints_dir,
+            self.checkpoint_count,
             self.sample_rate,
-            1, // mono
-            &temporary_path.to_path_buf(),
+            &audio_data,
         )?;
-        temporary_path.persist(&checkpoint_path)
-            .with_context(|| format!("Failed to save checkpoint at {}", checkpoint_path.display()))?;
-
         let duration_seconds = audio_data.len() as f32 / self.sample_rate as f32;
         self.checkpoint_count += 1;
-
         info!(
             "Saved checkpoint {}: {:.2}s of audio ({} samples)",
             self.checkpoint_count,
             duration_seconds,
             audio_data.len()
         );
+        Ok(())
+    }
 
+    async fn save_checkpoint_async(&mut self) -> Result<()> {
+        let audio_data = self.collect_buffered_samples();
+        if audio_data.is_empty() {
+            warn!("Attempted to save empty checkpoint, skipping");
+            return Ok(());
+        }
+        let sample_len = audio_data.len();
+        let checkpoints_dir = self.checkpoints_dir.clone();
+        let checkpoint_count = self.checkpoint_count;
+        let sample_rate = self.sample_rate;
+        tokio::task::spawn_blocking(move || {
+            Self::encode_checkpoint_blocking(
+                &checkpoints_dir,
+                checkpoint_count,
+                sample_rate,
+                &audio_data,
+            )
+        })
+        .await
+        .context("Checkpoint encoder task failed")??;
+        let duration_seconds = sample_len as f32 / self.sample_rate as f32;
+        self.checkpoint_count += 1;
+        info!(
+            "Saved checkpoint {}: {:.2}s of audio ({} samples)",
+            self.checkpoint_count, duration_seconds, sample_len
+        );
         Ok(())
     }
 
@@ -147,7 +198,7 @@ impl IncrementalAudioSaver {
                 "Saving final checkpoint with remaining {} chunks",
                 self.checkpoint_buffer.len()
             );
-            self.save_checkpoint()?;
+            self.save_checkpoint_async().await?;
             self.checkpoint_buffer.clear();
             self.samples_since_checkpoint_attempt = 0;
         }
@@ -223,6 +274,8 @@ impl IncrementalAudioSaver {
             list_file.to_str().unwrap(),
             "-c",
             "copy", // Copy codec - no re-encoding!
+            "-movflags",
+            "+faststart", // Single faststart pass on the final merged file
             "-y",   // Overwrite output file
             output.to_str().unwrap(),
         ]);
@@ -235,7 +288,9 @@ impl IncrementalAudioSaver {
             command.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let ffmpeg_output = command.output()?;
+        let ffmpeg_output = tokio::task::spawn_blocking(move || command.output())
+            .await
+            .context("FFmpeg merge task failed")??;
 
         if !ffmpeg_output.status.success() {
             let stderr = String::from_utf8_lossy(&ffmpeg_output.stderr);
@@ -481,6 +536,7 @@ pub async fn has_audio_checkpoints(meeting_folder: String) -> Result<bool, Strin
 
 #[cfg(test)]
 mod tests {
+    use super::super::encode::encode_single_audio;
     use super::super::recording_state::DeviceType;
     use super::*;
     use tempfile::tempdir;

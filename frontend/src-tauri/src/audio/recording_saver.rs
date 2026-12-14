@@ -89,6 +89,7 @@ pub struct RecordingSaver {
     meeting_name: Option<String>,
     metadata: Option<MeetingMetadata>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
+    last_transcript_flush: Mutex<Option<std::time::Instant>>,
     accumulation_task: Option<JoinHandle<Result<()>>>,
     accumulation_stop: Option<oneshot::Sender<()>>,
 }
@@ -102,6 +103,7 @@ impl RecordingSaver {
             meeting_name: None,
             metadata: None,
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
+            last_transcript_flush: Mutex::new(None),
             accumulation_task: None,
             accumulation_stop: None,
         }
@@ -129,28 +131,50 @@ impl RecordingSaver {
     }
 
     /// Add or update a structured transcript segment (upserts based on sequence_id)
-    /// Also saves incrementally to disk
+    /// Coalesces incremental disk flushes so long meetings do not rewrite the full
+    /// JSON file on every single utterance; `finish_save` always flushes final state.
     pub fn add_transcript_segment(&self, segment: TranscriptSegment) {
-        if let Ok(mut segments) = self.transcript_segments.lock() {
-            // Check if segment with same sequence_id exists (update it)
-            if let Some(existing) = segments.iter_mut().find(|s| s.sequence_id == segment.sequence_id) {
-                *existing = segment.clone();
-                info!("Updated transcript segment {} (seq: {}) - total segments: {}",
-                      segment.id, segment.sequence_id, segments.len());
+        let seg_count = if let Ok(mut segments) = self.transcript_segments.lock() {
+            // Fast path: live segments arrive in ascending sequence_id order.
+            if let Some(last) = segments.last_mut() {
+                if last.sequence_id == segment.sequence_id {
+                    *last = segment;
+                } else if segment.sequence_id > last.sequence_id {
+                    segments.push(segment);
+                } else if let Some(existing) =
+                    segments.iter_mut().find(|s| s.sequence_id == segment.sequence_id)
+                {
+                    *existing = segment;
+                } else {
+                    segments.push(segment);
+                }
             } else {
-                // New segment, add it
-                segments.push(segment.clone());
-                info!("Added new transcript segment {} (seq: {}) - total segments: {}",
-                      segment.id, segment.sequence_id, segments.len());
+                segments.push(segment);
             }
+            segments.len()
         } else {
             error!("Failed to lock transcript segments for adding segment {}", segment.id);
-        }
+            return;
+        };
 
-        // NEW: Save incrementally to disk
         if let Some(folder) = &self.meeting_folder {
-            if let Err(_) = self.write_transcripts_json(folder) {
-                warn!("Failed to write incremental transcript update");
+            let should_flush = seg_count == 1
+                || self
+                    .last_transcript_flush
+                    .lock()
+                    .ok()
+                    .map(|last| {
+                        last.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(5))
+                    })
+                    .unwrap_or(true);
+            if should_flush {
+                if self.write_transcripts_json(folder).is_ok() {
+                    if let Ok(mut last) = self.last_transcript_flush.lock() {
+                        *last = Some(std::time::Instant::now());
+                    }
+                } else {
+                    warn!("Failed to write incremental transcript update");
+                }
             }
         }
     }
@@ -242,7 +266,7 @@ impl RecordingSaver {
         first_error: &mut Option<anyhow::Error>,
     ) {
         if let Some(saver) = saver {
-            if let Err(error) = saver.lock().await.add_chunk(chunk) {
+            if let Err(error) = saver.lock().await.add_chunk_async(chunk).await {
                 error!("Failed to save audio checkpoint: {error}");
                 // add_chunk retains the buffer on failure. Continue to accept
                 // audio, but do not report a successful save after a write error.
@@ -359,15 +383,15 @@ impl RecordingSaver {
             "total_segments": segments_clone.len()
         });
 
-        // Serialize to pretty JSON string
-        let json_string = serde_json::to_string_pretty(&json)
+        // Serialize compact JSON to avoid pretty-printing overhead on long meetings
+        let json_bytes = serde_json::to_vec(&json)
             .map_err(|e| {
                 error!("Failed to serialize transcripts to JSON: {}", e);
                 anyhow::anyhow!("JSON serialization failed: {}", e)
             })?;
 
         // Write to temp file with error handling
-        std::fs::write(&temp_path, &json_string)
+        std::fs::write(&temp_path, &json_bytes)
             .map_err(|e| {
                 error!("Failed to write transcript temp file");
                 anyhow::anyhow!("Failed to write temp file: {}", e)

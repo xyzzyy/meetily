@@ -340,20 +340,45 @@ impl FunAsrEngine {
             if token.is_cancelled() {
                 return Err(anyhow!("FUN-ASR model download cancelled"));
             }
-            if encoder_missing {
-                let _encoder_guard = self.encoder_download_lock.lock().await;
-                if token.is_cancelled() {
-                    return Err(anyhow!("FUN-ASR model download cancelled"));
+            // Download encoder and decoder concurrently when both are missing.
+            let enc_fut = async {
+                if encoder_missing {
+                    let _encoder_guard = self.encoder_download_lock.lock().await;
+                    if token.is_cancelled() {
+                        return Err(anyhow!("FUN-ASR model download cancelled"));
+                    }
+                    if validate_artifact(&self.encoder_path(), ENCODER, false)
+                        .await
+                        .is_err()
+                    {
+                        self.download_artifact(
+                            model_id,
+                            "encoder",
+                            ENCODER,
+                            &encoder_owned,
+                            &token,
+                            total_bytes,
+                            downloaded.clone(),
+                            started,
+                            Some(callback.clone()),
+                        )
+                        .await?;
+                    } else {
+                        downloaded.fetch_add(ENCODER.size, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
-                if validate_artifact(&self.encoder_path(), ENCODER, false)
-                    .await
-                    .is_err()
-                {
+                Ok::<(), anyhow::Error>(())
+            };
+            let dec_fut = async {
+                if decoder_missing {
+                    if token.is_cancelled() {
+                        return Err(anyhow!("FUN-ASR model download cancelled"));
+                    }
                     self.download_artifact(
                         model_id,
-                        "encoder",
-                        ENCODER,
-                        &encoder_owned,
+                        "decoder",
+                        spec.decoder,
+                        &decoder_owned,
                         &token,
                         total_bytes,
                         downloaded.clone(),
@@ -361,27 +386,10 @@ impl FunAsrEngine {
                         Some(callback.clone()),
                     )
                     .await?;
-                } else {
-                    downloaded.fetch_add(ENCODER.size, std::sync::atomic::Ordering::Relaxed);
                 }
-            }
-            if decoder_missing {
-                if token.is_cancelled() {
-                    return Err(anyhow!("FUN-ASR model download cancelled"));
-                }
-                self.download_artifact(
-                    model_id,
-                    "decoder",
-                    spec.decoder,
-                    &decoder_owned,
-                    &token,
-                    total_bytes,
-                    downloaded.clone(),
-                    started,
-                    Some(callback.clone()),
-                )
-                .await?;
-            }
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::try_join!(enc_fut, dec_fut)?;
             Ok(())
         }
         .await;
@@ -434,9 +442,7 @@ impl FunAsrEngine {
             }
         }
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        let client = crate::http::download_client();
         let mut request = client.get(self.download_url(artifact));
         if resume_at > 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={resume_at}-"));
@@ -459,17 +465,23 @@ impl FunAsrEngine {
         }
         downloaded_before.fetch_add(resume_at, std::sync::atomic::Ordering::Relaxed);
 
-        let mut file = OpenOptions::new()
+        let raw_file = OpenOptions::new()
             .create(true)
             .write(true)
             .append(resumed)
             .truncate(!resumed)
             .open(&part)
             .await?;
+        let mut file = tokio::io::BufWriter::with_capacity(
+            crate::http::DOWNLOAD_WRITE_BUFFER,
+            raw_file,
+        );
+        // Hash inline on fresh downloads to skip re-reading ~1 GB from disk afterward.
+        let mut inline_hasher = (!resumed).then(Sha256::new);
+        let mut last_percent: u8 = u8::MAX;
+        let mut last_report = Instant::now();
         let mut stream = response.bytes_stream();
         loop {
-            // Wait on cancellation and a stall timeout too, so Cancel works and
-            // a dead connection fails instead of blocking forever.
             let chunk = tokio::select! {
                 _ = token.cancelled() => return Err(anyhow!("FUN-ASR model download cancelled")),
                 next = tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, stream.next()) => match next {
@@ -482,30 +494,54 @@ impl FunAsrEngine {
                 },
             };
             file.write_all(&chunk).await?;
+            if let Some(hasher) = inline_hasher.as_mut() {
+                hasher.update(&chunk);
+            }
             let total = downloaded_before
                 .fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed)
                 + chunk.len() as u64;
+            let pct = if total_bytes == 0 {
+                100
+            } else {
+                ((total.min(total_bytes) * 100) / total_bytes) as u8
+            };
             if let Some(callback) = &progress {
-                let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                callback(DownloadProgress {
-                    model_name: model_id.to_string(),
-                    phase: phase.to_string(),
-                    downloaded_bytes: total.min(total_bytes),
-                    total_bytes,
-                    downloaded_mb: total.min(total_bytes) as f64 / 1_048_576.0,
-                    total_mb: total_bytes as f64 / 1_048_576.0,
-                    speed_mbps: total as f64 / 1_048_576.0 / elapsed,
-                    percent: if total_bytes == 0 {
-                        100
-                    } else {
-                        ((total.min(total_bytes) * 100) / total_bytes) as u8
-                    },
-                });
+                if pct != last_percent
+                    || last_report.elapsed() >= std::time::Duration::from_millis(250)
+                    || total >= total_bytes
+                {
+                    last_percent = pct;
+                    last_report = Instant::now();
+                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                    callback(DownloadProgress {
+                        model_name: model_id.to_string(),
+                        phase: phase.to_string(),
+                        downloaded_bytes: total.min(total_bytes),
+                        total_bytes,
+                        downloaded_mb: total.min(total_bytes) as f64 / 1_048_576.0,
+                        total_mb: total_bytes as f64 / 1_048_576.0,
+                        speed_mbps: total as f64 / 1_048_576.0 / elapsed,
+                        percent: pct,
+                    });
+                }
             }
         }
         file.flush().await?;
         drop(file);
-        validate_artifact(&part, artifact, true).await?;
+        if let Some(hasher) = inline_hasher {
+            // Fast 4-byte header + size validation (skips re-reading ~1 GB from disk).
+            validate_artifact(&part, artifact, false).await?;
+            let digest = format!("{:x}", hasher.finalize());
+            if digest != artifact.sha256 {
+                return Err(anyhow!(
+                    "Checksum mismatch for {}: got {digest}, expected {}",
+                    artifact.filename,
+                    artifact.sha256
+                ));
+            }
+        } else {
+            validate_artifact(&part, artifact, true).await?;
+        }
         fs::rename(&part, destination).await?;
         Ok(())
     }

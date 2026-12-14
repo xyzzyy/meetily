@@ -1,5 +1,7 @@
-use sqlx::{migrate::MigrateDatabase, Sqlite, SqlitePool};
+use sqlx::{migrate::MigrateDatabase, sqlite::SqlitePoolOptions, Sqlite, SqlitePool};
 use std::path::Path;
+
+use super::manager::tuned_sqlite_options;
 
 #[derive(Clone)]
 pub struct SpeakerFeatureStore {
@@ -15,7 +17,9 @@ impl SpeakerFeatureStore {
         if !path.exists() {
             Sqlite::create_database(&url).await?;
         }
-        let pool = SqlitePool::connect(&url).await?;
+        let pool = SqlitePoolOptions::new()
+            .connect_with(tuned_sqlite_options(path))
+            .await?;
         sqlx::migrate!("./speaker-migrations").run(&pool).await?;
         Ok(Self { pool })
     }

@@ -83,11 +83,14 @@ pub(crate) fn batch_speech_segments(
     // (start sample, speech samples so far, minimum length reached)
     let mut speech: Option<(usize, usize, bool)> = None;
     let mut silent = 0;
+    let mut last_pct: u32 = u32::MAX;
     for (index, chunk) in samples_16k.chunks(FRAME).enumerate() {
-        let mut frame: Vec<f32> = chunk
-            .iter()
-            .map(|s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
-            .collect();
+        let mut frame = Vec::with_capacity(FRAME);
+        frame.extend(
+            chunk
+                .iter()
+                .map(|s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 }),
+        );
         frame.resize(FRAME, 0.0);
         let output = session
             .forward(frame)
@@ -125,12 +128,14 @@ pub(crate) fn batch_speech_segments(
                 }
             }
         }
-        if (index % 100 == 0 || index + 1 == count)
-            && !progress(((index + 1) * 100 / count) as u32, segments.len())
-        {
-            return Err(anyhow!(
-                "Enhancement cancelled. The saved transcript was kept."
-            ));
+        let pct = ((index + 1) * 100 / count) as u32;
+        if pct != last_pct || index + 1 == count {
+            last_pct = pct;
+            if !progress(pct, segments.len()) {
+                return Err(anyhow!(
+                    "Enhancement cancelled. The saved transcript was kept."
+                ));
+            }
         }
     }
     if let Some((start, _, true)) = speech {
@@ -203,26 +208,39 @@ impl ContinuousVadProcessor {
     pub(crate) fn process_audio_with_observer(
         &mut self, samples: &[f32], observe: impl FnOnce(&[f32]),
     ) -> Result<Vec<SpeechSegment>> {
-        // Resample to 16kHz if needed
-        let resampled_audio = if self.sample_rate == 16000 {
-            samples.to_vec()
+        // Avoid cloning when input is already 16kHz.
+        let resampled_audio: std::borrow::Cow<'_, [f32]> = if self.sample_rate == 16000 {
+            std::borrow::Cow::Borrowed(samples)
         } else {
-            self.resample_to_16k(samples)?
+            std::borrow::Cow::Owned(self.resample_to_16k(samples)?)
         };
 
         observe(&resampled_audio);
         self.buffer.extend_from_slice(&resampled_audio);
         let mut completed_segments = Vec::new();
 
-        // Process complete 30ms chunks (480 samples at 16kHz)
-        while self.buffer.len() >= self.chunk_size {
-            let chunk: Vec<f32> = self.buffer.drain(..self.chunk_size).collect();
-            self.process_chunk(&chunk)?;
+        // Advance with a read cursor and compact once after the loop (O(N) instead of O(N^2) drain).
+        let mut offset = 0;
+        while offset + self.chunk_size <= self.buffer.len() {
+            // Copy one 480-sample frame onto the stack to satisfy `&mut self` borrow cleanly.
+            let mut frame = [0.0f32; 480];
+            if self.chunk_size == frame.len() {
+                frame.copy_from_slice(&self.buffer[offset..offset + self.chunk_size]);
+                self.process_chunk(&frame)?;
+            } else {
+                let chunk = self.buffer[offset..offset + self.chunk_size].to_vec();
+                self.process_chunk(&chunk)?;
+            }
+            offset += self.chunk_size;
 
-            // Extract any completed speech segments
             while let Some(segment) = self.speech_segments.pop_front() {
                 completed_segments.push(segment);
             }
+        }
+        if offset > 0 {
+            let remaining = self.buffer.len() - offset;
+            self.buffer.copy_within(offset.., 0);
+            self.buffer.truncate(remaining);
         }
 
         Ok(completed_segments)

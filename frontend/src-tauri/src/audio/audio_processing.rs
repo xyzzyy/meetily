@@ -1,15 +1,17 @@
 use anyhow::Result;
 use chrono::Utc;
 use log::{debug, info, warn};
-use realfft::num_complex::{Complex32, ComplexFloat};
-use realfft::RealFftPlanner;
 use rubato::{
-    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+    FftFixedIn, Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType,
+    WindowFunction,
 };
 use std::path::PathBuf;
 use nnnoiseless::DenoiseState;
 
 use super::encode::encode_single_audio; // Correct path to encode module
+
+/// Configuration flag for optional RNNoise noise suppression (disabled by default)
+pub const RNNOISE_APPLY_ENABLED: bool = false;
 
 /// Sanitize a filename to be safe for filesystem use
 pub fn sanitize_filename(name: &str) -> String {
@@ -55,45 +57,6 @@ pub fn create_meeting_folder(
     }
 
     Ok(meeting_folder)
-}
-
-pub fn normalize_v2(audio: &[f32]) -> Vec<f32> {
-    let rms = (audio.iter().map(|&x| x * x).sum::<f32>() / audio.len() as f32).sqrt();
-    let peak = audio
-        .iter()
-        .fold(0.0f32, |max, &sample| max.max(sample.abs()));
-
-    // Return the original audio if it's completely silent
-    if rms == 0.0 || peak == 0.0 {
-        return audio.to_vec();
-    }
-
-    // Increase target RMS for better voice volume while keeping peak in check
-    let target_rms = 0.9;  // Increased from 0.6
-    let target_peak = 0.95; // Slightly reduced to prevent clipping
-
-    let rms_scaling = target_rms / rms;
-    let peak_scaling = target_peak / peak;
-
-    // Apply a minimum scaling factor to boost very quiet audio
-    let min_scaling = 1.5; // Minimum boost for quiet audio
-    let scaling_factor = (rms_scaling.min(peak_scaling)).max(min_scaling);
-
-    // Apply scaling with soft clipping to prevent harsh distortion
-    audio
-        .iter()
-        .map(|&sample| {
-            let scaled = sample * scaling_factor;
-            // Soft clip at ±0.95 to prevent harsh distortion
-            if scaled > 0.95 {
-                0.95 + (scaled - 0.95) * 0.05
-            } else if scaled < -0.95 {
-                -0.95 + (scaled + 0.95) * 0.05
-            } else {
-                scaled
-            }
-        })
-        .collect()
 }
 
 /// Scale a sample down so it does not exceed the true peak limit.
@@ -145,49 +108,40 @@ impl LoudnessNormalizer {
         })
     }
 
-    /// Normalize loudness using EBU R128 standard with true peak limiting
-    ///
-    /// This maintains cumulative loudness measurements across all processed audio,
-    /// resulting in consistent normalization that sounds natural.
-    ///
-    /// Target: -23 LUFS (professional broadcast standard for speech/dialog)
-    /// Applies sample-by-sample with a true peak limiter to prevent clipping
-    pub fn normalize_loudness(&mut self, samples: &[f32]) -> Vec<f32> {
+    /// Normalize loudness in-place using EBU R128 standard with true peak limiting.
+    /// Queries cumulative loudness every ~100ms (4800 samples) instead of every 10ms.
+    pub fn normalize_loudness_in_place(&mut self, samples: &mut [f32]) {
         if samples.is_empty() {
-            return Vec::new();
+            return;
         }
 
         const TARGET_LUFS: f64 = -23.0;
-        const ANALYZE_CHUNK_SIZE: usize = 512;
+        const ANALYZE_CHUNK_SIZE: usize = 4800;
 
-        let mut normalized_samples = Vec::with_capacity(samples.len());
+        for sample in samples.iter_mut() {
+            let s = *sample;
+            self.loudness_buffer.push(s);
 
-        for &sample in samples {
-            // Accumulate samples for loudness analysis
-            self.loudness_buffer.push(sample);
-
-            // Analyze loudness every 512 samples
             if self.loudness_buffer.len() >= ANALYZE_CHUNK_SIZE {
                 if let Err(e) = self.ebur128.add_frames_f32(&self.loudness_buffer) {
                     warn!("Failed to add frames to EBU R128: {}", e);
-                } else {
-                    // Update gain based on cumulative loudness
-                    if let Ok(current_lufs) = self.ebur128.loudness_global() {
-                        if current_lufs.is_finite() && current_lufs < 0.0 {
-                            let gain_db = TARGET_LUFS - current_lufs;
-                            self.gain_linear = 10_f32.powf(gain_db as f32 / 20.0);
-                        }
+                } else if let Ok(current_lufs) = self.ebur128.loudness_global() {
+                    if current_lufs.is_finite() && current_lufs < 0.0 {
+                        let gain_db = TARGET_LUFS - current_lufs;
+                        self.gain_linear = 10_f32.powf(gain_db as f32 / 20.0);
                     }
                 }
                 self.loudness_buffer.clear();
             }
 
-            // Apply gain and true peak limiting
-            let amplified = sample * self.gain_linear;
-            normalized_samples.push(limit_true_peak(amplified, self.true_peak_limit));
+            *sample = limit_true_peak(s * self.gain_linear, self.true_peak_limit);
         }
+    }
 
-        normalized_samples
+    pub fn normalize_loudness(&mut self, samples: &[f32]) -> Vec<f32> {
+        let mut out = samples.to_vec();
+        self.normalize_loudness_in_place(&mut out);
+        out
     }
 }
 
@@ -343,22 +297,21 @@ impl HighPassFilter {
         }
     }
 
-    /// Apply high-pass filter to audio samples
-    /// Uses first-order IIR (Infinite Impulse Response) filter
-    pub fn process(&mut self, samples: &[f32]) -> Vec<f32> {
-        let mut output = Vec::with_capacity(samples.len());
-
-        for &sample in samples {
-            // First-order high-pass IIR filter formula:
-            // y[n] = alpha * (y[n-1] + x[n] - x[n-1])
-            let filtered = self.alpha * (self.prev_output + sample - self.prev_input);
-
-            self.prev_input = sample;
+    /// Apply high-pass filter in-place (zero allocation).
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        for sample in samples.iter_mut() {
+            let x = *sample;
+            let filtered = self.alpha * (self.prev_output + x - self.prev_input);
+            self.prev_input = x;
             self.prev_output = filtered;
-
-            output.push(filtered);
+            *sample = filtered;
         }
+    }
 
+    /// Apply high-pass filter to audio samples
+    pub fn process(&mut self, samples: &[f32]) -> Vec<f32> {
+        let mut output = samples.to_vec();
+        self.process_in_place(&mut output);
         output
     }
 
@@ -367,79 +320,6 @@ impl HighPassFilter {
         self.prev_input = 0.0;
         self.prev_output = 0.0;
     }
-}
-
-pub fn spectral_subtraction(audio: &[f32], d: f32) -> Result<Vec<f32>> {
-    let mut real_planner = RealFftPlanner::<f32>::new();
-    let window_size = 1600; // 16k sample rate - 100ms
-
-    // CRITICAL FIX: Handle cases where audio is longer than window size
-    if audio.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // If audio is longer than window size, truncate to prevent overflow
-    let processed_audio = if audio.len() > window_size {
-        warn!("Audio length {} exceeds window size {}, truncating", audio.len(), window_size);
-        &audio[..window_size]
-    } else {
-        audio
-    };
-
-    let r2c = real_planner.plan_fft_forward(window_size);
-    let mut y = r2c.make_output_vec();
-
-    // Safe padding: only pad if audio is shorter than window size
-    let mut padded_audio = processed_audio.to_vec();
-    if processed_audio.len() < window_size {
-        let padding_needed = window_size - processed_audio.len();
-        padded_audio.extend(vec![0.0f32; padding_needed]);
-    }
-
-    let mut indata = padded_audio;
-    r2c.process(&mut indata, &mut y)?;
-
-    let mut processed_audio = y
-        .iter()
-        .map(|&x| {
-            let magnitude_y = x.abs().powf(2.0);
-
-            let div = 1.0 - (d / magnitude_y);
-
-            let gain = {
-                if div > 0.0 {
-                    f32::sqrt(div)
-                } else {
-                    0.0f32
-                }
-            };
-
-            x * gain
-        })
-        .collect::<Vec<Complex32>>();
-
-    let c2r = real_planner.plan_fft_inverse(window_size);
-
-    let mut outdata = c2r.make_output_vec();
-
-    c2r.process(&mut processed_audio, &mut outdata)?;
-
-    Ok(outdata)
-}
-
-// not an average of non-speech segments, but I don't know how much pause time we
-// get. for now, we will just assume the noise is constant (kinda defeats the purpose)
-// but oh well
-pub fn average_noise_spectrum(audio: &[f32]) -> f32 {
-    let mut total_sum = 0.0f32;
-
-    for sample in audio {
-        let magnitude = sample.abs();
-
-        total_sum += magnitude.powf(2.0);
-    }
-
-    total_sum / audio.len() as f32
 }
 
 pub fn audio_to_mono(audio: &[f32], channels: u16) -> Vec<f32> {
@@ -536,6 +416,51 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
         )
     };
 
+    // Fast FFT-based anti-aliased resampling for standard fixed ratios (5x-10x faster than SincFixedIn).
+    if input.len() >= 4096 {
+        if let Ok(mut fft_resampler) = FftFixedIn::<f32>::new(
+            from_sample_rate as usize,
+            to_sample_rate as usize,
+            1024,
+            2,
+            1,
+        ) {
+            let chunk_size = fft_resampler.input_frames_max();
+            let expected_out = ((input.len() as f64) * ratio).ceil() as usize + chunk_size;
+            let mut output = Vec::with_capacity(expected_out);
+            let mut pos = 0;
+            let mut failed = false;
+            while pos + chunk_size <= input.len() {
+                match fft_resampler.process(&[&input[pos..pos + chunk_size]], None) {
+                    Ok(out) => output.extend_from_slice(&out[0]),
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+                pos += chunk_size;
+            }
+            if !failed && pos < input.len() {
+                match fft_resampler.process_partial(Some(&[&input[pos..]]), None) {
+                    Ok(out) => output.extend_from_slice(&out[0]),
+                    Err(_) => failed = true,
+                }
+            }
+            if !failed && !output.is_empty() {
+                // Trim FFT startup delay so output timestamps stay aligned.
+                let delay = fft_resampler.output_delay().min(output.len());
+                if delay > 0 {
+                    output.drain(..delay);
+                }
+                let target_len = ((input.len() as f64) * ratio).round() as usize;
+                if output.len() > target_len {
+                    output.truncate(target_len);
+                }
+                return Ok(output);
+            }
+        }
+    }
+
     let params = SincInterpolationParameters {
         sinc_len,
         f_cutoff: 0.95,                      // Preserve most of the frequency content
@@ -552,8 +477,7 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
         1,    // Mono
     )?;
 
-    let waves_in = vec![input.to_vec()];
-    let waves_out = resampler.process(&waves_in, None)?;
+    let waves_out = resampler.process(&[input], None)?;
 
     debug!("Resampling complete: {} samples → {} samples",
            input.len(), waves_out[0].len());

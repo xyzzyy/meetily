@@ -7,9 +7,7 @@
 use crate::audio::transcription::{TranscriptResult, TranscriptionError, TranscriptionProvider};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use futures_util::StreamExt;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -18,7 +16,6 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     sync::Mutex,
 };
@@ -166,90 +163,17 @@ async fn fetch(
             .await
             .map_err(|e| e.to_string())?;
     }
-    let part = partial(dest);
-    let mut have = tokio::fs::metadata(&part)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-    if have > artifact.size {
-        let _ = tokio::fs::remove_file(&part).await;
-        have = 0;
-    }
-    let mut hash = Sha256::new();
-    if have > 0 {
-        let mut file = tokio::fs::File::open(&part)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut buf = vec![0; 1024 * 1024];
-        loop {
-            cancelled()?;
-            let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buf[..n]);
-        }
-    }
-    if have < artifact.size {
-        let client = reqwest::Client::builder()
-            .connect_timeout(STALL_TIMEOUT)
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut request = client.get(url);
-        if have > 0 {
-            request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
-        }
-        let response = tokio::time::timeout(STALL_TIMEOUT, request.send())
-            .await
-            .map_err(|_| "The download server stopped responding.".to_string())?
-            .and_then(|response| response.error_for_status())
-            .map_err(|e| e.to_string())?;
-        if have > 0 && response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            // The server sent the whole file, so start again.
-            have = 0;
-            hash = Sha256::new();
-        }
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(have > 0)
-            .truncate(have == 0)
-            .open(&part)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut stream = response.bytes_stream();
-        loop {
-            cancelled()?;
-            let chunk = match tokio::time::timeout(STALL_TIMEOUT, stream.next()).await {
-                Err(_) => return Err("The download stalled. Try again to resume it.".into()),
-                Ok(None) => break,
-                Ok(Some(chunk)) => chunk.map_err(|e| e.to_string())?,
-            };
-            have += chunk.len() as u64;
-            if have > artifact.size {
-                drop(file);
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err(format!("{} is larger than expected.", artifact.name));
-            }
-            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-            hash.update(&chunk);
-            on_progress(have);
-        }
-        file.flush().await.map_err(|e| e.to_string())?;
-    }
-    if have != artifact.size {
-        return Err("The download ended early. Try again to resume it.".into());
-    }
-    if format!("{:x}", hash.finalize()) != artifact.sha256 {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!(
-            "{} failed verification. Try the download again.",
-            artifact.name
-        ));
-    }
-    tokio::fs::rename(&part, dest)
-        .await
-        .map_err(|e| e.to_string())
+    crate::http::fetch_verified_artifact(
+        url,
+        dest,
+        artifact.name,
+        artifact.size,
+        artifact.sha256,
+        STALL_TIMEOUT,
+        cancelled,
+        on_progress,
+    )
+    .await
 }
 fn model_url(artifact: &Artifact) -> String {
     format!(
@@ -306,29 +230,69 @@ async fn install<R: Runtime>(
         .map_err(|e| e.to_string())?;
     let total = RUNTIME.size + ENCODER.size + decoder.file.size;
     let percent = |bytes: u64| (bytes * 100 / total).min(99);
-    let mut done = 0;
+    let last_emitted = std::sync::Mutex::new(None::<(&'static str, u64)>);
+    let emit_progress = |phase: &'static str, pct: u64| {
+        let mut last = last_emitted.lock().unwrap();
+        if *last != Some((phase, pct)) {
+            *last = Some((phase, pct));
+            progress(app, decoder.id, phase, pct);
+        }
+    };
     if !runtime_ready(path) {
-        progress(app, decoder.id, "Downloading runtime", 0);
+        emit_progress("Downloading runtime", 0);
         let archive = path.join(RUNTIME.name);
         fetch(RUNTIME_URL, &archive, &RUNTIME, |bytes| {
-            progress(app, decoder.id, "Downloading runtime", percent(bytes))
+            emit_progress("Downloading runtime", percent(bytes))
         })
         .await?;
         install_runtime(path, &archive).await?;
     }
-    done += RUNTIME.size;
-    for artifact in [&ENCODER, &decoder.file] {
-        if !file_ready(path, artifact) {
+    let enc_done = std::sync::atomic::AtomicU64::new(if file_ready(path, &ENCODER) {
+        ENCODER.size
+    } else {
+        0
+    });
+    let dec_done = std::sync::atomic::AtomicU64::new(if file_ready(path, &decoder.file) {
+        decoder.file.size
+    } else {
+        0
+    });
+    let report_models = || {
+        let sum = RUNTIME.size
+            + enc_done.load(Ordering::Relaxed)
+            + dec_done.load(Ordering::Relaxed);
+        emit_progress("Downloading model", percent(sum));
+    };
+    let enc_fut = async {
+        if !file_ready(path, &ENCODER) {
+            fetch(&model_url(&ENCODER), &gguf(path, &ENCODER), &ENCODER, |bytes| {
+                enc_done.store(bytes, Ordering::Relaxed);
+                report_models();
+            })
+            .await?;
+            enc_done.store(ENCODER.size, Ordering::Relaxed);
+            report_models();
+        }
+        Ok::<(), String>(())
+    };
+    let dec_fut = async {
+        if !file_ready(path, &decoder.file) {
             fetch(
-                &model_url(artifact),
-                &gguf(path, artifact),
-                artifact,
-                |bytes| progress(app, decoder.id, "Downloading model", percent(done + bytes)),
+                &model_url(&decoder.file),
+                &gguf(path, &decoder.file),
+                &decoder.file,
+                |bytes| {
+                    dec_done.store(bytes, Ordering::Relaxed);
+                    report_models();
+                },
             )
             .await?;
+            dec_done.store(decoder.file.size, Ordering::Relaxed);
+            report_models();
         }
-        done += artifact.size;
-    }
+        Ok::<(), String>(())
+    };
+    tokio::try_join!(enc_fut, dec_fut)?;
     progress(app, decoder.id, "Download complete", 100);
     Ok(())
 }
@@ -532,7 +496,10 @@ fn parse_word_reply(body: &Value) -> Result<Reply, String> {
     // Keep the transcript's spelling, spaces and punctuation. The timestamp
     // tokens can omit punctuation and use different word boundaries.
     let positions: Vec<_> = reply.text.char_indices()
-        .filter(|(_, c)| !formatting.is_match(&c.to_string()))
+        .filter(|(_, c)| {
+            let mut buf = [0u8; 4];
+            !formatting.is_match(c.encode_utf8(&mut buf))
+        })
         .map(|(position, _)| position)
         .collect();
     reply.words.retain(|word| !formatting.replace_all(&word.text, "").is_empty());
@@ -761,10 +728,7 @@ impl Server {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| e.to_string())?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = crate::http::loopback_client().clone();
         let mut server = Self {
             child,
             base: format!("http://127.0.0.1:{port}"),
@@ -1538,6 +1502,7 @@ mod tests {
         (address, heads)
     }
     fn artifact_for(body: &[u8]) -> Artifact {
+        use sha2::{Digest, Sha256};
         Artifact {
             name: "test.gguf",
             size: body.len() as u64,

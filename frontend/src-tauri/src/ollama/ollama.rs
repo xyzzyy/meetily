@@ -389,10 +389,10 @@ pub async fn pull_ollama_model<R: Runtime>(
 
         buffer.push_str(&String::from_utf8_lossy(&chunk));
 
-        // Process complete lines
+        // Process complete lines in-place without reallocating the remainder buffer
         while let Some(newline_pos) = buffer.find('\n') {
             let line = buffer[..newline_pos].trim().to_string();
-            buffer = buffer[newline_pos + 1..].to_string();
+            buffer.drain(..=newline_pos);
 
             if line.is_empty() {
                 continue;

@@ -9,9 +9,7 @@
 
 use crate::audio::transcription::{TranscriptResult, TranscriptionError, TranscriptionProvider};
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -20,7 +18,6 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     sync::Mutex,
 };
@@ -199,90 +196,17 @@ async fn fetch(
             .await
             .map_err(|e| e.to_string())?;
     }
-    let part = partial(dest);
-    let mut have = tokio::fs::metadata(&part)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-    if have > artifact.size {
-        let _ = tokio::fs::remove_file(&part).await;
-        have = 0;
-    }
-    let mut hash = Sha256::new();
-    if have > 0 {
-        let mut file = tokio::fs::File::open(&part)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut buf = vec![0; 1024 * 1024];
-        loop {
-            cancelled()?;
-            let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buf[..n]);
-        }
-    }
-    if have < artifact.size {
-        let client = reqwest::Client::builder()
-            .connect_timeout(STALL_TIMEOUT)
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut request = client.get(url);
-        if have > 0 {
-            request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
-        }
-        let response = tokio::time::timeout(STALL_TIMEOUT, request.send())
-            .await
-            .map_err(|_| "The download server stopped responding.".to_string())?
-            .and_then(|response| response.error_for_status())
-            .map_err(|e| e.to_string())?;
-        if have > 0 && response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            // The server sent the whole file, so start again.
-            have = 0;
-            hash = Sha256::new();
-        }
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(have > 0)
-            .truncate(have == 0)
-            .open(&part)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut stream = response.bytes_stream();
-        loop {
-            cancelled()?;
-            let chunk = match tokio::time::timeout(STALL_TIMEOUT, stream.next()).await {
-                Err(_) => return Err("The download stalled. Try again to resume it.".into()),
-                Ok(None) => break,
-                Ok(Some(chunk)) => chunk.map_err(|e| e.to_string())?,
-            };
-            have += chunk.len() as u64;
-            if have > artifact.size {
-                drop(file);
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err(format!("{} is larger than expected.", artifact.name));
-            }
-            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-            hash.update(&chunk);
-            on_progress(have);
-        }
-        file.flush().await.map_err(|e| e.to_string())?;
-    }
-    if have != artifact.size {
-        return Err("The download ended early. Try again to resume it.".into());
-    }
-    if format!("{:x}", hash.finalize()) != artifact.sha256 {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!(
-            "{} failed verification. Try the download again.",
-            artifact.name
-        ));
-    }
-    tokio::fs::rename(&part, dest)
-        .await
-        .map_err(|e| e.to_string())
+    crate::http::fetch_verified_artifact(
+        url,
+        dest,
+        artifact.name,
+        artifact.size,
+        artifact.sha256,
+        STALL_TIMEOUT,
+        cancelled,
+        on_progress,
+    )
+    .await
 }
 
 fn model_url(model: &ModelSpec) -> String {
@@ -594,7 +518,10 @@ fn attach_transcript_spacing(text: &str, mut words: Vec<Word>, duration_s: f64) 
     if !words.is_empty() && !stripped_text.is_empty() && stripped_text == stripped_words {
         let positions: Vec<usize> = text
             .char_indices()
-            .filter(|(_, c)| !formatting.is_match(&c.to_string()))
+            .filter(|(_, c)| {
+                let mut buf = [0u8; 4];
+                !formatting.is_match(c.encode_utf8(&mut buf))
+            })
             .map(|(position, _)| position)
             .collect();
         words.retain(|w| !formatting.replace_all(&w.text, "").is_empty());

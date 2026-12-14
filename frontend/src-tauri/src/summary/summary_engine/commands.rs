@@ -386,7 +386,7 @@ pub async fn builtin_ai_get_recommended_model() -> Result<String, String> {
 fn get_system_ram_gb() -> Result<u64, String> {
     use sysinfo::System;
 
-    let mut sys = System::new_all();
+    let mut sys = System::new();
     sys.refresh_memory();
 
     let total_memory_bytes = sys.total_memory();

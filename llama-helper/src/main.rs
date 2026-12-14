@@ -163,8 +163,8 @@ fn detect_metal_vram() -> Option<f32> {
             if let Some(bytes_str) = stdout.split(':').nth(1) {
                 if let Ok(bytes) = bytes_str.trim().parse::<u64>() {
                     let gb = bytes as f32 / (1024.0 * 1024.0 * 1024.0);
-                    // Assume GPU can use ~60% of system memory on Apple Silicon
-                    return Some(gb * 0.6);
+                    // Apple Silicon unified memory allows ~65% for Metal working set
+                    return Some(gb * 0.65);
                 }
             }
         }
@@ -188,90 +188,67 @@ fn detect_cuda_vram() -> Option<f32> {
     None
 }
 
-/// Calculate safe GPU layer count based on VRAM, model file size, and context size
-fn calculate_gpu_layers(
-    model_path: &PathBuf,
-    model_layers: u32,
+/// Calculate safe GPU layer count based on VRAM, model file size, and context size.
+/// Returns `999` (full offload; llama.cpp clamps to actual layer count) when weights + KV fit.
+fn calculate_gpu_layers_for_size(
+    file_size_gb: f32,
     vram_gb: f32,
     context_size: u32,
 ) -> u32 {
-    let file_size_gb = std::fs::metadata(model_path)
-        .map(|m| m.len() as f32 / 1024.0 / 1024.0 / 1024.0)
-        .unwrap_or(0.0);
-
-    if file_size_gb == 0.0 {
+    if file_size_gb <= 0.0 {
         eprintln!("⚠️ Could not determine model file size, using conservative default");
         return 0;
     }
 
-    // Heuristic: Estimate KV cache size
-    // 7B models (approx > 2.5GB) usually have 4096 hidden dim -> ~256MB per 1k context
-    // 1B models (approx < 2.5GB) usually have 2048 hidden dim -> ~128MB per 1k context
-    let kv_per_1k_gb = if file_size_gb > 2.5 { 0.25 } else { 0.12 };
+    // Modern GQA models (Qwen3.5/Gemma3/Llama3) use 4-8 KV heads:
+    // ~0.04-0.12 GB per 1k context in F16 (much smaller than legacy MHA 0.25 GB/1k).
+    let kv_per_1k_gb = if file_size_gb > 4.0 {
+        0.12
+    } else if file_size_gb > 2.0 {
+        0.06
+    } else {
+        0.04
+    };
     let total_kv_gb = (context_size as f32 / 1000.0) * kv_per_1k_gb;
 
     // Safety buffer (500MB) for OS/Display
     let safe_vram = vram_gb - 0.5;
-
-    // For debugging
-    eprintln!("📊 VRAM Analysis:");
-    eprintln!("   • Available: {:.2} GB", vram_gb);
-    eprintln!("   • Safe Limit: {:.2} GB", safe_vram);
-    eprintln!("   • Model Weights: {:.2} GB", file_size_gb);
-    eprintln!(
-        "   • KV Cache ({} ctx): {:.2} GB",
-        context_size, total_kv_gb
-    );
-
     if safe_vram <= 0.0 {
         eprintln!("⚠️ No safe VRAM available, using CPU only");
         return 0;
     }
 
-    // Calculate cost per layer
-    let weight_per_layer = file_size_gb / model_layers as f32;
-    let kv_per_layer = total_kv_gb / model_layers as f32;
-    let total_per_layer = weight_per_layer + kv_per_layer;
-
-    // Calculate how many layers fit
-    let safe_layers = (safe_vram / total_per_layer).floor() as u32;
-    let layers = safe_layers.min(model_layers);
-
-    eprintln!(
-        "   • Cost per layer: {:.2} MB (Weights) + {:.2} MB (KV) = {:.2} MB",
-        weight_per_layer * 1024.0,
-        kv_per_layer * 1024.0,
-        total_per_layer * 1024.0
-    );
-
-    if layers < model_layers {
+    if file_size_gb + total_kv_gb <= safe_vram {
         eprintln!(
-            "⚠️ Memory constrained. Offloading {}/{} layers ({:.1}%)",
-            layers,
-            model_layers,
-            (layers as f32 / model_layers as f32) * 100.0
+            "✅ Full GPU offload ({:.2} GB weights + {:.2} GB KV <= {:.2} GB safe VRAM)",
+            file_size_gb, total_kv_gb, safe_vram
         );
-    } else {
-        eprintln!("✅ Full offload possible ({} layers)", layers);
+        return 999;
     }
 
+    let estimated_layers: u32 = if file_size_gb > 4.0 {
+        40
+    } else if file_size_gb > 2.0 {
+        36
+    } else {
+        28
+    };
+    let total_per_layer = (file_size_gb + total_kv_gb) / estimated_layers as f32;
+    let layers = ((safe_vram / total_per_layer).floor() as u32).min(estimated_layers);
+    eprintln!(
+        "⚠️ Memory constrained ({:.2} GB safe VRAM). Offloading {}/{} estimated layers",
+        safe_vram, layers, estimated_layers
+    );
     layers
 }
 
 /// Get default GPU layer count with smart detection
 fn get_default_gpu_layers(model_path: &PathBuf, context_size: u32) -> u32 {
     let vram = detect_vram_gb();
-    // TODO: Use actual model metadata instead of heuristics
-    // Heuristic: Estimate total layers based on file size
-    // 7B models (Q4) are ~4.1GB and have ~32-35 layers
-    // 1B models (Q4) are ~1.1GB and have ~20-28 layers
     let file_size_gb = std::fs::metadata(model_path)
         .map(|m| m.len() as f32 / 1024.0 / 1024.0 / 1024.0)
         .unwrap_or(0.0);
-
-    let estimated_layers = if file_size_gb > 2.5 { 33 } else { 28 };
-
-    calculate_gpu_layers(model_path, estimated_layers, vram, context_size)
+    calculate_gpu_layers_for_size(file_size_gb, vram, context_size)
 }
 
 // ============================================================================
@@ -364,11 +341,33 @@ impl ModelState {
             })
             .unwrap_or(2);
 
+        let tokens_list = model
+            .str_to_token(&prompt, AddBos::Always)
+            .with_context(|| "failed to tokenize prompt")?;
+        if tokens_list.is_empty() {
+            anyhow::bail!("Prompt tokenized to zero tokens");
+        }
+
+        eprintln!("📝 Tokenized prompt: {} tokens", tokens_list.len());
+
+        // Size context dynamically to what this request needs (bounded by configured max)
+        // so short/medium prompts do not allocate a 32k KV cache on every call.
+        let required_tokens = (tokens_list.len() as u32)
+            .saturating_add(max_tokens.max(1) as u32)
+            .saturating_add(64);
+        let effective_ctx = required_tokens
+            .checked_next_power_of_two()
+            .unwrap_or(self.context_size)
+            .clamp(2048.min(self.context_size), self.context_size)
+            .max(required_tokens.min(self.context_size));
+        let n_batch = effective_ctx.min(2048);
+
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(Some(
-                NonZeroU32::new(self.context_size).context("Invalid ctx size")?,
+                NonZeroU32::new(effective_ctx).context("Invalid ctx size")?,
             ))
-            .with_n_batch(self.context_size)
+            .with_n_batch(n_batch)
+            .with_n_ubatch(n_batch.min(512))
             .with_n_threads(threads)
             .with_n_threads_batch(threads);
 
@@ -376,31 +375,30 @@ impl ModelState {
             .new_context(&self.backend, ctx_params)
             .context("unable to create the llama_context")?;
 
-        let tokens_list = model
-            .str_to_token(&prompt, AddBos::Always)
-            .with_context(|| "failed to tokenize prompt")?;
+        let mut batch = LlamaBatch::new(n_batch as usize, 1);
 
-        eprintln!("📝 Tokenized prompt: {} tokens", tokens_list.len());
-
-        // Use context size for batch capacity to handle long prompts
-        let batch_size = self.context_size as usize;
-        let mut batch = LlamaBatch::new(batch_size, 1);
-
-        let last_index: i32 = (tokens_list.len() - 1) as i32;
-        for (i, token) in (0_i32..).zip(tokens_list.into_iter()) {
-            let is_last = i == last_index;
-            batch
-                .add(token, i, &[0], is_last)
-                .context("Failed to add token to batch")?;
+        // Decode prompt in n_batch chunks; only request logits on the very last prompt token.
+        let total_prompt = tokens_list.len();
+        let mut pos: i32 = 0;
+        for chunk in tokens_list.chunks(n_batch as usize) {
+            batch.clear();
+            let chunk_start = pos as usize;
+            for (offset, &token) in chunk.iter().enumerate() {
+                let is_last = chunk_start + offset + 1 == total_prompt;
+                batch
+                    .add(token, pos, &[0], is_last)
+                    .context("Failed to add token to batch")?;
+                pos += 1;
+            }
+            ctx.decode(&mut batch).context("llama_decode() failed")?;
         }
-
-        ctx.decode(&mut batch).context("llama_decode() failed")?;
         let prompt_time = start_time.elapsed();
 
-        let n_prompt_tokens = batch.n_tokens();
+        let n_prompt_tokens = total_prompt as i32;
         let mut n_cur = n_prompt_tokens;
         let mut decoder = encoding_rs::UTF_8.new_decoder();
-        let mut output = String::new();
+        let mut output = String::with_capacity((max_tokens.max(0) as usize).min(4096) * 4);
+        let mut token_text = String::with_capacity(64);
 
         eprintln!("🔄 Starting generation (max_tokens: {})", max_tokens);
 
@@ -478,21 +476,33 @@ impl ModelState {
             }
             .context("Failed to convert token to bytes")?;
 
-            let mut token_text = String::with_capacity(32);
+            token_text.clear();
             let _ = decoder.decode_to_string(&output_bytes, &mut token_text, false);
             output.push_str(&token_text);
 
-            // Check for model-specific stop tokens
+            // Check stop tokens only in the trailing window (O(1) per token instead of O(N^2)).
             let mut should_stop = false;
             for stop_token in &stop_tokens {
-                if output.contains(stop_token) {
+                if stop_token.is_empty() {
+                    continue;
+                }
+                let raw_start = output
+                    .len()
+                    .saturating_sub(stop_token.len() + token_text.len());
+                let mut scan_start = raw_start;
+                while scan_start > 0 && !output.is_char_boundary(scan_start) {
+                    scan_start -= 1;
+                }
+                if let Some(rel) = output[scan_start..].find(stop_token.as_str()) {
+                    let cut = scan_start + rel;
                     eprintln!(
                         "✓ Stop token '{}' detected (generated {} chars)",
                         stop_token,
                         output.len()
                     );
-                    // Remove the stop token from output
-                    output = output.replace(stop_token, "").trim_end().to_string();
+                    output.truncate(cut);
+                    let trimmed_len = output.trim_end().len();
+                    output.truncate(trimmed_len);
                     should_stop = true;
                     break;
                 }
@@ -746,5 +756,15 @@ mod tests {
         assert_eq!(sampling.repeat_penalty, 1.05);
         assert_eq!(sampling.penalty_last_n, 256);
         assert!(sampling.uses_penalties());
+    }
+
+    #[test]
+    fn gpu_layers_fully_offload_builtin_4b_models_on_16gb_mac() {
+        // 16 GB Apple Silicon unified memory (~10.4 GB Metal budget) with 32k context
+        assert_eq!(calculate_gpu_layers_for_size(2.55, 10.4, 32768), 999);
+        assert_eq!(calculate_gpu_layers_for_size(2.32, 10.4, 32768), 999);
+        // Tight VRAM falls back to partial offload without crashing
+        let partial = calculate_gpu_layers_for_size(4.5, 4.0, 32768);
+        assert!(partial > 0 && partial < 40);
     }
 }

@@ -533,39 +533,7 @@ pub async fn open_parakeet_models_folder() -> Result<(), String> {
     let models_dir = get_models_directory()
         .ok_or_else(|| "Parakeet models directory not initialized".to_string())?
         .join("parakeet");
-
-    // Ensure directory exists before trying to open it
-    if !models_dir.exists() {
-        std::fs::create_dir_all(&models_dir)
-            .map_err(|e| format!("Failed to create directory: {}", e))?;
-    }
-
-    let folder_path = models_dir.to_string_lossy().to_string();
-
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .arg(&folder_path)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&folder_path)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&folder_path)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
-    }
-
-    log::info!("Opened Parakeet models folder: {}", folder_path);
+    crate::utils::open_folder_in_file_manager(&models_dir, true)?;
+    log::info!("Opened Parakeet models folder: {}", models_dir.display());
     Ok(())
 }

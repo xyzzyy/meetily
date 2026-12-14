@@ -547,9 +547,9 @@ impl SummaryService {
             }),
         };
 
-        let client = reqwest::Client::new();
+        let client = crate::http::api_client();
         let result = generate_meeting_summary(
-            &client,
+            client,
             &provider,
             &model_name,
             &final_api_key,

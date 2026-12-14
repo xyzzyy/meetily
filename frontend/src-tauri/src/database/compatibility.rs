@@ -36,7 +36,11 @@ pub async fn prepare_upstream_compatible_core(core_path: &Path) -> Result<(), St
         return Ok(());
     }
     let url = core_path.to_string_lossy().to_string();
-    let pool = SqlitePool::connect(&url).await.map_err(stringify)?;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .map_err(stringify)?;
     // Close the pool on every path, including errors. A connection left to close
     // in the background could still hold the file open while the caller inspects
     // or repairs it after a failed open.
@@ -209,6 +213,7 @@ async fn copy_legacy_feature_data(core: &SqlitePool, feature: &SqlitePool) -> Re
             value("diarization_method", "NULL"), value("diarization_confidence", "NULL")
         );
         let rows = sqlx::query(&query).fetch_all(core).await.map_err(stringify)?;
+        let mut tx = feature.begin().await.map_err(stringify)?;
         for row in rows {
             sqlx::query(
                 "INSERT OR REPLACE INTO transcript_speakers (
@@ -232,10 +237,11 @@ async fn copy_legacy_feature_data(core: &SqlitePool, feature: &SqlitePool) -> Re
             .bind(row.try_get::<String, _>(11).unwrap_or_else(|_| "none".to_string()))
             .bind(row.try_get::<Option<String>, _>(12).map_err(stringify)?)
             .bind(row.try_get::<Option<f64>, _>(13).map_err(stringify)?)
-            .execute(feature)
+            .execute(&mut *tx)
             .await
             .map_err(stringify)?;
         }
+        tx.commit().await.map_err(stringify)?;
     }
     // Migrations ran before the imported profiles and transcript links existed.
     // Apply the same repair used for stores converted by earlier builds.

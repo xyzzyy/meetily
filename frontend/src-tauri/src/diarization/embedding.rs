@@ -4,7 +4,6 @@
 // (input: kaldi fbank features [1, T, 80], output: 192-dim embedding).
 
 use super::fbank::{FbankComputer, NUM_MEL_BINS};
-use ndarray::Array3;
 use ort::execution_providers::CPUExecutionProvider;
 use ort::inputs;
 use ort::session::builder::GraphOptimizationLevel;
@@ -31,10 +30,14 @@ pub struct EmbeddingExtractor {
 
 impl EmbeddingExtractor {
     pub fn new(model_path: &Path) -> Result<Self, EmbeddingError> {
+        let intra_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
         let session = Session::builder()?
             .with_execution_providers(vec![CPUExecutionProvider::default().build()])?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
-            .with_intra_threads(2)?
+            .with_parallel_execution(false)?
+            .with_intra_threads(intra_threads)?
             .commit_from_file(model_path)?;
 
         // Resolve I/O names dynamically ("feats"/"embs" for WeSpeaker exports)
@@ -73,15 +76,12 @@ impl EmbeddingExtractor {
         }
 
         let num_frames = features.len();
-        let mut feats = Array3::<f32>::zeros((1, num_frames, NUM_MEL_BINS));
-        for (t, frame) in features.iter().enumerate() {
-            for (f, &v) in frame.iter().enumerate() {
-                feats[[0, t, f]] = v;
-            }
-        }
+        let flat: Vec<f32> = features.into_iter().flatten().collect();
+        let feats = ndarray::ArrayView3::from_shape((1, num_frames, NUM_MEL_BINS), &flat)
+            .map_err(|_| EmbeddingError::AudioTooShort)?;
 
         let inputs = inputs![
-            self.input_name.as_str() => TensorRef::from_array_view(feats.view())?,
+            self.input_name.as_str() => TensorRef::from_array_view(feats)?,
         ];
         let outputs = self.session.run(inputs)?;
 

@@ -8,6 +8,7 @@ import MainContent from '@/components/MainContent'
 import { Toaster, toast } from 'sonner'
 import "sonner/dist/styles.css"
 import { useState, useEffect, useCallback } from 'react'
+import dynamic from 'next/dynamic'
 import { listen, UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -16,18 +17,20 @@ import { OllamaDownloadProvider } from '@/contexts/OllamaDownloadContext'
 import { TranscriptProvider } from '@/contexts/TranscriptContext'
 import { ConfigProvider, useConfig } from '@/contexts/ConfigContext'
 import { OnboardingProvider } from '@/contexts/OnboardingContext'
-import { OnboardingFlow } from '@/components/onboarding'
 import { loadBetaFeatures } from '@/types/betaFeatures'
 import { DownloadProgressToastProvider } from '@/components/shared/DownloadProgressToast'
 import { UpdateCheckProvider } from '@/components/UpdateCheckProvider'
 import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcessingProvider'
-import { ImportAudioDialog, ImportDropOverlay } from '@/components/ImportAudio'
+import { ImportDropOverlay } from '@/components/ImportAudio/ImportDropOverlay'
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { EnhancementRunProvider } from '@/contexts/EnhancementRunContext'
-import { EnhancementDialog } from '@/components/MeetingDetails/RetranscribeDialog'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 import { ThemeProvider, useTheme } from '@/contexts/ThemeContext'
 import { themeInitScript } from '@/lib/theme'
+
+const OnboardingFlow = dynamic(() => import('@/components/onboarding').then(m => m.OnboardingFlow), { ssr: false })
+const ImportAudioDialog = dynamic(() => import('@/components/ImportAudio/ImportAudioDialog').then(m => m.ImportAudioDialog), { ssr: false })
+const EnhancementDialog = dynamic(() => import('@/components/MeetingDetails/RetranscribeDialog').then(m => m.EnhancementDialog), { ssr: false })
 
 
 const sourceSans3 = Source_Sans_3({

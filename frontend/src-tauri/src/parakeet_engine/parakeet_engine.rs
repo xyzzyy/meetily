@@ -282,7 +282,7 @@ impl From<std::io::Error> for ParakeetEngineError {
 pub struct ParakeetEngine {
     models_dir: PathBuf,
     shared_models_dir: Option<PathBuf>,
-    current_model: Arc<RwLock<Option<ParakeetModel>>>,
+    current_model: Arc<RwLock<Option<Arc<std::sync::Mutex<ParakeetModel>>>>>,
     current_model_name: Arc<RwLock<Option<String>>>,
     model_lifecycle_lock: Mutex<()>,
     pub(crate) available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
@@ -524,7 +524,7 @@ impl ParakeetEngine {
                     anyhow!("Failed to load Parakeet model {}: {}", model_name, error)
                 })?;
 
-                *self.current_model.write().await = Some(model);
+                *self.current_model.write().await = Some(Arc::new(std::sync::Mutex::new(model)));
                 *self.current_model_name.write().await = Some(model_name.to_string());
 
                 log::info!(
@@ -588,18 +588,23 @@ impl ParakeetEngine {
         &self,
         audio_data: Vec<f32>,
     ) -> Result<super::model::TimestampedResult> {
-        let mut model_guard = self.current_model.write().await;
-        let model = model_guard
-            .as_mut()
+        let model = self
+            .current_model
+            .read()
+            .await
+            .clone()
             .ok_or_else(|| anyhow!("No Parakeet model loaded. Please load a model first."))?;
 
-
-        let result = model
-            .transcribe_samples(audio_data)
-            .map_err(|e| anyhow!("Parakeet transcription failed: {}", e))?;
-
-
-        Ok(result)
+        tokio::task::spawn_blocking(move || {
+            let mut guard = model
+                .lock()
+                .map_err(|_| anyhow!("Parakeet model lock poisoned"))?;
+            guard
+                .transcribe_samples(audio_data)
+                .map_err(|e| anyhow!("Parakeet transcription failed: {}", e))
+        })
+        .await
+        .map_err(|e| anyhow!("Parakeet transcription task failed: {}", e))?
     }
 
     /// Get the models directory path
@@ -901,14 +906,7 @@ impl ParakeetEngine {
             .await
             .map_err(|error| anyhow!("Failed to create model directory: {}", error))?;
 
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("Meetily/", env!("CARGO_PKG_VERSION")))
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(1)
-            .timeout(Duration::from_secs(3600))
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|error| anyhow!("Failed to create HTTP client: {}", error))?;
+        let client = crate::http::download_client();
         let total_bytes: u64 = artifacts.iter().map(|artifact| artifact.exact_bytes).sum();
         let download_started = Instant::now();
         let mut confirmed_bytes = 0u64;
