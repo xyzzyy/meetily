@@ -45,198 +45,115 @@ export interface UseImportAudioReturn {
   isBusy: boolean;
   selectFile: () => Promise<AudioFileInfo | null>;
   validateFile: (path: string) => Promise<AudioFileInfo | null>;
-  startImport: (
-    sourcePath: string,
-    title: string,
-    language?: string | null,
-    model?: string | null,
-    provider?: string | null
-  ) => Promise<void>;
+  startImport: (sourcePath: string, title: string, language?: string | null, model?: string | null, provider?: string | null) => Promise<void>;
   cancelImport: () => Promise<void>;
   reset: () => void;
 }
 
-export function useImportAudio({
-  onComplete,
-  onError,
-}: UseImportAudioOptions = {}): UseImportAudioReturn {
+const formatErr = (err: unknown, fallback: string) =>
+  typeof err === 'string' ? err : ((err as { message?: string })?.message || String(err) || fallback);
+
+export function useImportAudio({ onComplete, onError }: UseImportAudioOptions = {}): UseImportAudioReturn {
   const [status, setStatus] = useState<ImportStatus>('idle');
   const [fileInfo, setFileInfo] = useState<AudioFileInfo | null>(null);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Stable refs for callbacks to avoid listener re-registration on every render
   const onCompleteRef = useRef(onComplete);
   const onErrorRef = useRef(onError);
   useEffect(() => { onCompleteRef.current = onComplete; }, [onComplete]);
   useEffect(() => { onErrorRef.current = onError; }, [onError]);
-
-  // Cancellation guard: prevents late events from updating state after cancel
   const isCancelledRef = useRef(false);
 
-  // Set up event listeners (registered once, use refs for callbacks)
   useEffect(() => {
-    const unlisteners: UnlistenFn[] = [];
-    const cleanedUpRef = { current: false };
+    let disposed = false;
+    let unlisteners: UnlistenFn[] = [];
 
-    const setupListeners = async () => {
-      // Progress events
-      const unlistenProgress = await listen<ImportProgress>(
-        'import-progress',
-        (event) => {
-          if (isCancelledRef.current) return;
-          setProgress(event.payload);
-          setStatus('processing');
+    Promise.all([
+      listen<ImportProgress>('import-progress', (event) => {
+        if (isCancelledRef.current) return;
+        setProgress(event.payload);
+        setStatus('processing');
+      }),
+      listen<ImportResult>('import-complete', async (event) => {
+        if (isCancelledRef.current) return;
+        setStatus('complete');
+        setProgress(null);
+        try {
+          await applyPinnedSummaryLanguageToMeeting(event.payload.meeting_id);
+        } catch (err) {
+          console.warn('Failed to apply pinned summary language to imported meeting:', err);
+          toast.warning('Could not apply default summary language', {
+            description: 'The imported meeting was saved, but the default summary language was not applied.',
+          });
         }
-      );
-      if (cleanedUpRef.current) {
-        unlistenProgress();
-        return;
-      }
-      unlisteners.push(unlistenProgress);
-
-      // Completion event
-      const unlistenComplete = await listen<ImportResult>(
-        'import-complete',
-        async (event) => {
-          if (isCancelledRef.current) return;
-
-          setStatus('complete');
-          setProgress(null);
-          try {
-            await applyPinnedSummaryLanguageToMeeting(event.payload.meeting_id);
-          } catch (error) {
-            console.warn('Failed to apply pinned summary language to imported meeting:', error);
-            toast.warning('Could not apply default summary language', {
-              description: 'The imported meeting was saved, but the default summary language was not applied.',
-            });
-          }
-          onCompleteRef.current?.(event.payload);
-        }
-      );
-      if (cleanedUpRef.current) {
-        unlistenComplete();
-        unlisteners.forEach(u => u());
-        return;
-      }
-      unlisteners.push(unlistenComplete);
-
-      // Error event
-      const unlistenError = await listen<ImportError>(
-        'import-error',
-        async (event) => {
-          if (isCancelledRef.current) return;
-
-          setStatus('error');
-          setError(event.payload.error);
-          onErrorRef.current?.(event.payload.error);
-        }
-      );
-      if (cleanedUpRef.current) {
-        unlistenError();
-        unlisteners.forEach(u => u());
-        return;
-      }
-      unlisteners.push(unlistenError);
-    };
-
-    setupListeners();
+        onCompleteRef.current?.(event.payload);
+      }),
+      listen<ImportError>('import-error', (event) => {
+        if (isCancelledRef.current) return;
+        setStatus('error');
+        setError(event.payload.error);
+        onErrorRef.current?.(event.payload.error);
+      }),
+    ]).then((fns) => {
+      if (disposed) fns.forEach((fn) => fn());
+      else unlisteners = fns;
+    });
 
     return () => {
-      cleanedUpRef.current = true;
-      unlisteners.forEach((unlisten) => unlisten());
+      disposed = true;
+      unlisteners.forEach((fn) => fn());
     };
   }, []);
 
-  // Select file using native file dialog
-  const selectFile = useCallback(async (): Promise<AudioFileInfo | null> => {
+  const runValidation = useCallback(async (action: () => Promise<AudioFileInfo | null>): Promise<AudioFileInfo | null> => {
     setStatus('validating');
     setError(null);
-
     try {
-      const result = await invoke<AudioFileInfo | null>('select_and_validate_audio_command');
-      if (result) {
-        setFileInfo(result);
-        setStatus('idle');
-        return result;
-      } else {
-        // User cancelled
-        setStatus('idle');
-        return null;
-      }
-    } catch (err: any) {
-      setStatus('error');
-      const errorMsg = typeof err === 'string' ? err : (err?.message || String(err) || 'Failed to validate file');
-      setError(errorMsg);
-      onErrorRef.current?.(errorMsg);
-      return null;
-    }
-  }, []);
-
-  // Validate a file from a given path (for drag-drop)
-  const validateFile = useCallback(async (path: string): Promise<AudioFileInfo | null> => {
-    setStatus('validating');
-    setError(null);
-
-    try {
-      const result = await invoke<AudioFileInfo>('validate_audio_file_command', { path });
-      setFileInfo(result);
+      const result = await action();
+      if (result) setFileInfo(result);
       setStatus('idle');
       return result;
-    } catch (err: any) {
+    } catch (err) {
+      const msg = formatErr(err, 'Failed to validate file');
       setStatus('error');
-      const errorMsg = typeof err === 'string' ? err : (err?.message || String(err) || 'Failed to validate file');
-      setError(errorMsg);
-      onErrorRef.current?.(errorMsg);
+      setError(msg);
+      onErrorRef.current?.(msg);
       return null;
     }
   }, []);
 
-  // Start the import process
-  const startImport = useCallback(
-    async (
-      sourcePath: string,
-      title: string,
-      language?: string | null,
-      model?: string | null,
-      provider?: string | null
-    ) => {
-      isCancelledRef.current = false;
-      setStatus('processing');
-      setError(null);
-      setProgress(null);
+  const selectFile = useCallback(() => runValidation(() => invoke<AudioFileInfo | null>('select_and_validate_audio_command')), [runValidation]);
+  const validateFile = useCallback((path: string) => runValidation(() => invoke<AudioFileInfo>('validate_audio_file_command', { path })), [runValidation]);
 
-      try {
-        await invoke('start_import_audio_command', {
-          sourcePath,
-          title,
-          language: language || null,
-          model: model || null,
-          provider: provider || null,
-        });
-      } catch (err: any) {
-        setStatus('error');
-        const errorMsg = typeof err === 'string' ? err : (err?.message || String(err) || 'Failed to start import');
-        setError(errorMsg);
-        onErrorRef.current?.(errorMsg);
-      }
-    },
-    []
-  );
+  const startImport = useCallback(async (sourcePath: string, title: string, language?: string | null, model?: string | null, provider?: string | null) => {
+    isCancelledRef.current = false;
+    setStatus('processing');
+    setError(null);
+    setProgress(null);
+    try {
+      await invoke('start_import_audio_command', {
+        sourcePath, title, language: language || null, model: model || null, provider: provider || null,
+      });
+    } catch (err) {
+      const msg = formatErr(err, 'Failed to start import');
+      setStatus('error');
+      setError(msg);
+      onErrorRef.current?.(msg);
+    }
+  }, []);
 
-  // Cancel ongoing import
   const cancelImport = useCallback(async () => {
     isCancelledRef.current = true;
     try {
       await invoke('cancel_import_command');
       setStatus('idle');
       setProgress(null);
-    } catch (err: any) {
+    } catch (err) {
       console.error('Failed to cancel import:', err);
     }
   }, []);
 
-  // Reset all state
   const reset = useCallback(() => {
     isCancelledRef.current = false;
     setStatus('idle');
@@ -246,16 +163,9 @@ export function useImportAudio({
   }, []);
 
   return {
-    status,
-    fileInfo,
-    progress,
-    error,
+    status, fileInfo, progress, error,
     isProcessing: status === 'processing',
     isBusy: status === 'processing' || status === 'validating',
-    selectFile,
-    validateFile,
-    startImport,
-    cancelImport,
-    reset,
+    selectFile, validateFile, startImport, cancelImport, reset,
   };
 }
