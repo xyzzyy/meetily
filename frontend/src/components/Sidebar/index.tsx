@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
-import { ChevronDown, ChevronRight, File, Settings, ChevronLeftCircle, ChevronRightCircle, Calendar, StickyNote, Home, Trash2, Mic, Square, Plus, Search, Pencil, NotebookPen, SearchIcon, X, Upload } from 'lucide-react';
+import { File, Settings, ChevronLeftCircle, ChevronRightCircle, Home, Trash2, Mic, Square, Plus, Pencil, NotebookPen, SearchIcon, X, Upload } from 'lucide-react';
 import { useRouter, usePathname } from 'next/navigation';
 import { useSidebar } from './SidebarProvider';
 import type { CurrentMeeting } from '@/components/Sidebar/SidebarProvider';
@@ -23,15 +23,7 @@ import { VisuallyHidden } from "@/components/ui/visually-hidden"
 
 import Logo from '../Logo';
 import FeedbackLink from '../FeedbackLink';
-import { Input } from '../ui/input';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '../ui/input-group';
-
-interface SidebarItem {
-  id: string;
-  title: string;
-  type: 'folder' | 'file';
-  children?: SidebarItem[];
-}
 
 const Sidebar: React.FC = () => {
   const router = useRouter();
@@ -39,7 +31,6 @@ const Sidebar: React.FC = () => {
   const {
     currentMeeting,
     setCurrentMeeting,
-    sidebarItems,
     isCollapsed,
     doodlePath,
     doodleDate,
@@ -50,14 +41,12 @@ const Sidebar: React.FC = () => {
     isSearching,
     meetings,
     setMeetings,
-    serverAddress
   } = useSidebar();
 
   // Get recording state from RecordingStateContext (single source of truth)
   const { isRecording } = useRecordingState();
   const { openImportDialog } = useImportDialog();
   const { betaFeatures } = useConfig();
-  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set(['meetings']));
   const [searchQuery, setSearchQuery] = useState<string>('');
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -68,15 +57,6 @@ const Sidebar: React.FC = () => {
     currentTitle: ''
   });
   const [editingTitle, setEditingTitle] = useState<string>('');
-
-  // Ensure 'meetings' folder is always expanded
-  useEffect(() => {
-    if (!expandedFolders.has('meetings')) {
-      const newExpanded = new Set(expandedFolders);
-      newExpanded.add('meetings');
-      setExpandedFolders(newExpanded);
-    }
-  }, [expandedFolders]);
 
   const [deleteModalState, setDeleteModalState] = useState<{ isOpen: boolean; itemId: string | null }>({ isOpen: false, itemId: null });
 
@@ -98,82 +78,9 @@ const Sidebar: React.FC = () => {
       void searchTranscripts(value);
     }, 200);
 
-    if (!expandedFolders.has('meetings')) {
-      const newExpanded = new Set(expandedFolders);
-      newExpanded.add('meetings');
-      setExpandedFolders(newExpanded);
-    }
-  }, [expandedFolders, searchTranscripts]);
-
-  // Combine search results with sidebar items
-  const filteredSidebarItems = useMemo(() => {
-    if (!searchQuery.trim()) return sidebarItems;
-
-    // If we have search results, highlight matching meetings
-    if (searchResults.length > 0) {
-      // Get the IDs of meetings that matched in transcripts
-      const matchedMeetingIds = new Set(searchResults.map(result => result.id));
-
-      return sidebarItems
-        .map(folder => {
-          // Always include folders in the results
-          if (folder.type === 'folder') {
-            if (!folder.children) return folder;
-
-            // Filter children based on search results or title match
-            const filteredChildren = folder.children.filter(item => {
-              // Include if the meeting ID is in our search results
-              if (matchedMeetingIds.has(item.id)) return true;
-
-              // Or if the title matches the search query
-              return item.title.toLowerCase().includes(searchQuery.toLowerCase());
-            });
-
-            return {
-              ...folder,
-              children: filteredChildren
-            };
-          }
-
-          // For non-folder items, check if they match the search
-          return (matchedMeetingIds.has(folder.id) ||
-            folder.title.toLowerCase().includes(searchQuery.toLowerCase()))
-            ? folder : undefined;
-        })
-        .filter((item): item is SidebarItem => item !== undefined); // Type-safe filter
-    } else {
-      // Fall back to title-only filtering if no transcript results
-      return sidebarItems
-        .map(folder => {
-          // Always include folders in the results
-          if (folder.type === 'folder') {
-            if (!folder.children) return folder;
-
-            // Filter children based on search query
-            const filteredChildren = folder.children.filter(item =>
-              item.title.toLowerCase().includes(searchQuery.toLowerCase())
-            );
-
-            return {
-              ...folder,
-              children: filteredChildren
-            };
-          }
-
-          // For non-folder items, check if they match the search
-          return folder.title.toLowerCase().includes(searchQuery.toLowerCase()) ? folder : undefined;
-        })
-        .filter((item): item is SidebarItem => item !== undefined); // Type-safe filter
-    }
-  }, [sidebarItems, searchQuery, searchResults, expandedFolders]);
-
+  }, [searchTranscripts]);
 
   const handleDelete = async (itemId: string) => {
-    console.log('Deleting item:', itemId);
-    const payload = {
-      meetingId: itemId
-    };
-
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke('api_delete_meeting', {
@@ -265,17 +172,6 @@ const Sidebar: React.FC = () => {
     setEditingTitle('');
   };
 
-  const toggleFolder = (folderId: string) => {
-    // Normal toggle behavior for all folders
-    const newExpanded = new Set(expandedFolders);
-    if (newExpanded.has(folderId)) {
-      newExpanded.delete(folderId);
-    } else {
-      newExpanded.add(folderId);
-    }
-    setExpandedFolders(newExpanded);
-  };
-
   // Expose settings navigation for external callers (e.g. tray)
   useEffect(() => {
     (window as any).openSettings = () => {
@@ -354,7 +250,6 @@ const Sidebar: React.FC = () => {
               <button
                 onClick={() => {
                   if (isCollapsed) toggleCollapse();
-                  toggleFolder('meetings');
                 }}
                 className={`p-2 rounded-lg transition-colors duration-150 ${isMeetingPage ? 'bg-gray-100 dark:bg-ink-800' : 'hover:bg-gray-100 dark:hover:bg-ink-800'
                   }`}
@@ -396,117 +291,77 @@ const Sidebar: React.FC = () => {
     return map;
   }, [searchResults]);
 
-  // Find matching transcript snippet for a meeting item in O(1)
-  const findMatchingSnippet = (itemId: string) => {
-    if (!searchQuery.trim() || !searchResultsById.size) return null;
-    return searchResultsById.get(itemId) ?? null;
-  };
+  const visibleMeetings = useMemo(() => {
+    if (!searchQuery.trim()) return meetings;
+    const query = searchQuery.toLowerCase();
+    return meetings.filter(({ id, title }) =>
+      searchResultsById.has(id) || title.toLowerCase().includes(query)
+    );
+  }, [meetings, searchQuery, searchResultsById]);
 
-  const renderItem = (item: SidebarItem, depth = 0) => {
-    const isExpanded = expandedFolders.has(item.id);
-    const paddingLeft = `${depth * 12 + 12}px`;
-    const isActive = item.type === 'file' && currentMeeting?.id === item.id;
+  const renderMeeting = (item: CurrentMeeting) => {
+    const isActive = currentMeeting?.id === item.id;
     const isMeetingItem = item.id.includes('-') && !item.id.startsWith('intro-call');
 
-    // Check if this item has a matching transcript snippet
-    const matchingResult = isMeetingItem ? findMatchingSnippet(item.id) : null;
-    const hasTranscriptMatch = !!matchingResult;
-
-    if (isCollapsed) return null;
+    const matchingResult = isMeetingItem && searchQuery.trim() ? searchResultsById.get(item.id) : undefined;
+    const highlight = isActive ? 'bg-blue-100 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300' :
+      matchingResult ? 'bg-yellow-50 dark:bg-yellow-500/10' : 'hover:bg-gray-50 dark:hover:bg-ink-800';
 
     return (
-      <div key={item.id}>
-        <div
-          className={`flex items-center transition-all duration-150 group ${item.type === 'folder' && depth === 0
-            ? 'p-3 text-lg font-semibold h-10 mx-3 mt-3 rounded-lg'
-            : `px-3 py-2 my-0.5 rounded-md text-sm ${isActive ? 'bg-blue-100 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 font-medium' :
-              hasTranscriptMatch ? 'bg-yellow-50 dark:bg-yellow-500/10' : 'hover:bg-gray-50 dark:hover:bg-ink-800/50'
-            } cursor-pointer`
-            }`}
-          style={item.type === 'folder' && depth === 0 ? {} : { paddingLeft }}
-          onClick={() => {
-            if (item.type === 'folder') {
-              toggleFolder(item.id);
-            } else {
-              setCurrentMeeting({ id: item.id, title: item.title });
-              const basePath = item.id.startsWith('intro-call') ? '/' :
-                item.id.includes('-') ? `/meeting-details?id=${item.id}` : `/notes/${item.id}`;
-              router.push(basePath);
-            }
-          }}
-        >
-          {item.type === 'folder' ? (
-            <>
-              {item.id === 'meetings' ? (
-                <Calendar className="w-4 h-4 mr-2" />
-              ) : item.id === 'notes' ? (
-                <Calendar className="w-4 h-4 mr-2" />
-              ) : null}
-              <span className={depth === 0 ? "" : "font-medium"}>{item.title}</span>
-              <div className="ml-auto">
-                {isExpanded ? (
-                  <ChevronDown className="w-4 h-4 text-gray-500 dark:text-ink-400" />
-                ) : (
-                  <ChevronRight className="w-4 h-4 text-gray-500 dark:text-ink-400" />
-                )}
+      <div
+        key={item.id}
+        className={`flex items-center transition-all duration-150 group pl-6 pr-3 py-2 my-0.5 rounded-md text-sm cursor-pointer ${highlight}`}
+        onClick={() => {
+          setCurrentMeeting({ id: item.id, title: item.title });
+          const basePath = item.id.startsWith('intro-call') ? '/' :
+            item.id.includes('-') ? `/meeting-details?id=${item.id}` : `/notes/${item.id}`;
+          router.push(basePath);
+        }}
+      >
+        <div className="flex flex-col w-full">
+          <div className="flex items-center w-full">
+            {isMeetingItem ? (
+              <div className="flex-shrink-0 flex items-center justify-center w-6 h-6 rounded-full mr-2 bg-gray-100 dark:bg-ink-800">
+                <File className="w-3.5 h-3.5 text-gray-600 dark:text-ink-300" />
               </div>
-              {searchQuery && item.id === 'meetings' && isSearching && (
-                <span className="ml-2 text-xs text-blue-500 dark:text-blue-400 animate-pulse">Searching...</span>
-              )}
-            </>
-          ) : (
-            <div className="flex flex-col w-full">
-              <div className="flex items-center w-full">
-                {isMeetingItem ? (
-                  <div className="flex-shrink-0 flex items-center justify-center w-6 h-6 rounded-full mr-2 bg-gray-100 dark:bg-ink-800">
-                    <File className="w-3.5 h-3.5 text-gray-600 dark:text-ink-300" />
-                  </div>
-                ) : (
-                  <div className="flex-shrink-0 flex items-center justify-center w-6 h-6 rounded-full mr-2 bg-blue-100 dark:bg-blue-500/15">
-                    <Plus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                  </div>
-                )}
-                <span className="flex-1 break-words">{item.title}</span>
-                {isMeetingItem && (
-                  <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleEditStart(item.id, item.title);
-                      }}
-                      className="hover:text-blue-600 dark:hover:text-blue-400 p-1 rounded-md hover:bg-blue-50 dark:hover:bg-blue-500/10 flex-shrink-0"
-                      aria-label="Edit meeting title"
-                    >
-                      <Pencil className="w-4 h-4" />
-                    </button>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setDeleteModalState({ isOpen: true, itemId: item.id });
-                      }}
-                      className="hover:text-red-600 dark:hover:text-red-400 p-1 rounded-md hover:bg-red-50 dark:hover:bg-red-500/10 flex-shrink-0"
-                      aria-label="Delete meeting"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                )}
+            ) : (
+              <div className="flex-shrink-0 flex items-center justify-center w-6 h-6 rounded-full mr-2 bg-blue-100 dark:bg-blue-500/15">
+                <Plus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
               </div>
-
-              {/* Show transcript match snippet if available */}
-              {hasTranscriptMatch && (
-                <div className="mt-1 ml-8 text-xs text-gray-500 dark:text-ink-400 bg-yellow-50 dark:bg-yellow-500/10 p-1.5 rounded border border-yellow-100 dark:border-yellow-500/30 line-clamp-2">
-                  <span className="font-medium text-yellow-600 dark:text-yellow-400">Match:</span> {matchingResult.matchContext}
-                </div>
-              )}
+            )}
+            <span className="flex-1 break-words">{item.title}</span>
+            {isMeetingItem && (
+              <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleEditStart(item.id, item.title);
+                  }}
+                  className="hover:text-blue-600 dark:hover:text-blue-400 p-1 rounded-md hover:bg-blue-50 dark:hover:bg-blue-500/10 flex-shrink-0"
+                  aria-label="Edit meeting title"
+                >
+                  <Pencil className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setDeleteModalState({ isOpen: true, itemId: item.id });
+                  }}
+                  className="hover:text-red-600 dark:hover:text-red-400 p-1 rounded-md hover:bg-red-50 dark:hover:bg-red-500/10 flex-shrink-0"
+                  aria-label="Delete meeting"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </div>
+          {/* Show transcript match snippet if available */}
+          {matchingResult && (
+            <div className="mt-1 ml-8 text-xs text-gray-500 dark:text-ink-400 bg-yellow-50 dark:bg-yellow-500/10 p-1.5 rounded border border-yellow-100 dark:border-yellow-500/30 line-clamp-2">
+              <span className="font-medium text-yellow-600 dark:text-yellow-400">Match:</span> {matchingResult.matchContext}
             </div>
           )}
         </div>
-        {item.type === 'folder' && isExpanded && item.children && (
-          <div className="ml-1">
-            {item.children.map(child => renderItem(child, depth + 1))}
-          </div>
-        )}
       </div>
     );
   };
@@ -587,36 +442,19 @@ const Sidebar: React.FC = () => {
           {/* Content area */}
           <div className="flex-1 flex flex-col min-h-0">
             {renderCollapsedIcons()}
-            {/* Meeting Notes folder header - fixed */}
             {!isCollapsed && (
-              <div className="flex-shrink-0">
-                {filteredSidebarItems.filter(item => item.type === 'folder').map(item => (
-                  <div key={item.id}>
-                    <div
-                      className="flex items-center transition-all duration-150 p-3 text-lg font-semibold h-10 mx-3 mt-3 rounded-lg"
-                    >
-                      <NotebookPen className="w-4 h-4 mr-2 text-gray-600 dark:text-ink-300" />
-                      <span className="text-gray-700 dark:text-ink-200">{item.title}</span>
-                      {searchQuery && item.id === 'meetings' && isSearching && (
-                        <span className="ml-2 text-xs text-blue-500 dark:text-blue-400 animate-pulse">Searching...</span>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Scrollable meeting items */}
-            {!isCollapsed && (
-              <div className="flex-1 overflow-y-auto custom-scrollbar min-h-0">
-                {filteredSidebarItems
-                  .filter(item => item.type === 'folder' && expandedFolders.has(item.id) && item.children)
-                  .map(item => (
-                    <div key={`${item.id}-children`} className="mx-3">
-                      {item.children!.map(child => renderItem(child, 1))}
-                    </div>
-                  ))}
-              </div>
+              <>
+                <div className="flex flex-shrink-0 items-center p-3 text-lg font-semibold h-10 mx-3 mt-3 rounded-lg">
+                  <NotebookPen className="w-4 h-4 mr-2 text-gray-600 dark:text-ink-300" />
+                  <span className="text-gray-700 dark:text-ink-200">Meeting Notes</span>
+                  {searchQuery && isSearching && (
+                    <span className="ml-2 text-xs text-blue-500 dark:text-blue-400 animate-pulse">Searching...</span>
+                  )}
+                </div>
+                <div className="flex-1 overflow-y-auto custom-scrollbar min-h-0">
+                  <div className="mx-3">{visibleMeetings.map(renderMeeting)}</div>
+                </div>
+              </>
             )}
           </div>
         </div>

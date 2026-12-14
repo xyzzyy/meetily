@@ -6,15 +6,6 @@ import { invoke } from '@tauri-apps/api/core';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import type { SummaryProcessResponse } from '@/types';
 
-
-
-interface SidebarItem {
-  id: string;
-  title: string;
-  type: 'folder' | 'file';
-  children?: SidebarItem[];
-}
-
 export interface CurrentMeeting {
   id: string;
   title: string;
@@ -37,7 +28,6 @@ interface SummaryPoll {
 interface SidebarContextType {
   currentMeeting: CurrentMeeting | null;
   setCurrentMeeting: (meeting: CurrentMeeting | null) => void;
-  sidebarItems: SidebarItem[];
   isCollapsed: boolean;
   doodlePath: string | null;
   doodleDate: string | null;
@@ -128,15 +118,6 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     fetchMeetings();
   }, [fetchMeetings]);
-
-  const sidebarItems: SidebarItem[] = useMemo(() => [
-    {
-      id: 'meetings',
-      title: 'Meeting Notes',
-      type: 'folder' as const,
-      children: meetings.map(meeting => ({ id: meeting.id, title: meeting.title, type: 'file' as const })),
-    },
-  ], [meetings]);
 
   const toggleCollapse = useCallback(() => {
     setIsCollapsed(prev => !prev);
@@ -282,7 +263,6 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   const contextValue = useMemo<SidebarContextType>(() => ({
     currentMeeting,
     setCurrentMeeting,
-    sidebarItems,
     isCollapsed,
     doodlePath,
     doodleDate,
@@ -304,7 +284,6 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
     refetchMeetings: fetchMeetings,
   }), [
     currentMeeting,
-    sidebarItems,
     isCollapsed,
     doodlePath,
     doodleDate,
