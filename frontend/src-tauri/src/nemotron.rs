@@ -6,8 +6,9 @@
 //! whole recordings and still split rows where the speaker changes.
 use crate::audio::transcription::{TranscriptResult, TranscriptionError, TranscriptionProvider};
 use crate::gguf_server::{
-    file_ready, gguf, last_log_line, number, run, wait_for, wav,
-    words_on_timeline as map_words_on_timeline, Word,
+    emit_progress, file_ready, gguf, number, remove_model_files, resolve_configured_model,
+    unpack_runtime, wait_for, wav, words_on_timeline as map_words_on_timeline, DownloadGuard,
+    GgufServer, Word,
 };
 use crate::http::{partial, Artifact};
 use async_trait::async_trait;
@@ -15,15 +16,11 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager, Runtime};
-use tokio::{
-    process::{Child, Command},
-    sync::Mutex,
-};
+use tauri::{AppHandle, Emitter, Runtime};
+use tokio::{process::Command, sync::Mutex};
 #[path = "nemotron_artifacts.rs"]
 mod artifacts;
 use artifacts::{
@@ -122,12 +119,6 @@ pub async fn nemotron_has_available_models<R: Runtime>(app: AppHandle<R>) -> Res
     let path = root(&app)?;
     Ok(supported() && DECODERS.iter().any(|decoder| ready(&path, decoder)))
 }
-fn progress<R: Runtime>(app: &AppHandle<R>, model: &str, phase: &str, percent: u64) {
-    let _ = app.emit(
-        "nemotron-download-progress",
-        json!({"model":model,"phase":phase,"percent":percent}),
-    );
-}
 async fn fetch(
     url: &str,
     dest: &Path,
@@ -136,87 +127,38 @@ async fn fetch(
 ) -> Result<(), String> {
     crate::http::fetch_verified_artifact(url, dest, artifact, &CANCEL, on_progress).await
 }
+
 fn model_url(artifact: &Artifact) -> String {
-    format!(
-        "https://huggingface.co/{REPO}/resolve/{REVISION}/{}",
-        artifact.name
-    )
+    format!("https://huggingface.co/{REPO}/resolve/{REVISION}/{}", artifact.name)
 }
-/// Unpacks the runtime archive into `runtime/`.
-async fn install_runtime(path: &Path, archive: &Path) -> Result<(), String> {
-    let staging = path.join("runtime-staging");
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    tokio::fs::create_dir_all(&staging)
-        .await
-        .map_err(|e| e.to_string())?;
-    run(Command::new("/usr/bin/tar")
-        .arg("-xzf")
-        .arg(archive)
-        .arg("-C")
-        .arg(&staging))
-    .await?;
-    let unpacked = staging.join(RUNTIME_DIR);
-    if !unpacked.join("bin/nemo-speech").is_file() {
-        return Err("The runtime archive has no nemo-speech program.".into());
-    }
-    let _ = tokio::fs::remove_dir_all(path.join("runtime")).await;
-    tokio::fs::rename(&unpacked, path.join("runtime"))
-        .await
-        .map_err(|e| e.to_string())?;
-    tokio::fs::write(path.join("runtime/.version"), RUNTIME_VERSION)
-        .await
-        .map_err(|e| e.to_string())?;
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    let _ = tokio::fs::remove_file(archive).await;
-    Ok(())
-}
-async fn install<R: Runtime>(
-    app: &AppHandle<R>,
-    path: &Path,
-    decoder: &Decoder,
-) -> Result<(), String> {
-    tokio::fs::create_dir_all(path)
-        .await
-        .map_err(|e| e.to_string())?;
+
+async fn install<R: Runtime>(app: &AppHandle<R>, path: &Path, decoder: &Decoder) -> Result<(), String> {
+    tokio::fs::create_dir_all(path).await.map_err(|e| e.to_string())?;
     let total = RUNTIME.size + ENCODER.size + decoder.file.size;
     let percent = |bytes: u64| (bytes * 100 / total).min(99);
     let last_emitted = std::sync::Mutex::new(None::<(&'static str, u64)>);
-    let emit_progress = |phase: &'static str, pct: u64| {
+    let emit = |phase: &'static str, pct: u64| {
         let mut last = last_emitted.lock().unwrap();
         if *last != Some((phase, pct)) {
             *last = Some((phase, pct));
-            progress(app, decoder.id, phase, pct);
+            emit_progress(app, "nemotron-download-progress", decoder.id, phase, pct);
         }
     };
     if !runtime_ready(path) {
-        emit_progress("Downloading runtime", 0);
+        emit("Downloading runtime", 0);
         let archive = path.join(RUNTIME.name);
-        fetch(RUNTIME_URL, &archive, &RUNTIME, |bytes| {
-            emit_progress("Downloading runtime", percent(bytes))
-        })
-        .await?;
-        install_runtime(path, &archive).await?;
+        fetch(RUNTIME_URL, &archive, &RUNTIME, |b| emit("Downloading runtime", percent(b))).await?;
+        unpack_runtime(path, &archive, RUNTIME_DIR, "bin/nemo-speech", RUNTIME_VERSION, "The runtime archive has no nemo-speech program.").await?;
     }
-    let enc_done = std::sync::atomic::AtomicU64::new(if file_ready(path, &ENCODER) {
-        ENCODER.size
-    } else {
-        0
-    });
-    let dec_done = std::sync::atomic::AtomicU64::new(if file_ready(path, &decoder.file) {
-        decoder.file.size
-    } else {
-        0
-    });
+    let enc_done = std::sync::atomic::AtomicU64::new(if file_ready(path, &ENCODER) { ENCODER.size } else { 0 });
+    let dec_done = std::sync::atomic::AtomicU64::new(if file_ready(path, &decoder.file) { decoder.file.size } else { 0 });
     let report_models = || {
-        let sum = RUNTIME.size
-            + enc_done.load(Ordering::Relaxed)
-            + dec_done.load(Ordering::Relaxed);
-        emit_progress("Downloading model", percent(sum));
+        emit("Downloading model", percent(RUNTIME.size + enc_done.load(Ordering::Relaxed) + dec_done.load(Ordering::Relaxed)));
     };
     let enc_fut = async {
         if !file_ready(path, &ENCODER) {
-            fetch(&model_url(&ENCODER), &gguf(path, &ENCODER), &ENCODER, |bytes| {
-                enc_done.store(bytes, Ordering::Relaxed);
+            fetch(&model_url(&ENCODER), &gguf(path, &ENCODER), &ENCODER, |b| {
+                enc_done.store(b, Ordering::Relaxed);
                 report_models();
             })
             .await?;
@@ -227,15 +169,10 @@ async fn install<R: Runtime>(
     };
     let dec_fut = async {
         if !file_ready(path, &decoder.file) {
-            fetch(
-                &model_url(&decoder.file),
-                &gguf(path, &decoder.file),
-                &decoder.file,
-                |bytes| {
-                    dec_done.store(bytes, Ordering::Relaxed);
-                    report_models();
-                },
-            )
+            fetch(&model_url(&decoder.file), &gguf(path, &decoder.file), &decoder.file, |b| {
+                dec_done.store(b, Ordering::Relaxed);
+                report_models();
+            })
             .await?;
             dec_done.store(decoder.file.size, Ordering::Relaxed);
             report_models();
@@ -243,20 +180,12 @@ async fn install<R: Runtime>(
         Ok::<(), String>(())
     };
     tokio::try_join!(enc_fut, dec_fut)?;
-    progress(app, decoder.id, "Download complete", 100);
+    emit_progress(app, "nemotron-download-progress", decoder.id, "Download complete", 100);
     Ok(())
 }
-struct DownloadGuard;
-impl Drop for DownloadGuard {
-    fn drop(&mut self) {
-        *DOWNLOADING.lock().unwrap() = None;
-    }
-}
+
 #[tauri::command]
-pub async fn nemotron_download_model<R: Runtime>(
-    app: AppHandle<R>,
-    model: String,
-) -> Result<(), String> {
+pub async fn nemotron_download_model<R: Runtime>(app: AppHandle<R>, model: String) -> Result<(), String> {
     if !supported() {
         return Err("Nemotron Transcribe requires macOS on Apple silicon.".into());
     }
@@ -268,59 +197,41 @@ pub async fn nemotron_download_model<R: Runtime>(
         }
         *downloading = Some(decoder.id.to_string());
     }
-    let guard = DownloadGuard;
+    let guard = DownloadGuard(&DOWNLOADING);
     let _lock = INSTALL_LOCK.lock().await;
-    // Bound after the lock so the download clears before a waiting delete can take the lock.
     let _guard = guard;
     if ACTIVE.load(Ordering::SeqCst) > 0 {
         return Err("Stop transcription before downloading Nemotron.".into());
     }
     CANCEL.store(false, Ordering::SeqCst);
     let result = install(&app, &root(&app)?, decoder).await;
-    let _ = app.emit(
-        "nemotron-download-finished",
-        json!({"model":decoder.id,"error":result.as_ref().err()}),
-    );
+    let _ = app.emit("nemotron-download-finished", json!({"model":decoder.id,"error":result.as_ref().err()}));
     result
 }
+
 #[tauri::command]
 pub async fn nemotron_cancel_download() {
     CANCEL.store(true, Ordering::SeqCst);
 }
-/// The retired decoder is not usable by this version. Remove its cached files
-/// without removing either current decoder, the encoder or the runtime.
+
 async fn remove_retired_q2_l(path: &Path) {
     let file = path.join("gguf/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-AD-Q2_0_L.gguf");
     for target in [partial(&file), file] {
-        match tokio::fs::remove_file(target).await {
-            Ok(()) => {},
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => log::warn!("Could not remove the retired Q2_0_L file: {error}"),
+        if let Err(error) = tokio::fs::remove_file(target).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("Could not remove the retired Q2_0_L file: {error}");
+            }
         }
     }
 }
-/// Removes a decoder. The last decoder also removes the shared encoder, the
-/// runtime and every other file in the Nemotron folder.
+
 async fn delete(path: &Path, decoder: &Decoder) -> Result<(), String> {
     remove_retired_q2_l(path).await;
-    let file = gguf(path, &decoder.file);
-    for target in [partial(&file), file] {
-        if target.exists() {
-            tokio::fs::remove_file(&target)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-    }
     let others = DECODERS.iter().any(|other| {
         let file = gguf(path, &other.file);
         other.id != decoder.id && (file.exists() || partial(&file).exists())
     });
-    if !others && path.exists() {
-        tokio::fs::remove_dir_all(path)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    remove_model_files(path, &decoder.file, others).await
 }
 #[tauri::command]
 pub async fn nemotron_delete_model<R: Runtime>(
@@ -507,17 +418,7 @@ enum RequestError {
     /// The server stopped or cannot be reached. It must be replaced.
     Server(String),
 }
-struct Server {
-    child: Child,
-    base: String,
-    key: String,
-    client: reqwest::Client,
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-    }
-}
+struct Server(GgufServer);
 // Language names from NeMo-Speech.cpp v0.3.0 salm_policy.cpp.
 // Custom instructions bypass the runtime's language hint, so speaker requests
 // need the same hint in their instruction as well as the HTTP field.
@@ -590,108 +491,53 @@ fn chat_request(audio: &[f32], job: Job, language: Option<&str>) -> Value {
 
 impl Server {
     async fn spawn(path: &Path, decoder: &Decoder) -> Result<Self, String> {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .map_err(|e| e.to_string())?
-            .port();
-        // Other local programs could reach a loopback port. The key keeps them out.
-        let key: String = rand::random::<[u8; 32]>()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let log_path = path.join("server.log");
-        let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
-        let child = Command::new(binary(path))
-            .arg("serve")
-            .arg("--asr-model")
-            .arg(gguf(path, &decoder.file))
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--no-ui",
-            ])
-            .args(["--asr.model.name", "nemotron"])
-            // Text requests contain at most one minute. Speaker detection can
-            // still cover an hour because it does not run the decoder.
-            .args(["--asr.salm.max_sequences", "1"])
-            .args(["--asr.salm.n_ctx_per_sequence", &TEXT_CONTEXT_TOKENS.to_string()])
-            .args(["--asr.salm.max_context", &TEXT_CONTEXT_TOKENS.to_string()])
-            .args(["--asr.salm.n_batch", "256"])
-            // A batch of 1 caused a Metal error on a long speaker request
-            // in local v0.3.0 tests. A batch of 2 passed those tests.
-            .args(["--asr.salm.encoder_max_batch", "2"])
-            .args([
-                "--threads",
-                "8",
-                "--read-timeout",
-                "600",
-                "--write-timeout",
-                "600",
-            ])
-            .env("NEMO_SPEECH_HTTP_API_KEY", &key)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().map_err(|e| e.to_string())?)
-            .stderr(log)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let client = crate::http::loopback_client().clone();
-        let mut server = Self {
-            child,
-            base: format!("http://127.0.0.1:{port}"),
-            key,
-            client,
-        };
-        server.wait_ready(&log_path).await?;
-        Ok(server)
+        let server = GgufServer::spawn(
+            path,
+            "/ready",
+            "Nemotron",
+            "nemotron/server.log",
+            LOAD_TIMEOUT,
+            Duration::from_millis(500),
+            |port, key| {
+                let mut cmd = Command::new(binary(path));
+                cmd.arg("serve")
+                    .arg("--asr-model")
+                    .arg(gguf(path, &decoder.file))
+                    .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--no-ui"])
+                    .args(["--asr.model.name", "nemotron"])
+                    .args(["--asr.salm.max_sequences", "1"])
+                    .args(["--asr.salm.n_ctx_per_sequence", &TEXT_CONTEXT_TOKENS.to_string()])
+                    .args(["--asr.salm.max_context", &TEXT_CONTEXT_TOKENS.to_string()])
+                    .args(["--asr.salm.n_batch", "256"])
+                    .args(["--asr.salm.encoder_max_batch", "2"])
+                    .args(["--threads", "8", "--read-timeout", "600", "--write-timeout", "600"])
+                    .env("NEMO_SPEECH_HTTP_API_KEY", key);
+                cmd
+            },
+        )
+        .await?;
+        Ok(Self(server))
     }
-    async fn wait_ready(&mut self, log_path: &Path) -> Result<(), String> {
-        let started = tokio::time::Instant::now();
-        loop {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                return Err(format!(
-                    "Nemotron stopped while loading ({status}): {}. See nemotron/server.log.",
-                    last_log_line(log_path)
-                ));
-            }
-            let ready = self
-                .client
-                .get(format!("{}/ready", self.base))
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-                .map(|response| response.status().is_success())
-                .unwrap_or(false);
-            if ready {
-                return Ok(());
-            }
-            if started.elapsed() > LOAD_TIMEOUT {
-                return Err("Nemotron took too long to load. See nemotron/server.log.".into());
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    }
+
     async fn request(&mut self, audio: &[f32], job: Job, language: Option<&str>) -> Result<Reply, RequestError> {
-        // Decoding is slower than real time on some Macs.
-        let timeout =
-            Duration::from_secs(600) + Duration::from_secs_f64(audio.len() as f64 / 8000.0);
+        let timeout = Duration::from_secs(600) + Duration::from_secs_f64(audio.len() as f64 / 8000.0);
         let request = if job == Job::Speakers {
             let file = reqwest::multipart::Part::bytes(wav(audio))
                 .file_name("audio.wav")
                 .mime_str("audio/wav")
                 .map_err(|e| RequestError::Segment(e.to_string()))?;
-            self.client
-                .post(format!("{}/v1/audio/diarizations", self.base))
+            self.0
+                .client
+                .post(format!("{}/v1/audio/diarizations", self.0.base))
                 .multipart(reqwest::multipart::Form::new().part("file", file))
         } else {
-            self.client
-                .post(format!("{}/v1/chat/completions", self.base))
+            self.0
+                .client
+                .post(format!("{}/v1/chat/completions", self.0.base))
                 .json(&chat_request(audio, job, language))
         };
         let response = request
-            .bearer_auth(&self.key)
+            .bearer_auth(&self.0.key)
             .timeout(timeout)
             .send()
             .await
@@ -702,30 +548,20 @@ impl Server {
             .await
             .map_err(|e| RequestError::Server(format!("Nemotron reply is invalid: {e}")))?;
         if !status.is_success() {
-            let message = reply
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .unwrap_or("no details");
+            let message = reply.pointer("/error/message").and_then(Value::as_str).unwrap_or("no details");
             let error = format!("Nemotron ({status}): {message}");
-            return Err(match self.child.try_wait() {
+            return Err(match self.0.child.try_wait() {
                 Ok(None) => RequestError::Segment(error),
                 _ => RequestError::Server(error),
             });
         }
-        if job == Job::Speakers {
-            return parse_turns(&reply)
-                .map(|turns| Reply {
-                    turns,
-                    ..Reply::default()
-                })
-                .map_err(RequestError::Segment);
-        }
-        if job == Job::SpeakerWords {
-            Ok(parse_speaker_word_reply(&reply))
-        } else if job == Job::Words {
-            parse_word_reply(&reply).map_err(RequestError::Alignment)
-        } else {
-            parse_reply(&reply).map_err(RequestError::Segment)
+        match job {
+            Job::Speakers => parse_turns(&reply)
+                .map(|turns| Reply { turns, ..Reply::default() })
+                .map_err(RequestError::Segment),
+            Job::SpeakerWords => Ok(parse_speaker_word_reply(&reply)),
+            Job::Words => parse_word_reply(&reply).map_err(RequestError::Alignment),
+            Job::Text => parse_reply(&reply).map_err(RequestError::Segment),
         }
     }
 }
@@ -770,22 +606,9 @@ pub async fn configured_provider<R: Runtime>(
     app: &AppHandle<R>,
     requested: Option<&str>,
 ) -> Result<NemotronProvider, String> {
-    let selected = match requested {
-        Some(s) => s.to_string(),
-        None => {
-            let config = crate::api::api::api_get_transcript_config(app.clone(), app.state(), None)
-                .await?
-                .ok_or("Select a transcription model.")?;
-            if config.provider != "nemotron" {
-                return Err("The saved model is not Nemotron.".into());
-            }
-            config.model
-        }
-    };
+    let selected = resolve_configured_model(app, requested, "nemotron", "Nemotron").await?;
     validate_install(app, &selected)?;
     let decoder = decoder(&selected).ok_or("Select a Nemotron model in Settings.")?;
-    // A download can take many minutes. Report it instead of leaving Enhance
-    // at "Loading Nemotron" while another model's download holds this lock.
     let _lock = lock_model_files_for_start(&INSTALL_LOCK)?;
     if ACTIVE.load(Ordering::SeqCst) > 0 {
         return Err("Nemotron is in use. Stop the current transcription first.".into());

@@ -266,74 +266,17 @@ impl SummaryService {
         }
     }
 
-    async fn read_detected_summary_language(
-        pool: &SqlitePool,
-        meeting_id: &str,
-    ) -> Option<String> {
-        let meeting = match MeetingsRepository::get_meeting_metadata(pool, meeting_id).await {
-            Ok(Some(meeting)) => meeting,
-            Ok(None) => {
-                warn!("Meeting not found while reading detected summary language: {}", meeting_id);
-                return None;
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to read meeting metadata for detected summary language (meeting_id={}): {}",
-                    meeting_id, e
-                );
-                return None;
-            }
-        };
-
-        let Some(folder_path) = meeting.folder_path.filter(|p| !p.trim().is_empty()) else {
-            return None;
-        };
-
-        match read_detected_summary_language_from_metadata(Path::new(&folder_path)) {
-            Ok(language) => language,
-            Err(e) => {
-                warn!(
-                    "Failed to read detected summary language metadata for meeting_id={}: {}",
-                    meeting_id, e
-                );
-                None
-            }
-        }
+    async fn read_detected_summary_language(pool: &SqlitePool, meeting_id: &str) -> Option<String> {
+        let meeting = MeetingsRepository::get_meeting_metadata(pool, meeting_id).await.ok()??;
+        let folder_path = meeting.folder_path.filter(|p| !p.trim().is_empty())?;
+        read_detected_summary_language_from_metadata(Path::new(&folder_path))
+            .map_err(|e| warn!("Failed to read detected summary language metadata for meeting_id={}: {}", meeting_id, e))
+            .ok()
+            .flatten()
     }
 
-    fn detect_summary_language_from_text(text: &str) -> Option<String> {
-        let transcript_texts = [text.to_string()];
-        let detection = detect_summary_language(&transcript_texts);
-        match &detection.language {
-            Some(language) => {
-                info!("Detected transcript summary language for normalization: {}", language);
-            }
-            None => {
-                info!(
-                    "Transcript summary language unknown for normalization: {:?}",
-                    detection.reason
-                );
-            }
-        }
-        detection.language
-    }
-
-    /// Processes transcript in the background and generates summary
-    ///
-    /// This function is designed to be spawned as an async task and does not block
-    /// the main thread. It updates the database with progress and results.
-    ///
-    /// # Arguments
-    /// * `_app` - Tauri app handle (for future use)
-    /// * `pool` - SQLx connection pool
-    /// * `meeting_id` - Unique identifier for the meeting
-    /// * `text` - Full transcript text
-    /// * `model_provider` - LLM provider name (e.g., "ollama", "openai")
-    /// * `model_name` - Specific model (e.g., "gpt-4", "llama3.2:latest")
-    /// * `custom_prompt` - Optional user-provided context
-    /// * `template_id` - Template identifier (e.g., "daily_standup", "standard_meeting")
     pub async fn process_transcript_background<R: tauri::Runtime>(
-        _app: AppHandle<R>,
+        app: AppHandle<R>,
         pool: SqlitePool,
         meeting_id: String,
         started_at: DateTime<Utc>,
@@ -346,290 +289,28 @@ impl SummaryService {
         summary_language: Option<String>,
     ) {
         let start_time = Instant::now();
-        info!(
-            "Starting background processing for meeting_id: {}",
-            meeting_id
-        );
-
-        // Parse provider
-        let provider = match LLMProvider::from_str(&model_provider) {
-            Ok(p) => p,
-            Err(e) => {
-                Self::fail_and_cleanup(&pool, &meeting_id, started_at, &e).await;
-                return;
-            }
-        };
-
-        // Validate and setup api_key, Flexible for Ollama, BuiltInAI, and CustomOpenAI
-        let api_key = if provider == LLMProvider::Ollama || provider == LLMProvider::BuiltInAI || provider == LLMProvider::CustomOpenAI {
-            // These providers don't require API keys from the standard database column
-            String::new()
-        } else {
-            match SettingsRepository::get_api_key(&pool, &model_provider).await {
-                Ok(Some(key)) if !key.is_empty() => key,
-                Ok(None) | Ok(Some(_)) => {
-                    let err_msg = format!("API key not found for {}", &model_provider);
-                    Self::fail_and_cleanup(&pool, &meeting_id, started_at, &err_msg).await;
-                    return;
-                }
-                Err(e) => {
-                    let err_msg = format!("Failed to retrieve API key for {}: {}", &model_provider, e);
-                    Self::fail_and_cleanup(&pool, &meeting_id, started_at, &err_msg).await;
-                    return;
-                }
-            }
-        };
-
-        // Get Ollama endpoint if provider is Ollama
-        let ollama_endpoint = if provider == LLMProvider::Ollama {
-            match SettingsRepository::get_model_config(&pool).await {
-                Ok(Some(config)) => config.ollama_endpoint,
-                Ok(None) => None,
-                Err(e) => {
-                    info!("Failed to retrieve Ollama endpoint: {}, using default", e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        // Get CustomOpenAI config if provider is CustomOpenAI
-        let (custom_openai_endpoint, custom_openai_api_key, custom_openai_max_tokens, custom_openai_temperature, custom_openai_top_p) =
-            if provider == LLMProvider::CustomOpenAI {
-                match SettingsRepository::get_custom_openai_config(&pool).await {
-                    Ok(Some(config)) => {
-                        info!(
-                            "✓ Using custom OpenAI endpoint_origin={}",
-                            url_origin_for_log(&config.endpoint)
-                        );
-                        (
-                            Some(config.endpoint),
-                            config.api_key,
-                            config.max_tokens.map(|t| t as u32),
-                            config.temperature,
-                            config.top_p,
-                        )
-                    }
-                    Ok(None) => {
-                        let err_msg = "Custom OpenAI provider selected but no configuration found";
-                        Self::fail_and_cleanup(&pool, &meeting_id, started_at, err_msg).await;
-                        return;
-                    }
-                    Err(e) => {
-                        let err_msg = format!("Failed to retrieve custom OpenAI config: {}", e);
-                        Self::fail_and_cleanup(&pool, &meeting_id, started_at, &err_msg).await;
-                        return;
-                    }
-                }
-            } else {
-                (None, None, None, None, None)
-            };
-
-        // For CustomOpenAI, use its API key (if any) instead of the empty string
-        let final_api_key = if provider == LLMProvider::CustomOpenAI {
-            custom_openai_api_key.unwrap_or_default()
-        } else {
-            api_key
-        };
-
-        // Dynamically fetch context size based on provider and model
-        let token_threshold = if provider == LLMProvider::Ollama {
-            match METADATA_CACHE.get_or_fetch(&model_name, ollama_endpoint.as_deref()).await {
-                Ok(metadata) => {
-                    // Reserve 300 tokens for prompt overhead
-                    let optimal = metadata.context_size.saturating_sub(300);
-                    info!(
-                        "✓ Using dynamic context for {}: {} tokens (chunk size: {})",
-                        model_name, metadata.context_size, optimal
-                    );
-                    optimal
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to fetch context for {}: {}. Using default 4000",
-                        model_name, e
-                    );
-                    4000  // Fallback to safe default
-                }
-            }
-        } else if provider == LLMProvider::BuiltInAI {
-            // Get model's context size from registry
-            use crate::summary::summary_engine::models;
-            let model = models::get_model_by_name(&model_name)
-                .ok_or_else(|| format!("Unknown model: {}", model_name));
-
-            match model {
-                Ok(model_def) => {
-                    // Reserve 300 tokens for prompt overhead
-                    let optimal = model_def.context_size.saturating_sub(300) as usize;
-                    info!(
-                        "✓ Using BuiltInAI context size: {} tokens (chunk size: {})",
-                        model_def.context_size, optimal
-                    );
-                    optimal
-                }
-                Err(e) => {
-                    warn!("{}, using default 2048", e);
-                    1748  // 2048 - 300 for overhead
-                }
-            }
-        } else {
-            // Cloud providers (OpenAI, Claude, Groq, CustomOpenAI) handle large contexts automatically
-            100000  // Effectively unlimited for single-pass processing
-        };
-
-        // Get app data directory for BuiltInAI provider
-        let app_data_dir = _app.path().app_data_dir().ok();
-
-        if let Some(code) = &summary_language {
-            info!("📝 Summary language preference: {}", code);
-        }
-
-        let detected_summary_language =
-            Self::read_detected_summary_language(&pool, &meeting_id)
-                .await
-                .or_else(|| Self::detect_summary_language_from_text(&text));
-
-        if let Some(code) = &detected_summary_language {
-            info!("📝 Detected transcript summary language: {}", code);
-        }
-
-        let template = match templates::get_template(&template_id) {
-            Ok(template) => template,
-            Err(e) => {
-                let err_msg = format!("Failed to load template '{}': {}", template_id, e);
-                Self::fail_and_cleanup(&pool, &meeting_id, started_at, &err_msg).await;
-                return;
-            }
-        };
-        let template_fingerprint = template_cache_fingerprint(&template);
-
-        let cache_source = build_summary_cache_source(
-            &text,
-            &custom_prompt,
-            &template_id,
-            &template_fingerprint,
-            token_threshold,
-            &model_provider,
-            &model_name,
-            ollama_endpoint.as_deref(),
-            custom_openai_endpoint.as_deref(),
-            custom_openai_max_tokens,
-            custom_openai_temperature,
-            custom_openai_top_p,
-        );
-
-        let cached_english = match SummaryProcessesRepository::get_summary_data(&pool, &meeting_id).await {
-            Err(e) => {
-                warn!(
-                    "Failed to load prior summary row for cache lookup (meeting_id={}): {}. Falling back to full pass-1 generation.",
-                    meeting_id, e
-                );
-                None
-            }
-            Ok(None) => None,
-            Ok(Some(process)) => process.result.and_then(|raw| {
-                match extract_cached_english_markdown(
-                    &raw,
-                    &cache_source,
-                    summary_language.as_deref(),
-                ) {
-                    Ok(opt) => opt,
-                    Err(e) => {
-                        warn!(
-                            "Cached summary result for meeting_id={} is not valid JSON ({}); ignoring cache.",
-                            meeting_id, e
-                        );
-                        None
-                    }
-                }
-            }),
-        };
-
-        let client = crate::http::api_client();
-        let result = generate_meeting_summary(
-            client,
-            &provider,
-            &model_name,
-            &final_api_key,
-            &text,
-            &custom_prompt,
-            &template_id,
-            &template,
-            token_threshold,
-            ollama_endpoint.as_deref(),
-            custom_openai_endpoint.as_deref(),
-            custom_openai_max_tokens,
-            custom_openai_temperature,
-            custom_openai_top_p,
-            app_data_dir.as_ref(),
-            Some(&cancellation_token),
-            summary_language.as_deref(),
-            detected_summary_language.as_deref(),
-            cached_english.as_deref(),
+        let outcome = Self::run_background(
+            &app, &pool, &meeting_id, &cancellation_token, &text, &model_provider, &model_name,
+            &custom_prompt, &template_id, summary_language.as_deref(),
         )
         .await;
-
         let duration = start_time.elapsed().as_secs_f64();
 
-        match result {
-            Ok(generated) => {
-                info!(
-                    "✓ Successfully processed {} chunks for meeting_id: {}. Duration: {:.2}s",
-                    generated.successful_chunk_count, meeting_id, duration
-                );
-                let result_json = match build_summary_result_json(
-                    &generated.final_markdown,
-                    &generated.english_markdown,
-                    cache_source,
-                    summary_language.as_deref(),
-                    generated.reasoning_stripped,
-                    generated.normalization_fallback,
-                ) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        Self::update_process_failed(&pool, &meeting_id, started_at, &error).await;
-                        Self::cleanup_cancellation_token(&meeting_id, started_at);
-                        return;
-                    }
-                };
-
+        match outcome {
+            Ok((result_json, chunks)) => {
                 match SummaryProcessesRepository::update_process_completed(
-                    &pool,
-                    &meeting_id,
-                    started_at,
-                    result_json,
-                    generated.successful_chunk_count,
-                    duration,
+                    &pool, &meeting_id, started_at, result_json, chunks, duration,
                 )
                 .await
                 {
-                    Ok(true) => {
-                        // Summary generation must preserve the saved meeting title.
-                        info!("Summary saved successfully for meeting_id: {}", meeting_id);
-                    }
+                    Ok(true) => info!("Summary saved for meeting_id: {} ({:.2}s)", meeting_id, duration),
                     Ok(false) => warn!("Skipped stale summary completion for meeting_id: {}", meeting_id),
-                    Err(error) => error!(
-                        "Failed to save completed process for {}: {}",
-                        meeting_id, error
-                    ),
+                    Err(e) => error!("Failed to save completed process for {}: {}", meeting_id, e),
                 }
             }
-            Err(_error) if cancellation_token.is_cancelled() => {
-                match SummaryProcessesRepository::update_process_cancelled(
-                    &pool,
-                    &meeting_id,
-                    started_at,
-                )
-                .await
-                {
-                    Ok(false) => warn!("Skipped stale summary cancellation for meeting_id: {}", meeting_id),
-                    Ok(true) => info!("Summary generation was cancelled for meeting_id: {}", meeting_id),
-                    Err(db_error) => error!(
-                        "Failed to update DB status to cancelled for {}: {}",
-                        meeting_id, db_error
-                    ),
+            Err(_) if cancellation_token.is_cancelled() => {
+                if let Err(e) = SummaryProcessesRepository::update_process_cancelled(&pool, &meeting_id, started_at).await {
+                    error!("Failed to update DB status to cancelled for {}: {}", meeting_id, e);
                 }
             }
             Err(error) => {
@@ -639,15 +320,98 @@ impl SummaryService {
         Self::cleanup_cancellation_token(&meeting_id, started_at);
     }
 
-    /// Updates the summary process status to failed with error message
-    async fn fail_and_cleanup(
+    #[allow(clippy::too_many_arguments)]
+    async fn run_background<R: tauri::Runtime>(
+        app: &AppHandle<R>,
         pool: &SqlitePool,
         meeting_id: &str,
-        started_at: DateTime<Utc>,
-        error_msg: &str,
-    ) {
-        Self::update_process_failed(pool, meeting_id, started_at, error_msg).await;
-        Self::cleanup_cancellation_token(meeting_id, started_at);
+        cancellation_token: &CancellationToken,
+        text: &str,
+        model_provider: &str,
+        model_name: &str,
+        custom_prompt: &str,
+        template_id: &str,
+        summary_language: Option<&str>,
+    ) -> Result<(serde_json::Value, i64), String> {
+        let provider = LLMProvider::from_str(model_provider)?;
+        let mut final_api_key = if matches!(provider, LLMProvider::Ollama | LLMProvider::BuiltInAI | LLMProvider::CustomOpenAI) {
+            String::new()
+        } else {
+            SettingsRepository::get_api_key(pool, model_provider)
+                .await
+                .map_err(|e| format!("Failed to retrieve API key for {}: {}", model_provider, e))?
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| format!("API key not found for {}", model_provider))?
+        };
+
+        let ollama_endpoint = if provider == LLMProvider::Ollama {
+            SettingsRepository::get_model_config(pool).await.ok().flatten().and_then(|c| c.ollama_endpoint)
+        } else {
+            None
+        };
+
+        let (custom_endpoint, custom_max_tokens, custom_temperature, custom_top_p) =
+            if provider == LLMProvider::CustomOpenAI {
+                let config = SettingsRepository::get_custom_openai_config(pool)
+                    .await
+                    .map_err(|e| format!("Failed to retrieve custom OpenAI config: {}", e))?
+                    .ok_or_else(|| "Custom OpenAI provider selected but no configuration found".to_string())?;
+                info!("Using custom OpenAI endpoint_origin={}", url_origin_for_log(&config.endpoint));
+                final_api_key = config.api_key.unwrap_or_default();
+                (Some(config.endpoint), config.max_tokens.map(|t| t as u32), config.temperature, config.top_p)
+            } else {
+                (None, None, None, None)
+            };
+
+        let token_threshold = match provider {
+            LLMProvider::Ollama => METADATA_CACHE
+                .get_or_fetch(model_name, ollama_endpoint.as_deref())
+                .await
+                .map(|m| m.context_size.saturating_sub(300))
+                .unwrap_or(4000),
+            LLMProvider::BuiltInAI => crate::summary::summary_engine::models::get_model_by_name(model_name)
+                .map(|m| m.context_size.saturating_sub(300) as usize)
+                .unwrap_or(1748),
+            _ => 100000,
+        };
+
+        let app_data_dir = app.path().app_data_dir().ok();
+        let detected_summary_language = Self::read_detected_summary_language(pool, meeting_id)
+            .await
+            .or_else(|| detect_summary_language(&[text.to_string()]).language);
+        let template = templates::get_template(template_id)
+            .map_err(|e| format!("Failed to load template '{}': {}", template_id, e))?;
+        let template_fingerprint = template_cache_fingerprint(&template);
+        let cache_source = build_summary_cache_source(
+            text, custom_prompt, template_id, &template_fingerprint, token_threshold,
+            model_provider, model_name, ollama_endpoint.as_deref(), custom_endpoint.as_deref(),
+            custom_max_tokens, custom_temperature, custom_top_p,
+        );
+        let cached_english = SummaryProcessesRepository::get_summary_data(pool, meeting_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|p| p.result)
+            .and_then(|raw| extract_cached_english_markdown(&raw, &cache_source, summary_language).ok().flatten());
+
+        let generated = generate_meeting_summary(
+            crate::http::api_client(), &provider, model_name, &final_api_key, text, custom_prompt,
+            template_id, &template, token_threshold, ollama_endpoint.as_deref(), custom_endpoint.as_deref(),
+            custom_max_tokens, custom_temperature, custom_top_p, app_data_dir.as_ref(),
+            Some(cancellation_token), summary_language, detected_summary_language.as_deref(),
+            cached_english.as_deref(),
+        )
+        .await?;
+
+        let result_json = build_summary_result_json(
+            &generated.final_markdown,
+            &generated.english_markdown,
+            cache_source,
+            summary_language,
+            generated.reasoning_stripped,
+            generated.normalization_fallback,
+        )?;
+        Ok((result_json, generated.successful_chunk_count))
     }
 
     async fn update_process_failed(
@@ -656,29 +420,13 @@ impl SummaryService {
         started_at: DateTime<Utc>,
         error_msg: &str,
     ) {
-        error!(
-            "Processing failed for meeting_id={}; error_bytes={}",
-            meeting_id,
-            error_msg.len()
-        );
-        match SummaryProcessesRepository::update_process_failed(
-            pool,
-            meeting_id,
-            started_at,
-            error_msg,
-        )
-        .await
-        {
+        error!("Processing failed for meeting_id={}; error_bytes={}", meeting_id, error_msg.len());
+        match SummaryProcessesRepository::update_process_failed(pool, meeting_id, started_at, error_msg).await {
             Ok(false) => warn!("Skipped stale summary failure for meeting_id: {}", meeting_id),
             Ok(true) => {}
-            Err(e) => error!(
-                "Failed to update DB status to failed for {}: {}",
-                meeting_id, e
-            ),
+            Err(e) => error!("Failed to update DB status to failed for {}: {}", meeting_id, e),
         }
     }
-
-
 }
 
 #[cfg(test)]

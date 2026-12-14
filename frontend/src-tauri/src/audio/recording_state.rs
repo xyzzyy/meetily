@@ -38,15 +38,6 @@ pub struct AudioChunk {
     pub source_activity: Option<SourceActivity>,
 }
 
-/// Processed audio chunk (post-VAD) for recording
-#[derive(Debug, Clone)]
-pub struct ProcessedAudioChunk {
-    pub data: Vec<f32>,
-    pub sample_rate: u32,
-    pub timestamp: f64,
-    pub device_type: DeviceType,
-}
-
 /// Comprehensive error types for audio system
 #[derive(Debug, Clone)]
 pub enum AudioError {
@@ -65,46 +56,38 @@ pub enum AudioError {
 }
 
 impl AudioError {
-    /// Check if error is recoverable (can attempt reconnection)
     pub fn is_recoverable(&self) -> bool {
         match self {
-            // Device disconnect is now recoverable - we can attempt reconnection
-            AudioError::DeviceDisconnected => true,
-            AudioError::StreamFailed => true,
+            Self::DeviceDisconnected
+            | Self::StreamFailed
+            | Self::ProcessingFailed
+            | Self::TranscriptionFailed
+            | Self::BufferOverflow => true,
             #[cfg(target_os = "linux")]
-            AudioError::LinuxCapture(_) => true,
-            AudioError::ProcessingFailed => true,
-            AudioError::TranscriptionFailed => true,
-            AudioError::ChannelClosed => false,
-            AudioError::InitializationFailed => false,
-            AudioError::ConfigurationError => false,
-            AudioError::PermissionDenied => false,
-            AudioError::BufferOverflow => true,
-            AudioError::SampleRateUnsupported => false,
+            Self::LinuxCapture(_) => true,
+            _ => false,
         }
     }
 
-    /// Get user-friendly error message
     pub fn user_message(&self) -> &str {
         match self {
-            AudioError::DeviceDisconnected => "Audio device was disconnected",
-            AudioError::StreamFailed => "Audio stream encountered an error",
+            Self::DeviceDisconnected => "Audio device was disconnected",
+            Self::StreamFailed => "Audio stream encountered an error",
             #[cfg(target_os = "linux")]
-            AudioError::LinuxCapture(message) => message,
-            AudioError::ProcessingFailed => "Audio processing failed",
-            AudioError::TranscriptionFailed => "Speech transcription failed",
-            AudioError::ChannelClosed => "Audio channel was closed unexpectedly",
-            AudioError::InitializationFailed => "Failed to initialize audio system",
-            AudioError::ConfigurationError => "Audio configuration error",
-            AudioError::PermissionDenied => "Microphone permission denied",
-            AudioError::BufferOverflow => "Audio buffer overflow",
-            AudioError::SampleRateUnsupported => "Audio sample rate not supported",
+            Self::LinuxCapture(message) => message,
+            Self::ProcessingFailed => "Audio processing failed",
+            Self::TranscriptionFailed => "Speech transcription failed",
+            Self::ChannelClosed => "Audio channel was closed unexpectedly",
+            Self::InitializationFailed => "Failed to initialize audio system",
+            Self::ConfigurationError => "Audio configuration error",
+            Self::PermissionDenied => "Microphone permission denied",
+            Self::BufferOverflow => "Audio buffer overflow",
+            Self::SampleRateUnsupported => "Audio sample rate not supported",
         }
     }
 }
 
-/// Recording statistics
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RecordingStats {
     pub chunks_processed: u64,
     pub total_duration: f64,
@@ -147,24 +130,7 @@ pub struct RecordingState {
 
 impl RecordingState {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            #[cfg(target_os = "linux")]
-            capture_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
-            is_recording: AtomicBool::new(false),
-            is_paused: AtomicBool::new(false),
-            microphone_device: Mutex::new(None),
-            system_device: Mutex::new(None),
-            audio_sender: Mutex::new(None),
-            buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
-            error_count: AtomicU32::new(0),
-            recoverable_error_count: AtomicU32::new(0),
-            last_error: Mutex::new(None),
-            error_callback: Mutex::new(None),
-            stats: Mutex::new(RecordingStats::default()),
-            recording_start: Mutex::new(None),
-            pause_start: Mutex::new(None),
-            total_pause_duration: Mutex::new(std::time::Duration::ZERO),
-        })
+        Arc::new(Self::default())
     }
 
     // Recording control
@@ -444,7 +410,7 @@ impl Default for RecordingState {
             microphone_device: Mutex::new(None),
             system_device: Mutex::new(None),
             audio_sender: Mutex::new(None),
-            buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
+            buffer_pool: AudioBufferPool::new(16, 48000),
             error_count: AtomicU32::new(0),
             recoverable_error_count: AtomicU32::new(0),
             last_error: Mutex::new(None),
@@ -453,17 +419,6 @@ impl Default for RecordingState {
             recording_start: Mutex::new(None),
             pause_start: Mutex::new(None),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
-        }
-    }
-}
-
-// Thread-safe cloning for RecordingStats
-impl Clone for RecordingStats {
-    fn clone(&self) -> Self {
-        Self {
-            chunks_processed: self.chunks_processed,
-            total_duration: self.total_duration,
-            last_activity: self.last_activity,
         }
     }
 }

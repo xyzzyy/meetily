@@ -1,4 +1,4 @@
-use log::{error as log_error, info as log_info, warn as log_warn};
+use log::{error as log_error, warn as log_warn};
 use crate::utils::url_origin_for_log;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -17,21 +17,9 @@ use crate::{
 };
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ApiResponse<T> {
-    pub success: bool,
-    pub data: Option<T>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
 pub struct Meeting {
     pub id: String,
     pub title: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SearchRequest {
-    pub query: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -56,41 +44,11 @@ pub struct ModelConfig {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct SaveModelConfigRequest {
-    pub provider: String,
-    pub model: String,
-    #[serde(rename = "whisperModel")]
-    pub whisper_model: String,
-    #[serde(rename = "apiKey")]
-    pub api_key: Option<String>,
-    #[serde(rename = "ollamaEndpoint")]
-    pub ollama_endpoint: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct GetApiKeyRequest {
-    pub provider: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
 pub struct TranscriptConfig {
     pub provider: String,
     pub model: String,
     #[serde(rename = "apiKey")]
     pub api_key: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveTranscriptConfigRequest {
-    pub provider: String,
-    pub model: String,
-    #[serde(rename = "apiKey")]
-    pub api_key: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DeleteMeetingRequest {
-    pub meeting_id: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -107,7 +65,6 @@ pub struct MeetingTranscript {
     pub id: String,
     pub text: String,
     pub timestamp: String,
-    // Recording-relative timestamps for audio-transcript synchronization
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_start_time: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -126,10 +83,19 @@ pub struct MeetingTranscript {
     pub diarization_confidence: Option<f64>,
 }
 
-fn apply_speaker_metadata(
+pub type TranscriptSegment = MeetingTranscript;
+
+async fn enrich_with_speaker_metadata(
+    speaker_pool: &sqlx::SqlitePool,
     transcripts: &mut [MeetingTranscript],
-    metadata: Vec<crate::database::repositories::diarization::TranscriptSpeakerMetadata>,
-) {
+) -> Result<(), String> {
+    let ids: Vec<_> = transcripts.iter().map(|t| t.id.clone()).collect();
+    let metadata = crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
+        speaker_pool,
+        &ids,
+    )
+    .await
+    .map_err(|error| format!("Failed to retrieve speaker metadata: {error}"))?;
     let by_id: HashMap<_, _> = metadata
         .into_iter()
         .map(|item| (item.transcript_id.clone(), item))
@@ -152,6 +118,7 @@ fn apply_speaker_metadata(
         transcript.diarization_method = item.diarization_method.clone();
         transcript.diarization_confidence = item.diarization_confidence;
     }
+    Ok(())
 }
 
 /// Meeting metadata without transcripts (for pagination)
@@ -171,48 +138,6 @@ pub struct PaginatedTranscriptsResponse {
     pub transcripts: Vec<MeetingTranscript>,
     pub total_count: i64,
     pub has_more: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveMeetingTitleRequest {
-    pub meeting_id: String,
-    pub title: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveMeetingSummaryRequest {
-    pub meeting_id: String,
-    pub summary: serde_json::Value,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveTranscriptRequest {
-    pub meeting_title: String,
-    pub transcripts: Vec<TranscriptSegment>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TranscriptSegment {
-    pub id: String,
-    pub text: String,
-    pub timestamp: String,
-    // NEW: Recording-relative timestamps for playback synchronization
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_start_time: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_end_time: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration: Option<f64>,
-    pub speaker_id: Option<String>,
-    pub speaker_label: Option<String>,
-    pub speaker_profile_id: Option<String>,
-    pub speaker_source: Option<String>,
-    pub speaker_color: Option<String>,
-    pub is_overlap: Option<bool>,
-    pub candidate_speaker_ids: Option<Vec<String>>,
-    pub diarization_status: Option<String>,
-    pub diarization_method: Option<String>,
-    pub diarization_confidence: Option<f64>,
 }
 
 fn reqwest_error_class(error: &reqwest::Error) -> &'static str {
@@ -441,31 +366,11 @@ pub async fn api_delete_meeting<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     meeting_id: String,
-    auth_token: Option<String>,
+    _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    log_info!(
-        "api_delete_meeting called for meeting_id(native): {}, auth_token: {}",
-        meeting_id,
-        auth_token.is_some()
-    );
-
-    let pool = state.db_manager.pool();
-
-    match delete_meeting_and_cleanup(pool, state.speaker_store.pool(), &meeting_id).await {
-        Ok(true) => {
-            log_info!("Successfully deleted meeting {}", meeting_id);
-            Ok(serde_json::json!({
-                "status": "success",
-                "message": "Meeting deleted successfully"
-            }))
-        }
-        Ok(false) => {
-            log_warn!("Meeting not found or already deleted: {}", meeting_id);
-            Err(format!(
-                "Meeting not found or could not be deleted: {}",
-                meeting_id
-            ))
-        }
+    match delete_meeting_and_cleanup(state.db_manager.pool(), state.speaker_store.pool(), &meeting_id).await {
+        Ok(true) => Ok(serde_json::json!({ "status": "success", "message": "Meeting deleted successfully" })),
+        Ok(false) => Err(format!("Meeting not found or could not be deleted: {}", meeting_id)),
         Err(e) => {
             log_error!("Error deleting meeting {}: {}", meeting_id, e);
             Err(format!("Failed to delete meeting: {}", e))
@@ -478,81 +383,38 @@ pub async fn api_get_meeting<R: Runtime>(
     _app: AppHandle<R>,
     meeting_id: String,
     state: tauri::State<'_, AppState>,
-    auth_token: Option<String>,
+    _auth_token: Option<String>,
 ) -> Result<MeetingDetails, String> {
-    log_info!(
-        "api_get_meeting called(native) for meeting_id: {}, auth_token: {}",
-        meeting_id,
-        auth_token.is_some()
-    );
-
-    let pool = state.db_manager.pool();
-
-    match MeetingsRepository::get_meeting(pool, &meeting_id).await {
-        Ok(Some(mut meeting)) => {
-            let ids = meeting
-                .transcripts
-                .iter()
-                .map(|transcript| transcript.id.clone())
-                .collect::<Vec<_>>();
-            let metadata = crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-                state.speaker_store.pool(),
-                &ids,
-            )
-            .await
-            .map_err(|error| format!("Failed to retrieve speaker metadata: {error}"))?;
-            apply_speaker_metadata(&mut meeting.transcripts, metadata);
-            log_info!("Successfully retrieved meeting {}", meeting_id);
-            Ok(meeting)
-        }
-        Ok(None) => {
-            log_warn!("Meeting not found: {}", meeting_id);
-            Err(format!("Meeting not found: {}", meeting_id))
-        }
-        Err(e) => {
+    let mut meeting = MeetingsRepository::get_meeting(state.db_manager.pool(), &meeting_id)
+        .await
+        .map_err(|e| {
             log_error!("Error retrieving meeting {}: {}", meeting_id, e);
-            Err(format!("Failed to retrieve meeting: {}", e))
-        }
-    }
+            format!("Failed to retrieve meeting: {}", e)
+        })?
+        .ok_or_else(|| format!("Meeting not found: {}", meeting_id))?;
+    enrich_with_speaker_metadata(state.speaker_store.pool(), &mut meeting.transcripts).await?;
+    Ok(meeting)
 }
 
-/// Get meeting metadata without transcripts (for pagination)
 #[tauri::command]
 pub async fn api_get_meeting_metadata<R: Runtime>(
     _app: AppHandle<R>,
     meeting_id: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<MeetingMetadata, String> {
-    log_info!(
-        "api_get_meeting_metadata called for meeting_id: {}",
-        meeting_id
-    );
-
-    let pool = state.db_manager.pool();
-
-    match MeetingsRepository::get_meeting_metadata(pool, &meeting_id).await {
-        Ok(Some(meeting)) => {
-            log_info!("Successfully retrieved meeting metadata {}", meeting_id);
-            Ok(MeetingMetadata {
-                id: meeting.id,
-                title: meeting.title,
-                created_at: meeting.created_at.0.to_rfc3339(),
-                updated_at: meeting.updated_at.0.to_rfc3339(),
-                folder_path: meeting.folder_path,
-            })
-        }
-        Ok(None) => {
-            log_warn!("Meeting not found: {}", meeting_id);
-            Err(format!("Meeting not found: {}", meeting_id))
-        }
-        Err(e) => {
-            log_error!("Error retrieving meeting metadata {}: {}", meeting_id, e);
-            Err(format!("Failed to retrieve meeting metadata: {}", e))
-        }
-    }
+    let meeting = MeetingsRepository::get_meeting_metadata(state.db_manager.pool(), &meeting_id)
+        .await
+        .map_err(|e| format!("Failed to retrieve meeting metadata: {}", e))?
+        .ok_or_else(|| format!("Meeting not found: {}", meeting_id))?;
+    Ok(MeetingMetadata {
+        id: meeting.id,
+        title: meeting.title,
+        created_at: meeting.created_at.0.to_rfc3339(),
+        updated_at: meeting.updated_at.0.to_rfc3339(),
+        folder_path: meeting.folder_path,
+    })
 }
 
-/// Get paginated transcripts for a meeting
 #[tauri::command]
 pub async fn api_get_meeting_transcripts<R: Runtime>(
     _app: AppHandle<R>,
@@ -561,78 +423,35 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
     offset: i64,
     state: tauri::State<'_, AppState>,
 ) -> Result<PaginatedTranscriptsResponse, String> {
-    log_info!(
-        "api_get_meeting_transcripts called for meeting_id: {}, limit: {}, offset: {}",
-        meeting_id,
-        limit,
-        offset
-    );
-
-    let pool = state.db_manager.pool();
-
-    match MeetingsRepository::get_meeting_transcripts_paginated(pool, &meeting_id, limit, offset)
-        .await
-    {
-        Ok((transcripts, total_count)) => {
-            log_info!(
-                "Successfully retrieved {} transcripts for meeting {} (total: {})",
-                transcripts.len(),
-                meeting_id,
-                total_count
-            );
-
-            // Convert Transcript to MeetingTranscript
-            let mut meeting_transcripts = transcripts
-                .into_iter()
-                .map(|t| MeetingTranscript {
-                    id: t.id,
-                    text: t.transcript,
-                    timestamp: t.timestamp,
-                    audio_start_time: t.audio_start_time,
-                    audio_end_time: t.audio_end_time,
-                    duration: t.duration,
-                    speaker_id: None,
-                    speaker_label: None,
-                    speaker_profile_id: None,
-                    speaker_source: None,
-                    speaker_color: None,
-                    is_overlap: None,
-                    candidate_speaker_ids: None,
-                    diarization_status: None,
-                    diarization_method: None,
-                    diarization_confidence: None,
-                })
-                .collect::<Vec<_>>();
-
-            let ids = meeting_transcripts
-                .iter()
-                .map(|transcript| transcript.id.clone())
-                .collect::<Vec<_>>();
-            let metadata = crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-                state.speaker_store.pool(),
-                &ids,
-            )
+    let (transcripts, total_count) =
+        MeetingsRepository::get_meeting_transcripts_paginated(state.db_manager.pool(), &meeting_id, limit, offset)
             .await
-            .map_err(|error| format!("Failed to retrieve speaker metadata: {error}"))?;
-            apply_speaker_metadata(&mut meeting_transcripts, metadata);
+            .map_err(|e| format!("Failed to retrieve transcripts: {}", e))?;
 
-            let has_more = (offset + meeting_transcripts.len() as i64) < total_count;
-
-            Ok(PaginatedTranscriptsResponse {
-                transcripts: meeting_transcripts,
-                total_count,
-                has_more,
-            })
-        }
-        Err(e) => {
-            log_error!(
-                "Error retrieving transcripts for meeting {}: {}",
-                meeting_id,
-                e
-            );
-            Err(format!("Failed to retrieve transcripts: {}", e))
-        }
-    }
+    let mut meeting_transcripts: Vec<_> = transcripts
+        .into_iter()
+        .map(|t| MeetingTranscript {
+            id: t.id,
+            text: t.transcript,
+            timestamp: t.timestamp,
+            audio_start_time: t.audio_start_time,
+            audio_end_time: t.audio_end_time,
+            duration: t.duration,
+            speaker_id: None,
+            speaker_label: None,
+            speaker_profile_id: None,
+            speaker_source: None,
+            speaker_color: None,
+            is_overlap: None,
+            candidate_speaker_ids: None,
+            diarization_status: None,
+            diarization_method: None,
+            diarization_confidence: None,
+        })
+        .collect();
+    enrich_with_speaker_metadata(state.speaker_store.pool(), &mut meeting_transcripts).await?;
+    let has_more = (offset + meeting_transcripts.len() as i64) < total_count;
+    Ok(PaginatedTranscriptsResponse { transcripts: meeting_transcripts, total_count, has_more })
 }
 
 #[tauri::command]
@@ -641,28 +460,15 @@ pub async fn api_save_meeting_title<R: Runtime>(
     state: tauri::State<'_, AppState>,
     meeting_id: String,
     title: String,
-    auth_token: Option<String>,
+    _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    log_info!(
-        "api_save_meeting_title called for meeting_id: {}, auth_token: {}",
-        meeting_id,
-        auth_token.is_some()
-    );
-    let pool = state.db_manager.pool();
-    match MeetingsRepository::update_meeting_title(pool, &meeting_id, &title).await {
-        Ok(true) => {
-            log_info!("Successfully saved meeting title");
-            Ok(serde_json::json!({"message": "Meeting title saved successfully"}))
-        }
-        Ok(false) => {
-            log_error!("No meeting found with id {}", meeting_id);
-            Err(format!("No meeting found with id {}", meeting_id))
-        }
-        Err(e) => {
-            log_error!("Failed to update meeting {}", e);
-            Err(format!("Failed to update meeting: {}", e))
-        }
+    let updated = MeetingsRepository::update_meeting_title(state.db_manager.pool(), &meeting_id, &title)
+        .await
+        .map_err(|e| format!("Failed to update meeting: {}", e))?;
+    if !updated {
+        return Err(format!("No meeting found with id {}", meeting_id));
     }
+    Ok(serde_json::json!({"message": "Meeting title saved successfully"}))
 }
 
 #[tauri::command]
@@ -672,73 +478,28 @@ pub async fn api_save_transcript<R: Runtime>(
     meeting_title: String,
     transcripts: Vec<serde_json::Value>,
     folder_path: Option<String>,
-    auth_token: Option<String>,
+    _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    log_info!(
-        "Transcript save requested; transcript_count={}, folder_configured={}, auth_present={}",
-        transcripts.len(),
-        folder_path.is_some(),
-        auth_token.is_some()
-    );
-
-    // Convert serde_json::Value to TranscriptSegment
     let transcripts_to_save: Vec<TranscriptSegment> = transcripts
         .into_iter()
         .map(serde_json::from_value)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| {
-            log_error!("Failed to parse transcript segments: {}", e);
-            format!(
-                "Invalid transcript data format: {}. Please check the data structure.",
-                e
-            )
-        })?;
-
+        .map_err(|e| format!("Invalid transcript data format: {}. Please check the data structure.", e))?;
 
     let pool = state.db_manager.pool();
+    let meeting_id = TranscriptsRepository::save_transcript(pool, &meeting_title, &transcripts_to_save, folder_path)
+        .await
+        .map_err(|e| format!("Failed to save transcript: {}", e))?;
 
-    // Now, call the repository with the correctly typed data.
-    match TranscriptsRepository::save_transcript(
-        pool,
-        &meeting_title,
-        &transcripts_to_save,
-        folder_path,
-    )
-    .await
-    {
-        Ok(meeting_id) => {
-            // Speaker metadata is a feature-layer hook after the upstream core
-            // transaction commits. A feature-store error never rolls back or
-            // duplicates the successfully saved meeting.
-            if let Err(error) = persist_committed_speaker_metadata(
-                state.speaker_store.pool(),
-                pool,
-                &meeting_id,
-                &transcripts_to_save,
-            )
-            .await
-            {
-                log_error!(
-                    "Meeting {} was saved, but provisional speaker metadata was not: {}",
-                    meeting_id,
-                    error
-                );
-            }
-            log_info!(
-                "Successfully saved transcript and created meeting with id: {}",
-                meeting_id
-            );
-            Ok(serde_json::json!({
-                "status": "success",
-                "message": "Transcript saved successfully",
-                "meeting_id": meeting_id
-            }))
-        }
-        Err(e) => {
-            log_error!("Transcript save failed");
-            Err(format!("Failed to save transcript: {}", e))
-        }
+    // Speaker metadata is a feature-layer hook after the core transaction commits.
+    if let Err(error) = persist_committed_speaker_metadata(state.speaker_store.pool(), pool, &meeting_id, &transcripts_to_save).await {
+        log_error!("Meeting {} was saved, but provisional speaker metadata was not: {}", meeting_id, error);
     }
+    Ok(serde_json::json!({
+        "status": "success",
+        "message": "Transcript saved successfully",
+        "meeting_id": meeting_id
+    }))
 }
 
 async fn persist_committed_speaker_metadata(
@@ -790,52 +551,29 @@ async fn persist_committed_speaker_metadata(
     transaction.commit().await
 }
 
-/// Opens the meeting's recording folder in the system file explorer
 #[tauri::command]
 pub async fn open_meeting_folder<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     meeting_id: String,
 ) -> Result<(), String> {
-    log_info!("open_meeting_folder called for meeting_id: {}", meeting_id);
-
-    let pool = state.db_manager.pool();
-
-    // Get meeting with folder_path
-    let meeting: Option<MeetingModel> = sqlx::query_as(
+    let meeting: MeetingModel = sqlx::query_as(
         "SELECT id, title, created_at, updated_at, folder_path FROM meetings WHERE id = ?",
     )
     .bind(&meeting_id)
-    .fetch_optional(pool)
+    .fetch_optional(state.db_manager.pool())
     .await
-    .map_err(|e| format!("Database error: {}", e))?;
+    .map_err(|e| format!("Database error: {}", e))?
+    .ok_or_else(|| "Meeting not found".to_string())?;
 
-    match meeting {
-        Some(m) => {
-            if let Some(folder_path) = m.folder_path {
-                log_info!("Opening meeting folder; meeting_id={}", meeting_id);
-
-                // Verify folder exists
-                let path = std::path::Path::new(&folder_path);
-                if !path.exists() {
-                    log_warn!("Meeting folder path does not exist; meeting_id={}", meeting_id);
-                    return Err(format!("Recording folder not found: {}", folder_path));
-                }
-
-                crate::utils::open_folder_in_file_manager(path, false)?;
-
-                log_info!("Meeting folder opened; meeting_id={}", meeting_id);
-                Ok(())
-            } else {
-                log_warn!("Meeting {} has no folder_path set", meeting_id);
-                Err("Recording folder path not available for this meeting".to_string())
-            }
-        }
-        None => {
-            log_warn!("Meeting not found: {}", meeting_id);
-            Err("Meeting not found".to_string())
-        }
+    let folder_path = meeting
+        .folder_path
+        .ok_or_else(|| "Recording folder path not available for this meeting".to_string())?;
+    let path = std::path::Path::new(&folder_path);
+    if !path.exists() {
+        return Err(format!("Recording folder not found: {}", folder_path));
     }
+    crate::utils::open_folder_in_file_manager(path, false)
 }
 
 fn parse_external_url(raw: &str) -> Result<url::Url, String> {
@@ -862,10 +600,6 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     .map_err(|error| format!("Failed to open URL: {error}"))?
 }
 
-// ===== CUSTOM OPENAI API COMMANDS =====
-
-/// Saves the custom OpenAI configuration
-/// This configuration is stored as JSON and includes endpoint, apiKey, model, and optional parameters
 #[tauri::command]
 pub async fn api_save_custom_openai_config<R: Runtime>(
     _app: AppHandle<R>,
@@ -877,40 +611,23 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
     temperature: Option<f32>,
     top_p: Option<f32>,
 ) -> Result<serde_json::Value, String> {
-    log_info!(
-        "Custom OpenAI config save requested; endpoint_origin={}, model={}",
-        url_origin_for_log(&endpoint),
-        model
-    );
-
-    // Validate required fields
     if endpoint.trim().is_empty() {
         return Err("Endpoint URL is required".to_string());
     }
     if model.trim().is_empty() {
         return Err("Model name is required".to_string());
     }
-
-    // Validate endpoint URL format
     if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
         return Err("Endpoint must start with http:// or https://".to_string());
     }
-
-    // Validate optional numeric parameters
-    if let Some(temp) = temperature {
-        if !(0.0..=2.0).contains(&temp) {
-            return Err("Temperature must be between 0.0 and 2.0".to_string());
-        }
+    if temperature.is_some_and(|t| !(0.0..=2.0).contains(&t)) {
+        return Err("Temperature must be between 0.0 and 2.0".to_string());
     }
-    if let Some(top) = top_p {
-        if !(0.0..=1.0).contains(&top) {
-            return Err("Top P must be between 0.0 and 1.0".to_string());
-        }
+    if top_p.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
+        return Err("Top P must be between 0.0 and 1.0".to_string());
     }
-    if let Some(tokens) = max_tokens {
-        if tokens < 1 {
-            return Err("Max tokens must be at least 1".to_string());
-        }
+    if max_tokens.is_some_and(|m| m < 1) {
+        return Err("Max tokens must be at least 1".to_string());
     }
 
     let config = CustomOpenAIConfig {
@@ -921,59 +638,22 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
         temperature,
         top_p,
     };
-
-    let pool = state.db_manager.pool();
-
-    match SettingsRepository::save_custom_openai_config(pool, &config).await {
-        Ok(()) => {
-            log_info!(
-                "Custom OpenAI config saved; endpoint_origin={}",
-                url_origin_for_log(&config.endpoint)
-            );
-            Ok(serde_json::json!({
-                "status": "success",
-                "message": "Custom OpenAI configuration saved successfully"
-            }))
-        }
-        Err(e) => {
-            log_error!("Failed to save custom OpenAI config");
-            Err(format!("Failed to save custom OpenAI configuration: {}", e))
-        }
-    }
+    SettingsRepository::save_custom_openai_config(state.db_manager.pool(), &config)
+        .await
+        .map_err(|e| format!("Failed to save custom OpenAI configuration: {}", e))?;
+    Ok(serde_json::json!({ "status": "success", "message": "Custom OpenAI configuration saved successfully" }))
 }
 
-/// Gets the custom OpenAI configuration
 #[tauri::command]
 pub async fn api_get_custom_openai_config<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<CustomOpenAIConfig>, String> {
-    log_info!("api_get_custom_openai_config called");
-
-    let pool = state.db_manager.pool();
-
-    match SettingsRepository::get_custom_openai_config(pool).await {
-        Ok(config) => {
-            if let Some(config) = &config {
-                log_info!(
-                    "Custom OpenAI config loaded; endpoint_origin={}, model={}",
-                    url_origin_for_log(&config.endpoint),
-                    config.model
-                );
-            } else {
-                log_info!("No custom OpenAI config found");
-            }
-            Ok(config)
-        }
-        Err(e) => {
-            log_error!("❌ Failed to get custom OpenAI config: {}", e);
-            Err(format!("Failed to get custom OpenAI configuration: {}", e))
-        }
-    }
+    SettingsRepository::get_custom_openai_config(state.db_manager.pool())
+        .await
+        .map_err(|e| format!("Failed to get custom OpenAI configuration: {}", e))
 }
 
-/// Tests the connection to a custom OpenAI-compatible endpoint
-/// Makes a minimal request to verify the endpoint is reachable and responds correctly
 #[tauri::command]
 pub async fn api_test_custom_openai_connection<R: Runtime>(
     _app: AppHandle<R>,
@@ -982,12 +662,6 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
     model: String,
 ) -> Result<serde_json::Value, String> {
     let endpoint_origin = url_origin_for_log(&endpoint);
-    log_info!(
-        "Custom OpenAI connection test requested; endpoint_origin={}, model={}",
-        endpoint_origin,
-        model
-    );
-
     if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
         return Err("Endpoint must start with http:// or https://".to_string());
     }
@@ -1003,88 +677,43 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
         .timeout(std::time::Duration::from_secs(30))
         .header("Content-Type", "application/json")
         .json(&test_request);
-
     if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
         request = request.header("Authorization", format!("Bearer {}", key));
     }
 
-    match request.send().await {
-        Ok(response) => {
-            let status = response.status();
-            let response_text = response.text().await.unwrap_or_default();
-            log_info!(
-                "Custom OpenAI connection response; endpoint_origin={}, status={}, response_bytes={}",
-                endpoint_origin,
-                status,
-                response_text.len()
-            );
+    let response = request.send().await.map_err(|error| {
+        log_error!("Custom OpenAI connection failed; endpoint_origin={}, error_class={}", endpoint_origin, reqwest_error_class(&error));
+        if error.is_timeout() {
+            "Connection timed out. Please check the endpoint URL.".to_string()
+        } else if error.is_connect() {
+            "Could not connect to endpoint. Please verify the URL is correct and the server is running.".to_string()
+        } else {
+            format!("Connection failed: {}", error)
+        }
+    })?;
 
-            if status.is_success() {
-                match serde_json::from_str::<serde_json::Value>(&response_text) {
-                    Ok(json) if json
-                        .get("choices")
-                        .and_then(serde_json::Value::as_array)
-                        .and_then(|choices| choices.first())
-                        .and_then(|choice| choice.get("message"))
-                        .and_then(|message| {
-                            message
-                                .get("content")
-                                .or_else(|| message.get("reasoning_content"))
-                        })
-                        .is_some() =>
-                    {
-                        log_info!(
-                            "Custom OpenAI connection validated; endpoint_origin={}, status={}",
-                            endpoint_origin,
-                            status
-                        );
-                        Ok(serde_json::json!({
-                            "status": "success",
-                            "message": "Connection successful and response validated",
-                            "http_status": status.as_u16()
-                        }))
-                    }
-                    Ok(_) => {
-                        log_warn!(
-                            "Custom OpenAI response is not compatible; endpoint_origin={}, status={}",
-                            endpoint_origin,
-                            status
-                        );
-                        Err("Endpoint is reachable but doesn't appear to be OpenAI-compatible. Response is missing 'choices' array or 'message.content' / 'message.reasoning_content' field.".to_string())
-                    }
-                    Err(error) => {
-                        log_warn!(
-                            "Custom OpenAI response is invalid JSON; endpoint_origin={}, status={}",
-                            endpoint_origin,
-                            status
-                        );
-                        Err(format!("Endpoint is reachable but returned invalid JSON: {}. Response: {}", error, response_text))
-                    }
-                }
-            } else {
-                log_warn!(
-                    "Custom OpenAI connection failed; endpoint_origin={}, status={}",
-                    endpoint_origin,
-                    status
-                );
-                Err(format!("Connection failed with status {}: {}", status, response_text))
-            }
-        }
-        Err(error) => {
-            log_error!(
-                "Custom OpenAI connection request failed; endpoint_origin={}, error_class={}",
-                endpoint_origin,
-                reqwest_error_class(&error)
-            );
-            if error.is_timeout() {
-                Err("Connection timed out. Please check the endpoint URL.".to_string())
-            } else if error.is_connect() {
-                Err("Could not connect to endpoint. Please verify the URL is correct and the server is running.".to_string())
-            } else {
-                Err(format!("Connection failed: {}", error))
-            }
-        }
+    let status = response.status();
+    let response_text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Connection failed with status {}: {}", status, response_text));
     }
+    let json: serde_json::Value = serde_json::from_str(&response_text)
+        .map_err(|error| format!("Endpoint is reachable but returned invalid JSON: {}. Response: {}", error, response_text))?;
+    let valid = json
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content").or_else(|| message.get("reasoning_content")))
+        .is_some();
+    if !valid {
+        return Err("Endpoint is reachable but doesn't appear to be OpenAI-compatible. Response is missing 'choices' array or 'message.content' / 'message.reasoning_content' field.".to_string());
+    }
+    Ok(serde_json::json!({
+        "status": "success",
+        "message": "Connection successful and response validated",
+        "http_status": status.as_u16()
+    }))
 }
 
 #[cfg(test)]

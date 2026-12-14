@@ -9,23 +9,20 @@
 
 use crate::audio::transcription::{TranscriptResult, TranscriptionError, TranscriptionProvider};
 use crate::gguf_server::{
-    file_ready, gguf, last_log_line, number, run, wait_for, wav,
-    words_on_timeline as map_words_on_timeline, Word,
+    emit_progress, file_ready, gguf, number, remove_model_files, resolve_configured_model,
+    unpack_runtime, wait_for, wav, words_on_timeline as map_words_on_timeline, DownloadGuard,
+    GgufServer, Word,
 };
-use crate::http::{partial, Artifact};
+use crate::http::partial;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager, Runtime};
-use tokio::{
-    process::{Child, Command},
-    sync::Mutex,
-};
+use tauri::{AppHandle, Emitter, Runtime};
+use tokio::{process::Command, sync::Mutex};
 
 #[path = "cohere_artifacts.rs"]
 mod artifacts;
@@ -151,68 +148,8 @@ pub async fn cohere_has_available_models<R: Runtime>(app: AppHandle<R>) -> Resul
     Ok(supported() && MODELS.iter().any(|model| ready(&path, model)))
 }
 
-fn progress<R: Runtime>(app: &AppHandle<R>, model: &str, phase: &str, percent: u64) {
-    let _ = app.emit(
-        "cohere-download-progress",
-        json!({"model": model, "phase": phase, "percent": percent}),
-    );
-}
-
-async fn fetch(
-    url: &str,
-    dest: &Path,
-    artifact: &Artifact,
-    on_progress: impl Fn(u64),
-) -> Result<(), String> {
-    crate::http::fetch_verified_artifact(url, dest, artifact, &CANCEL, on_progress).await
-}
-
 fn model_url(model: &ModelSpec) -> String {
-    format!(
-        "https://huggingface.co/{}/resolve/{}/{}",
-        model.repo, model.revision, model.file.name
-    )
-}
-
-/// Unpacks the CrispASR runtime archive into `runtime/`.
-async fn install_runtime(path: &Path, archive: &Path, runtime: &RuntimeSpec) -> Result<(), String> {
-    let staging = path.join("runtime-staging");
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    tokio::fs::create_dir_all(&staging)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let mut unpack = if cfg!(target_os = "macos") {
-        let mut cmd = Command::new("/usr/bin/tar");
-        cmd.arg("-xzf");
-        cmd
-    } else if cfg!(windows) {
-        let mut cmd = Command::new("tar");
-        cmd.arg("-xf");
-        cmd
-    } else {
-        let mut cmd = Command::new("tar");
-        cmd.arg("-xzf");
-        cmd
-    };
-    unpack.arg(archive).arg("-C").arg(&staging);
-    run(&mut unpack).await?;
-
-    let unpacked = staging.join(runtime.dir);
-    if !unpacked.join(runtime.binary).is_file() {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
-        return Err("The runtime archive has no crispasr program.".into());
-    }
-    let _ = tokio::fs::remove_dir_all(path.join("runtime")).await;
-    tokio::fs::rename(&unpacked, path.join("runtime"))
-        .await
-        .map_err(|e| e.to_string())?;
-    tokio::fs::write(path.join("runtime/.version"), runtime.version)
-        .await
-        .map_err(|e| e.to_string())?;
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    let _ = tokio::fs::remove_file(archive).await;
-    Ok(())
+    format!("https://huggingface.co/{}/resolve/{}/{}", model.repo, model.revision, model.file.name)
 }
 
 async fn install<R: Runtime>(
@@ -221,46 +158,36 @@ async fn install<R: Runtime>(
     model: &ModelSpec,
     runtime: &RuntimeSpec,
 ) -> Result<(), String> {
-    tokio::fs::create_dir_all(path)
-        .await
-        .map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(path).await.map_err(|e| e.to_string())?;
     let total = runtime.archive.size + model.file.size;
     let percent = |bytes: u64| (bytes * 100 / total).min(99);
     let last_emitted = std::sync::Mutex::new(None::<(&'static str, u64)>);
-    let emit_progress = |phase: &'static str, pct: u64| {
+    let emit = |phase: &'static str, pct: u64| {
         let mut last = last_emitted.lock().unwrap();
         if *last != Some((phase, pct)) {
             *last = Some((phase, pct));
-            progress(app, model.id, phase, pct);
+            emit_progress(app, "cohere-download-progress", model.id, phase, pct);
         }
     };
-    let mut done = 0;
     if !runtime_ready(path, runtime) {
-        emit_progress("Downloading runtime", 0);
+        emit("Downloading runtime", 0);
         let archive = path.join(runtime.archive.name);
-        fetch(runtime.url, &archive, &runtime.archive, |bytes| {
-            emit_progress("Downloading runtime", percent(bytes))
+        crate::http::fetch_verified_artifact(runtime.url, &archive, &runtime.archive, &CANCEL, |b| {
+            emit("Downloading runtime", percent(b))
         })
         .await?;
-        install_runtime(path, &archive, runtime).await?;
+        unpack_runtime(path, &archive, runtime.dir, runtime.binary, runtime.version, "The runtime archive has no crispasr program.").await?;
     }
-    done += runtime.archive.size;
+    let done = runtime.archive.size;
     if !file_ready(path, &model.file) {
-        emit_progress("Downloading model", percent(done));
-        fetch(&model_url(model), &gguf(path, &model.file), &model.file, |bytes| {
-            emit_progress("Downloading model", percent(done + bytes))
+        emit("Downloading model", percent(done));
+        crate::http::fetch_verified_artifact(&model_url(model), &gguf(path, &model.file), &model.file, &CANCEL, |b| {
+            emit("Downloading model", percent(done + b))
         })
         .await?;
     }
-    emit_progress("Download complete", 100);
+    emit("Download complete", 100);
     Ok(())
-}
-
-struct DownloadGuard;
-impl Drop for DownloadGuard {
-    fn drop(&mut self) {
-        *DOWNLOADING.lock().unwrap() = None;
-    }
 }
 
 #[tauri::command]
@@ -277,7 +204,7 @@ pub async fn cohere_download_model<R: Runtime>(
         }
         *downloading = Some(spec.id.to_string());
     }
-    let guard = DownloadGuard;
+    let guard = DownloadGuard(&DOWNLOADING);
     let _lock = INSTALL_LOCK.lock().await;
     // Bound after the lock so the download clears before a waiting delete can take the lock.
     let _guard = guard;
@@ -286,10 +213,7 @@ pub async fn cohere_download_model<R: Runtime>(
     }
     CANCEL.store(false, Ordering::SeqCst);
     let result = install(&app, &root(&app)?, spec, runtime).await;
-    let _ = app.emit(
-        "cohere-download-finished",
-        json!({"model": spec.id, "error": result.as_ref().err()}),
-    );
+    let _ = app.emit("cohere-download-finished", json!({"model": spec.id, "error": result.as_ref().err()}));
     result
 }
 
@@ -298,27 +222,12 @@ pub async fn cohere_cancel_download() {
     CANCEL.store(true, Ordering::SeqCst);
 }
 
-/// Removes one model file. Removing the last model also removes the shared
-/// CrispASR runtime and the `cohere` folder.
 async fn delete(path: &Path, model: &ModelSpec) -> Result<(), String> {
-    let file = gguf(path, &model.file);
-    for target in [partial(&file), file] {
-        if target.exists() {
-            tokio::fs::remove_file(&target)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-    }
     let others = MODELS.iter().any(|other| {
         let file = gguf(path, &other.file);
         other.id != model.id && (file.exists() || partial(&file).exists())
     });
-    if !others && path.exists() {
-        tokio::fs::remove_dir_all(path)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    remove_model_files(path, &model.file, others).await
 }
 
 fn lock_model_files_for_delete(
@@ -473,104 +382,30 @@ enum RequestError {
     Server(String),
 }
 
-struct Server {
-    child: Child,
-    base: String,
-    key: String,
-    client: reqwest::Client,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-    }
-}
+struct Server(GgufServer);
 
 impl Server {
-    async fn spawn(
-        path: &Path,
-        model: &ModelSpec,
-        runtime: &RuntimeSpec,
-    ) -> Result<Self, String> {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .map_err(|e| e.to_string())?
-            .port();
-        // Other local programs could reach a loopback port. The key keeps them out.
-        let key: String = rand::random::<[u8; 32]>()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let log_path = path.join("server.log");
-        let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
-
-        let mut command = Command::new(binary(path, runtime));
-        command
-            .arg("--server")
-            .args(["--backend", "cohere_v2"])
-            .arg("-m")
-            .arg(gguf(path, &model.file))
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--lid-backend",
-                "off",
-                "--no-warmup",
-            ])
-            .env("CRISPASR_API_KEYS", &key)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().map_err(|e| e.to_string())?)
-            .stderr(log)
-            .kill_on_drop(true);
-
-        #[cfg(windows)]
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-
-        let child = command.spawn().map_err(|e| e.to_string())?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut server = Self {
-            child,
-            base: format!("http://127.0.0.1:{port}"),
-            key,
-            client,
-        };
-        server.wait_ready(&log_path).await?;
-        Ok(server)
-    }
-
-    async fn wait_ready(&mut self, log_path: &Path) -> Result<(), String> {
-        let started = tokio::time::Instant::now();
-        loop {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                return Err(format!(
-                    "Cohere Transcribe 2 stopped while loading ({status}): {}. See cohere/server.log.",
-                    last_log_line(log_path)
-                ));
-            }
-            let ready = self
-                .client
-                .get(format!("{}/health", self.base))
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-                .map(|response| response.status().is_success())
-                .unwrap_or(false);
-            if ready {
-                return Ok(());
-            }
-            if started.elapsed() > LOAD_TIMEOUT {
-                return Err(
-                    "Cohere Transcribe 2 took too long to load. See cohere/server.log.".into(),
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+    async fn spawn(path: &Path, model: &ModelSpec, runtime: &RuntimeSpec) -> Result<Self, String> {
+        let server = GgufServer::spawn(
+            path,
+            "/health",
+            "Cohere Transcribe 2",
+            "cohere/server.log",
+            LOAD_TIMEOUT,
+            Duration::from_millis(200),
+            |port, key| {
+                let mut cmd = Command::new(binary(path, runtime));
+                cmd.arg("--server")
+                    .args(["--backend", "cohere_v2"])
+                    .arg("-m")
+                    .arg(gguf(path, &model.file))
+                    .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--lid-backend", "off", "--no-warmup"])
+                    .env("CRISPASR_API_KEYS", key);
+                cmd
+            },
+        )
+        .await?;
+        Ok(Self(server))
     }
 
     async fn request(
@@ -580,9 +415,7 @@ impl Server {
         language: Option<&str>,
     ) -> Result<Reply, RequestError> {
         let duration_s = audio.len() as f64 / 16_000.0;
-        // Allow plenty of headroom on CPU-only machines.
-        let timeout =
-            Duration::from_secs(300) + Duration::from_secs_f64(duration_s * 4.0);
+        let timeout = Duration::from_secs(300) + Duration::from_secs_f64(duration_s * 4.0);
         let file = reqwest::multipart::Part::bytes(wav(audio))
             .file_name("audio.wav")
             .mime_str("audio/wav")
@@ -591,16 +424,16 @@ impl Server {
             Job::Text => "json",
             Job::Words => "verbose_json",
         };
-        let lang_value = normalize_language(language).unwrap_or("auto");
         let form = reqwest::multipart::Form::new()
             .part("file", file)
             .text("response_format", format)
-            .text("language", lang_value);
+            .text("language", normalize_language(language).unwrap_or("auto"));
 
         let response = self
+            .0
             .client
-            .post(format!("{}/v1/audio/transcriptions", self.base))
-            .bearer_auth(&self.key)
+            .post(format!("{}/v1/audio/transcriptions", self.0.base))
+            .bearer_auth(&self.0.key)
             .multipart(form)
             .timeout(timeout)
             .send()
@@ -617,7 +450,7 @@ impl Server {
                 .or_else(|| reply.get("error").and_then(Value::as_str))
                 .unwrap_or("no details");
             let error = format!("Cohere Transcribe 2 ({status}): {message}");
-            return Err(match self.child.try_wait() {
+            return Err(match self.0.child.try_wait() {
                 Ok(None) => RequestError::Segment(error),
                 _ => RequestError::Server(error),
             });
@@ -674,18 +507,7 @@ pub async fn configured_provider<R: Runtime>(
     app: &AppHandle<R>,
     requested: Option<&str>,
 ) -> Result<CohereProvider, String> {
-    let selected = match requested {
-        Some(s) => s.to_string(),
-        None => {
-            let config = crate::api::api::api_get_transcript_config(app.clone(), app.state(), None)
-                .await?
-                .ok_or("Select a transcription model.")?;
-            if config.provider != "cohere" {
-                return Err("The saved model is not Cohere Transcribe 2.".into());
-            }
-            config.model
-        }
-    };
+    let selected = resolve_configured_model(app, requested, "cohere", "Cohere Transcribe 2").await?;
     validate_install(app, &selected)?;
     let runtime = current_runtime().ok_or_else(unsupported_message)?;
     let spec = model_spec(&selected).ok_or("Select a Cohere Transcribe 2 model in Settings.")?;

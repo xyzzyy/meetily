@@ -88,106 +88,40 @@ pub struct WhisperEngine {
 }
 
 impl WhisperEngine {
-    /// Detect available GPU acceleration capabilities
-    fn detect_gpu_acceleration() -> bool {
-        match WhisperCompiledBackend::current() {
-            WhisperCompiledBackend::Metal => {
-                log::info!("macOS detected - attempting to enable Metal GPU acceleration");
-                true
-            }
-            WhisperCompiledBackend::Cuda => {
-                log::info!("CUDA feature enabled - attempting GPU acceleration");
-                true
-            }
-            WhisperCompiledBackend::Vulkan => {
-                log::info!("Vulkan feature enabled - attempting GPU acceleration");
-                true
-            }
-            WhisperCompiledBackend::HipBlas => {
-                log::info!("HIP BLAS feature enabled - attempting GPU acceleration");
-                true
-            }
-            WhisperCompiledBackend::Cpu => {
-                log::info!("No GPU acceleration features detected - using CPU processing");
-                false
-            }
-        }
-    }
-
     pub fn new() -> Result<Self> {
         Self::new_with_models_dir(None)
     }
 
-    /// Create a new WhisperEngine with optional custom models directory
-    /// If models_dir is None, uses default location (app data dir for production, local for dev)
     pub fn new_with_models_dir(models_dir: Option<PathBuf>) -> Result<Self> {
-        // PERFORMANCE: Suppress verbose whisper.cpp and Metal logs
-        // These C library logs bypass Rust logging and clutter output
-        // Set environment variables to reduce C library verbosity
-        std::env::set_var("GGML_METAL_LOG_LEVEL", "1"); // 0=off, 1=error, 2=warn, 3=info
-        std::env::set_var("WHISPER_LOG_LEVEL", "1");    // Reduce whisper.cpp verbosity
+        std::env::set_var("GGML_METAL_LOG_LEVEL", "1");
+        std::env::set_var("WHISPER_LOG_LEVEL", "1");
 
-        let models_dir = if let Some(dir) = models_dir {
-            // Use provided directory (for production with app_data_dir)
-            dir
-        } else {
-            // Fallback: determine based on debug/release mode
-            let current_dir = std::env::current_dir()
-                .map_err(|e| anyhow!("Failed to get current directory: {}", e))?;
-
-            // Development: Use frontend/models or backend directories
-            // Production: Use system directories (should be overridden by caller)
-            if cfg!(debug_assertions) {
-                // Development mode - try frontend and backend directories
-                if current_dir.join("models").exists() {
-                    current_dir.join("models")
-                } else if current_dir.join("../models").exists() {
-                    current_dir.join("../models")
-                } else if current_dir.join("backend/whisper-server-package/models").exists() {
-                    current_dir.join("backend/whisper-server-package/models")
-                } else if current_dir.join("../backend/whisper-server-package/models").exists() {
-                    current_dir.join("../backend/whisper-server-package/models")
+        let models_dir = match models_dir {
+            Some(dir) => dir,
+            None if cfg!(debug_assertions) => {
+                let cwd = std::env::current_dir().map_err(|e| anyhow!("Failed to get current directory: {}", e))?;
+                if cwd.join("models").exists() {
+                    cwd.join("models")
+                } else if cwd.join("../models").exists() {
+                    cwd.join("../models")
                 } else {
-                    // Create models directory in current directory for development
-                    current_dir.join("models")
+                    cwd.join("models")
                 }
-            } else {
-                // Production mode fallback (shouldn't reach here, caller should provide path)
-                log::warn!("WhisperEngine: No models directory provided, using fallback path");
-                dirs::data_dir()
-                    .or_else(|| dirs::home_dir())
-                    .ok_or_else(|| anyhow!("Could not find system data directory"))?
-                    .join("Meetily")
-                    .join("models")
             }
+            None => dirs::data_dir()
+                .or_else(dirs::home_dir)
+                .ok_or_else(|| anyhow!("Could not find system data directory"))?
+                .join("Meetily")
+                .join("models"),
         };
-        
-        log::info!("WhisperEngine using models directory: {}", models_dir.display());
-        log::info!("Debug mode: {}", cfg!(debug_assertions));
 
-        // Log acceleration capabilities
-        let gpu_support = Self::detect_gpu_acceleration();
-        log::info!("Hardware acceleration support: {}", if gpu_support { "enabled" } else { "disabled" });
+        log::info!(
+            "WhisperEngine using models directory: {} (backend={})",
+            models_dir.display(),
+            WhisperCompiledBackend::current().as_str()
+        );
 
-        #[cfg(feature = "metal")]
-        log::info!("Apple Metal GPU support: enabled");
-
-        #[cfg(feature = "openblas")]
-        log::info!("OpenBLAS CPU optimization: enabled");
-
-        #[cfg(feature = "coreml")]
-        log::info!("Apple CoreML support: enabled");
-
-        #[cfg(feature = "cuda")]
-        log::info!("NVIDIA CUDA support: enabled");
-
-        #[cfg(feature = "vulkan")]
-        log::info!("Vulkan GPU support: enabled");
-
-        #[cfg(feature = "openmp")]
-        log::info!("OpenMP parallel processing: enabled");
-        
-        let engine = Self {
+        Ok(Self {
             models_dir,
             shared_models_dir: None,
             current_context: Arc::new(RwLock::new(None)),
@@ -196,9 +130,7 @@ impl WhisperEngine {
             active_downloads: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             download_state_test_hook: std::sync::Mutex::new(None),
-        };
-        
-        Ok(engine)
+        })
     }
 
     /// Add an optional shared directory used only for model reads.
@@ -411,138 +343,53 @@ impl WhisperEngine {
         self.current_context.read().await.is_some()
     }
     
-    // Enhanced function to clean repetitive text patterns and meaningless outputs
     fn clean_repetitive_text(text: &str) -> String {
-        if text.is_empty() {
+        if text.is_empty() || Self::is_meaningless_output(text) {
             return String::new();
         }
-
-        // Check for obviously meaningless patterns first
-        if Self::is_meaningless_output(text) {
-            log::debug!(
-                "Filtered meaningless Whisper output text_length={}",
-                text.chars().count()
-            );
-            return String::new();
-        }
-
         let words: Vec<&str> = text.split_whitespace().collect();
         if words.len() < 3 {
             return text.to_string();
         }
-
-        // Enhanced repetition detection with sliding window
-        let cleaned_words = Self::remove_word_repetitions(&words);
-
-        // Remove phrase repetitions with more sophisticated detection
-        let cleaned_words = Self::remove_phrase_repetitions(&cleaned_words);
-
-        // Check for overall repetition ratio
-        let final_text = cleaned_words.join(" ");
+        let mut deduped = words;
+        deduped.dedup();
+        let final_text = Self::remove_phrase_repetitions(&deduped).join(" ");
         if Self::calculate_repetition_ratio(&final_text) > 0.7 {
-            log::debug!(
-                "Filtered repetitive Whisper output text_length={}",
-                final_text.chars().count()
-            );
-            return String::new();
+            String::new()
+        } else {
+            final_text
         }
-
-        final_text
     }
 
-    // Check for obviously meaningless patterns
     fn is_meaningless_output(text: &str) -> bool {
-        let text_lower = text.to_lowercase();
-
-        // Check for common meaningless patterns
-        let meaningless_patterns = [
-            "thank you for watching",
-            "thanks for watching",
-            "like and subscribe",
-            "music playing",
-            "applause",
-            "laughter",
-            "um um um",
-            "uh uh uh",
-            "ah ah ah",
+        const PATTERNS: &[&str] = &[
+            "thank you for watching", "thanks for watching", "like and subscribe",
+            "music playing", "applause", "laughter", "um um um", "uh uh uh", "ah ah ah",
         ];
-
-        for pattern in &meaningless_patterns {
-            if text_lower.contains(pattern) {
-                return true;
-            }
-        }
-
-        // Check if text is mostly the same character or very short repetitive patterns
-        let unique_chars: HashSet<char> = text.chars().collect();
-        if unique_chars.len() <= 3 && text.len() > 10 {
+        let lower = text.to_lowercase();
+        if PATTERNS.iter().any(|p| lower.contains(p)) {
             return true;
         }
-
-        false
+        text.len() > 10 && text.chars().collect::<HashSet<_>>().len() <= 3
     }
 
-    // Enhanced word repetition removal
-    fn remove_word_repetitions<'a>(words: &'a [&'a str]) -> Vec<&'a str> {
-        let mut cleaned_words = Vec::new();
-        let mut i = 0;
-
-        while i < words.len() {
-            let current_word = words[i];
-            let mut repeat_count = 1;
-
-            // Count consecutive repetitions of the same word
-            while i + repeat_count < words.len() && words[i + repeat_count] == current_word {
-                repeat_count += 1;
-            }
-
-            // Be more aggressive: if word is repeated 2+ times, only keep one instance
-            if repeat_count >= 2 {
-                cleaned_words.push(current_word);
-                i += repeat_count;
-            } else {
-                cleaned_words.push(current_word);
-                i += 1;
-            }
-        }
-
-        cleaned_words
-    }
-
-    // Enhanced phrase repetition removal with variable length detection
     fn remove_phrase_repetitions<'a>(words: &'a [&'a str]) -> Vec<&'a str> {
         if words.len() < 4 {
             return words.to_vec();
         }
-
-        let mut final_words = Vec::new();
+        let mut final_words = Vec::with_capacity(words.len());
         let mut i = 0;
-
         while i < words.len() {
-            let mut phrase_found = false;
-
-            // Check for 2-word to 5-word phrase repetitions
-            for phrase_len in 2..=std::cmp::min(5, (words.len() - i) / 2) {
-                if i + phrase_len * 2 <= words.len() {
-                    let phrase1 = &words[i..i + phrase_len];
-                    let phrase2 = &words[i + phrase_len..i + phrase_len * 2];
-
-                    if phrase1 == phrase2 {
-                        // Add the phrase once and skip the repetition
-                        final_words.extend_from_slice(phrase1);
-                        i += phrase_len * 2;
-                        phrase_found = true;
-                        break;
-                    }
-                }
-            }
-
-            if !phrase_found {
+            let matched = (2..=5.min((words.len() - i) / 2))
+                .find(|&len| words[i..i + len] == words[i + len..i + len * 2]);
+            if let Some(len) = matched {
+                final_words.extend_from_slice(&words[i..i + len]);
+                i += len * 2;
+            } else {
                 final_words.push(words[i]);
                 i += 1;
             }
         }
-
         final_words
     }
 
@@ -743,72 +590,39 @@ impl WhisperEngine {
     }
 
     pub async fn delete_model(&self, model_name: &str) -> Result<String> {
-        log::info!("Attempting to delete model: {}", model_name);
-
-        // Get model info to find the file path
-        let model_info = {
-            let models = self.available_models.read().await;
-            models.get(model_name).cloned()
-        };
-
-        let model_info = model_info.ok_or_else(|| anyhow!("Model '{}' not found", model_name))?;
-
-        // Check if model is corrupted before allowing deletion
+        let model_info = self
+            .available_models
+            .read()
+            .await
+            .get(model_name)
+            .cloned()
+            .ok_or_else(|| anyhow!("Model '{}' not found", model_name))?;
         if !model_info.path.starts_with(&self.models_dir) {
             return Err(anyhow!("Shared models are read-only and cannot be deleted"));
         }
-
-        log::info!("Model '{}' has status: {:?}", model_name, model_info.status);
-        match &model_info.status {
-            ModelStatus::Corrupted { file_size, expected_min_size } => {
-                log::info!("Deleting corrupted model '{}' (file size: {} bytes, expected min: {} bytes)",
-                          model_name, file_size, expected_min_size);
-
-                // Delete the file
-                if model_info.path.exists() {
-                    fs::remove_file(&model_info.path).await
-                        .map_err(|e| anyhow!("Failed to delete file '{}': {}", model_info.path.display(), e))?;
-                    log::info!("Successfully deleted corrupted file: {}", model_info.path.display());
-                } else {
-                    log::warn!("File '{}' does not exist, nothing to delete", model_info.path.display());
-                }
-
-                // Update model status to Missing
-                {
-                    let mut models = self.available_models.write().await;
-                    if let Some(model) = models.get_mut(model_name) {
-                        model.status = ModelStatus::Missing;
-                    }
-                }
-
-                Ok(format!("Successfully deleted corrupted model '{}'", model_name))
+        let is_corrupted = match &model_info.status {
+            ModelStatus::Corrupted { .. } => true,
+            ModelStatus::Available => false,
+            other => {
+                return Err(anyhow!(
+                    "Can only delete corrupted or available models. Model '{}' has status: {:?}",
+                    model_name, other
+                ));
             }
-            ModelStatus::Available => {
-                // Allow deletion of available models for testing/cleanup
-                log::info!("Deleting available model '{}' (for cleanup)", model_name);
-
-                if model_info.path.exists() {
-                    fs::remove_file(&model_info.path).await
-                        .map_err(|e| anyhow!("Failed to delete file '{}': {}", model_info.path.display(), e))?;
-                    log::info!("Successfully deleted available model file: {}", model_info.path.display());
-                } else {
-                    log::warn!("File '{}' does not exist, nothing to delete", model_info.path.display());
-                }
-
-                // Update model status to Missing
-                {
-                    let mut models = self.available_models.write().await;
-                    if let Some(model) = models.get_mut(model_name) {
-                        model.status = ModelStatus::Missing;
-                    }
-                }
-
-                Ok(format!("Successfully deleted model '{}'", model_name))
-            }
-            _ => {
-                Err(anyhow!("Can only delete corrupted or available models. Model '{}' has status: {:?}", model_name, model_info.status))
-            }
+        };
+        if model_info.path.exists() {
+            fs::remove_file(&model_info.path)
+                .await
+                .map_err(|e| anyhow!("Failed to delete file '{}': {}", model_info.path.display(), e))?;
         }
+        if let Some(model) = self.available_models.write().await.get_mut(model_name) {
+            model.status = ModelStatus::Missing;
+        }
+        Ok(if is_corrupted {
+            format!("Successfully deleted corrupted model '{}'", model_name)
+        } else {
+            format!("Successfully deleted model '{}'", model_name)
+        })
     }
     
     async fn reserve_active_download(&self, model_name: &str) -> Result<Arc<ActiveDownload>> {
@@ -953,25 +767,13 @@ impl WhisperEngine {
     }
 
     pub async fn download_model(&self, model_name: &str, progress_callback: Option<Box<dyn Fn(u8) + Send>>) -> Result<()> {
-        log::info!("Starting download for model: {}", model_name);
-
-        let model_url = match model_name {
-            "tiny" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
-            "base" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
-            "small" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
-            "medium" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin",
-            "large-v3-turbo" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
-            "large-v3" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin",
-            "tiny-q5_1" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin",
-            "base-q5_1" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
-            "small-q5_1" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
-            "medium-q5_0" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin",
-            "large-v3-turbo-q5_0" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-            "large-v3-q5_0" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
-            _ => return Err(anyhow!("Unsupported model: {}", model_name)),
-        };
-
-        self.download_model_from_url(model_name, model_url, progress_callback).await
+        let filename = WHISPER_MODEL_CATALOG
+            .iter()
+            .find(|(name, ..)| *name == model_name)
+            .map(|(_, filename, ..)| *filename)
+            .ok_or_else(|| anyhow!("Unsupported model: {}", model_name))?;
+        let model_url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}", filename);
+        self.download_model_from_url(model_name, &model_url, progress_callback).await
     }
 
     async fn download_model_from_url(
