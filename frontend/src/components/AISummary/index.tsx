@@ -11,54 +11,39 @@ interface Props {
   error: string | null;
   onSummaryChange: (summary: Summary) => void;
   onRegenerateSummary: () => void;
-  meeting?: {
-    id: string;
-    title: string;
-    created_at: string;
-  };
+  meeting?: { id: string; title: string; created_at: string };
 }
 
-export const AISummary = ({ summary, status, error, onSummaryChange }: Props) => {
-  const generateUniqueId = (sectionKey: string) => {
-    return `${sectionKey}-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-  };
+const DEFAULT_SUMMARY: Summary = {
+  Agenda: { title: 'Agenda', blocks: [] },
+  Decisions: { title: 'Decisions', blocks: [] },
+  ActionItems: { title: 'Action Items', blocks: [] },
+  ClosingRemarks: { title: 'Closing Remarks', blocks: [] },
+};
 
-  const ensureUniqueBlockIds = (summary: Summary): Summary => {
-    // Deep clone to avoid mutating readonly props
-    const updatedSummary: Summary = {};
+const generateUniqueId = (sectionKey: string) =>
+  `${sectionKey}-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 
-    Object.entries(summary).forEach(([sectionKey, section]) => {
-      // Ensure section has blocks array before mapping
-      if (section && Array.isArray(section.blocks)) {
-        updatedSummary[sectionKey] = {
-          ...section,
-          blocks: section.blocks.map(block => ({
-            ...block,
-            id: block.id.includes(sectionKey) ? block.id : generateUniqueId(sectionKey)
-          }))
-        };
-      } else {
-        // Initialize empty blocks array if missing or invalid
-        updatedSummary[sectionKey] = {
-          title: section?.title || sectionKey,
-          blocks: []
-        };
-      }
-    });
-
-    return updatedSummary;
-  };
-
-  const currentSummary = useMemo(() => {
-    if (!summary) {
-      return {
-        Agenda: { title: "Agenda", blocks: [] },
-        Decisions: { title: "Decisions", blocks: [] },
-        ActionItems: { title: "Action Items", blocks: [] },
-        ClosingRemarks: { title: "Closing Remarks", blocks: [] }
-      };
+const focusBlockTextarea = (blockId: string, cursorPos = 0) => {
+  setTimeout(() => {
+    const el = document.querySelector(`[data-block-id="${blockId}"]`) as HTMLTextAreaElement | null;
+    if (el) {
+      el.focus();
+      el.setSelectionRange(cursorPos, cursorPos);
     }
-    return ensureUniqueBlockIds(summary);
+  }, 0);
+};
+
+export const AISummary = ({ summary, status, error, onSummaryChange }: Props) => {
+  const currentSummary = useMemo(() => {
+    if (!summary) return DEFAULT_SUMMARY;
+    const updated: Summary = {};
+    for (const [key, section] of Object.entries(summary)) {
+      updated[key] = section && Array.isArray(section.blocks)
+        ? { ...section, blocks: section.blocks.map(b => ({ ...b, id: b.id.includes(key) ? b.id : generateUniqueId(key) })) }
+        : { title: section?.title || key, blocks: [] };
+    }
+    return updated;
   }, [summary]);
 
   const [selectedBlocks, setSelectedBlocks] = useState<string[]>([]);
@@ -67,504 +52,202 @@ export const AISummary = ({ summary, status, error, onSummaryChange }: Props) =>
   const [dragStartBlock, setDragStartBlock] = useState<string | null>(null);
   const hiddenInputRef = useRef<HTMLTextAreaElement>(null);
 
-  // History management
   const [history, setHistory] = useState<Summary[]>([currentSummary]);
   const [currentHistoryIndex, setCurrentHistoryIndex] = useState(0);
   const [isUndoRedoing, setIsUndoRedoing] = useState(false);
+  const [contextMenu, setContextMenu] = useState({ x: 0, y: 0, visible: false });
 
-  // Add to history when summary changes
   useEffect(() => {
-    if (!isUndoRedoing && summary) {  // Only update history if summary is not null
-      const newHistory = history.slice(0, currentHistoryIndex + 1);
-      newHistory.push(summary);
-      setHistory(newHistory);
-      setCurrentHistoryIndex(newHistory.length - 1);
+    if (!isUndoRedoing && summary) {
+      const next = [...history.slice(0, currentHistoryIndex + 1), summary];
+      setHistory(next);
+      setCurrentHistoryIndex(next.length - 1);
     }
     setIsUndoRedoing(false);
   }, [summary]);
 
-  const handleUndo = useCallback(() => {
-    if (currentHistoryIndex > 0) {
-      setIsUndoRedoing(true);
-      const newIndex = currentHistoryIndex - 1;
-      setCurrentHistoryIndex(newIndex);
-      onSummaryChange(history[newIndex]);
-    }
+  const stepHistory = useCallback((delta: -1 | 1) => {
+    const nextIndex = currentHistoryIndex + delta;
+    if (nextIndex < 0 || nextIndex >= history.length) return;
+    setIsUndoRedoing(true);
+    setCurrentHistoryIndex(nextIndex);
+    onSummaryChange(history[nextIndex]);
   }, [currentHistoryIndex, history, onSummaryChange]);
 
-  const handleRedo = useCallback(() => {
-    if (currentHistoryIndex < history.length - 1) {
-      setIsUndoRedoing(true);
-      const newIndex = currentHistoryIndex + 1;
-      setCurrentHistoryIndex(newIndex);
-      onSummaryChange(history[newIndex]);
+  const findBlock = (blockId: string): { sectionKey: string; index: number } | null => {
+    for (const [sectionKey, section] of Object.entries(currentSummary)) {
+      const index = section.blocks.findIndex(b => b.id === blockId);
+      if (index !== -1) return { sectionKey, index };
     }
-  }, [currentHistoryIndex, history, onSummaryChange]);
-
-  const getAllBlocks = () => {
-    const allBlocks: { id: string; sectionKey: string }[] = [];
-    Object.entries(currentSummary).forEach(([sectionKey, section]) => {
-      section.blocks.forEach(block => {
-        allBlocks.push({ id: block.id, sectionKey });
-      });
-    });
-    return allBlocks;
+    return null;
   };
 
-  const handleBlockNavigate = (blockId: string, direction: 'up' | 'down') => {
-    const allBlocks = getAllBlocks();
-    const currentIndex = allBlocks.findIndex(b => b.id === blockId);
-    
-    if (currentIndex === -1) return;
-    
-    let targetIndex: number;
-    if (direction === 'up') {
-      targetIndex = currentIndex > 0 ? currentIndex - 1 : currentIndex;
-    } else {
-      targetIndex = currentIndex < allBlocks.length - 1 ? currentIndex + 1 : currentIndex;
-    }
-    
-    if (targetIndex !== currentIndex) {
-      const targetBlock = allBlocks[targetIndex];
-      setSelectedBlocks([targetBlock.id]);
-      setLastSelectedBlock(targetBlock.id);
-    }
-  };
+  const getAllBlockIds = () =>
+    Object.values(currentSummary).flatMap(section => section.blocks.map(b => b.id));
 
   const getBlockRange = (startId: string, endId: string) => {
-    const allBlocks = getAllBlocks();
-    const startIndex = allBlocks.findIndex(b => b.id === startId);
-    const endIndex = allBlocks.findIndex(b => b.id === endId);
-    
-    if (startIndex === -1 || endIndex === -1) return [];
-    
-    const start = Math.min(startIndex, endIndex);
-    const end = Math.max(startIndex, endIndex);
-    
-    return allBlocks.slice(start, end + 1).map(b => b.id);
-  };
-
-  const handleBlockMouseDown = (blockId: string, sectionKey: keyof Summary, e: React.MouseEvent<HTMLDivElement>) => {
-    if (!e.shiftKey) {
-      setDragStartBlock(blockId);
-      setLastSelectedBlock(blockId);
-      setSelectedBlocks([blockId]);
-    }
-    setIsDragging(true);
-  };
-
-  const handleBlockMouseEnter = (blockId: string, sectionKey: keyof Summary) => {
-    if (isDragging && dragStartBlock) {
-      const range = getBlockRange(dragStartBlock, blockId);
-      setSelectedBlocks(range);
-    }
-  };
-
-  const handleBlockMouseUp = (blockId: string, sectionKey: keyof Summary, e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.shiftKey && lastSelectedBlock) {
-      const range = getBlockRange(lastSelectedBlock, blockId);
-      setSelectedBlocks(range);
-    }
-    setIsDragging(false);
-  };
-
-  const handleBlockChange = (sectionKey: keyof Summary, blockId: string, newContent: string) => {
-    onSummaryChange({
-      ...currentSummary,
-      [sectionKey]: {
-        ...currentSummary[sectionKey],
-        blocks: currentSummary[sectionKey].blocks.map(block => 
-          block.id === blockId ? { ...block, content: newContent } : block
-        )
-      }
-    });
-  };
-
-  const handleBlockTypeChange = (blockId: string, newType: Block['type']) => {
-    // Find the section key for this block
-    let blockSectionKey: string | null = null;
-    for (const [sectionKey, section] of Object.entries(currentSummary)) {
-      if (section.blocks.some(b => b.id === blockId)) {
-        blockSectionKey = sectionKey;
-        break;
-      }
-    }
-
-    if (!blockSectionKey) return;
-
-    onSummaryChange({
-      ...currentSummary,
-      [blockSectionKey]: {
-        ...currentSummary[blockSectionKey],
-        blocks: currentSummary[blockSectionKey].blocks.map(block => 
-          block.id === blockId ? { ...block, type: newType } : block
-        )
-      }
-    });
-  };
-
-  const handleTitleChange = (sectionKey: keyof Summary, newTitle: string) => {
-    console.log('Title change:', { sectionKey, newTitle });
-    const updatedSummary = {
-      ...currentSummary,
-      [sectionKey]: {
-        ...currentSummary[sectionKey],
-        title: newTitle
-      }
-    };
-    console.log('Updated summary:', updatedSummary);
-    onSummaryChange(updatedSummary);
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent, blockId: string) => {
-    if ((e.key === 'Delete' || e.key === 'Backspace') && selectedBlocks.length > 1) {
-      // Handle multi-block deletion
-      e.preventDefault();
-      handleDeleteSelectedBlocks();
-    }
-  };
-
-  const handleCreateNewBlock = (blockId: string, newBlockContent: string, blockType: Block['type'], currentBlockContent?: string) => {
-    // Find the section key for this block
-    let blockSectionKey: string | null = null;
-    let currentBlockIndex = -1;
-    
-    for (const [sectionKey, section] of Object.entries(currentSummary)) {
-      currentBlockIndex = section.blocks.findIndex(b => b.id === blockId);
-      if (currentBlockIndex !== -1) {
-        blockSectionKey = sectionKey;
-        break;
-      }
-    }
-
-    if (!blockSectionKey) return;
-
-    const currentBlock = currentSummary[blockSectionKey].blocks[currentBlockIndex];
-    if (!currentBlock) return;
-    
-    const newId = generateUniqueId(blockSectionKey);
-    
-    // Update the blocks array for the specific section
-    const updatedBlocks = [...currentSummary[blockSectionKey].blocks];
-    
-    // Get the type of the new block (inherit from current block for bullets)
-    const newBlockType = blockType === 'bullet' ? 'bullet' : 'text';
-    
-    // Update the current block's content if provided
-    if (currentBlockContent !== undefined) {
-      updatedBlocks[currentBlockIndex] = {
-        ...currentBlock,
-        content: currentBlockContent
-      };
-    }
-    
-    // Insert new block after current block
-    updatedBlocks.splice(currentBlockIndex + 1, 0, {
-      id: newId,
-      type: newBlockType,
-      content: newBlockContent,
-      color: currentBlock.color || 'default'
-    });
-    
-    onSummaryChange({
-      ...currentSummary,
-      [blockSectionKey]: {
-        ...currentSummary[blockSectionKey],
-        blocks: updatedBlocks
-      }
-    });
-    
-    // Focus and select the new block
-    setSelectedBlocks([newId]);
-    setLastSelectedBlock(newId);
-    
-    // Use setTimeout to ensure the textarea is mounted
-    setTimeout(() => {
-      const newTextarea = document.querySelector(`[data-block-id="${newId}"]`) as HTMLTextAreaElement;
-      if (newTextarea) {
-        newTextarea.focus();
-        newTextarea.setSelectionRange(0, 0);
-      }
-    }, 0);
-  };
-
-  const handleBlockDelete = (blockId: string, mergeContent?: string) => {
-    // Find the section key for this block
-    let blockSectionKey: string | null = null;
-    let currentBlockIndex = -1;
-
-    for (const [sectionKey, section] of Object.entries(currentSummary)) {
-      currentBlockIndex = section.blocks.findIndex(b => b.id === blockId);
-      if (currentBlockIndex !== -1) {
-        blockSectionKey = sectionKey;
-        break;
-      }
-    }
-
-    if (!blockSectionKey) return;
-
-    const updatedBlocks = [...currentSummary[blockSectionKey].blocks];
-    
-    // If there's content to merge and a previous block exists
-    if (mergeContent && currentBlockIndex > 0) {
-      const previousBlock = updatedBlocks[currentBlockIndex - 1];
-      const previousContent = previousBlock.content;
-      const cursorPosition = previousContent.length;
-      
-      // Update previous block with merged content
-      updatedBlocks[currentBlockIndex - 1] = {
-        ...previousBlock,
-        content: previousContent + mergeContent
-      };
-      
-      // Remove current block
-      updatedBlocks.splice(currentBlockIndex, 1);
-      
-      onSummaryChange({
-        ...currentSummary,
-        [blockSectionKey]: {
-          ...currentSummary[blockSectionKey],
-          blocks: updatedBlocks
-        }
-      });
-
-      // Select the previous block and set cursor at merge point
-      setSelectedBlocks([previousBlock.id]);
-      setLastSelectedBlock(previousBlock.id);
-      
-      // Use setTimeout to ensure the textarea is mounted
-      setTimeout(() => {
-        const textarea = document.querySelector(`[data-block-id="${previousBlock.id}"]`) as HTMLTextAreaElement;
-        if (textarea) {
-          textarea.focus();
-          textarea.setSelectionRange(cursorPosition, cursorPosition);
-        }
-      }, 0);
-    } else {
-      // Just remove the block if no content to merge
-      updatedBlocks.splice(currentBlockIndex, 1);
-      
-      onSummaryChange({
-        ...currentSummary,
-        [blockSectionKey]: {
-          ...currentSummary[blockSectionKey],
-          blocks: updatedBlocks
-        }
-      });
-
-      // Select the previous block if it exists, otherwise the next block
-      if (updatedBlocks.length > 0) {
-        const newSelectedBlock = updatedBlocks[Math.max(0, currentBlockIndex - 1)];
-        setSelectedBlocks([newSelectedBlock.id]);
-        setLastSelectedBlock(newSelectedBlock.id);
-      } else {
-        setSelectedBlocks([]);
-        setLastSelectedBlock(null);
-      }
-    }
+    const ids = getAllBlockIds();
+    const a = ids.indexOf(startId);
+    const b = ids.indexOf(endId);
+    return a === -1 || b === -1 ? [] : ids.slice(Math.min(a, b), Math.max(a, b) + 1);
   };
 
   const getSelectedBlocksContent = useCallback(() => {
-    return selectedBlocks
-      .map(blockId => {
-        for (const [sectionKey, section] of Object.entries(currentSummary)) {
-          const block = section.blocks.find(b => b.id === blockId);
-          if (block) {
-            return block.content;
-          }
-        }
-        return '';
-      })
-      .filter(Boolean)
-      .join('\n');
+    const byId = new Map(Object.values(currentSummary).flatMap(s => s.blocks.map(b => [b.id, b.content] as const)));
+    return selectedBlocks.map(id => byId.get(id) ?? '').filter(Boolean).join('\n');
   }, [selectedBlocks, currentSummary]);
+
+  const updateSection = (sectionKey: keyof Summary, blocks: Block[]) =>
+    onSummaryChange({ ...currentSummary, [sectionKey]: { ...currentSummary[sectionKey], blocks } });
+
+  const handleDeleteSelectedBlocks = () => {
+    const toDelete = new Set(selectedBlocks);
+    const next: Summary = {};
+    for (const [key, section] of Object.entries(currentSummary)) {
+      next[key] = { ...section, blocks: section.blocks.filter(b => !toDelete.has(b.id)) };
+    }
+    onSummaryChange(next);
+    setSelectedBlocks([]);
+    setLastSelectedBlock(null);
+  };
+
+  const handleBlockNavigate = (blockId: string, direction: 'up' | 'down') => {
+    const ids = getAllBlockIds();
+    const idx = ids.indexOf(blockId);
+    if (idx === -1) return;
+    const target = Math.max(0, Math.min(ids.length - 1, idx + (direction === 'up' ? -1 : 1)));
+    if (target !== idx) {
+      setSelectedBlocks([ids[target]]);
+      setLastSelectedBlock(ids[target]);
+    }
+  };
+
+  const handleBlockChange = (sectionKey: keyof Summary, blockId: string, content: string) =>
+    updateSection(sectionKey, currentSummary[sectionKey].blocks.map(b => (b.id === blockId ? { ...b, content } : b)));
+
+  const handleBlockTypeChange = (blockId: string, type: Block['type']) => {
+    const loc = findBlock(blockId);
+    if (loc) updateSection(loc.sectionKey, currentSummary[loc.sectionKey].blocks.map(b => (b.id === blockId ? { ...b, type } : b)));
+  };
+
+  const handleTitleChange = (sectionKey: keyof Summary, title: string) =>
+    onSummaryChange({ ...currentSummary, [sectionKey]: { ...currentSummary[sectionKey], title } });
+
+  const handleCreateNewBlock = (blockId: string, newBlockContent: string, blockType: Block['type'], currentBlockContent?: string) => {
+    const loc = findBlock(blockId);
+    if (!loc) return;
+    const updated = [...currentSummary[loc.sectionKey].blocks];
+    const current = updated[loc.index];
+    if (currentBlockContent !== undefined) updated[loc.index] = { ...current, content: currentBlockContent };
+    const newId = generateUniqueId(loc.sectionKey);
+    updated.splice(loc.index + 1, 0, {
+      id: newId,
+      type: blockType === 'bullet' ? 'bullet' : 'text',
+      content: newBlockContent,
+      color: current.color || 'default',
+    });
+    updateSection(loc.sectionKey, updated);
+    setSelectedBlocks([newId]);
+    setLastSelectedBlock(newId);
+    focusBlockTextarea(newId, 0);
+  };
+
+  const handleBlockDelete = (blockId: string, mergeContent?: string) => {
+    const loc = findBlock(blockId);
+    if (!loc) return;
+    const updated = [...currentSummary[loc.sectionKey].blocks];
+    if (mergeContent && loc.index > 0) {
+      const prev = updated[loc.index - 1];
+      const cursor = prev.content.length;
+      updated[loc.index - 1] = { ...prev, content: prev.content + mergeContent };
+      updated.splice(loc.index, 1);
+      updateSection(loc.sectionKey, updated);
+      setSelectedBlocks([prev.id]);
+      setLastSelectedBlock(prev.id);
+      focusBlockTextarea(prev.id, cursor);
+    } else {
+      updated.splice(loc.index, 1);
+      updateSection(loc.sectionKey, updated);
+      const next = updated[Math.max(0, loc.index - 1)];
+      setSelectedBlocks(next ? [next.id] : []);
+      setLastSelectedBlock(next ? next.id : null);
+    }
+  };
 
   useEffect(() => {
     if (hiddenInputRef.current && selectedBlocks.length > 1) {
-      const content = getSelectedBlocksContent();
-      hiddenInputRef.current.value = content;
+      hiddenInputRef.current.value = getSelectedBlocksContent();
       hiddenInputRef.current.select();
     }
   }, [selectedBlocks, getSelectedBlocksContent]);
 
   useEffect(() => {
-    const handleMouseUp = () => {
-      setIsDragging(false);
-    };
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey)) {
+    const onMouseUp = () => setIsDragging(false);
+    const onClick = () => setContextMenu(prev => ({ ...prev, visible: false }));
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey) {
         if (e.key === 'z') {
           e.preventDefault();
-          if (e.shiftKey) {
-            handleRedo();
-          } else {
-            handleUndo();
-          }
+          stepHistory(e.shiftKey ? 1 : -1);
         } else if (e.key === 'c') {
-          const blockContents = selectedBlocks.map(blockId => {
-            for (const [sectionKey, section] of Object.entries(currentSummary)) {
-              const block = section.blocks.find(b => b.id === blockId);
-              if (block) {
-                return block.content;
-              }
-            }
-            return '';
-          }).filter(Boolean);
-
-          navigator.clipboard.writeText(blockContents.join('\n'));
+          navigator.clipboard.writeText(getSelectedBlocksContent());
         }
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedBlocks.length > 1) {
         e.preventDefault();
         handleDeleteSelectedBlocks();
       }
     };
-
-    document.addEventListener('mouseup', handleMouseUp);
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('mouseup', onMouseUp);
+    document.addEventListener('click', onClick);
+    document.addEventListener('keydown', onKeyDown);
     return () => {
-      document.removeEventListener('mouseup', handleMouseUp);
-      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('mouseup', onMouseUp);
+      document.removeEventListener('click', onClick);
+      document.removeEventListener('keydown', onKeyDown);
     };
-  }, [selectedBlocks, currentSummary, handleUndo, handleRedo]);
-
-  const handleDeleteSelectedBlocks = () => {
-    // Group selected blocks by section
-    const blocksBySection = new Map<string, string[]>();
-    selectedBlocks.forEach(blockId => {
-      Object.entries(currentSummary).forEach(([sectionKey, section]) => {
-        if (section.blocks.some(b => b.id === blockId)) {
-          const blocks = blocksBySection.get(sectionKey) || [];
-          blocks.push(blockId);
-          blocksBySection.set(sectionKey, blocks);
-        }
-      });
-    });
-
-    // Create new summary with blocks removed
-    const newSummary = { ...currentSummary };
-    blocksBySection.forEach((blockIds, sectionKey) => {
-      newSummary[sectionKey] = {
-        ...newSummary[sectionKey],
-        blocks: newSummary[sectionKey].blocks.filter(b => !blockIds.includes(b.id))
-      };
-    });
-
-    onSummaryChange(newSummary);
-    setSelectedBlocks([]);
-    setLastSelectedBlock(null);
-  };
-
-  // Context menu state
-  const [contextMenu, setContextMenu] = useState<{
-    x: number;
-    y: number;
-    visible: boolean;
-  }>({ x: 0, y: 0, visible: false });
-
-  // Close context menu when clicking outside
-  useEffect(() => {
-    const handleClickOutside = () => {
-      setContextMenu(prev => ({ ...prev, visible: false }));
-    };
-    document.addEventListener('click', handleClickOutside);
-    return () => document.removeEventListener('click', handleClickOutside);
-  }, []);
+  }, [selectedBlocks, currentSummary, stepHistory, getSelectedBlocksContent]);
 
   const handleContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
-    
-    const menuWidth = 160;
-    const menuHeight = 80; // Approximate height for 2 items
-    
-    let x = e.clientX;
-    let y = e.clientY;
-    
-    // Check right boundary
-    if (x + menuWidth > window.innerWidth) {
-      x = window.innerWidth - menuWidth - 10;
-    }
-    
-    // Check bottom boundary
-    if (y + menuHeight > window.innerHeight) {
-      y = window.innerHeight - menuHeight - 10;
-    }
-    
-    // Check left boundary
-    if (x < 10) {
-      x = 10;
-    }
-    
-    // Check top boundary
-    if (y < 10) {
-      y = 10;
-    }
-    
     setContextMenu({
-      x,
-      y,
-      visible: true
+      x: Math.max(10, Math.min(e.clientX, window.innerWidth - 170)),
+      y: Math.max(10, Math.min(e.clientY, window.innerHeight - 90)),
+      visible: true,
     });
   };
 
-  const handleCopyBlocks = useCallback(() => {
-    const content = getSelectedBlocksContent();
-    navigator.clipboard.writeText(content);
-    setContextMenu(prev => ({ ...prev, visible: false }));
-  }, [getSelectedBlocksContent]);
-
-  const handleDeleteBlocks = () => {
-    handleDeleteSelectedBlocks();
-    setContextMenu(prev => ({ ...prev, visible: false }));
-  };
-
-  const handleSectionDelete = (sectionKey: keyof Summary) => {
-    const newSummary = { ...currentSummary };
-    delete newSummary[sectionKey];
-    onSummaryChange(newSummary);
-  };
-
-  const renderErrorState = () => (
-    <div className="w-full p-4 bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/30 rounded-lg">
-      <div className="flex items-center mb-2">
-        <AlertTriangle className="h-5 w-5 text-red-500 dark:text-red-400 mr-2" />
-        <h3 className="text-red-700 dark:text-red-300 font-medium">Error Generating Summary</h3>
-      </div>
-      <p className="text-red-600 dark:text-red-400 text-sm">{error}</p>
-      <p className="text-red-500 dark:text-red-400 text-xs mt-2">Please check your model configuration and API keys, or try again.</p>
-    </div>
-  );
-
-  const renderLoadingState = () => (
-    <div className="w-full p-4 bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/30 rounded-lg">
-      <div className="flex items-center space-x-3">
-        <div className="animate-spin rounded-full h-5 w-5 border-2 border-blue-500 border-t-transparent"></div>
-        <div>
-          <h3 className="text-blue-700 dark:text-blue-300 font-medium">
-            {status === 'processing' ? 'Processing Transcript' : 'Generating Summary'}
-          </h3>
-          <p className="text-blue-600 dark:text-blue-400 text-sm">
-            {status === 'processing' 
-              ? 'Analyzing your transcript...' 
-              : 'Creating a detailed summary of your meeting...'}
-          </p>
-        </div>
-      </div>
-    </div>
-  );
-
   if (error) {
-    return renderErrorState();
+    return (
+      <div className="w-full p-4 bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/30 rounded-lg">
+        <div className="flex items-center mb-2">
+          <AlertTriangle className="h-5 w-5 text-red-500 dark:text-red-400 mr-2" />
+          <h3 className="text-red-700 dark:text-red-300 font-medium">Error Generating Summary</h3>
+        </div>
+        <p className="text-red-600 dark:text-red-400 text-sm">{error}</p>
+        <p className="text-red-500 dark:text-red-400 text-xs mt-2">Please check your model configuration and API keys, or try again.</p>
+      </div>
+    );
   }
 
   if (status === 'processing' || status === 'summarizing' || status === 'regenerating') {
-    return renderLoadingState();
+    return (
+      <div className="w-full p-4 bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/30 rounded-lg">
+        <div className="flex items-center space-x-3">
+          <div className="animate-spin rounded-full h-5 w-5 border-2 border-blue-500 border-t-transparent" />
+          <div>
+            <h3 className="text-blue-700 dark:text-blue-300 font-medium">
+              {status === 'processing' ? 'Processing Transcript' : 'Generating Summary'}
+            </h3>
+            <p className="text-blue-600 dark:text-blue-400 text-sm">
+              {status === 'processing' ? 'Analyzing your transcript...' : 'Creating a detailed summary of your meeting...'}
+            </p>
+          </div>
+        </div>
+      </div>
+    );
   }
 
-  const hasContent = Object.values(currentSummary).some(section => 
-    section?.blocks?.length > 0 && section?.blocks?.some(block => block.content.trim())
-  );
-
+  const hasContent = Object.values(currentSummary).some(s => s?.blocks?.some(b => b.content.trim()));
   if (!hasContent && status === 'completed') {
     return (
       <div className="w-full p-4 bg-gray-50 dark:bg-ink-800/50 border border-gray-200 dark:border-ink-800 rounded-lg text-center">
@@ -576,39 +259,26 @@ export const AISummary = ({ summary, status, error, onSummaryChange }: Props) =>
 
   return (
     <div className="relative">
-
-      
       {selectedBlocks.length > 1 && (
-        <textarea
-          ref={hiddenInputRef}
-          className="sr-only"
-          readOnly
-          value={getSelectedBlocksContent()}
-          tabIndex={-1}
-        />
+        <textarea ref={hiddenInputRef} className="sr-only" readOnly value={getSelectedBlocksContent()} tabIndex={-1} />
       )}
-      
-      {/* Context Menu */}
+
       {contextMenu.visible && selectedBlocks.length > 0 && (
         <div
-          className="fixed z-50 bg-white dark:bg-ink-900 shadow-lg rounded-lg py-1 min-w-[160px] border border-gray-200 dark:border-ink-800
-                     animate-in fade-in zoom-in-95 duration-150"
-          style={{ 
-            left: contextMenu.x, 
-            top: contextMenu.y
-          }}
+          className="fixed z-50 bg-white dark:bg-ink-900 shadow-lg rounded-lg py-1 min-w-[160px] border border-gray-200 dark:border-ink-800 animate-in fade-in zoom-in-95 duration-150"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
           onClick={e => e.stopPropagation()}
         >
           <button
             className="w-full px-4 py-2 text-left hover:bg-gray-100 dark:hover:bg-ink-800 flex items-center space-x-2"
-            onClick={handleCopyBlocks}
+            onClick={() => { navigator.clipboard.writeText(getSelectedBlocksContent()); setContextMenu(p => ({ ...p, visible: false })); }}
           >
             <span className="text-gray-600 dark:text-ink-300">📋</span>
             <span>Copy {selectedBlocks.length > 1 ? `${selectedBlocks.length} blocks` : 'block'}</span>
           </button>
           <button
             className="w-full px-4 py-2 text-left hover:bg-gray-100 dark:hover:bg-ink-800 text-red-600 dark:text-red-400 flex items-center space-x-2"
-            onClick={handleDeleteBlocks}
+            onClick={() => { handleDeleteSelectedBlocks(); setContextMenu(p => ({ ...p, visible: false })); }}
           >
             <span>🗑️</span>
             <span>Delete {selectedBlocks.length > 1 ? `${selectedBlocks.length} blocks` : 'block'}</span>
@@ -618,30 +288,37 @@ export const AISummary = ({ summary, status, error, onSummaryChange }: Props) =>
 
       {Object.keys(currentSummary)
         .filter(key => currentSummary[key]?.blocks?.length > 0)
-        .map(key => {
-          const section = currentSummary[key];
-          return (
-            <Section
-              key={key}
-              section={section}
-              sectionKey={key}
-              selectedBlocks={selectedBlocks}
-              onBlockTypeChange={handleBlockTypeChange}
-              onBlockChange={(blockId, content) => handleBlockChange(key, blockId, content)}
-              onBlockMouseDown={(blockId, e) => handleBlockMouseDown(blockId, key, e)}
-              onBlockMouseEnter={(blockId) => handleBlockMouseEnter(blockId, key)}
-              onBlockMouseUp={(blockId, e) => handleBlockMouseUp(blockId, key, e)}
-              onKeyDown={handleKeyDown}
-              onTitleChange={handleTitleChange}
-              onSectionDelete={handleSectionDelete}
-              onBlockDelete={(blockId, mergeContent) => handleBlockDelete(blockId, mergeContent)}
-              onContextMenu={handleContextMenu}
-              onBlockNavigate={(blockId, direction) => handleBlockNavigate(blockId, direction)}
-              onCreateNewBlock={handleCreateNewBlock}
-            />
-          );
-        })}
-
+        .map(key => (
+          <Section
+            key={key}
+            section={currentSummary[key]}
+            sectionKey={key}
+            selectedBlocks={selectedBlocks}
+            onBlockTypeChange={handleBlockTypeChange}
+            onBlockChange={(blockId, content) => handleBlockChange(key, blockId, content)}
+            onBlockMouseDown={(blockId, e) => {
+              if (!e.shiftKey) { setDragStartBlock(blockId); setLastSelectedBlock(blockId); setSelectedBlocks([blockId]); }
+              setIsDragging(true);
+            }}
+            onBlockMouseEnter={blockId => { if (isDragging && dragStartBlock) setSelectedBlocks(getBlockRange(dragStartBlock, blockId)); }}
+            onBlockMouseUp={(blockId, e) => {
+              if (e.shiftKey && lastSelectedBlock) setSelectedBlocks(getBlockRange(lastSelectedBlock, blockId));
+              setIsDragging(false);
+            }}
+            onKeyDown={e => {
+              if ((e.key === 'Delete' || e.key === 'Backspace') && selectedBlocks.length > 1) {
+                e.preventDefault();
+                handleDeleteSelectedBlocks();
+              }
+            }}
+            onTitleChange={handleTitleChange}
+            onSectionDelete={sectionKey => { const next = { ...currentSummary }; delete next[sectionKey]; onSummaryChange(next); }}
+            onBlockDelete={handleBlockDelete}
+            onContextMenu={handleContextMenu}
+            onBlockNavigate={handleBlockNavigate}
+            onCreateNewBlock={handleCreateNewBlock}
+          />
+        ))}
     </div>
   );
 };

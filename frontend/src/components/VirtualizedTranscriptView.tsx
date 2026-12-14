@@ -391,9 +391,28 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
         }
     }, [scrollToTime, scrollToKey, segments, hasMore, isLoadingMore, onLoadMore, useVirtualization, virtualizer, loadRecheck]);
 
+    const renderSegment = (segment: TranscriptSegmentData) => (
+        <TranscriptSegment
+            id={segment.id}
+            timestamp={segment.timestamp}
+            endTime={segment.endTime}
+            text={getDisplayText(segment)}
+            confidence={segment.confidence}
+            speakerLabel={segment.speaker_label}
+            speakerColor={segment.speaker_color}
+            isOverlap={segment.is_overlap}
+            diarizationStatus={segment.diarization_status}
+            diarizationMethod={segment.diarization_method}
+            isStreaming={streamingSegmentId === segment.id}
+            showConfidence={showConfidence}
+            selected={selectedSegmentIds?.has(segment.id)}
+            onToggle={onToggleSegment}
+            highlighted={highlightedSegmentId === segment.id}
+        />
+    );
+
     return (
         <div ref={scrollRef} data-transcript-scroll-container className="flex flex-col h-full overflow-y-auto px-4 py-2">
-            {/* Recording Status Bar - Sticky at top, always visible when recording */}
             <AnimatePresence>
                 {isRecording && (
                     <div className="sticky top-0 z-10 bg-white dark:bg-ink-900 pb-2">
@@ -402,10 +421,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                 )}
             </AnimatePresence>
 
-            {/* Content - add padding when recording to prevent overlap */}
             <div className={isRecording ? 'pt-2' : ''}>
             {segments.length === 0 ? (
-                // Empty state
                 <motion.div
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
@@ -414,7 +431,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                     {isRecording ? (
                         <>
                             <div className="flex items-center justify-center mb-3">
-                                <div className={`w-3 h-3 rounded-full ${isPaused ? 'bg-orange-500' : 'bg-blue-500 animate-pulse'}`}></div>
+                                <div className={`w-3 h-3 rounded-full ${isPaused ? 'bg-orange-500' : 'bg-blue-500 animate-pulse'}`} />
                             </div>
                             <p className="text-sm text-gray-600 dark:text-ink-300">
                                 {isPaused ? 'Recording paused' : 'Listening for speech...'}
@@ -430,122 +447,46 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                         </>
                     )}
                 </motion.div>
-            ) : useVirtualization ? (
-                // Virtualized rendering for large lists
-                <>
-                    <div
-                        style={{
-                            height: virtualizer.getTotalSize(),
-                            width: "100%",
-                            position: "relative",
-                        }}
-                    >
-                        {virtualizer.getVirtualItems().map((virtualRow) => {
-                            const segment = segments[virtualRow.index];
-                            const isStreaming = streamingSegmentId === segment.id;
-
-                            return (
-                                <div
-                                    key={segment.id}
-                                    data-index={virtualRow.index}
-                                    ref={virtualizer.measureElement}
-                                    style={{
-                                        position: "absolute",
-                                        top: 0,
-                                        left: 0,
-                                        width: "100%",
-                                        transform: `translateY(${virtualRow.start}px)`,
-                                    }}
-                                >
-                                    <TranscriptSegment
-                                        id={segment.id}
-                                        timestamp={segment.timestamp}
-                                        endTime={segment.endTime}
-                                        text={getDisplayText(segment)}
-                                        confidence={segment.confidence}
-                                        speakerLabel={segment.speaker_label}
-                                        speakerColor={segment.speaker_color}
-                                        isOverlap={segment.is_overlap}
-                                        diarizationStatus={segment.diarization_status}
-                                        diarizationMethod={segment.diarization_method}
-                                        isStreaming={isStreaming}
-                                        showConfidence={showConfidence}
-                                        selected={selectedSegmentIds?.has(segment.id)}
-                                        onToggle={onToggleSegment}
-                                        highlighted={highlightedSegmentId === segment.id}
-                                    />
-                                </div>
-                            );
-                        })}
-                    </div>
-
-                    {/* Infinite scroll trigger and loading indicator */}
-                    {(hasMore || isLoadingMore) && !isRecording && segments.length > 0 && (
-                        <div ref={loadMoreTriggerRef} className="flex justify-center items-center py-4 mt-2">
-                            {isLoadingMore ? (
-                                <div className="flex items-center gap-2 text-gray-500 dark:text-ink-400">
-                                    <div className="w-4 h-4 border-2 border-gray-300 dark:border-ink-700 border-t-gray-600 dark:border-t-ink-300 rounded-full animate-spin" />
-                                    <span className="text-sm">Loading more...</span>
-                                </div>
-                            ) : hasMore && totalCount > 0 ? (
-                                <span className="text-sm text-gray-400">
-                                    Showing {loadedCount} of {totalCount} segments
-                                </span>
-                            ) : null}
-                        </div>
-                    )}
-
-                    {/* Listening indicator when recording */}
-                    {!isStopping && isRecording && !isPaused && !isProcessing && segments.length > 0 && (
-                        <motion.div
-                            initial={{ opacity: 0 }}
-                            animate={{ opacity: 1 }}
-                            exit={{ opacity: 0 }}
-                            className="flex items-center gap-2 mt-4 text-gray-500 dark:text-ink-400"
-                        >
-                            <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse"></div>
-                            <span className="text-sm">Listening...</span>
-                        </motion.div>
-                    )}
-                </>
             ) : (
-                // Simple rendering for small lists (better animations)
                 <>
-                    <div className="space-y-1">
-                        {segments.map((segment) => {
-                            const isStreaming = streamingSegmentId === segment.id;
-
-                            return (
+                    {useVirtualization ? (
+                        <div style={{ height: virtualizer.getTotalSize(), width: "100%", position: "relative" }}>
+                            {virtualizer.getVirtualItems().map((virtualRow) => {
+                                const segment = segments[virtualRow.index];
+                                return (
+                                    <div
+                                        key={segment.id}
+                                        data-index={virtualRow.index}
+                                        ref={virtualizer.measureElement}
+                                        style={{
+                                            position: "absolute",
+                                            top: 0,
+                                            left: 0,
+                                            width: "100%",
+                                            transform: `translateY(${virtualRow.start}px)`,
+                                        }}
+                                    >
+                                        {renderSegment(segment)}
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    ) : (
+                        <div className="space-y-1">
+                            {segments.map((segment) => (
                                 <motion.div
                                     key={segment.id}
                                     initial={{ opacity: 0, y: 5 }}
                                     animate={{ opacity: 1, y: 0 }}
                                     transition={{ duration: 0.15 }}
                                 >
-                                    <TranscriptSegment
-                                        id={segment.id}
-                                        timestamp={segment.timestamp}
-                                        endTime={segment.endTime}
-                                        text={getDisplayText(segment)}
-                                        confidence={segment.confidence}
-                                        speakerLabel={segment.speaker_label}
-                                        speakerColor={segment.speaker_color}
-                                        isOverlap={segment.is_overlap}
-                                        diarizationStatus={segment.diarization_status}
-                                        diarizationMethod={segment.diarization_method}
-                                        isStreaming={isStreaming}
-                                        showConfidence={showConfidence}
-                                        selected={selectedSegmentIds?.has(segment.id)}
-                                        onToggle={onToggleSegment}
-                                        highlighted={highlightedSegmentId === segment.id}
-                                    />
+                                    {renderSegment(segment)}
                                 </motion.div>
-                            );
-                        })}
-                    </div>
+                            ))}
+                        </div>
+                    )}
 
-                    {/* Infinite scroll trigger (for small lists that grow) */}
-                    {(hasMore || isLoadingMore) && !isRecording && segments.length > 0 && (
+                    {(hasMore || isLoadingMore) && !isRecording && (
                         <div ref={loadMoreTriggerRef} className="flex justify-center items-center py-4 mt-2">
                             {isLoadingMore ? (
                                 <div className="flex items-center gap-2 text-gray-500 dark:text-ink-400">
@@ -560,15 +501,14 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                         </div>
                     )}
 
-                    {/* Listening indicator when recording */}
-                    {!isStopping && isRecording && !isPaused && !isProcessing && segments.length > 0 && (
+                    {!isStopping && isRecording && !isPaused && !isProcessing && (
                         <motion.div
                             initial={{ opacity: 0 }}
                             animate={{ opacity: 1 }}
                             exit={{ opacity: 0 }}
                             className="flex items-center gap-2 mt-4 text-gray-500 dark:text-ink-400"
                         >
-                            <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse"></div>
+                            <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse" />
                             <span className="text-sm">Listening...</span>
                         </motion.div>
                     )}

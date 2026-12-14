@@ -20,6 +20,12 @@ import { useSpeakerRefinementAvailability } from '@/hooks/useSpeakerRefinementAv
 const isTimingMismatch = (error: unknown) =>
   String(error ?? '').includes('Speaker analysis did not cover enough of the existing transcript');
 
+const ACTIVE_REFINEMENT_STATUSES = new Set([
+  'processing', 'preparing_models', 'rebuilding_windows', 'transcribing_windows', 'saving',
+]);
+const RETRYABLE_STATUSES = new Set(['fallback_to_live', 'needs_review', 'failed', 'cancelled']);
+const ATTENTION_STATUSES = new Set([...RETRYABLE_STATUSES, 'recovery_required']);
+
 interface TranscriptPanelProps {
   transcripts: Transcript[];
   customPrompt: string;
@@ -140,17 +146,22 @@ export function TranscriptPanel({
     ? totalCount ?? convertedSegments.length
     : transcripts.length;
 
-  const refinementActive = isStartingDiarization || [
-    'processing', 'preparing_models', 'rebuilding_windows', 'transcribing_windows', 'saving',
-  ].includes(diarizationStatus?.currentStatus || '');
+  const refinementActive = isStartingDiarization || ACTIVE_REFINEMENT_STATUSES.has(diarizationStatus?.currentStatus || '');
   const recoveryRequired = diarizationStatus?.currentStatus === 'recovery_required';
+  const statusNeedsAttention = Boolean(diarizationStatus && ATTENTION_STATUSES.has(diarizationStatus.currentStatus));
   // Enhance holds the meeting's edit lock until it finishes.
   const editsDisabled = refinementActive || recoveryRequired || enhancementProgress !== null || savingSpeakerId !== null
     || attributingSpeakerId !== null || isApplyingCorrection || isMerging;
-  const beginEdit = () => {
-    if (editsDisabled || mutationInFlight.current) return false;
+  const runMutation = async <T,>(setBusy: (busy: boolean) => void, work: () => Promise<T>): Promise<T | undefined> => {
+    if (editsDisabled || mutationInFlight.current) return undefined;
     mutationInFlight.current = true;
-    return true;
+    setBusy(true);
+    try {
+      return await work();
+    } finally {
+      setBusy(false);
+      mutationInFlight.current = false;
+    }
   };
 
   useEffect(() => {
@@ -228,65 +239,56 @@ export function TranscriptPanel({
     return () => { disposed = true; unlisten?.(); };
   }, [isRecording, loadSpeakers, meetingId, onRefetchTranscripts, usePagination]);
 
-  const runDiarization = async (retry: boolean) => {
-    if (!meetingId || !diarizationEnabled || !refinementSupported || !beginEdit()) return;
-    setIsStartingDiarization(true);
+  const runDiarization = (retry: boolean) => {
+    if (!meetingId || !diarizationEnabled || !refinementSupported) return;
     const command = retry ? 'retry_final_diarization' : 'start_final_diarization';
-    try {
+    return runMutation(setIsStartingDiarization, async () => {
       try {
-        await invoke(command, { request: { meetingId, overwriteManualEdits: false } });
+        try {
+          await invoke(command, { request: { meetingId, overwriteManualEdits: false } });
+        } catch (error) {
+          if (!String(error).includes('manual speaker edits')) throw error;
+          const overwrite = await confirm(
+            'This run will replace your manual speaker corrections. Continue?',
+            { title: 'Replace manual speaker edits?', kind: 'warning' }
+          );
+          if (!overwrite) return;
+          await invoke(command, { request: { meetingId, overwriteManualEdits: true } });
+        }
+        await onRefetchTranscripts?.();
+        await loadSpeakers();
       } catch (error) {
-        if (!String(error).includes('manual speaker edits')) throw error;
-        const overwrite = await confirm(
-          'This run will replace your manual speaker corrections. Continue?',
-          { title: 'Replace manual speaker edits?', kind: 'warning' }
-        );
-        if (!overwrite) return;
-        await invoke(command, { request: { meetingId, overwriteManualEdits: true } });
+        if (isTimingMismatch(error)) {
+          setDiarizationStatus({ meetingId, currentStatus: 'fallback_to_live', progress: 100, failureReason: String(error) });
+          toast.error('Speaker labels could not be matched to this transcript', {
+            description: 'The saved transcript and labels were kept. Enhance can rebuild the text and timing from the recording.',
+            ...(canEnhance ? { action: { label: 'Enhance', onClick: showEnhancement } } : {}),
+          });
+        } else {
+          toast.error('Speaker processing could not finish', { description: String(error) });
+        }
       }
-      await onRefetchTranscripts?.();
-      await loadSpeakers();
-    } catch (error) {
-      if (isTimingMismatch(error)) {
-        setDiarizationStatus({ meetingId, currentStatus: 'fallback_to_live', progress: 100, failureReason: String(error) });
-        toast.error('Speaker labels could not be matched to this transcript', {
-          description: 'The saved transcript and labels were kept. Enhance can rebuild the text and timing from the recording.',
-          ...(canEnhance ? { action: { label: 'Enhance', onClick: showEnhancement } } : {}),
-        });
-      } else {
-        toast.error('Speaker processing could not finish', { description: String(error) });
-      }
-    } finally {
-      setIsStartingDiarization(false);
-      mutationInFlight.current = false;
-    }
+    });
   };
 
-  const mergeSpeaker = async () => {
-    if (!meetingId || !mergingSpeakerId || !mergeTargetId || editsDisabled) return;
+  const mergeSpeaker = () => {
+    if (!meetingId || !mergingSpeakerId || !mergeTargetId) return;
     const target = speakers.find(speaker => speaker.speakerId === mergeTargetId);
-    if (!target || !beginEdit()) return;
-    setIsMerging(true);
-    try {
-      await invoke('merge_speakers', {
-        request: {
-          meetingId,
-          sourceSpeakerIds: [mergingSpeakerId],
-          targetSpeakerId: target.speakerId,
-          targetLabel: target.speakerLabel,
-        }
-      });
-      setMergingSpeakerId(null);
-      setMergeTargetId('');
-      await onRefetchTranscripts?.();
-      await loadSpeakers();
-      toast.success('Speakers merged');
-    } catch (error) {
-      toast.error('Could not merge speakers', { description: String(error) });
-    } finally {
-      setIsMerging(false);
-      mutationInFlight.current = false;
-    }
+    if (!target) return;
+    return runMutation(setIsMerging, async () => {
+      try {
+        await invoke('merge_speakers', {
+          request: { meetingId, sourceSpeakerIds: [mergingSpeakerId], targetSpeakerId: target.speakerId, targetLabel: target.speakerLabel },
+        });
+        setMergingSpeakerId(null);
+        setMergeTargetId('');
+        await onRefetchTranscripts?.();
+        await loadSpeakers();
+        toast.success('Speakers merged');
+      } catch (error) {
+        toast.error('Could not merge speakers', { description: String(error) });
+      }
+    });
   };
 
   const toggleSelectedRow = (id: string) => {
@@ -298,8 +300,8 @@ export function TranscriptPanel({
     });
   };
 
-  const applyRowCorrection = async () => {
-    if (!meetingId || selectedRowIds.size === 0 || editsDisabled) return;
+  const applyRowCorrection = () => {
+    if (!meetingId || selectedRowIds.size === 0) return;
     const target = speakers.find(speaker => speaker.speakerId === assignmentTargetId);
     const creating = assignmentTargetId === '__new';
     const label = creating ? newSpeakerLabel.trim() : target?.speakerLabel;
@@ -307,56 +309,46 @@ export function TranscriptPanel({
       toast.error('Choose a speaker or enter a new speaker name');
       return;
     }
-    const speakerId = assignmentOverlap
-      ? null
-      : creating
-        ? `manual-${Date.now()}`
-        : target?.speakerId;
-    if (!beginEdit()) return;
-    setIsApplyingCorrection(true);
-    try {
-      await invoke('reassign_transcripts', {
-        request: {
-          meetingId,
-          transcriptIds: Array.from(selectedRowIds),
-          speakerId,
-          speakerLabel: assignmentOverlap ? null : label,
-          isOverlap: assignmentOverlap,
-          candidateSpeakerIds: assignmentOverlap && target ? [target.speakerId] : [],
-        }
-      });
-      setSelectedRowIds(new Set());
-      setCorrectionMode(false);
-      setAssignmentTargetId('');
-      setNewSpeakerLabel('');
-      setAssignmentOverlap(false);
-      await onRefetchTranscripts?.();
-      await loadSpeakers();
-      toast.success('Transcript rows updated');
-    } catch (error) {
-      toast.error('Could not update transcript rows', { description: String(error) });
-    } finally {
-      setIsApplyingCorrection(false);
-      mutationInFlight.current = false;
-    }
+    const speakerId = assignmentOverlap ? null : creating ? `manual-${Date.now()}` : target?.speakerId;
+    return runMutation(setIsApplyingCorrection, async () => {
+      try {
+        await invoke('reassign_transcripts', {
+          request: {
+            meetingId,
+            transcriptIds: Array.from(selectedRowIds),
+            speakerId,
+            speakerLabel: assignmentOverlap ? null : label,
+            isOverlap: assignmentOverlap,
+            candidateSpeakerIds: assignmentOverlap && target ? [target.speakerId] : [],
+          },
+        });
+        setSelectedRowIds(new Set());
+        setCorrectionMode(false);
+        setAssignmentTargetId('');
+        setNewSpeakerLabel('');
+        setAssignmentOverlap(false);
+        await onRefetchTranscripts?.();
+        await loadSpeakers();
+        toast.success('Transcript rows updated');
+      } catch (error) {
+        toast.error('Could not update transcript rows', { description: String(error) });
+      }
+    });
   };
 
   const changeSpeakerColor = async (speaker: MeetingSpeaker, color: string) => {
-    if (!meetingId || !beginEdit()) return false;
-    setSavingSpeakerId(speaker.speakerId);
-    try {
-      await invoke('set_speaker_color', { request: { meetingId, speakerId: speaker.speakerId, color } });
-      setSpeakers(current => current.map(item => item.speakerId === speaker.speakerId
-        ? { ...item, speakerColor: color } : item));
-      await onRefetchTranscripts?.();
-      return true;
-    } catch (error) {
-      toast.error('Could not change speaker color', { description: String(error) });
-      return false;
-    } finally {
-      setSavingSpeakerId(null);
-      mutationInFlight.current = false;
-    }
+    if (!meetingId) return false;
+    return (await runMutation(busy => setSavingSpeakerId(busy ? speaker.speakerId : null), async () => {
+      try {
+        await invoke('set_speaker_color', { request: { meetingId, speakerId: speaker.speakerId, color } });
+        setSpeakers(current => current.map(item => item.speakerId === speaker.speakerId ? { ...item, speakerColor: color } : item));
+        await onRefetchTranscripts?.();
+        return true;
+      } catch (error) {
+        toast.error('Could not change speaker color', { description: String(error) });
+        return false;
+      }
+    })) ?? false;
   };
 
   const loadSpeakerProfiles = useCallback(async () => {
@@ -371,46 +363,31 @@ export function TranscriptPanel({
     void loadSpeakerProfiles();
   }, [loadSpeakerProfiles]);
 
-  const attributeSpeaker = async (speaker: MeetingSpeaker, attribution: SpeakerAttribution) => {
-    if (!meetingId || !beginEdit()) return;
-    setAttributingSpeakerId(speaker.speakerId);
-    try {
-      const result = await invoke<{
-        profileId: string | null;
-        name: string;
-        outcome: 'created' | 'added' | 'alreadyIncluded' | 'namedOnly';
-        voiceNote?: string | null;
-      }>('attribute_speaker', {
-        request: { meetingId, speakerId: speaker.speakerId, ...attribution },
-      });
-      setSpeakers(current => current.map(item => item.speakerId === speaker.speakerId
-        ? { ...item, speakerLabel: result.name } : item));
-      await onRefetchTranscripts?.();
-      await Promise.all([loadSpeakers(), loadSpeakerProfiles()]);
-      switch (result.outcome) {
-        case 'created':
-          toast.success(`Remembered ${result.name}'s voice`);
-          break;
-        case 'added':
-          toast.success(`Added this speaker to ${result.name}'s voice`);
-          break;
-        case 'alreadyIncluded':
-          toast.success(`Labelled as ${result.name}`, {
-            description: "This speaker's voice was already part of the remembered voice.",
-          });
-          break;
-        case 'namedOnly':
-          toast.success(`Labelled as ${result.name}`, {
-            description: result.voiceNote ?? "This speaker's voice wasn't learned.",
-          });
-          break;
+  const attributeSpeaker = (speaker: MeetingSpeaker, attribution: SpeakerAttribution) => {
+    if (!meetingId) return;
+    return runMutation(busy => setAttributingSpeakerId(busy ? speaker.speakerId : null), async () => {
+      try {
+        const result = await invoke<{
+          profileId: string | null;
+          name: string;
+          outcome: 'created' | 'added' | 'alreadyIncluded' | 'namedOnly';
+          voiceNote?: string | null;
+        }>('attribute_speaker', { request: { meetingId, speakerId: speaker.speakerId, ...attribution } });
+        setSpeakers(current => current.map(item => item.speakerId === speaker.speakerId ? { ...item, speakerLabel: result.name } : item));
+        await onRefetchTranscripts?.();
+        await Promise.all([loadSpeakers(), loadSpeakerProfiles()]);
+        const messages = {
+          created: [`Remembered ${result.name}'s voice`],
+          added: [`Added this speaker to ${result.name}'s voice`],
+          alreadyIncluded: [`Labelled as ${result.name}`, "This speaker's voice was already part of the remembered voice."],
+          namedOnly: [`Labelled as ${result.name}`, result.voiceNote ?? "This speaker's voice wasn't learned."],
+        } as const;
+        const [title, description] = messages[result.outcome];
+        toast.success(title, description ? { description } : undefined);
+      } catch (error) {
+        toast.error('Could not attribute speaker', { description: String(error) });
       }
-    } catch (error) {
-      toast.error('Could not attribute speaker', { description: String(error) });
-    } finally {
-      setAttributingSpeakerId(null);
-      mutationInFlight.current = false;
-    }
+    });
   };
 
   return (
@@ -457,17 +434,17 @@ export function TranscriptPanel({
 
       {!isRecording && diarizationStatus && !['none', 'completed'].includes(diarizationStatus.currentStatus) && (
         <div className={`border-b px-4 py-2 text-sm ${
-          ['fallback_to_live', 'needs_review', 'failed', 'cancelled', 'recovery_required'].includes(diarizationStatus.currentStatus)
+          statusNeedsAttention
             ? 'border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 text-amber-950 dark:text-amber-200'
             : 'border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-500/10 text-blue-950 dark:text-blue-200'
         }`}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <p className="font-medium">
-                {['fallback_to_live', 'needs_review', 'failed', 'cancelled', 'recovery_required'].includes(diarizationStatus.currentStatus)
-                    ? diarizationStatus.currentStatus === 'recovery_required'
-                      ? 'Transcript recovery is required'
-                      : 'Speaker processing needs attention'
+                {recoveryRequired
+                  ? 'Transcript recovery is required'
+                  : statusNeedsAttention
+                    ? 'Speaker processing needs attention'
                     : 'Refining speakers locally…'}
               </p>
               <p className="break-words text-xs opacity-80">
@@ -489,10 +466,8 @@ export function TranscriptPanel({
                 Cancel
               </Button>
             ) : timingMismatch && canEnhance ? (
-              <Button size="sm" variant="outline" disabled={editsDisabled} onClick={showEnhancement}>
-                Enhance
-              </Button>
-            ) : ['fallback_to_live', 'needs_review', 'failed', 'cancelled'].includes(diarizationStatus.currentStatus) ? (
+              <Button size="sm" variant="outline" disabled={editsDisabled} onClick={showEnhancement}>Enhance</Button>
+            ) : RETRYABLE_STATUSES.has(diarizationStatus.currentStatus) ? (
               <Button size="sm" variant="outline" disabled={editsDisabled || !diarizationEnabled || !refinementSupported} title={unavailableReason || undefined} onClick={() => void runDiarization(true)}>
                 Retry
               </Button>
