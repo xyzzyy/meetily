@@ -1,6 +1,6 @@
 "use client";
 
-import { MeetingSpeaker, SpeakerProfile, Transcript, TranscriptSegmentData } from '@/types';
+import { MeetingSpeaker, SpeakerProfile, TranscriptSegmentData } from '@/types';
 import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptView';
 import { SpeakerAttributionIndicator } from '@/components/SpeakerAttributionIndicator';
 import { SpeakerColorPicker } from './SpeakerColorPicker';
@@ -27,21 +27,16 @@ const RETRYABLE_STATUSES = new Set(['fallback_to_live', 'needs_review', 'failed'
 const ATTENTION_STATUSES = new Set([...RETRYABLE_STATUSES, 'recovery_required']);
 
 interface TranscriptPanelProps {
-  transcripts: Transcript[];
   customPrompt: string;
   onPromptChange: (value: string) => void;
   onCopyTranscript: () => void;
   onOpenMeetingFolder: () => Promise<void>;
-  isRecording: boolean;
-  disableAutoScroll?: boolean;
 
   // Scroll-to-segment support (transcript references)
   scrollToTime?: number;
   scrollToKey?: number;
 
-  // Optional pagination props (when using virtualization)
-  usePagination?: boolean;
-  segments?: TranscriptSegmentData[];
+  segments: TranscriptSegmentData[];
   hasMore?: boolean;
   isLoadingMore?: boolean;
   totalCount?: number;
@@ -64,16 +59,12 @@ interface DiarizationStatus {
 }
 
 export function TranscriptPanel({
-  transcripts,
   customPrompt,
   onPromptChange,
   onCopyTranscript,
   onOpenMeetingFolder,
-  isRecording,
-  disableAutoScroll = false,
   scrollToTime,
   scrollToKey,
-  usePagination = false,
   segments,
   hasMore,
   isLoadingMore,
@@ -84,36 +75,16 @@ export function TranscriptPanel({
   meetingFolderPath,
   onRefetchTranscripts,
 }: TranscriptPanelProps) {
-  // Convert transcripts to segments if pagination is not used but we want virtualization
-  const convertedSegments = useMemo(() => {
-    if (usePagination && segments) {
-      return segments;
-    }
-    // Convert transcripts to segments for virtualization
-    return transcripts.map(t => ({
-      id: t.id,
-      timestamp: t.audio_start_time ?? 0,
-      endTime: t.audio_end_time,
-      text: t.text,
-      confidence: t.confidence,
-      speaker_id: t.speaker_id,
-      speaker_label: t.speaker_label,
-      speaker_color: t.speaker_color,
-      is_overlap: t.is_overlap,
-      diarization_status: t.diarization_status,
-      diarization_method: t.diarization_method,
-      diarization_confidence: t.diarization_confidence,
-    }));
-  }, [transcripts, usePagination, segments]);
-
   const [speakersExpanded, setSpeakersExpanded] = useState(true);
   const [speakers, setSpeakers] = useState<MeetingSpeaker[]>([]);
   const displaySegments = useMemo(() => {
     const colors = new Map(speakers.map(speaker => [speaker.speakerId, speaker.speakerColor]));
-    return convertedSegments.map(segment => ({ ...segment,
-      speaker_color: colors.get(segment.speaker_id ?? '') ?? segment.speaker_color,
-    }));
-  }, [convertedSegments, speakers]);
+    if (!colors.size) return segments;
+    return segments.map(segment => {
+      const color = colors.get(segment.speaker_id ?? '');
+      return color == null || color === segment.speaker_color ? segment : { ...segment, speaker_color: color };
+    });
+  }, [segments, speakers]);
   const [isLoadingSpeakers, setIsLoadingSpeakers] = useState(false);
   const [savingSpeakerId, setSavingSpeakerId] = useState<string | null>(null);
   const [attributingSpeakerId, setAttributingSpeakerId] = useState<string | null>(null);
@@ -142,9 +113,7 @@ export function TranscriptPanel({
   const diarizationEnabled = !isLoadingDiarizationSettings
     && diarizationSettings.enabled && diarizationSettings.mode !== 'off';
 
-  const speakerSourceCount = usePagination
-    ? totalCount ?? convertedSegments.length
-    : transcripts.length;
+  const speakerSourceCount = totalCount ?? segments.length;
 
   const refinementActive = isStartingDiarization || ACTIVE_REFINEMENT_STATUSES.has(diarizationStatus?.currentStatus || '');
   const recoveryRequired = diarizationStatus?.currentStatus === 'recovery_required';
@@ -194,16 +163,11 @@ export function TranscriptPanel({
   }, [meetingId, speakerSourceCount]);
 
   useEffect(() => {
-    if (isRecording) {
-      setSpeakers([]);
-      return;
-    }
-
     void loadSpeakers();
-  }, [isRecording, loadSpeakers]);
+  }, [loadSpeakers]);
 
   useEffect(() => {
-    if (!meetingId || isRecording) {
+    if (!meetingId) {
       setDiarizationStatus(null);
       return;
     }
@@ -227,7 +191,6 @@ export function TranscriptPanel({
         }));
         if (event.payload.status === 'completed') {
           // The pagination hook owns refreshes even before this panel mounts.
-          if (!usePagination) void onRefetchTranscripts?.();
           void loadSpeakers();
           // Apply and Undo can restore a different status, method, and quality flags.
           void invoke<DiarizationStatus | null>('get_meeting_diarization_status', { meetingId })
@@ -237,7 +200,7 @@ export function TranscriptPanel({
       }
     ).then(cleanup => { if (disposed) cleanup(); else unlisten = cleanup; });
     return () => { disposed = true; unlisten?.(); };
-  }, [isRecording, loadSpeakers, meetingId, onRefetchTranscripts, usePagination]);
+  }, [loadSpeakers, meetingId]);
 
   const runDiarization = (retry: boolean) => {
     if (!meetingId || !diarizationEnabled || !refinementSupported) return;
@@ -395,7 +358,7 @@ export function TranscriptPanel({
       {/* Title area */}
       <div className="p-4 border-b border-gray-200 dark:border-ink-800">
         <TranscriptButtonGroup
-          transcriptCount={usePagination ? (totalCount ?? convertedSegments.length) : (transcripts?.length || 0)}
+          transcriptCount={speakerSourceCount}
           onCopyTranscript={onCopyTranscript}
           onOpenMeetingFolder={onOpenMeetingFolder}
           meetingId={meetingId}
@@ -432,7 +395,7 @@ export function TranscriptPanel({
         </div>
       )}
 
-      {!isRecording && diarizationStatus && !['none', 'completed'].includes(diarizationStatus.currentStatus) && (
+      {diarizationStatus && !['none', 'completed'].includes(diarizationStatus.currentStatus) && (
         <div className={`border-b px-4 py-2 text-sm ${
           statusNeedsAttention
             ? 'border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 text-amber-950 dark:text-amber-200'
@@ -479,7 +442,7 @@ export function TranscriptPanel({
         </div>
       )}
 
-      {!isRecording && meetingId && (speakerSourceCount > 0 || isLoadingSpeakers || (meetingFolderPath && diarizationEnabled)) && (
+      {meetingId && (speakerSourceCount > 0 || isLoadingSpeakers || (meetingFolderPath && diarizationEnabled)) && (
         <div className="shrink-0 px-4 py-2 border-b border-border space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
             <Button
@@ -675,13 +638,7 @@ export function TranscriptPanel({
       <div className="flex-1 overflow-hidden pb-4">
         <VirtualizedTranscriptView
           segments={displaySegments}
-          isRecording={isRecording}
-          isPaused={false}
-          isProcessing={false}
-          isStopping={false}
-          enableStreaming={false}
-          showConfidence={true}
-          disableAutoScroll={disableAutoScroll}
+          disableAutoScroll
           scrollToTime={scrollToTime}
           scrollToKey={scrollToKey}
           hasMore={hasMore}
@@ -695,7 +652,7 @@ export function TranscriptPanel({
       </div>
 
       {/* Custom prompt input at bottom of transcript section */}
-      {!isRecording && convertedSegments.length > 0 && (
+      {segments.length > 0 && (
         <div className="p-1 border-t border-gray-200 dark:border-ink-800">
           <textarea
             placeholder="Add context for AI summary. For example people involved, meeting overview, objective etc..."

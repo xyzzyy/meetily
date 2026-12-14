@@ -1,8 +1,7 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
-import { invoke } from '@tauri-apps/api/core';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
@@ -39,42 +38,11 @@ function mergeTranscripts(base: Transcript[], updates: Transcript[]): Transcript
   );
 }
 
-type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
-
-interface UseRecordingStopReturn {
-  handleRecordingStop: (callApi: boolean) => Promise<void>;
-  isStopping: boolean;
-  isProcessingTranscript: boolean;
-  isSavingTranscript: boolean;
-  summaryStatus: SummaryStatus;
-  setIsStopping: (value: boolean) => void;
-}
-
-/**
- * Custom hook for managing recording stop lifecycle.
- * Handles the complex stop sequence: transcription wait → buffer flush → SQLite save → navigation.
- *
- * Features:
- * - Transcription completion polling (60s max, 500ms interval)
- * - Transcript buffer flush coordination
- * - SQLite meeting save with folder_path from sessionStorage
- * - Auto-navigation to meeting details
- * - Toast notifications for success/error
- * - Window exposure for Rust callbacks
- */
 export function useRecordingStop(
   setIsRecording: (value: boolean) => void,
   setIsRecordingDisabled: (value: boolean) => void
-): UseRecordingStopReturn {
-  // USE global state instead
-  const recordingState = useRecordingState();
-  const {
-    status,
-    setStatus,
-    isStopping,
-    isProcessing: isProcessingTranscript,
-    isSaving: isSavingTranscript
-  } = recordingState;
+) {
+  const { setStatus } = useRecordingState();
 
   const {
     transcriptsRef,
@@ -493,15 +461,8 @@ export function useRecordingStop(
     };
   }, []);
 
-  // Derive summaryStatus from RecordingStatus for backward compatibility
-  const summaryStatus: SummaryStatus = status === RecordingStatus.PROCESSING_TRANSCRIPTS ? 'processing' : 'idle';
-
   return {
     handleRecordingStop,
-    isStopping,
-    isProcessingTranscript,
-    isSavingTranscript,
-    summaryStatus,
     setIsStopping: (value: boolean) => {
       stopRequestedRef.current = value;
       if (value) {

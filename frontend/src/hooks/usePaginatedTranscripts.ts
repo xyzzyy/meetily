@@ -5,27 +5,7 @@ import { Transcript, MeetingMetadata, PaginatedTranscriptsResponse, TranscriptSe
 
 const DEFAULT_PAGE_SIZE = 100;
 
-interface UsePaginatedTranscriptsProps {
-  meetingId: string | null;
-  initialTimestamp?: number;
-}
-
-interface UsePaginatedTranscriptsReturn {
-  metadata: MeetingMetadata | null;
-  segments: TranscriptSegmentData[];
-  transcripts: Transcript[];
-  isLoading: boolean;
-  isLoadingMore: boolean;
-  hasMore: boolean;
-  totalCount: number;
-  loadedCount: number;
-  error: string | null;
-  loadMore: () => Promise<void>;
-  reset: () => void;
-  refetch: () => Promise<void>;
-}
-
-const toSegment = (t: Transcript): TranscriptSegmentData => ({
+export const toSegment = (t: Transcript): TranscriptSegmentData => ({
   id: t.id,
   timestamp: t.audio_start_time ?? 0,
   endTime: t.audio_end_time,
@@ -43,7 +23,7 @@ const toSegment = (t: Transcript): TranscriptSegmentData => ({
   diarization_confidence: t.diarization_confidence,
 });
 
-export function usePaginatedTranscripts({ meetingId }: UsePaginatedTranscriptsProps): UsePaginatedTranscriptsReturn {
+export function usePaginatedTranscripts({ meetingId }: { meetingId: string | null }) {
   const [metadata, setMetadata] = useState<MeetingMetadata | null>(null);
   const [transcripts, setTranscripts] = useState<Transcript[]>([]);
   const [totalCount, setTotalCount] = useState(0);

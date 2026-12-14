@@ -9,7 +9,7 @@ import { Toaster, toast } from 'sonner'
 import "sonner/dist/styles.css"
 import { useState, useEffect, useCallback } from 'react'
 import dynamic from 'next/dynamic'
-import { listen, UnlistenFn } from '@tauri-apps/api/event'
+import { useTauriEvent } from '@/hooks/useTauriEvent';
 import { invoke } from '@tauri-apps/api/core'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { RecordingStateProvider } from '@/contexts/RecordingStateContext'
@@ -31,7 +31,6 @@ import { themeInitScript } from '@/lib/theme'
 const OnboardingFlow = dynamic(() => import('@/components/onboarding').then(m => m.OnboardingFlow), { ssr: false })
 const ImportAudioDialog = dynamic(() => import('@/components/ImportAudio/ImportAudioDialog').then(m => m.ImportAudioDialog), { ssr: false })
 const EnhancementDialog = dynamic(() => import('@/components/MeetingDetails/RetranscribeDialog').then(m => m.EnhancementDialog), { ssr: false })
-
 
 const sourceSans3 = Source_Sans_3({
   subsets: ['latin'],
@@ -72,8 +71,6 @@ function ConditionalImportDialog({
   );
 }
 
-// export { metadata } from './metadata'
-
 export default function RootLayout({
   children,
 }: {
@@ -83,7 +80,6 @@ export default function RootLayout({
   // Wait for the onboarding check so the main page cannot probe audio
   // devices (and trigger macOS permission prompts) before setup.
   const [onboardingChecked, setOnboardingChecked] = useState(false)
-  const [onboardingCompleted, setOnboardingCompleted] = useState(false)
 
   // Import audio state
   const [showDropOverlay, setShowDropOverlay] = useState(false)
@@ -93,22 +89,11 @@ export default function RootLayout({
   useEffect(() => {
     // Check onboarding status first
     invoke<{ completed: boolean } | null>('get_onboarding_status')
-      .then((status) => {
-        const isComplete = status?.completed ?? false
-        setOnboardingCompleted(isComplete)
-
-        if (!isComplete) {
-          console.log('[Layout] Onboarding not completed, showing onboarding flow')
-          setShowOnboarding(true)
-        } else {
-          console.log('[Layout] Onboarding completed, showing main app')
-        }
-      })
+      .then(status => setShowOnboarding(!status?.completed))
       .catch((error) => {
         console.error('[Layout] Failed to check onboarding status:', error)
         // Default to showing onboarding if we can't check
         setShowOnboarding(true)
-        setOnboardingCompleted(false)
       })
       .finally(() => setOnboardingChecked(true))
   }, [])
@@ -121,29 +106,25 @@ export default function RootLayout({
       return () => document.removeEventListener('contextmenu', handleContextMenu);
     }
   }, []);
-  useEffect(() => {
-    // Listen for tray recording toggle request
-    const unlisten = listen('request-recording-toggle', () => {
-      console.log('[Layout] Received request-recording-toggle from tray');
+  useTauriEvent('request-recording-toggle', () => {
+    if (showOnboarding) {
+      toast.error("Please complete setup first", {
+        description: "You need to finish onboarding before you can start recording."
+      });
+    } else {
+      window.dispatchEvent(new CustomEvent('start-recording-from-sidebar'));
+    }
+  });
 
-      if (showOnboarding) {
-        toast.error("Please complete setup first", {
-          description: "You need to finish onboarding before you can start recording."
-        });
-      } else {
-        // If in main app, forward to useRecordingStart via window event
-        console.log('[Layout] Forwarding to start-recording-from-sidebar');
-        window.dispatchEvent(new CustomEvent('start-recording-from-sidebar'));
-      }
-    });
-
-    return () => {
-      unlisten.then(fn => fn());
-    };
-  }, [showOnboarding]);
-
-  // Handle file drop for audio import
-  const handleFileDrop = useCallback((paths: string[]) => {
+  useTauriEvent('tauri://drag-enter', () => {
+    if (!showOnboarding && loadBetaFeatures().importAndRetranscribe) setShowDropOverlay(true);
+  });
+  useTauriEvent('tauri://drag-leave', () => {
+    if (!showOnboarding) setShowDropOverlay(false);
+  });
+  useTauriEvent<{ paths: string[] }>('tauri://drag-drop', ({ payload: { paths } }) => {
+    if (showOnboarding) return;
+    setShowDropOverlay(false);
     // Check if beta features are enabled (read from localStorage directly since we're outside ConfigProvider)
     const betaFeatures = loadBetaFeatures();
 
@@ -161,7 +142,6 @@ export default function RootLayout({
     });
 
     if (audioFile) {
-      console.log('[Layout] Audio file dropped:', audioFile);
       setImportFilePath(audioFile);
       setShowImportDialog(true);
     } else if (paths.length > 0) {
@@ -169,59 +149,7 @@ export default function RootLayout({
         description: `Supported formats: ${getAudioFormatsDisplayList()}`
       });
     }
-  }, []);
-
-  // Listen for drag-drop events
-  useEffect(() => {
-    if (showOnboarding) return; // Don't handle drops during onboarding
-
-    const unlisteners: UnlistenFn[] = [];
-    const cleanedUpRef = { current: false };
-
-    const setupListeners = async () => {
-      // Drag enter/over - show overlay only if beta feature is enabled
-      const unlistenDragEnter = await listen('tauri://drag-enter', () => {
-        if (loadBetaFeatures().importAndRetranscribe) {
-          setShowDropOverlay(true);
-        }
-      });
-      if (cleanedUpRef.current) {
-        unlistenDragEnter();
-        return;
-      }
-      unlisteners.push(unlistenDragEnter);
-
-      // Drag leave - hide overlay
-      const unlistenDragLeave = await listen('tauri://drag-leave', () => {
-        setShowDropOverlay(false);
-      });
-      if (cleanedUpRef.current) {
-        unlistenDragLeave();
-        unlisteners.forEach(u => u());
-        return;
-      }
-      unlisteners.push(unlistenDragLeave);
-
-      // Drop - process files
-      const unlistenDrop = await listen<{ paths: string[] }>('tauri://drag-drop', (event) => {
-        setShowDropOverlay(false);
-        handleFileDrop(event.payload.paths);
-      });
-      if (cleanedUpRef.current) {
-        unlistenDrop();
-        unlisteners.forEach(u => u());
-        return;
-      }
-      unlisteners.push(unlistenDrop);
-    };
-
-    setupListeners();
-
-    return () => {
-      cleanedUpRef.current = true;
-      unlisteners.forEach((unlisten) => unlisten());
-    };
-  }, [showOnboarding, handleFileDrop]);
+  });
 
   // Handle import dialog close
   const handleImportDialogClose = useCallback((open: boolean) => {
@@ -236,14 +164,6 @@ export default function RootLayout({
     setImportFilePath(filePath ?? null);
     setShowImportDialog(true);
   }, []);
-
-  const handleOnboardingComplete = () => {
-    console.log('[Layout] Onboarding completed, reloading app')
-    setShowOnboarding(false)
-    setOnboardingCompleted(true)
-    // Optionally reload the window to ensure all state is fresh
-    window.location.reload()
-  }
 
   return (
     <html lang="en" suppressHydrationWarning>
@@ -268,7 +188,7 @@ export default function RootLayout({
 
                                 {/* Show onboarding or main app */}
                                 {!onboardingChecked ? null : showOnboarding ? (
-                                  <OnboardingFlow onComplete={handleOnboardingComplete} />
+                                  <OnboardingFlow />
                                 ) : (
                                   <div className="flex">
                                     <Sidebar />

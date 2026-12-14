@@ -13,23 +13,9 @@ interface AudioRecoveryStatus {
   message: string;
 }
 
-export interface UseTranscriptRecoveryReturn {
-  recoverableMeetings: MeetingMetadata[];
-  isLoading: boolean;
-  isRecovering: boolean;
-  checkForRecoverableTranscripts: () => Promise<void>;
-  recoverMeeting: (meetingId: string) => Promise<{ success: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string }>;
-  loadMeetingTranscripts: (meetingId: string) => Promise<StoredTranscript[]>;
-  deleteRecoverableMeeting: (meetingId: string) => Promise<void>;
-}
-
-export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
+export function useTranscriptRecovery() {
   const [recoverableMeetings, setRecoverableMeetings] = useState<MeetingMetadata[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [isRecovering, setIsRecovering] = useState(false);
-
   const checkForRecoverableTranscripts = useCallback(async () => {
-    setIsLoading(true);
     try {
       const meetings = await indexedDBService.getAllMeetings();
       const now = Date.now();
@@ -50,8 +36,6 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
     } catch (error) {
       console.error('Failed to check for recoverable transcripts:', error);
       setRecoverableMeetings([]);
-    } finally {
-      setIsLoading(false);
     }
   }, []);
 
@@ -66,56 +50,51 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   }, []);
 
   const recoverMeeting = useCallback(async (meetingId: string) => {
-    setIsRecovering(true);
-    try {
-      const metadata = await indexedDBService.getMeetingMetadata(meetingId);
-      if (!metadata) throw new Error('Meeting metadata not found');
-      const transcripts = await loadMeetingTranscripts(meetingId);
-      if (transcripts.length === 0) throw new Error('No transcripts found for this meeting');
+    const metadata = await indexedDBService.getMeetingMetadata(meetingId);
+    if (!metadata) throw new Error('Meeting metadata not found');
+    const transcripts = await loadMeetingTranscripts(meetingId);
+    if (transcripts.length === 0) throw new Error('No transcripts found for this meeting');
 
-      const folderPath = metadata.folderPath;
-      let audioRecoveryStatus: AudioRecoveryStatus = {
-        status: 'none', chunk_count: 0, estimated_duration_seconds: 0, message: 'No folder path available',
-      };
-      if (folderPath) {
-        try {
-          audioRecoveryStatus = await invoke<AudioRecoveryStatus>('recover_audio_from_checkpoints', { meetingFolder: folderPath, sampleRate: 48000 });
-        } catch (error) {
-          console.error('Audio recovery failed:', error);
-          audioRecoveryStatus = {
-            status: 'failed', chunk_count: 0, estimated_duration_seconds: 0,
-            message: error instanceof Error ? error.message : 'Unknown error',
-          };
-        }
-      }
-
-      const formatted = transcripts.map((t, index) => ({
-        ...t,
-        id: t.id?.toString() || `${Date.now()}-${index}`,
-        sequence_id: t.sequenceId || index,
-        is_partial: (t as any).is_partial || false,
-      }));
-
-      const { meeting_id: savedMeetingId } = await storageService.saveMeeting(metadata.title, formatted, folderPath ?? null);
+    const folderPath = metadata.folderPath;
+    let audioRecoveryStatus: AudioRecoveryStatus = {
+      status: 'none', chunk_count: 0, estimated_duration_seconds: 0, message: 'No folder path available',
+    };
+    if (folderPath) {
       try {
-        await applyPinnedSummaryLanguageToMeeting(savedMeetingId);
+        audioRecoveryStatus = await invoke<AudioRecoveryStatus>('recover_audio_from_checkpoints', { meetingFolder: folderPath, sampleRate: 48000 });
       } catch (error) {
-        console.warn('Failed to apply pinned summary language to recovered meeting:', error);
-        toast.warning('Could not apply default summary language', {
-          description: 'The recovered meeting was saved, but the default summary language was not applied.',
-        });
+        console.error('Audio recovery failed:', error);
+        audioRecoveryStatus = {
+          status: 'failed', chunk_count: 0, estimated_duration_seconds: 0,
+          message: error instanceof Error ? error.message : 'Unknown error',
+        };
       }
-
-      await indexedDBService.markMeetingSaved(meetingId);
-      if (folderPath && audioRecoveryStatus.status === 'success') {
-        invoke('cleanup_checkpoints', { meetingFolder: folderPath }).catch((e) => console.warn('Checkpoint cleanup failed:', e));
-      }
-
-      setRecoverableMeetings(prev => prev.filter(m => m.meetingId !== meetingId));
-      return { success: true, audioRecoveryStatus, meetingId: savedMeetingId };
-    } finally {
-      setIsRecovering(false);
     }
+
+    const formatted = transcripts.map((t, index) => ({
+      ...t,
+      id: t.id?.toString() || `${Date.now()}-${index}`,
+      sequence_id: t.sequenceId || index,
+      is_partial: (t as any).is_partial || false,
+    }));
+
+    const { meeting_id: savedMeetingId } = await storageService.saveMeeting(metadata.title, formatted, folderPath ?? null);
+    try {
+      await applyPinnedSummaryLanguageToMeeting(savedMeetingId);
+    } catch (error) {
+      console.warn('Failed to apply pinned summary language to recovered meeting:', error);
+      toast.warning('Could not apply default summary language', {
+        description: 'The recovered meeting was saved, but the default summary language was not applied.',
+      });
+    }
+
+    await indexedDBService.markMeetingSaved(meetingId);
+    if (folderPath && audioRecoveryStatus.status === 'success') {
+      invoke('cleanup_checkpoints', { meetingFolder: folderPath }).catch((e) => console.warn('Checkpoint cleanup failed:', e));
+    }
+
+    setRecoverableMeetings(prev => prev.filter(m => m.meetingId !== meetingId));
+    return { success: true, audioRecoveryStatus, meetingId: savedMeetingId };
   }, [loadMeetingTranscripts]);
 
   const deleteRecoverableMeeting = useCallback(async (meetingId: string) => {
@@ -124,7 +103,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   }, []);
 
   return {
-    recoverableMeetings, isLoading, isRecovering,
+    recoverableMeetings,
     checkForRecoverableTranscripts, recoverMeeting, loadMeetingTranscripts, deleteRecoverableMeeting,
   };
 }

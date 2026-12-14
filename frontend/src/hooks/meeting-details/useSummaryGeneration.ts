@@ -6,6 +6,7 @@ import {
   SummaryProcessResponse,
   Transcript,
 } from '@/types';
+import { transcriptService } from '@/services/transcriptService';
 import { ModelConfig } from '@/components/ModelSettingsModal';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
@@ -292,14 +293,7 @@ export function useSummaryGeneration({
 
   const fetchAllTranscripts = useCallback(async (meetingId: string): Promise<Transcript[]> => {
     try {
-      const firstPage = (await invokeTauri('api_get_meeting_transcripts', { meetingId, limit: 1, offset: 0 })) as {
-        transcripts: Transcript[]; total_count: number;
-      };
-      if (firstPage.total_count === 0) return [];
-      const allData = (await invokeTauri('api_get_meeting_transcripts', {
-        meetingId, limit: firstPage.total_count, offset: 0,
-      })) as { transcripts: Transcript[] };
-      return allData.transcripts;
+      return await transcriptService.getAllTranscripts(meetingId);
     } catch (error) {
       console.error('Error fetching all transcripts:', error);
       toast.error('Failed to fetch transcripts for summary generation');

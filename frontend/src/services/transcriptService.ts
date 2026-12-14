@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
-import { TranscriptUpdate, Transcript } from '@/types';
+import { TranscriptUpdate, Transcript, PaginatedTranscriptsResponse } from '@/types';
 
 export interface TranscriptionStatus {
   chunks_in_queue: number;
@@ -20,6 +20,17 @@ export interface ModelDownloadCompletePayload {
 }
 
 export class TranscriptService {
+  // Copy and summary generation need the full meeting, including unloaded pages.
+  async getAllTranscripts(meetingId: string): Promise<Transcript[]> {
+    const read = (limit: number) => invoke<PaginatedTranscriptsResponse>(
+      'api_get_meeting_transcripts', { meetingId, limit, offset: 0 },
+    );
+    const first = await read(1);
+    if (first.total_count === 0) return [];
+    if (first.total_count === first.transcripts.length) return first.transcripts;
+    return (await read(first.total_count)).transcripts;
+  }
+
   getTranscriptHistory = () => invoke<Transcript[]>('get_transcript_history');
   getTranscriptionStatus = () => invoke<TranscriptionStatus>('get_transcription_status');
 

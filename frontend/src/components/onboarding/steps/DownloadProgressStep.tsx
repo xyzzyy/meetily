@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 import { Mic, Sparkles, Check, Loader2, Download } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { OnboardingContainer } from '../OnboardingContainer';
+import { useIsMac } from '@/hooks/usePlatform';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import { toast } from 'sonner';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -39,7 +40,7 @@ export function DownloadProgressStep() {
     startBackgroundDownloads, completeOnboarding,
   } = useOnboarding();
 
-  const [isMac, setIsMac] = useState(false);
+  const isMac = useIsMac();
   const [parakeetState, setParakeetState] = useState<DownloadState>(() => initialDownloadState(parakeetDownloaded, 670));
   const [summaryState, setSummaryState] = useState<DownloadState>(() => initialDownloadState(summaryModelDownloaded, 0));
   const [isCompleting, setIsCompleting] = useState(false);
@@ -77,12 +78,6 @@ export function DownloadProgressStep() {
       setTimeout(() => { retryLocks.current[kind] = false; }, 2000);
     }
   };
-
-  useEffect(() => {
-    import('@tauri-apps/plugin-os')
-      .then(({ platform }) => setIsMac(platform() === 'macos'))
-      .catch(() => setIsMac(navigator.userAgent.includes('Mac')));
-  }, []);
 
   useEffect(() => {
     if (parakeetStartedRef.current) return;

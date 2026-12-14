@@ -6,7 +6,6 @@ import { invoke } from '@tauri-apps/api/core';
 import { appDataDir } from '@tauri-apps/api/path';
 import { useCallback, useState } from 'react';
 import { Play, Pause, Square, Mic, AlertCircle, X } from 'lucide-react';
-import { SummaryResponse } from '@/types/summary';
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
@@ -18,16 +17,10 @@ interface RecordingControlsProps {
   barHeights?: string[];
   onRecordingStop: (callApi?: boolean) => void;
   onRecordingStart: () => void;
-  onTranscriptReceived: (summary: SummaryResponse) => void;
   onStopInitiated?: () => void; // Called immediately when stop button is clicked
   onStopRequestFinished?: () => void;
   isRecordingDisabled: boolean;
   isParentProcessing: boolean;
-  selectedDevices?: {
-    micDevice: string | null;
-    systemDevice: string | null;
-  };
-  meetingName?: string;
 }
 
 export const RecordingControls: React.FC<RecordingControlsProps> = ({
@@ -35,13 +28,10 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   barHeights,
   onRecordingStop,
   onRecordingStart,
-  onTranscriptReceived,
   onStopInitiated,
   onStopRequestFinished,
   isRecordingDisabled,
   isParentProcessing,
-  selectedDevices,
-  meetingName,
 }) => {
   const { isPaused, isStopping: isGloballyStopping, isStartingRecording } = useRecordingState();
 
@@ -133,8 +123,6 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     console.error('Transcription error received:', event.payload);
     setIsProcessing(false);
   });
-
-  useTauriEvent('speech-detected', () => {});
 
   return (
     <TooltipProvider>

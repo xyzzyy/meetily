@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import { useTauriEvent } from '@/hooks/useTauriEvent';
 import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-preferences';
 import { toast } from 'sonner';
 
@@ -36,24 +36,10 @@ export interface UseImportAudioOptions {
   onError?: (error: string) => void;
 }
 
-export interface UseImportAudioReturn {
-  status: ImportStatus;
-  fileInfo: AudioFileInfo | null;
-  progress: ImportProgress | null;
-  error: string | null;
-  isProcessing: boolean;
-  isBusy: boolean;
-  selectFile: () => Promise<AudioFileInfo | null>;
-  validateFile: (path: string) => Promise<AudioFileInfo | null>;
-  startImport: (sourcePath: string, title: string, language?: string | null, model?: string | null, provider?: string | null) => Promise<void>;
-  cancelImport: () => Promise<void>;
-  reset: () => void;
-}
-
 const formatErr = (err: unknown, fallback: string) =>
   typeof err === 'string' ? err : ((err as { message?: string })?.message || String(err) || fallback);
 
-export function useImportAudio({ onComplete, onError }: UseImportAudioOptions = {}): UseImportAudioReturn {
+export function useImportAudio({ onComplete, onError }: UseImportAudioOptions = {}) {
   const [status, setStatus] = useState<ImportStatus>('idle');
   const [fileInfo, setFileInfo] = useState<AudioFileInfo | null>(null);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
@@ -65,46 +51,33 @@ export function useImportAudio({ onComplete, onError }: UseImportAudioOptions = 
   useEffect(() => { onErrorRef.current = onError; }, [onError]);
   const isCancelledRef = useRef(false);
 
-  useEffect(() => {
-    let disposed = false;
-    let unlisteners: UnlistenFn[] = [];
+  useTauriEvent<ImportProgress>('import-progress', (event) => {
+    if (isCancelledRef.current) return;
+    setProgress(event.payload);
+    setStatus('processing');
+  });
 
-    Promise.all([
-      listen<ImportProgress>('import-progress', (event) => {
-        if (isCancelledRef.current) return;
-        setProgress(event.payload);
-        setStatus('processing');
-      }),
-      listen<ImportResult>('import-complete', async (event) => {
-        if (isCancelledRef.current) return;
-        setStatus('complete');
-        setProgress(null);
-        try {
-          await applyPinnedSummaryLanguageToMeeting(event.payload.meeting_id);
-        } catch (err) {
-          console.warn('Failed to apply pinned summary language to imported meeting:', err);
-          toast.warning('Could not apply default summary language', {
-            description: 'The imported meeting was saved, but the default summary language was not applied.',
-          });
-        }
-        onCompleteRef.current?.(event.payload);
-      }),
-      listen<ImportError>('import-error', (event) => {
-        if (isCancelledRef.current) return;
-        setStatus('error');
-        setError(event.payload.error);
-        onErrorRef.current?.(event.payload.error);
-      }),
-    ]).then((fns) => {
-      if (disposed) fns.forEach((fn) => fn());
-      else unlisteners = fns;
-    });
+  useTauriEvent<ImportResult>('import-complete', async (event) => {
+    if (isCancelledRef.current) return;
+    setStatus('complete');
+    setProgress(null);
+    try {
+      await applyPinnedSummaryLanguageToMeeting(event.payload.meeting_id);
+    } catch (err) {
+      console.warn('Failed to apply pinned summary language to imported meeting:', err);
+      toast.warning('Could not apply default summary language', {
+        description: 'The imported meeting was saved, but the default summary language was not applied.',
+      });
+    }
+    onCompleteRef.current?.(event.payload);
+  });
 
-    return () => {
-      disposed = true;
-      unlisteners.forEach((fn) => fn());
-    };
-  }, []);
+  useTauriEvent<ImportError>('import-error', (event) => {
+    if (isCancelledRef.current) return;
+    setStatus('error');
+    setError(event.payload.error);
+    onErrorRef.current?.(event.payload.error);
+  });
 
   const runValidation = useCallback(async (action: () => Promise<AudioFileInfo | null>): Promise<AudioFileInfo | null> => {
     setStatus('validating');
@@ -165,7 +138,6 @@ export function useImportAudio({ onComplete, onError }: UseImportAudioOptions = 
   return {
     status, fileInfo, progress, error,
     isProcessing: status === 'processing',
-    isBusy: status === 'processing' || status === 'validating',
     selectFile, validateFile, startImport, cancelImport, reset,
   };
 }

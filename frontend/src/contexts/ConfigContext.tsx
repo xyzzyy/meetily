@@ -1,5 +1,4 @@
 'use client';
-
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, ReactNode, useRef } from 'react';
 import { TranscriptModelProps } from '@/components/TranscriptSettings';
 import { SelectedDevices } from '@/components/DeviceSelection';
@@ -9,13 +8,7 @@ import { NEMOTRON_SUPPORTED_LANGUAGES, COHERE_SUPPORTED_LANGUAGES, FUNASR_SUPPOR
 import { toast } from 'sonner';
 import { BetaFeatures, BetaFeatureKey, loadBetaFeatures, saveBetaFeatures } from '@/types/betaFeatures';
 import { DEFAULT_DIARIZATION_SETTINGS, type DiarizationSettings } from '@/types/diarization';
-
-export interface OllamaModel {
-  name: string;
-  id: string;
-  size: string;
-  modified: string;
-}
+import { useTauriEvent } from '@/hooks/useTauriEvent';
 
 export interface StorageLocations {
   database: string;
@@ -63,9 +56,6 @@ interface ConfigContextType {
   diarizationSettings: DiarizationSettings;
   isLoadingDiarizationSettings: boolean;
   updateDiarizationSettings: (settings: DiarizationSettings) => Promise<void>;
-  models: OllamaModel[];
-  modelOptions: Record<ModelConfig['provider'], string[]>;
-  error: string;
   isAutoSummary: boolean;
   toggleIsAutoSummary: (checked: boolean) => void;
   providerApiKeys: { claude: string | null; groq: string | null; openai: string | null; openrouter: string | null };
@@ -109,8 +99,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   }>({ claude: null, groq: null, openai: null, openrouter: null });
   const providerApiKeyChangesRef = useRef<Record<string, { version: number; value: string | null }>>({});
 
-  const [models, setModels] = useState<OllamaModel[]>([]);
-  const [error, setError] = useState('');
   const [selectedDevices, setSelectedDevices] = useState<SelectedDevices>({ micDevice: null, systemDevice: null });
   const [selectedLanguage, setSelectedLanguage] = useState(() =>
     (typeof window !== 'undefined' ? localStorage.getItem('primaryLanguage') : null) || 'auto'
@@ -130,12 +118,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const [isLoadingPreferences, setIsLoadingPreferences] = useState(false);
   const preferencesLoadedRef = useRef(false);
   const isLoadingRef = useRef(false);
-
-  useEffect(() => {
-    invoke<OllamaModel[]>('get_ollama_models', { endpoint: modelConfig.ollamaEndpoint || null })
-      .then(list => { setModels(list); setError(''); })
-      .catch(err => setError(err instanceof Error ? err.message : 'Failed to load Ollama models'));
-  }, [modelConfig.ollamaEndpoint]);
 
   useEffect(() => {
     if (selectedLanguage) {
@@ -217,26 +199,10 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     setProviderApiKeys(prev => ({ ...prev, [provider]: apiKey }));
   }, []);
 
-  useEffect(() => {
-    let cleanup: (() => void) | undefined;
-    import('@tauri-apps/api/event')
-      .then(({ listen }) => listen<ModelConfig>('model-config-updated', ({ payload }) => {
-        setModelConfig(payload);
-        if (payload.apiKey && payload.provider !== 'custom-openai') updateProviderApiKey(payload.provider, payload.apiKey);
-      }))
-      .then(fn => { cleanup = fn; });
-    return () => { cleanup?.(); };
-  }, [updateProviderApiKey]);
-
-  const modelOptions: Record<ModelConfig['provider'], string[]> = useMemo(() => ({
-    ollama: models.map(m => m.name),
-    claude: ['claude-3-5-sonnet-latest'],
-    groq: ['llama-3.3-70b-versatile'],
-    openrouter: [],
-    openai: ['gpt-4', 'gpt-4-turbo', 'gpt-3.5-turbo'],
-    'builtin-ai': [],
-    'custom-openai': [],
-  }), [models]);
+  useTauriEvent<ModelConfig>('model-config-updated', ({ payload }) => {
+    setModelConfig(payload);
+    if (payload.apiKey && payload.provider !== 'custom-openai') updateProviderApiKey(payload.provider, payload.apiKey);
+  });
 
   const toggleConfidenceIndicator = useCallback((checked: boolean) => {
     setShowConfidenceIndicator(checked);
@@ -348,7 +314,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     selectedLanguage, setSelectedLanguage: handleSetSelectedLanguage,
     showConfidenceIndicator, toggleConfidenceIndicator, betaFeatures, toggleBetaFeature,
     diarizationSettings, isLoadingDiarizationSettings, updateDiarizationSettings,
-    models, modelOptions, error, notificationSettings, storageLocations,
+    notificationSettings, storageLocations,
     isLoadingPreferences, loadPreferences, updateNotificationSettings,
   }), [
     modelConfig, isModelConfigLoading, isModelSettingsBusy, runModelSettingsOperation,
@@ -356,7 +322,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     transcriptModelConfig, selectedDevices, selectedLanguage, handleSetSelectedLanguage,
     showConfidenceIndicator, toggleConfidenceIndicator, betaFeatures, toggleBetaFeature,
     diarizationSettings, isLoadingDiarizationSettings, updateDiarizationSettings,
-    models, modelOptions, error, notificationSettings, storageLocations,
+    notificationSettings, storageLocations,
     isLoadingPreferences, loadPreferences, updateNotificationSettings,
   ]);
 
