@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { serveProductionApp } from './support/production-app';
 import { installUsageDesktop, readDesktopState } from './support/usage-desktop';
 
-for (const provider of ['localWhisper', 'funasr', 'nemotron', 'parakeet']) {
+for (const provider of ['localWhisper', 'funasr', 'nemotron', 'cohere', 'parakeet']) {
   test(`transcript language button: ${provider}`, async ({ page }, testInfo) => {
     await installUsageDesktop(page, provider);
     await serveProductionApp(page);
@@ -47,4 +47,26 @@ test('Nemotron settings offer Q2_0_M and save it after download', async ({ page 
   )).toBe(true);
   await expect(model).toHaveAttribute('aria-pressed', 'true');
   await page.screenshot({ path: testInfo.outputPath('nemotron-q2-m-settings.png'), fullPage: true });
+});
+
+test('Cohere Transcribe 2 settings offer Nano and 2B models and save after download', async ({ page }) => {
+  await installUsageDesktop(page, 'cohere');
+  await serveProductionApp(page);
+  await page.goto('https://meetily.test/settings');
+  await page.getByRole('tab', { name: 'Transcription', exact: true }).click();
+  const nano = page.getByRole('button', { name: /^Cohere Transcribe 2 Nano · Q8_0/ });
+  const q5 = page.getByRole('button', { name: /^Cohere Transcribe 2 · Q5_K/ });
+  const q8 = page.getByRole('button', { name: /^Cohere Transcribe 2 · Q8_0/ });
+  await expect(nano).toContainText('524 MB download');
+  await expect(nano).toBeDisabled();
+  await expect(q5).toContainText('1.5 GB download');
+  await expect(q8).toBeEnabled();
+  await page.getByRole('button', { name: 'Download', exact: true }).first().click();
+  await expect(nano).toBeEnabled();
+  await nano.click();
+  await expect.poll(async () => (await readDesktopState(page)).calls.some((call: any) =>
+    call.command === 'api_save_transcript_config' &&
+    call.args.provider === 'cohere' && call.args.model === 'cohere-transcribe-2-nano-q8_0'
+  )).toBe(true);
+  await expect(nano).toHaveAttribute('aria-pressed', 'true');
 });

@@ -147,6 +147,9 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
         "nemotron" => {
             crate::nemotron::validate_install(app, &config.model)
         }
+        "cohere" => {
+            crate::cohere::validate_install(app, &config.model)
+        }
         "funasr" => {
             // Every chunk would fail with an unsupported language, so refuse
             // to start rather than record without a transcript.
@@ -168,7 +171,7 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
         other => {
             warn!("❌ Unsupported transcription provider for local recording: {}", other);
             Err(format!(
-                "Provider '{}' is not supported for local transcription. Please select 'localWhisper', 'parakeet' or 'funasr'.",
+                "Provider '{}' is not supported for local transcription. Please select 'localWhisper', 'parakeet', 'funasr', 'nemotron' or 'cohere'.",
                 other
             ))
         }
@@ -217,6 +220,11 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
                 crate::nemotron::configured_provider(app, Some(&config.model)).await?,
             )))
         }
+        "cohere" => {
+            Ok(TranscriptionEngine::Provider(Arc::new(
+                crate::cohere::configured_provider(app, Some(&config.model)).await?,
+            )))
+        }
         "funasr" => {
             info!("Initializing FUN-ASR transcription engine");
             let engine = {
@@ -239,7 +247,7 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
         other => {
             warn!("❌ Unsupported transcription provider for local recording: {}", other);
             Err(format!(
-                "Provider '{}' is not supported for local transcription. Please select 'localWhisper', 'parakeet' or 'funasr'.",
+                "Provider '{}' is not supported for local transcription. Please select 'localWhisper', 'parakeet', 'funasr', 'nemotron' or 'cohere'.",
                 other
             ))
         }

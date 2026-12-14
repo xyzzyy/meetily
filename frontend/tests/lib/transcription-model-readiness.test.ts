@@ -40,3 +40,10 @@ test('uses local Nemotron readiness commands', () => {
     getAvailableModels: 'nemotron_get_available_models',
   });
 });
+
+test('uses local Cohere readiness commands', () => {
+  expect(getProviderCommands('cohere')).toEqual({
+    initialize: 'cohere_init', hasAvailableModels: 'cohere_has_available_models',
+    getAvailableModels: 'cohere_get_available_models',
+  });
+});

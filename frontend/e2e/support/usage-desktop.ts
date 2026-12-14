@@ -92,7 +92,13 @@ export async function installUsageDesktop(page: Page, provider = 'localWhisper')
             case 'check_first_launch': return false;
             case 'plugin:app|version': return '0.4.1';
             case 'api_get_transcript_config': return {
-              provider, model: provider === 'nemotron' ? 'nemotron-3.5-transcribe-q2_0_m' : 'large-v3', apiKey: null,
+              provider,
+              model: provider === 'nemotron'
+                ? 'nemotron-3.5-transcribe-q2_0_m'
+                : provider === 'cohere'
+                  ? 'cohere-transcribe-2-nano-q8_0'
+                  : 'large-v3',
+              apiKey: null,
             };
             case 'api_save_transcript_config': return { status: 'success' };
             case 'nemotron_init': return null;
@@ -108,6 +114,24 @@ export async function installUsageDesktop(page: Page, provider = 'localWhisper')
               state.nemotronReady = true;
               save();
               emit('nemotron-download-finished');
+              return null;
+            case 'cohere_init': return null;
+            case 'cohere_has_available_models': return Boolean(state.cohereReady);
+            case 'cohere_get_available_models': return [{
+              name: 'cohere-transcribe-2-nano-q8_0', display_name: 'Cohere Transcribe 2 Nano · Q8_0',
+              size_mb: 524, memory: '~1 GB memory · Fast (450M)', supported: true,
+              status: state.cohereReady ? 'Available' : 'Missing',
+            }, {
+              name: 'cohere-transcribe-2-q5_k', display_name: 'Cohere Transcribe 2 · Q5_K',
+              size_mb: 1537, memory: '~2 GB memory · Balanced (2B)', supported: true, status: 'Missing',
+            }, {
+              name: 'cohere-transcribe-2-q8_0', display_name: 'Cohere Transcribe 2 · Q8_0',
+              size_mb: 2333, memory: '~3 GB memory · Highest accuracy (2B)', supported: true, status: 'Available',
+            }];
+            case 'cohere_download_model':
+              state.cohereReady = true;
+              save();
+              emit('cohere-download-finished');
               return null;
             case 'api_get_model_config': return { provider: 'ollama', model: 'fixture-model', whisperModel: 'large-v3' };
             case 'get_ollama_models': return [{ name: 'fixture-model' }];

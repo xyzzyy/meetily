@@ -189,7 +189,7 @@ impl SettingsRepository {
             // Local models do not use an API key. FUN-ASR used to fall through
             // to the error arm, which made api_get_transcript_config fail for
             // every saved FUN-ASR configuration.
-            "parakeet" | "funasr" | "nemotron" => return Ok(()),
+            "parakeet" | "funasr" | "nemotron" | "cohere" => return Ok(()),
             "deepgram" => "deepgramApiKey",
             "elevenLabs" => "elevenLabsApiKey",
             "groq" => "groqApiKey",
@@ -224,7 +224,7 @@ impl SettingsRepository {
             // Local models do not use an API key. FUN-ASR used to fall through
             // to the error arm, which made api_get_transcript_config fail for
             // every saved FUN-ASR configuration.
-            "parakeet" | "funasr" | "nemotron" => return Ok(None),
+            "parakeet" | "funasr" | "nemotron" | "cohere" => return Ok(None),
             "deepgram" => "deepgramApiKey",
             "elevenLabs" => "elevenLabsApiKey",
             "groq" => "groqApiKey",
