@@ -1,58 +1,24 @@
-// Model definitions and prompt templates for built-in AI summary generation
-// Designed for easy extension - just add new entries to get_available_models()
-
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-
-// ============================================================================
-// Model Definitions
-// ============================================================================
 
 /// Sampling parameters supported by the built-in AI -> llama-helper pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SamplingParams {
     /// Temperature - 0.0 triggers greedy decoding in llama-helper.
     pub temperature: f32,
-
-    /// Top-K sampling - limits vocabulary to top K tokens.
     pub top_k: i32,
-
-    /// Top-P (nucleus) sampling - cumulative probability threshold.
     pub top_p: f32,
-
-    /// Presence penalty - discourages reusing tokens that already appeared in the generated output.
     pub presence_penalty: f32,
-
-    /// Frequency penalty - discourages repeated token frequency in the generated output.
     pub frequency_penalty: f32,
-
     /// Repeat penalty - llama.cpp repeat penalty, 1.0 disables it.
     pub repeat_penalty: f32,
-
     /// Number of recent generated tokens to apply penalties over, 0 disables penalties.
     pub penalty_last_n: i32,
-
-    /// Stop tokens - generation stops when any of these appear in output
     pub stop_tokens: Vec<String>,
 }
 
 impl SamplingParams {
-    /// Restrained near-greedy preset for fuller but still conservative output.
-    pub fn tight_structured(stop_tokens: Vec<String>) -> Self {
-        Self {
-            temperature: 0.1,
-            top_k: 20,
-            top_p: 0.88,
-            presence_penalty: 0.0,
-            frequency_penalty: 0.0,
-            repeat_penalty: 1.0,
-            penalty_last_n: 0,
-            stop_tokens,
-        }
-    }
-
-    /// Summary-tuned Qwen 3.5 preset: non-greedy with mild repetition controls.
     pub fn qwen35_summary(stop_tokens: Vec<String>) -> Self {
         Self {
             temperature: 0.5,
@@ -66,7 +32,6 @@ impl SamplingParams {
         }
     }
 
-    /// Gemma 3 instruct preset, matching the prior Gemma sampling behavior.
     pub fn gemma3_instruct(stop_tokens: Vec<String>) -> Self {
         Self {
             temperature: 1.0,
@@ -80,44 +45,22 @@ impl SamplingParams {
         }
     }
 
-    /// Normalize built-in presets to the subset supported by llama-helper.
     pub fn sanitize_for_llama_helper(&self) -> Self {
-        let temperature = if self.temperature.is_finite() {
-            self.temperature.max(0.0)
-        } else {
-            0.0
-        };
-        let top_k = self.top_k.max(0);
-        let top_p = if self.top_p.is_finite() && self.top_p > 0.0 && self.top_p <= 1.0 {
-            self.top_p
-        } else {
-            1.0
-        };
-        let presence_penalty = if self.presence_penalty.is_finite() {
-            self.presence_penalty.max(0.0)
-        } else {
-            0.0
-        };
-        let frequency_penalty = if self.frequency_penalty.is_finite() {
-            self.frequency_penalty.max(0.0)
-        } else {
-            0.0
-        };
-        let repeat_penalty = if self.repeat_penalty.is_finite() && self.repeat_penalty > 0.0 {
-            self.repeat_penalty
-        } else {
-            1.0
-        };
-        let penalty_last_n = self.penalty_last_n.max(0);
-
+        let nonnegative = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
         Self {
-            temperature,
-            top_k,
-            top_p,
-            presence_penalty,
-            frequency_penalty,
-            repeat_penalty,
-            penalty_last_n,
+            temperature: nonnegative(self.temperature),
+            top_k: self.top_k.max(0),
+            top_p: match self.top_p {
+                p if p > 0.0 && p <= 1.0 => p,
+                _ => 1.0,
+            },
+            presence_penalty: nonnegative(self.presence_penalty),
+            frequency_penalty: nonnegative(self.frequency_penalty),
+            repeat_penalty: match self.repeat_penalty {
+                p if p.is_finite() && p > 0.0 => p,
+                _ => 1.0,
+            },
+            penalty_last_n: self.penalty_last_n.max(0),
             stop_tokens: self.stop_tokens.clone(),
         }
     }
@@ -126,36 +69,16 @@ impl SamplingParams {
 /// Definition of a built-in AI model with all metadata
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelDef {
-    /// Model name in format "family:variant" (e.g., "gemma3:1b")
-    /// This is what's stored in database as model field when provider="builtin-ai"
     pub name: String,
-
-    /// Display name for UI (e.g., "Gemma 3 1B (Fast)")
     pub display_name: String,
-
-    /// GGUF filename on disk (e.g., "gemma-3-1b-it-q4_0.gguf")
     pub gguf_file: String,
-
-    /// Template name for prompt formatting (e.g., "gemma3")
     pub template: String,
-
-    /// Download URL (HuggingFace or other source)
     pub download_url: String,
-
     /// File size in MiB. The field name is kept for API compatibility.
     pub size_mb: u64,
-
-    /// Context window size in tokens (configurable per model!)
-    /// This is used for chunking in processor.rs
     pub context_size: u32,
-
-    /// Model layer count (for GPU offloading calculation)
     pub layer_count: u32,
-
-    /// Sampling parameters for this model
     pub sampling: SamplingParams,
-
-    /// Short description for UI
     pub description: String,
 }
 
@@ -223,20 +146,8 @@ pub fn get_model_by_name(name: &str) -> Option<ModelDef> {
     get_available_models().into_iter().find(|m| m.name == name)
 }
 
-/// Get the default model (first in list)
-pub fn get_default_model() -> ModelDef {
-    get_available_models()
-        .into_iter()
-        .next()
-        .expect("At least one model must be defined")
-}
-
-/// Resolve model name to full file path in the models directory
-pub fn get_model_path(app_data_dir: &PathBuf, model_name: &str) -> Result<PathBuf> {
-    let model = get_model_by_name(model_name)
-        .ok_or_else(|| anyhow!("Unknown model: {}", model_name))?;
-
-    let models_dir = get_models_directory(app_data_dir);
+pub(super) fn get_model_path(app_data_dir: &std::path::Path, model: &ModelDef) -> Result<PathBuf> {
+    let models_dir = app_data_dir.join("models/summary");
     let shared_models_dir = crate::model_storage::official_models_root_for_branch_dir(app_data_dir)
         .map_err(anyhow::Error::msg)?
         .map(|dir| dir.join("summary"));
@@ -244,19 +155,11 @@ pub fn get_model_path(app_data_dir: &PathBuf, model_name: &str) -> Result<PathBu
         &models_dir,
         shared_models_dir.as_deref(),
         &model.gguf_file,
-    ).map_err(anyhow::Error::msg)?;
+    )
+    .map_err(anyhow::Error::msg)?;
 
     Ok(model_path)
 }
-
-/// Get the models directory path for built-in AI
-pub fn get_models_directory(app_data_dir: &PathBuf) -> PathBuf {
-    app_data_dir.join("models").join("summary")
-}
-
-// ============================================================================
-// Prompt Templates (Model-Specific Formatting)
-// ============================================================================
 
 /// Gemma 3 chat template format
 pub const GEMMA3_TEMPLATE: &str = "\
@@ -292,15 +195,6 @@ fn escape_user_prompt_control_markers(user_prompt: &str) -> String {
         .replace("</think>", "< /think >")
 }
 
-/// Format a prompt using the specified template
-///
-/// # Arguments
-/// * `template_name` - Template identifier (e.g., "gemma3", "chatml", "llama3")
-/// * `system_prompt` - System message (instructions for the model)
-/// * `user_prompt` - User message (actual task/question)
-///
-/// # Returns
-/// Formatted prompt string ready to send to llama-helper
 pub fn format_prompt(
     template_name: &str,
     system_prompt: &str,
@@ -320,10 +214,6 @@ pub fn format_prompt(
 
     Ok(formatted)
 }
-
-// ============================================================================
-// Configuration Constants
-// ============================================================================
 
 /// Default max tokens for generation (increased for better summary quality)
 pub const DEFAULT_MAX_TOKENS: i32 = 4096;

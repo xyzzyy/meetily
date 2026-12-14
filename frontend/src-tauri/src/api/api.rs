@@ -60,7 +60,7 @@ pub struct MeetingDetails {
     pub transcripts: Vec<MeetingTranscript>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct MeetingTranscript {
     pub id: String,
     pub text: String,
@@ -81,6 +81,20 @@ pub struct MeetingTranscript {
     pub diarization_status: Option<String>,
     pub diarization_method: Option<String>,
     pub diarization_confidence: Option<f64>,
+}
+
+impl From<crate::database::models::Transcript> for MeetingTranscript {
+    fn from(row: crate::database::models::Transcript) -> Self {
+        Self {
+            id: row.id,
+            text: row.transcript,
+            timestamp: row.timestamp,
+            audio_start_time: row.audio_start_time,
+            audio_end_time: row.audio_end_time,
+            duration: row.duration,
+            ..Self::default()
+        }
+    }
 }
 
 pub type TranscriptSegment = MeetingTranscript;
@@ -428,27 +442,7 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
             .await
             .map_err(|e| format!("Failed to retrieve transcripts: {}", e))?;
 
-    let mut meeting_transcripts: Vec<_> = transcripts
-        .into_iter()
-        .map(|t| MeetingTranscript {
-            id: t.id,
-            text: t.transcript,
-            timestamp: t.timestamp,
-            audio_start_time: t.audio_start_time,
-            audio_end_time: t.audio_end_time,
-            duration: t.duration,
-            speaker_id: None,
-            speaker_label: None,
-            speaker_profile_id: None,
-            speaker_source: None,
-            speaker_color: None,
-            is_overlap: None,
-            candidate_speaker_ids: None,
-            diarization_status: None,
-            diarization_method: None,
-            diarization_confidence: None,
-        })
-        .collect();
+    let mut meeting_transcripts: Vec<_> = transcripts.into_iter().map(MeetingTranscript::from).collect();
     enrich_with_speaker_metadata(state.speaker_store.pool(), &mut meeting_transcripts).await?;
     let has_more = (offset + meeting_transcripts.len() as i64) < total_count;
     Ok(PaginatedTranscriptsResponse { transcripts: meeting_transcripts, total_count, has_more })

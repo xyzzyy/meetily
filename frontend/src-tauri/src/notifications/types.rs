@@ -110,32 +110,6 @@ impl Notification {
             .with_timeout(NotificationTimeout::Seconds(3))
     }
 
-    pub fn recording_paused() -> Self {
-        Self::new("Meetily", "Recording has been paused", NotificationType::RecordingPaused)
-            .with_timeout(NotificationTimeout::Seconds(3))
-    }
-
-    pub fn recording_resumed() -> Self {
-        Self::new("Meetily", "Recording has been resumed", NotificationType::RecordingResumed)
-            .with_timeout(NotificationTimeout::Seconds(3))
-    }
-
-    pub fn transcription_complete(file_path: Option<String>) -> Self {
-        let body = match file_path {
-            Some(path) => format!("Transcription completed and saved to: {path}"),
-            None => "Transcription has been completed".to_string(),
-        };
-        Self::new("Meetily", body, NotificationType::TranscriptionComplete)
-            .with_timeout(NotificationTimeout::Seconds(5))
-    }
-
-    pub fn system_error(error: impl Into<String>) -> Self {
-        let error_string = error.into();
-        Self::new("Meetily Error", error_string.clone(), NotificationType::SystemError(error_string))
-            .with_priority(NotificationPriority::Critical)
-            .with_timeout(NotificationTimeout::Never)
-    }
-
     pub fn test_notification() -> Self {
         Self::new(
             "Meetily",

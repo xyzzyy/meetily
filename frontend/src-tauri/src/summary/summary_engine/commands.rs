@@ -1,6 +1,3 @@
-// Tauri commands for built-in AI model management
-// Exposes model download, status, and management functionality to frontend
-
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
@@ -29,21 +26,11 @@ pub(crate) fn recommend_summary_model(_is_macos: bool, system_ram_gb: u64) -> &'
 }
 
 pub(crate) fn get_recommended_summary_model_for_current_system() -> Result<&'static str, String> {
-    let system_ram_gb = get_system_ram_gb()?;
-    let is_macos = cfg!(target_os = "macos");
-
-    log::info!(
-        "System RAM detected: {} GB, Platform: {}",
-        system_ram_gb,
-        if is_macos { "macOS" } else { "other" }
-    );
-
-    Ok(recommend_summary_model(is_macos, system_ram_gb))
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    let ram_gb = system.total_memory() / (1024 * 1024 * 1024);
+    Ok(recommend_summary_model(cfg!(target_os = "macos"), ram_gb))
 }
-
-// ============================================================================
-// Global State
-// ============================================================================
 
 pub struct ModelManagerState(pub Arc<Mutex<Option<Arc<ModelManager>>>>);
 
@@ -77,8 +64,7 @@ pub async fn init_model_manager<R: Runtime>(app: &AppHandle<R>) -> anyhow::Resul
         .map_err(anyhow::Error::msg)?
         .map(|dir| dir.join("summary"));
 
-    let manager = ModelManager::new_with_models_dir(Some(models_dir))?
-        .with_shared_models_dir(shared_models_dir);
+    let manager = ModelManager::new(models_dir, shared_models_dir);
     manager.init().await?;
 
     let state: State<ModelManagerState> = app.state();
@@ -220,29 +206,12 @@ pub async fn init_model_manager_at_startup<R: Runtime>(app: &AppHandle<R>) -> Re
 }
 
 
-/// Get recommended summary model based on platform and system RAM.
-/// macOS → qwen3.5:4b
-/// non-macOS + <8GB RAM → qwen3.5:2b
-/// non-macOS + >=8GB RAM → qwen3.5:4b
 #[tauri::command]
 pub async fn builtin_ai_get_recommended_model() -> Result<String, String> {
     let recommended = get_recommended_summary_model_for_current_system()?;
 
     log::info!("Recommended summary model: {}", recommended);
     Ok(recommended.to_string())
-}
-
-/// Get total system RAM in gigabytes
-fn get_system_ram_gb() -> Result<u64, String> {
-    use sysinfo::System;
-
-    let mut sys = System::new();
-    sys.refresh_memory();
-
-    let total_memory_bytes = sys.total_memory();
-    let total_memory_gb = total_memory_bytes / (1024 * 1024 * 1024);
-
-    Ok(total_memory_gb)
 }
 
 #[cfg(test)]

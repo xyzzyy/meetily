@@ -8,7 +8,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::Connection;
+use crate::database::repositories::diarization::{DiarizationRepository, TranscriptSpeakerMetadata};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::Command};
 use uuid::Uuid;
@@ -242,10 +242,7 @@ pub async fn run<R: Runtime>(
     let state = app.state::<AppState>();
     let core_pool = state.db_manager.pool();
     let feature_pool = state.speaker_store.pool();
-    let settings = crate::database::repositories::diarization::DiarizationRepository::get_settings(
-        feature_pool,
-    )
-    .await?;
+    let settings = DiarizationRepository::get_settings(feature_pool).await?;
     if settings.enabled == 0 || settings.mode == "off" {
         return Err(anyhow!("Final speaker refinement is disabled"));
     }
@@ -271,17 +268,7 @@ pub async fn run<R: Runtime>(
     let folder =
         PathBuf::from(folder_path.ok_or_else(|| anyhow!("This meeting has no retained audio"))?);
     let (sources, quality_flags) = discover_sources(&folder)?;
-    let live_transcripts = load_transcripts(core_pool, &request.meeting_id).await?;
-    let live_ids = live_transcripts
-        .iter()
-        .map(|row| row.id.clone())
-        .collect::<Vec<_>>();
-    let live_speakers =
-        crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-            feature_pool,
-            &live_ids,
-        )
-        .await?;
+    let (live_transcripts, live_speakers) = load_live_speakers(&state, &request.meeting_id).await?;
     let live_backup = load_core_backup(core_pool, &request.meeting_id).await?;
     let backup = serde_json::to_string(&live_backup)?;
     let run_id = format!("diarization-run-{}", Uuid::new_v4());
@@ -368,6 +355,24 @@ pub async fn run<R: Runtime>(
     }
 }
 
+fn process_request<R: Runtime>(
+    app: &AppHandle<R>,
+    meeting_id: &str,
+    folder: &Path,
+    sources: Vec<SidecarSource>,
+) -> Result<SidecarRequest> {
+    let cache = fluid_model_cache(app)?;
+    let directory = folder.join(".diarization");
+    std::fs::create_dir_all(&directory)?;
+    Ok(SidecarRequest {
+        action: "process".into(),
+        meeting_id: meeting_id.into(),
+        model_cache_path: cache.to_string_lossy().into_owned(),
+        output_path: directory.join("final-intervals.json").to_string_lossy().into_owned(),
+        sources,
+    })
+}
+
 async fn run_inner<R: Runtime>(
     app: &AppHandle<R>,
     meeting_id: &str,
@@ -375,21 +380,11 @@ async fn run_inner<R: Runtime>(
     folder: &Path,
     sources: Vec<SidecarSource>,
     live_transcripts: &[Transcript],
-    live_speakers: &[crate::database::repositories::diarization::TranscriptSpeakerMetadata],
+    live_speakers: &[TranscriptSpeakerMetadata],
     mut quality_flags: Vec<String>,
 ) -> Result<FinalDiarizationResult> {
     check_cancelled()?;
-    let cache = fluid_model_cache(app)?;
-    let diarization_dir = folder.join(".diarization");
-    std::fs::create_dir_all(&diarization_dir)?;
-    let output_path = diarization_dir.join("final-intervals.json");
-    let sidecar_request = SidecarRequest {
-        action: "process".to_string(),
-        meeting_id: meeting_id.to_string(),
-        model_cache_path: cache.to_string_lossy().into_owned(),
-        output_path: output_path.to_string_lossy().into_owned(),
-        sources,
-    };
+    let sidecar_request = process_request(app, meeting_id, folder, sources)?;
     let response = invoke_sidecar(&sidecar_request).await?;
     if !response.ok {
         return Err(anyhow!(
@@ -427,19 +422,23 @@ async fn run_inner<R: Runtime>(
     check_cancelled()?;
 
     emit_progress(app, meeting_id, "saving", 95, None);
-    publish_labels_atomically(
-        app.state::<AppState>().db_manager.pool(),
-        app.state::<AppState>().speaker_store.pool(),
-        meeting_id,
-        run_id,
-        &windows,
-        &transcripts,
-        live_transcripts,
-        &quality_flags,
-        assigned_coverage,
-        transcription_success_rate,
-    )
-    .await?;
+    let state = app.state::<AppState>();
+    // Reject stale labels without changing the core transcript.
+    let current = load_transcripts(state.db_manager.pool(), meeting_id).await?;
+    if serde_json::to_string(&current)? != serde_json::to_string(live_transcripts)? {
+        return Err(anyhow!(
+            "The transcript changed during speaker analysis. Run speaker identification again."
+        ));
+    }
+    let staged = EnhancementSpeakerLabels {
+        windows,
+        transcripts,
+        quality_flags,
+        coverage: assigned_coverage,
+    };
+    let mut transaction = state.speaker_store.pool().begin().await?;
+    staged.publish(&mut transaction, meeting_id, run_id).await?;
+    transaction.commit().await?;
     // Keep source stems for Enhance and for recovery when mixed audio is missing.
     emit_progress(app, meeting_id, "completed", 100, None);
 
@@ -448,8 +447,8 @@ async fn run_inner<R: Runtime>(
         status: "completed".to_string(),
         assigned_coverage,
         transcription_success_rate,
-        transcript_count: transcripts.len(),
-        quality_flags,
+        transcript_count: staged.transcripts.len(),
+        quality_flags: staged.quality_flags,
     })
 }
 
@@ -468,6 +467,16 @@ pub(crate) struct EnhancementSpeakerLabels {
     coverage: f64,
 }
 
+async fn load_live_speakers(
+    state: &AppState,
+    meeting_id: &str,
+) -> Result<(Vec<Transcript>, Vec<TranscriptSpeakerMetadata>)> {
+    let rows = load_transcripts(state.db_manager.pool(), meeting_id).await?;
+    let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
+    let speakers = DiarizationRepository::get_transcript_metadata(state.speaker_store.pool(), &ids).await?;
+    Ok((rows, speakers))
+}
+
 pub(crate) async fn prepare_enhancement<R: Runtime>(
     app: &AppHandle<R>,
     meeting_id: &str,
@@ -477,30 +486,9 @@ pub(crate) async fn prepare_enhancement<R: Runtime>(
 ) -> Result<EnhancementSpeakerAnalysis> {
     check_cancelled_flag(cancelled)?;
     let state = app.state::<AppState>();
-    let old_rows = load_transcripts(state.db_manager.pool(), meeting_id).await?;
-    let ids = old_rows
-        .iter()
-        .map(|row| row.id.clone())
-        .collect::<Vec<_>>();
-    let old_speakers =
-        crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-            state.speaker_store.pool(),
-            &ids,
-        )
-        .await?;
+    let (_, old_speakers) = load_live_speakers(&state, meeting_id).await?;
     let (sources, quality_flags) = discover_sources(folder)?;
-    let directory = folder.join(".diarization");
-    std::fs::create_dir_all(&directory)?;
-    let request = SidecarRequest {
-        action: "process".into(),
-        meeting_id: meeting_id.into(),
-        model_cache_path: fluid_model_cache(app)?.to_string_lossy().into_owned(),
-        output_path: directory
-            .join("final-intervals.json")
-            .to_string_lossy()
-            .into_owned(),
-        sources,
-    };
+    let request = process_request(app, meeting_id, folder, sources)?;
     check_cancelled_flag(cancelled)?;
     let response = invoke_sidecar_with_cancellation(&request, cancelled).await?;
     if !response.ok || response.intervals.is_empty() {
@@ -537,17 +525,7 @@ pub(crate) async fn prepare_enhancement_from_turns<R: Runtime>(
         return Err(anyhow!("Speaker analysis failed: no speech found"));
     }
     let state = app.state::<AppState>();
-    let old_rows = load_transcripts(state.db_manager.pool(), meeting_id).await?;
-    let ids = old_rows
-        .iter()
-        .map(|row| row.id.clone())
-        .collect::<Vec<_>>();
-    let old_speakers =
-        crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-            state.speaker_store.pool(),
-            &ids,
-        )
-        .await?;
+    let (_, old_speakers) = load_live_speakers(&state, meeting_id).await?;
     let sources = vec![SidecarSource {
         kind: "mixed".to_string(),
         path: find_meeting_audio(folder)?.to_string_lossy().into_owned(),
@@ -589,7 +567,7 @@ fn enhancement_windows(intervals: &[SidecarInterval], mixed_capture: bool) -> Ve
 
 async fn analysis_from_intervals<R: Runtime>(
     app: &AppHandle<R>,
-    old_speakers: &[crate::database::repositories::diarization::TranscriptSpeakerMetadata],
+    old_speakers: &[TranscriptSpeakerMetadata],
     sources: &[SidecarSource],
     intervals: &[SidecarInterval],
     mixed_capture: bool,
@@ -742,25 +720,25 @@ impl EnhancementSpeakerLabels {
         .bind(meeting_id)
         .execute(&mut *connection)
         .await?;
+        self.publish(connection, meeting_id, &run_id).await
+    }
+
+    async fn publish(
+        &self,
+        connection: &mut sqlx::SqliteConnection,
+        meeting_id: &str,
+        run_id: &str,
+    ) -> Result<()> {
         write_speaker_rows(
             connection,
-            "main",
             meeting_id,
-            &run_id,
+            run_id,
             &self.windows,
             &self.transcripts,
+            Some("Multiple speakers"),
         )
         .await?;
-        finish_speaker_run(
-            connection,
-            "main",
-            meeting_id,
-            &run_id,
-            &self.quality_flags,
-            self.coverage,
-            1.0,
-        )
-        .await
+        finish_speaker_run(connection, meeting_id, run_id, &self.quality_flags, self.coverage).await
     }
 }
 
@@ -1234,7 +1212,7 @@ fn merge_adjacent_windows(windows: Vec<FinalWindow>) -> Vec<FinalWindow> {
 
 fn stabilize_speaker_ids(
     windows: &mut [FinalWindow],
-    live: &[crate::database::repositories::diarization::TranscriptSpeakerMetadata],
+    live: &[TranscriptSpeakerMetadata],
 ) {
     // Reuse each old ID at most once. A previous run can have merged several
     // voices; mapping every new voice to its best old row repeats that merge.
@@ -1329,7 +1307,7 @@ fn stabilize_speaker_ids(
 
 fn speaker_labels(
     windows: &[FinalWindow],
-    live: &[crate::database::repositories::diarization::TranscriptSpeakerMetadata],
+    live: &[TranscriptSpeakerMetadata],
     profile_labels: &HashMap<String, String>,
 ) -> HashMap<String, String> {
     let mut labels = HashMap::new();
@@ -1675,88 +1653,36 @@ async fn load_core_backup(
     .await?)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn publish_labels_atomically(
-    core_pool: &sqlx::SqlitePool,
-    feature_pool: &sqlx::SqlitePool,
-    meeting_id: &str,
-    run_id: &str,
-    windows: &[FinalWindow],
-    transcripts: &[FinalTranscript],
-    original_transcripts: &[Transcript],
-    quality_flags: &[String],
-    coverage: f64,
-    success_rate: f64,
-) -> Result<()> {
-    // Abort if another transcript operation changed the meeting while analysis ran.
-    // This function never writes to the core transcript database.
-    let current = load_transcripts(core_pool, meeting_id).await?;
-    if serde_json::to_string(&current)? != serde_json::to_string(original_transcripts)? {
-        return Err(anyhow!(
-            "The transcript changed during speaker analysis. Run speaker identification again."
-        ));
-    }
-    let mut feature_connection = feature_pool.acquire().await?;
-    let mut feature_transaction = feature_connection.begin().await?;
-    write_speaker_rows(
-        &mut feature_transaction,
-        "main",
-        meeting_id,
-        run_id,
-        windows,
-        transcripts,
-    )
-    .await?;
-    finish_speaker_run(
-        &mut feature_transaction,
-        "main",
-        meeting_id,
-        run_id,
-        quality_flags,
-        coverage,
-        success_rate,
-    )
-    .await?;
-    feature_transaction.commit().await?;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn write_speaker_rows(
     connection: &mut sqlx::SqliteConnection,
-    schema: &str,
     meeting_id: &str,
     run_id: &str,
     windows: &[FinalWindow],
     transcripts: &[FinalTranscript],
+    unassigned_label: Option<&str>,
 ) -> Result<()> {
-    assert!(matches!(schema, "main" | "speaker_feature"));
-    sqlx::query(&format!(
-        "DELETE FROM {schema}.speaker_segments WHERE meeting_id = ?"
-    ))
+    sqlx::query(
+        "DELETE FROM main.speaker_segments WHERE meeting_id = ?"
+    )
     .bind(meeting_id)
     .execute(&mut *connection)
     .await?;
     for window in windows {
-        sqlx::query(&format!(
-            "INSERT INTO {schema}.speaker_segments (
+        sqlx::query(
+            "INSERT INTO main.speaker_segments (
                 id, meeting_id, source, start_time, end_time, speaker_id, speaker_label,
                 speaker_profile_id, confidence, is_overlap, diarization_status,
                 diarization_method, candidate_speaker_ids
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'final',
                        'fluid_audio_offline_0.12.4', ?)"
-        ))
+        )
         .bind(format!("speaker-segment-{}", Uuid::new_v4()))
         .bind(meeting_id)
         .bind(&window.source)
         .bind(window.start)
         .bind(window.end)
         .bind(&window.speaker_id)
-        .bind(if window.speaker_id.is_none() {
-            Some("Multiple speakers")
-        } else {
-            None::<&str>
-        })
+        .bind(unassigned_label.filter(|_| window.speaker_id.is_none()))
         .bind(&window.speaker_profile_id)
         .bind(window.confidence)
         .bind(window.is_overlap as i64)
@@ -1764,15 +1690,15 @@ async fn write_speaker_rows(
         .execute(&mut *connection)
         .await?;
     }
-    sqlx::query(&format!(
-        "DELETE FROM {schema}.transcript_speakers WHERE meeting_id = ?"
-    ))
+    sqlx::query(
+        "DELETE FROM main.transcript_speakers WHERE meeting_id = ?"
+    )
     .bind(meeting_id)
     .execute(&mut *connection)
     .await?;
     for transcript in transcripts {
-        sqlx::query(&format!(
-            "INSERT INTO {schema}.transcript_speakers (
+        sqlx::query(
+            "INSERT INTO main.transcript_speakers (
                 transcript_id, meeting_id, audio_start_time, audio_end_time,
                 speaker_id, speaker_label, speaker_profile_id, speaker_source,
                 speaker_color, is_overlap, candidate_speaker_ids,
@@ -1780,7 +1706,7 @@ async fn write_speaker_rows(
                 run_id, published
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'final',
                        'fluid_audio_offline_0.12.4', ?, ?, 1)"
-        ))
+        )
         .bind(&transcript.id)
         .bind(meeting_id)
         .bind(transcript.start)
@@ -1806,43 +1732,38 @@ async fn write_speaker_rows(
 
 async fn finish_speaker_run(
     connection: &mut sqlx::SqliteConnection,
-    schema: &str,
     meeting_id: &str,
     run_id: &str,
     quality_flags: &[String],
     coverage: f64,
-    success_rate: f64,
 ) -> Result<()> {
-    assert!(matches!(schema, "main" | "speaker_feature"));
-    sqlx::query(&format!(
-        "UPDATE {schema}.diarization_runs SET status = 'applied', progress = 100,
-            assigned_coverage = ?, transcription_success_rate = ?, completed_at = CURRENT_TIMESTAMP
+    sqlx::query(
+        "UPDATE main.diarization_runs SET status = 'applied', progress = 100,
+            assigned_coverage = ?, transcription_success_rate = 1.0, completed_at = CURRENT_TIMESTAMP
          WHERE id = ?"
-    ))
+    )
     .bind(coverage)
-    .bind(success_rate)
     .bind(run_id)
     .execute(&mut *connection)
     .await?;
-    sqlx::query(&format!(
-        "INSERT INTO {schema}.meeting_diarization_status (
+    sqlx::query(
+        "INSERT INTO main.meeting_diarization_status (
             meeting_id, enabled, live_enabled, post_call_enabled, current_status,
             quality_flags, run_id, progress, method, assigned_coverage,
             transcription_success_rate, processed_at, updated_at
          ) VALUES (?, 1, 1, 1, 'completed', ?, ?, 100, 'fluid_audio_offline_0.12.4',
-                   ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                   ?, 1.0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
          ON CONFLICT(meeting_id) DO UPDATE SET
             current_status = 'completed', quality_flags = excluded.quality_flags,
             run_id = excluded.run_id, progress = 100, method = excluded.method,
             failure_reason = NULL, assigned_coverage = excluded.assigned_coverage,
             transcription_success_rate = excluded.transcription_success_rate,
             processed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP"
-    ))
+    )
     .bind(meeting_id)
     .bind(serde_json::to_string(quality_flags)?)
     .bind(run_id)
     .bind(coverage)
-    .bind(success_rate)
     .execute(&mut *connection)
     .await?;
     Ok(())
@@ -2092,66 +2013,16 @@ async fn publish_recovered_metadata(
     transcripts: &[FinalTranscript],
 ) -> Result<()> {
     let mut transaction = pool.begin().await?;
-    sqlx::query("DELETE FROM speaker_segments WHERE meeting_id = ?")
-        .bind(&run.meeting_id)
-        .execute(&mut *transaction)
-        .await?;
-    for window in windows {
-        sqlx::query(
-            "INSERT INTO speaker_segments (
-                id, meeting_id, source, start_time, end_time, speaker_id,
-                speaker_profile_id, confidence, is_overlap, diarization_status,
-                diarization_method, candidate_speaker_ids
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'final',
-                       'fluid_audio_offline_0.12.4', ?)",
-        )
-        .bind(format!("speaker-segment-{}", Uuid::new_v4()))
-        .bind(&run.meeting_id)
-        .bind(&window.source)
-        .bind(window.start)
-        .bind(window.end)
-        .bind(&window.speaker_id)
-        .bind(&window.speaker_profile_id)
-        .bind(window.confidence)
-        .bind(window.is_overlap as i64)
-        .bind(serde_json::to_string(&window.candidate_speaker_ids)?)
-        .execute(&mut *transaction)
-        .await?;
-    }
-    sqlx::query("DELETE FROM transcript_speakers WHERE meeting_id = ?")
-        .bind(&run.meeting_id)
-        .execute(&mut *transaction)
-        .await?;
-    for transcript in transcripts {
-        sqlx::query(
-            "INSERT INTO transcript_speakers (
-                transcript_id, meeting_id, audio_start_time, audio_end_time, speaker_id,
-                speaker_label, speaker_profile_id, speaker_source, speaker_color, is_overlap,
-                candidate_speaker_ids, diarization_status, diarization_method,
-                diarization_confidence, run_id, published
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'final',
-                       'fluid_audio_offline_0.12.4', ?, ?, 1)",
-        )
-        .bind(&transcript.id)
-        .bind(&run.meeting_id)
-        .bind(transcript.start)
-        .bind(transcript.end)
-        .bind(&transcript.speaker_id)
-        .bind(&transcript.speaker_label)
-        .bind(&transcript.speaker_profile_id)
-        .bind(&transcript.source)
-        .bind(if transcript.is_overlap {
-            "#f97316"
-        } else {
-            "#3b82f6"
-        })
-        .bind(transcript.is_overlap as i64)
-        .bind(serde_json::to_string(&transcript.candidates)?)
-        .bind(transcript.confidence)
-        .bind(&run.id)
-        .execute(&mut *transaction)
-        .await?;
-    }
+    // Legacy recovery left the segment label unset even for overlaps.
+    write_speaker_rows(
+        &mut transaction,
+        &run.meeting_id,
+        &run.id,
+        windows,
+        transcripts,
+        None,
+    )
+    .await?;
     sqlx::query(
         "UPDATE diarization_runs SET status = 'applied', progress = 100,
             completed_at = CURRENT_TIMESTAMP WHERE id = ?",
@@ -2178,4 +2049,39 @@ fn quality_flags_from_json(value: Option<&str>) -> Vec<String> {
     value
         .and_then(|json| serde_json::from_str(json).ok())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn recovery_preserves_legacy_null_overlap_labels() -> Result<()> {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await?;
+        sqlx::migrate!("./speaker-migrations").run(&pool).await?;
+        let staged = EnhancementSpeakerLabels {
+            windows: vec![FinalWindow {
+                source: "mixed".into(),
+                start: 0.0,
+                end: 1.0,
+                speaker_id: None,
+                speaker_profile_id: None,
+                candidate_speaker_ids: vec![],
+                confidence: 1.0,
+                is_overlap: true,
+            }],
+            transcripts: vec![],
+            quality_flags: vec![],
+            coverage: 1.0,
+        };
+        let mut tx = pool.begin().await?;
+        staged.write(&mut tx, "m").await?;
+        let label = "SELECT speaker_label FROM speaker_segments WHERE meeting_id = 'm'";
+        let saved: String = sqlx::query_scalar(label).fetch_one(&mut *tx).await?;
+        assert_eq!(saved, "Multiple speakers");
+        write_speaker_rows(&mut tx, "m", "run", &staged.windows, &[], None).await?;
+        let recovered: Option<String> = sqlx::query_scalar(label).fetch_one(&mut *tx).await?;
+        assert_eq!(recovered, None);
+        Ok(())
+    }
 }

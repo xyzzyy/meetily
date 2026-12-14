@@ -20,10 +20,6 @@ pub struct DiarizationSession {
 }
 
 impl DiarizationSession {
-    pub fn new(embedding_model_path: &Path) -> Result<Self, EmbeddingError> {
-        Self::with_profiles(embedding_model_path, Vec::new())
-    }
-
     /// Create a session pre-seeded with saved voice profiles (name, centroid)
     /// so returning speakers are labeled by name instead of "Speaker N".
     pub fn with_profiles(
@@ -41,36 +37,11 @@ impl DiarizationSession {
         })
     }
 
-    /// (label, centroid, segment count) snapshot for persisting this
-    /// recording's speakers (written to speakers.json at recording end).
-    pub fn centroid_snapshot(&self) -> Vec<(String, Vec<f32>, usize)> {
-        self.clusterer
-            .centroids()
-            .map(|(label, centroid, count)| (label.to_string(), centroid.to_vec(), count))
-            .collect()
-    }
-
-    /// Assign a speaker label to a 16kHz mono speech segment.
-    /// Returns None only when no label can be produced (e.g. first segment
-    /// is too short). Diarization failures must never break transcription —
-    /// errors are logged and degrade to the previous label or None.
-    pub fn label_segment(&mut self, samples_16k: &[f32]) -> Option<String> {
-        self.label_segment_detailed("mixed", samples_16k)
-            .map(|assignment| assignment.label)
-    }
-
     pub fn label_segment_detailed(&mut self, source: &str, samples_16k: &[f32]) -> Option<ClusterAssignment> {
         label_for_source(&mut self.clusterer, &mut self.previous_by_source, source, samples_16k,
             |samples| self.extractor.compute(samples))
     }
 
-    pub fn clusterer(&self) -> &SpeakerClusterer {
-        &self.clusterer
-    }
-
-    pub fn clusterer_mut(&mut self) -> &mut SpeakerClusterer {
-        &mut self.clusterer
-    }
 }
 
 // Share voice clusters across sources, but never carry a remote speaker into a

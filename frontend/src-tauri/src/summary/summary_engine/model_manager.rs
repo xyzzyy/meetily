@@ -1,9 +1,5 @@
-// Model manager for built-in AI models - handles downloads and lifecycle
-// Follows the same pattern as whisper_engine/whisper_engine.rs for consistency
-
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -15,24 +11,16 @@ use tokio::time::timeout;
 
 use super::models::{get_available_models, get_model_by_name, ModelDef};
 
-// ============================================================================
-// Model Status Types
-// ============================================================================
-
 /// Detailed download progress info (MB-based with speed)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadProgress {
-    /// Bytes downloaded so far
     pub downloaded_bytes: u64,
-    /// Total file size in bytes
     pub total_bytes: u64,
     /// Downloaded in MB (for display)
     pub downloaded_mb: f64,
     /// Total size in MB (for display)
     pub total_mb: f64,
-    /// Download speed in MB/s
     pub speed_mbps: f64,
-    /// Percentage complete (0-100)
     pub percent: u8,
 }
 
@@ -58,101 +46,44 @@ impl DownloadProgress {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelStatus {
-    /// Model is not yet downloaded
     NotDownloaded,
-
-    /// Model is currently being downloaded (progress 0-100)
     Downloading { progress: u8 },
-
-    /// Model is downloaded and ready to use
     Available,
-
-    /// Model file is corrupted and needs redownload
     Corrupted { file_size: u64, expected_min_size: u64 },
-
-    /// Error occurred with the model
     Error { #[serde(rename = "Error")] message: String },
 }
 
 /// Model information for UI display
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
-    /// Model name (e.g., "gemma3:1b")
     pub name: String,
-
-    /// Display name for UI
     pub display_name: String,
-
-    /// Current status
     pub status: ModelStatus,
-
-    /// File path (if available)
     pub path: PathBuf,
-
-    /// Size in MB
     pub size_mb: u64,
-
-    /// Context window size in tokens
     pub context_size: u32,
-
-    /// Description
     pub description: String,
-
-    /// GGUF filename on disk
     pub gguf_file: String,
 }
 
-// ============================================================================
-// Model Manager
-// ============================================================================
-
 pub struct ModelManager {
-    /// Directory where models are stored
     models_dir: PathBuf,
     shared_models_dir: Option<PathBuf>,
-
-    /// Currently available models with their status
-    available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
-
-    /// Active downloads (model names)
-    active_downloads: Arc<RwLock<HashSet<String>>>,
-
+    available_models: RwLock<HashMap<String, ModelInfo>>,
+    active_downloads: RwLock<HashSet<String>>,
     /// Cancellation flag for current download
-    cancel_download_flag: Arc<RwLock<Option<String>>>,
+    cancel_download_flag: RwLock<Option<String>>,
 }
 
 impl ModelManager {
-    pub fn new() -> Result<Self> {
-        Self::new_with_models_dir(None)
-    }
-
-    pub fn new_with_models_dir(models_dir: Option<PathBuf>) -> Result<Self> {
-        let models_dir = match models_dir {
-            Some(dir) => dir,
-            None if cfg!(debug_assertions) => std::env::current_dir()
-                .map_err(|e| anyhow!("Failed to get current directory: {}", e))?
-                .join("models")
-                .join("summary"),
-            None => dirs::data_dir()
-                .or_else(dirs::home_dir)
-                .ok_or_else(|| anyhow!("Could not find system data directory"))?
-                .join("Meetily")
-                .join("models")
-                .join("summary"),
-        };
-
-        Ok(Self {
+    pub fn new(models_dir: PathBuf, shared_models_dir: Option<PathBuf>) -> Self {
+        Self {
             models_dir,
-            shared_models_dir: None,
-            available_models: Arc::new(RwLock::new(HashMap::new())),
-            active_downloads: Arc::new(RwLock::new(HashSet::new())),
-            cancel_download_flag: Arc::new(RwLock::new(None)),
-        })
-    }
-
-    pub fn with_shared_models_dir(mut self, shared_models_dir: Option<PathBuf>) -> Self {
-        self.shared_models_dir = shared_models_dir;
-        self
+            shared_models_dir,
+            available_models: Default::default(),
+            active_downloads: Default::default(),
+            cancel_download_flag: Default::default(),
+        }
     }
 
     pub async fn init(&self) -> Result<()> {
@@ -230,31 +161,12 @@ impl ModelManager {
         self.get_model_info(model_name).await.is_some_and(|i| i.status == ModelStatus::Available)
     }
 
-    pub async fn download_model(
-        &self,
-        model_name: &str,
-        progress_callback: Option<Box<dyn Fn(u8) + Send>>,
-    ) -> Result<()> {
-        let detailed = progress_callback
-            .map(|cb| Box::new(move |p: DownloadProgress| cb(p.percent)) as Box<dyn Fn(DownloadProgress) + Send>);
-        self.download_model_detailed(model_name, detailed).await
-    }
-
     pub async fn download_model_detailed(
         &self,
         model_name: &str,
         progress_callback: Option<Box<dyn Fn(DownloadProgress) + Send>>,
     ) -> Result<()> {
         let model_def = get_model_by_name(model_name).ok_or_else(|| anyhow!("Unknown model: {}", model_name))?;
-        self.download_model_from_definition(&model_def, progress_callback).await
-    }
-
-    async fn download_model_from_definition(
-        &self,
-        model_def: &ModelDef,
-        progress_callback: Option<Box<dyn Fn(DownloadProgress) + Send>>,
-    ) -> Result<()> {
-        let model_name = model_def.name.as_str();
         if !self.active_downloads.write().await.insert(model_name.to_string()) {
             return Err(anyhow!("Download already in progress"));
         }
@@ -262,7 +174,7 @@ impl ModelManager {
         if let Some(info) = self.available_models.write().await.get_mut(model_name) {
             info.status = ModelStatus::Downloading { progress: 0 };
         }
-        let result = self.download_model_file(model_def, progress_callback).await;
+        let result = self.download_model_file(&model_def, progress_callback).await;
         self.finish_download(model_name, result).await
     }
 
@@ -464,7 +376,4 @@ impl ModelManager {
         Ok(())
     }
 
-    pub fn get_models_directory(&self) -> PathBuf {
-        self.models_dir.clone()
-    }
 }

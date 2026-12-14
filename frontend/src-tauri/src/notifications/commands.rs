@@ -245,10 +245,7 @@ pub async fn show_recording_started_notification<R: Runtime>(
         }
         Err(_) => {
             log_error!("Notification initialization failed; type=recording_started");
-            let body = match meeting_name {
-                Some(name) => format!("Recording started for meeting: {name}"),
-                None => "Recording has started. Please inform others in the meeting that you are recording.".to_string(),
-            };
+            let body = Notification::recording_started(meeting_name).body;
             show_fallback_notification(
                 app_handle,
                 "recording_started",
@@ -274,46 +271,4 @@ pub async fn show_recording_stopped_notification<R: Runtime>(
         "Recording has stopped".to_string(),
     )
     .await
-}
-
-pub async fn show_recording_paused_notification(
-    manager_state: &NotificationManagerState<Wry>,
-) -> Result<()> {
-    if let Some(manager) = manager_state.read().await.as_ref() {
-        manager.show_recording_paused().await
-    } else {
-        Ok(())
-    }
-}
-
-pub async fn show_recording_resumed_notification(
-    manager_state: &NotificationManagerState<Wry>,
-) -> Result<()> {
-    if let Some(manager) = manager_state.read().await.as_ref() {
-        manager.show_recording_resumed().await
-    } else {
-        Ok(())
-    }
-}
-
-pub async fn show_transcription_complete_notification(
-    manager_state: &NotificationManagerState<Wry>,
-    file_path: Option<String>,
-) -> Result<()> {
-    if let Some(manager) = manager_state.read().await.as_ref() {
-        manager.show_transcription_complete(file_path).await
-    } else {
-        Ok(())
-    }
-}
-
-pub async fn show_system_error_notification(
-    manager_state: &NotificationManagerState<Wry>,
-    error: String,
-) -> Result<()> {
-    if let Some(manager) = manager_state.read().await.as_ref() {
-        manager.show_system_error(error).await
-    } else {
-        Ok(())
-    }
 }

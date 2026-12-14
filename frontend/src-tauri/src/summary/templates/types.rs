@@ -94,7 +94,9 @@ impl Template {
             ));
 
             // Add item format instructions if present
-            let item_format = section.item_format.as_ref()
+            let item_format = section
+                .item_format
+                .as_ref()
                 .or(section.example_item_format.as_ref());
 
             if let Some(format) = item_format {
@@ -114,51 +116,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_validate_valid_template() {
-        let template = Template {
-            name: "Test Template".to_string(),
-            description: "A test template".to_string(),
-            sections: vec![
-                TemplateSection {
-                    title: "Summary".to_string(),
-                    instruction: "Provide a summary".to_string(),
-                    format: "paragraph".to_string(),
-                    item_format: None,
-                    example_item_format: None,
-                },
-            ],
-        };
-
-        assert!(template.validate().is_ok());
-    }
-
-    #[test]
-    fn test_validate_empty_name() {
-        let template = Template {
-            name: "".to_string(),
-            description: "A test template".to_string(),
-            sections: vec![],
-        };
-
-        assert!(template.validate().is_err());
-    }
-
-    #[test]
-    fn test_validate_invalid_format() {
-        let template = Template {
-            name: "Test".to_string(),
-            description: "Test".to_string(),
-            sections: vec![
-                TemplateSection {
-                    title: "Test".to_string(),
-                    instruction: "Test".to_string(),
-                    format: "invalid".to_string(),
-                    item_format: None,
-                    example_item_format: None,
-                },
-            ],
-        };
-
-        assert!(template.validate().is_err());
+    fn validation_rejects_empty_names_and_unknown_formats() {
+        let mut template: Template =
+            serde_json::from_str(super::super::defaults::BUILTINS[0].1).unwrap();
+        template.sections[0].format = "invalid".into();
+        assert!(template.validate().unwrap_err().contains("invalid format"));
+        template.name.clear();
+        assert_eq!(
+            template.validate().unwrap_err(),
+            "Template name cannot be empty"
+        );
     }
 }

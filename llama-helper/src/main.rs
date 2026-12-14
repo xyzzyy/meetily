@@ -15,30 +15,28 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaModel};
 use serde::{Deserialize, Serialize};
 
-// ============================================================================
-// Protocol Messages (JSON over stdin/stdout)
-// ============================================================================
-
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Request {
-    Generate {
-        prompt: String,
-        max_tokens: Option<i32>,
-        context_size: Option<u32>,
-        model_path: Option<String>,
-        // Sampling parameters
-        temperature: Option<f32>,
-        top_k: Option<i32>,
-        top_p: Option<f32>,
-        presence_penalty: Option<f32>,
-        frequency_penalty: Option<f32>,
-        repeat_penalty: Option<f32>,
-        penalty_last_n: Option<i32>,
-        stop_tokens: Option<Vec<String>>,
-    },
+    Generate(GenerateRequest),
     Ping,
     Shutdown,
+}
+
+#[derive(Debug, Deserialize)]
+struct GenerateRequest {
+    prompt: String,
+    max_tokens: Option<i32>,
+    context_size: Option<u32>,
+    model_path: Option<String>,
+    temperature: Option<f32>,
+    top_k: Option<i32>,
+    top_p: Option<f32>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    repeat_penalty: Option<f32>,
+    penalty_last_n: Option<i32>,
+    stop_tokens: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,60 +59,45 @@ struct SamplingConfig {
     penalty_last_n: i32,
 }
 
-impl SamplingConfig {
-    fn from_request(
-        temperature: Option<f32>,
-        top_k: Option<i32>,
-        top_p: Option<f32>,
-        presence_penalty: Option<f32>,
-        frequency_penalty: Option<f32>,
-        repeat_penalty: Option<f32>,
-        penalty_last_n: Option<i32>,
-    ) -> Self {
-        let temperature = temperature.unwrap_or(1.0);
-        let temperature = if temperature.is_finite() {
-            temperature.max(0.0)
-        } else {
-            0.0
-        };
-        let top_k = top_k.unwrap_or(64).max(1);
-        let top_p = top_p.unwrap_or(0.95);
-        let top_p = if top_p.is_finite() && top_p > 0.0 && top_p <= 1.0 {
-            top_p
-        } else {
-            1.0
-        };
-        let presence_penalty = presence_penalty.unwrap_or(0.0);
-        let presence_penalty = if presence_penalty.is_finite() {
-            presence_penalty.max(0.0)
-        } else {
-            0.0
-        };
-        let frequency_penalty = frequency_penalty.unwrap_or(0.0);
-        let frequency_penalty = if frequency_penalty.is_finite() {
-            frequency_penalty.max(0.0)
-        } else {
-            0.0
-        };
-        let repeat_penalty = repeat_penalty.unwrap_or(1.0);
-        let repeat_penalty = if repeat_penalty.is_finite() && repeat_penalty > 0.0 {
-            repeat_penalty
-        } else {
-            1.0
-        };
-        let penalty_last_n = penalty_last_n.unwrap_or(0).max(0);
-
-        Self {
-            temperature,
-            top_k,
-            top_p,
-            presence_penalty,
-            frequency_penalty,
-            repeat_penalty,
-            penalty_last_n,
+impl GenerateRequest {
+    fn sampling(&self) -> SamplingConfig {
+        let nonnegative = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        SamplingConfig {
+            temperature: nonnegative(self.temperature.unwrap_or(1.0)),
+            top_k: self.top_k.unwrap_or(64).max(1),
+            top_p: match self.top_p.unwrap_or(0.95) {
+                p if p > 0.0 && p <= 1.0 => p,
+                _ => 1.0,
+            },
+            presence_penalty: nonnegative(self.presence_penalty.unwrap_or_default()),
+            frequency_penalty: nonnegative(self.frequency_penalty.unwrap_or_default()),
+            repeat_penalty: self
+                .repeat_penalty
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(1.0),
+            penalty_last_n: self.penalty_last_n.unwrap_or_default().max(0),
         }
     }
 
+    fn run(self, state: &mut ModelState) -> Result<String, String> {
+        let sampling = self.sampling();
+        if let Some(path) = self.model_path {
+            state
+                .load_model_if_needed(path.into(), self.context_size.unwrap_or(2048))
+                .map_err(|e| format!("Failed to load model: {e}"))?;
+        }
+        state
+            .generate(
+                self.prompt,
+                self.max_tokens.unwrap_or(512),
+                sampling,
+                self.stop_tokens.unwrap_or_default(),
+            )
+            .map_err(|e| format!("Generation failed: {e}"))
+    }
+}
+
+impl SamplingConfig {
     fn uses_penalties(&self) -> bool {
         self.penalty_last_n > 0
             && (self.presence_penalty > 0.0
@@ -122,10 +105,6 @@ impl SamplingConfig {
                 || (self.repeat_penalty - 1.0).abs() > f32::EPSILON)
     }
 }
-
-// ============================================================================
-// VRAM Detection and GPU Layer Calculation
-// ============================================================================
 
 /// Detect available VRAM in GB
 fn detect_vram_gb() -> f32 {
@@ -147,29 +126,20 @@ fn detect_vram_gb() -> f32 {
         }
     }
 
-    /// TODO: Vulkan VRAM detection
-
     eprintln!("VRAM detection not available, using conservative estimate");
     4.0 // Conservative fallback
 }
 
 #[cfg(feature = "metal")]
 fn detect_metal_vram() -> Option<f32> {
-    if let Ok(output) = std::process::Command::new("sysctl")
+    let output = std::process::Command::new("sysctl")
         .arg("hw.memsize")
         .output()
-    {
-        if let Ok(stdout) = String::from_utf8(output.stdout) {
-            if let Some(bytes_str) = stdout.split(':').nth(1) {
-                if let Ok(bytes) = bytes_str.trim().parse::<u64>() {
-                    let gb = bytes as f32 / (1024.0 * 1024.0 * 1024.0);
-                    // Apple Silicon unified memory allows ~65% for Metal working set
-                    return Some(gb * 0.65);
-                }
-            }
-        }
-    }
-    None
+        .ok()?;
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    let bytes = stdout.split(':').nth(1)?.trim().parse::<u64>().ok()?;
+    // Reserve 35% of unified memory for other uses.
+    Some(bytes as f32 / (1024.0 * 1024.0 * 1024.0) * 0.65)
 }
 
 #[cfg(feature = "cuda")]
@@ -190,11 +160,7 @@ fn detect_cuda_vram() -> Option<f32> {
 
 /// Calculate safe GPU layer count based on VRAM, model file size, and context size.
 /// Returns `999` (full offload; llama.cpp clamps to actual layer count) when weights + KV fit.
-fn calculate_gpu_layers_for_size(
-    file_size_gb: f32,
-    vram_gb: f32,
-    context_size: u32,
-) -> u32 {
+fn calculate_gpu_layers_for_size(file_size_gb: f32, vram_gb: f32, context_size: u32) -> u32 {
     if file_size_gb <= 0.0 {
         eprintln!("⚠️ Could not determine model file size, using conservative default");
         return 0;
@@ -250,10 +216,6 @@ fn get_default_gpu_layers(model_path: &PathBuf, context_size: u32) -> u32 {
         .unwrap_or(0.0);
     calculate_gpu_layers_for_size(file_size_gb, vram, context_size)
 }
-
-// ============================================================================
-// Model State Management
-// ============================================================================
 
 struct ModelState {
     backend: LlamaBackend,
@@ -544,10 +506,6 @@ impl ModelState {
     }
 }
 
-// ============================================================================
-// Main Loop with Keep-Alive Protocol
-// ============================================================================
-
 fn send_response(response: &Response) -> Result<()> {
     let json = serde_json::to_string(response)?;
     println!("{}", json);
@@ -581,102 +539,41 @@ fn main() -> Result<()> {
             break;
         }
 
-        // Read line from stdin
         buffer.clear();
         match stdin_lock.read_line(&mut buffer) {
-            Ok(0) => {
-                // EOF reached
-                eprintln!("📪 EOF received, shutting down");
-                break;
-            }
-            Ok(_) => {
-                let line = buffer.trim();
-                if line.is_empty() {
-                    continue;
-                }
-
-                // Parse request
-                match serde_json::from_str::<Request>(line) {
-                    Ok(Request::Generate {
-                        prompt,
-                        max_tokens,
-                        context_size,
-                        model_path,
-                        temperature,
-                        top_k,
-                        top_p,
-                        presence_penalty,
-                        frequency_penalty,
-                        repeat_penalty,
-                        penalty_last_n,
-                        stop_tokens,
-                    }) => {
-                        let max_tokens = max_tokens.unwrap_or(512);
-                        let context_size = context_size.unwrap_or(2048);
-
-                        let sampling = SamplingConfig::from_request(
-                            temperature,
-                            top_k,
-                            top_p,
-                            presence_penalty,
-                            frequency_penalty,
-                            repeat_penalty,
-                            penalty_last_n,
-                        );
-                        let stop_tokens = stop_tokens.unwrap_or_else(Vec::new);
-
-                        // Load model if path provided
-                        if let Some(path_str) = model_path {
-                            let path = PathBuf::from(path_str);
-                            if let Err(e) = state.load_model_if_needed(path, context_size) {
-                                send_response(&Response::Response {
-                                    text: String::new(),
-                                    error: Some(format!("Failed to load model: {}", e)),
-                                })?;
-                                continue;
-                            }
-                        }
-
-                        // Generate response with sampling parameters
-                        match state.generate(
-                            prompt,
-                            max_tokens,
-                            sampling,
-                            stop_tokens,
-                        ) {
-                            Ok(text) => {
-                                send_response(&Response::Response { text, error: None })?;
-                            }
-                            Err(e) => {
-                                send_response(&Response::Response {
-                                    text: String::new(),
-                                    error: Some(format!("Generation failed: {}", e)),
-                                })?;
-                            }
-                        }
-                    }
-                    Ok(Request::Ping) => {
-                        state.update_activity();
-                        send_response(&Response::Pong)?;
-                    }
-                    Ok(Request::Shutdown) => {
-                        eprintln!("🛑 Shutdown requested");
-                        send_response(&Response::Goodbye)?;
-                        break;
-                    }
-                    Err(e) => {
-                        eprintln!("❌ Failed to parse request: {}", e);
-                        send_response(&Response::Error {
-                            message: format!("Invalid request: {}", e),
-                        })?;
-                    }
-                }
-            }
+            Ok(0) => break,
+            Ok(_) if buffer.trim().is_empty() => continue,
+            Ok(_) => {}
             Err(e) => {
-                eprintln!("❌ Error reading stdin: {}", e);
+                eprintln!("❌ Error reading stdin: {e}");
                 break;
             }
         }
+
+        let response = match serde_json::from_str(buffer.trim()) {
+            Ok(Request::Generate(request)) => match request.run(&mut state) {
+                Ok(text) => Response::Response { text, error: None },
+                Err(error) => Response::Response {
+                    text: String::new(),
+                    error: Some(error),
+                },
+            },
+            Ok(Request::Ping) => {
+                state.update_activity();
+                Response::Pong
+            }
+            Ok(Request::Shutdown) => {
+                send_response(&Response::Goodbye)?;
+                break;
+            }
+            Err(e) => {
+                eprintln!("❌ Failed to parse request: {e}");
+                Response::Error {
+                    message: format!("Invalid request: {e}"),
+                }
+            }
+        };
+        send_response(&response)?;
     }
 
     eprintln!("👋 llama-helper exiting");
@@ -689,31 +586,12 @@ mod tests {
 
     #[test]
     fn generate_request_defaults_penalties_when_omitted() {
-        let json = r#"{"type":"generate","prompt":"summarize","temperature":0.5,"top_k":20,"top_p":0.8}"#;
-        let request: Request = serde_json::from_str(json).unwrap();
-        let Request::Generate {
-            temperature,
-            top_k,
-            top_p,
-            presence_penalty,
-            frequency_penalty,
-            repeat_penalty,
-            penalty_last_n,
-            ..
-        } = request else {
+        let json =
+            r#"{"type":"generate","prompt":"summarize","temperature":0.5,"top_k":20,"top_p":0.8}"#;
+        let Request::Generate(request) = serde_json::from_str(json).unwrap() else {
             panic!("expected generate request");
         };
-
-        let sampling = SamplingConfig::from_request(
-            temperature,
-            top_k,
-            top_p,
-            presence_penalty,
-            frequency_penalty,
-            repeat_penalty,
-            penalty_last_n,
-        );
-
+        let sampling = request.sampling();
         assert_eq!(sampling.presence_penalty, 0.0);
         assert_eq!(sampling.frequency_penalty, 0.0);
         assert_eq!(sampling.repeat_penalty, 1.0);
@@ -724,30 +602,10 @@ mod tests {
     #[test]
     fn generate_request_deserializes_qwen_penalties() {
         let json = r#"{"type":"generate","prompt":"summarize","temperature":0.5,"top_k":20,"top_p":0.8,"presence_penalty":0.3,"frequency_penalty":0.0,"repeat_penalty":1.05,"penalty_last_n":256}"#;
-        let request: Request = serde_json::from_str(json).unwrap();
-        let Request::Generate {
-            temperature,
-            top_k,
-            top_p,
-            presence_penalty,
-            frequency_penalty,
-            repeat_penalty,
-            penalty_last_n,
-            ..
-        } = request else {
+        let Request::Generate(request) = serde_json::from_str(json).unwrap() else {
             panic!("expected generate request");
         };
-
-        let sampling = SamplingConfig::from_request(
-            temperature,
-            top_k,
-            top_p,
-            presence_penalty,
-            frequency_penalty,
-            repeat_penalty,
-            penalty_last_n,
-        );
-
+        let sampling = request.sampling();
         assert_eq!(sampling.temperature, 0.5);
         assert_eq!(sampling.top_k, 20);
         assert_eq!(sampling.top_p, 0.8);

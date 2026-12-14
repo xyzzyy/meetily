@@ -1,11 +1,12 @@
 use log::{error, info};
 use serde::Serialize;
-use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::manager::DatabaseManager;
+use super::repositories::setting::SettingsRepository;
 use super::speaker_store::SpeakerFeatureStore;
 use crate::state::AppState;
+use crate::summary::summary_engine::commands::get_recommended_summary_model_for_current_system;
 
 #[derive(Serialize)]
 pub struct DatabaseCheckResult {
@@ -27,54 +28,43 @@ pub async fn check_default_legacy_database(app: AppHandle) -> Result<Option<Stri
     let app_data_dir = crate::storage_safety::branch_app_data_dir(&app)?;
 
     let legacy_db = app_data_dir.join("meeting_minutes.db");
-    info!("Checking for default legacy database at: {:?}", legacy_db);
-
-    if legacy_db.exists() && legacy_db.is_file() {
-        let path_str = legacy_db.to_string_lossy().to_string();
-        info!("Found default legacy database: {}", path_str);
-        Ok(Some(path_str))
-    } else {
-        info!("No default legacy database found");
-        Ok(None)
-    }
+    Ok(legacy_db
+        .is_file()
+        .then(|| legacy_db.to_string_lossy().into_owned()))
 }
 
 /// Check if the Homebrew database exists and return its size
 /// This is specifically for detecting old Python backend installations
 #[tauri::command]
 pub async fn check_homebrew_database(path: String) -> Result<Option<DatabaseCheckResult>, String> {
-    let db_path = PathBuf::from(&path);
-    
-    info!("Checking for Homebrew database at: {}", path);
-    
-    // Check if file exists and is a regular file
-    if db_path.exists() && db_path.is_file() {
-        // Get file metadata to check size
-        match std::fs::metadata(&db_path) {
-            Ok(metadata) => {
-                let size = metadata.len();
-                info!("Found Homebrew database: {} ({} bytes)", path, size);
-                
-                // Only consider it valid if it has content (not empty)
-                if size > 0 {
-                    Ok(Some(DatabaseCheckResult {
-                        exists: true,
-                        size,
-                    }))
-                } else {
-                    info!("Database file exists but is empty");
-                    Ok(None)
-                }
-            }
-            Err(e) => {
-                error!("Failed to read database metadata: {}", e);
-                Ok(None)
-            }
-        }
-    } else {
-        info!("No database found at Homebrew location");
-        Ok(None)
-    }
+    Ok(std::fs::metadata(path)
+        .ok()
+        .filter(|file| file.is_file() && file.len() > 0)
+        .map(|file| DatabaseCheckResult {
+            exists: true,
+            size: file.len(),
+        }))
+}
+
+async fn install_state(
+    app: &AppHandle,
+    db_manager: DatabaseManager,
+    context: &str,
+) -> Result<(), String> {
+    let speaker_store = SpeakerFeatureStore::new_from_app_handle(app)
+        .await
+        .map_err(|e| format!("Failed to initialize speaker feature store: {e}"))?;
+    crate::diarization::finalize::reconcile_interrupted_runs(
+        db_manager.pool(),
+        speaker_store.pool(),
+    )
+    .await
+    .map_err(|e| format!("{context}: {e}"))?;
+    app.manage(AppState {
+        db_manager,
+        speaker_store,
+    });
+    Ok(())
 }
 
 /// Import legacy database and initialize the database manager
@@ -83,88 +73,43 @@ pub async fn import_and_initialize_database(
     app: AppHandle,
     legacy_db_path: String,
 ) -> Result<(), String> {
-    info!(
-        "Starting import of legacy database from: {}",
-        legacy_db_path
-    );
-
-    // Import and get initialized manager
     let db_manager = DatabaseManager::import_legacy_database(&app, &legacy_db_path)
         .await
-        .map_err(|e| {
-            error!("Failed to import legacy database: {}", e);
-            format!("Failed to import database: {}", e)
-        })?;
-
-    // Update app state with the new manager
-    let speaker_store = SpeakerFeatureStore::new_from_app_handle(&app)
-        .await
-        .map_err(|e| format!("Failed to initialize speaker feature store: {e}"))?;
-    crate::diarization::finalize::reconcile_interrupted_runs(
-        db_manager.pool(), speaker_store.pool(),
-    ).await.map_err(|error| format!("Could not recover imported speaker data: {error}"))?;
-    app.manage(AppState {
-        db_manager,
-        speaker_store,
-    });
-
-    info!("Legacy database imported and initialized successfully");
-
-    // Emit event to notify frontend that database is ready
+        .map_err(|e| format!("Failed to import database: {e}"))?;
+    install_state(&app, db_manager, "Could not recover imported speaker data").await?;
     app.emit("database-initialized", ())
-        .map_err(|e| format!("Failed to emit database-initialized event: {}", e))?;
-
-    Ok(())
+        .map_err(|e| format!("Failed to emit database-initialized event: {e}"))
 }
 
 /// Initialize a fresh database (for users who don't want to import)
 #[tauri::command]
 pub async fn initialize_fresh_database(app: AppHandle) -> Result<(), String> {
-    info!("Initializing fresh database");
-
     let db_manager = DatabaseManager::new_from_app_handle(&app)
         .await
-        .map_err(|e| {
-            error!("Failed to initialize fresh database: {}", e);
-            format!("Failed to initialize database: {}", e)
-        })?;
-
-    // Update app state with the new manager
-    let speaker_store = SpeakerFeatureStore::new_from_app_handle(&app)
-        .await
-        .map_err(|e| format!("Failed to initialize speaker feature store: {e}"))?;
-    crate::diarization::finalize::reconcile_interrupted_runs(
-        db_manager.pool(), speaker_store.pool(),
-    ).await.map_err(|error| format!("Could not recover speaker data during initialization: {error}"))?;
-    app.manage(AppState {
-        db_manager: db_manager.clone(),
-        speaker_store,
-    });
-
-    // Set default model configuration for fresh installs
+        .map_err(|e| format!("Failed to initialize database: {e}"))?;
+    install_state(
+        &app,
+        db_manager.clone(),
+        "Could not recover speaker data during initialization",
+    )
+    .await?;
     let pool = db_manager.pool();
-    
-    let default_summary_model = crate::summary::summary_engine::commands::get_recommended_summary_model_for_current_system()
-        .unwrap_or("qwen3.5:2b");
 
-    // Default Summary Model: Built-in AI (Qwen recommendation for this system)
-    if let Err(e) = crate::database::repositories::setting::SettingsRepository::save_model_config(
-        pool,
-        "builtin-ai",
-        default_summary_model,
-        "large-v3", // Default whisper model (unused for builtin but required)
-        None,
-    ).await {
-        error!("Failed to set default summary model config: {}", e);
+    let model = get_recommended_summary_model_for_current_system().unwrap_or("qwen3.5:2b");
+    if let Err(e) =
+        SettingsRepository::save_model_config(pool, "builtin-ai", model, "large-v3", None).await
+    {
+        error!("Failed to set default summary model config: {e}");
     }
 
-    // Default Transcription Model: Parakeet
-    if let Err(e) = crate::database::repositories::setting::SettingsRepository::save_transcript_config(
+    if let Err(e) = SettingsRepository::save_transcript_config(
         pool,
         "parakeet",
         crate::config::DEFAULT_PARAKEET_MODEL,
-    ).await {
-        error!("Failed to set default transcription model config: {}", e);
+    )
+    .await
+    {
+        error!("Failed to set default transcription model config: {e}");
     }
 
     info!("Fresh database initialized successfully with default models");

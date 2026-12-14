@@ -82,22 +82,6 @@ impl<R: Runtime> NotificationManager<R> {
         self.show_notification(Notification::recording_stopped()).await
     }
 
-    pub async fn show_recording_paused(&self) -> Result<()> {
-        self.show_notification(Notification::recording_paused()).await
-    }
-
-    pub async fn show_recording_resumed(&self) -> Result<()> {
-        self.show_notification(Notification::recording_resumed()).await
-    }
-
-    pub async fn show_transcription_complete(&self, file_path: Option<String>) -> Result<()> {
-        self.show_notification(Notification::transcription_complete(file_path)).await
-    }
-
-    pub async fn show_system_error(&self, error: String) -> Result<()> {
-        self.show_notification(Notification::system_error(error)).await
-    }
-
     pub async fn show_test_notification(&self) -> Result<()> {
         self.system_handler
             .show_notification(Notification::test_notification())
