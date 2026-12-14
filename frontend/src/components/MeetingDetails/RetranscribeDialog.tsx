@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { RefreshCw, Globe, Loader2, AlertCircle, CheckCircle2, X, Cpu } from 'lucide-react';
+import { RefreshCw, Loader2, AlertCircle, X } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -10,24 +10,20 @@ import {
 } from '../ui/dialog';
 import { Button } from '../ui/button';
 import { Switch } from '../ui/switch';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '../ui/select';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useSpeakerRefinementAvailability } from '@/hooks/useSpeakerRefinementAvailability';
-import { LANGUAGES } from '@/constants/languages';
-import { languagesForProvider } from '@/lib/funasr';
-import { useTranscriptionModels, ModelOption } from '@/hooks/useTranscriptionModels';
+import { useTranscriptionModels } from '@/hooks/useTranscriptionModels';
 import { useEnhancementRun } from '@/contexts/EnhancementRunContext';
 import { readEnhancementPreferences } from '@/lib/enhancement-preferences';
 import { compareTranscriptText, transcriptReviewText } from '@/lib/transcript-comparison';
+import {
+  BatchProgressBar,
+  TranscriptionOptionsFields,
+  findSelectedModelOption,
+} from '../TranscriptionOptionsFields';
 
 interface RetranscribeDialogProps {
   open: boolean;
@@ -103,37 +99,14 @@ export function RetranscribeDialog({
   // Track previous open state to only reset on closed→open transition
   const prevOpenRef = useRef(false);
 
-  // Helper to get selected model details (memoized)
-  const selectedModelDetails = useMemo((): ModelOption | undefined => {
-    if (!selectedModelKey) return undefined;
-    const colonIndex = selectedModelKey.indexOf(':');
-    if (colonIndex === -1) return undefined;
-    const provider = selectedModelKey.slice(0, colonIndex);
-    const name = selectedModelKey.slice(colonIndex + 1);
-    return availableModels.find(m => m.provider === provider && m.name === name);
-  }, [selectedModelKey, availableModels]);
+  const selectedModelDetails = useMemo(
+    () => findSelectedModelOption(selectedModelKey, availableModels),
+    [selectedModelKey, availableModels]
+  );
   const isParakeetModel = selectedModelDetails?.provider === 'parakeet';
-  // Nemotron finds speakers itself, so it does not need the speaker refinement model.
   const modelFindsSpeakers = selectedModelDetails?.provider === 'nemotron';
   const canAssignSpeakers = speakerLabelsEnabled && (refinementSupported || modelFindsSpeakers);
   const [assignSpeakers, setAssignSpeakers] = useState(canAssignSpeakers);
-  const languageOptions = useMemo(
-    () => languagesForProvider(selectedModelDetails?.provider, LANGUAGES),
-    [selectedModelDetails?.provider],
-  );
-
-  // FUN-ASR supports fewer languages; fall back to auto-detect for any other.
-  useEffect(() => {
-    if (!languageOptions.some((language) => language.code === selectedLang)) {
-      setSelectedLang('auto');
-    }
-  }, [languageOptions, selectedLang]);
-
-  useEffect(() => {
-    if (isParakeetModel && selectedLang !== 'auto') {
-      setSelectedLang('auto');
-    }
-  }, [isParakeetModel, selectedLang]);
 
   // Reset state only when dialog transitions from closed to open
   // This prevents re-initialization when config changes while dialog is already open
@@ -350,69 +323,24 @@ export function RetranscribeDialog({
 
         <div className="space-y-4 py-4">
           {!isProcessing && !error && !review && (
-            !isParakeetModel ? (
-              <div className="space-y-3">
-                <div className="flex items-center gap-2">
-                  <Globe className="h-4 w-4 text-muted-foreground" />
-                  <span className="text-sm font-medium">Language</span>
-                </div>
-                <Select value={selectedLang} onValueChange={setSelectedLang}>
-                  <SelectTrigger className="w-full">
-                    <SelectValue placeholder="Select language" />
-                  </SelectTrigger>
-                  <SelectContent className="max-h-60">
-                    {languageOptions.map((lang) => (
-                      <SelectItem key={lang.code} value={lang.code}>
-                        {lang.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <p className="text-xs text-muted-foreground">
-                  {modelFindsSpeakers ? 'Auto sends no language hint. Select the meeting language when you know it.' : 'Select a specific language to improve accuracy, or use auto-detect'}
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <div className="flex items-center gap-2">
-                  <Globe className="h-4 w-4 text-muted-foreground" />
-                  <span className="text-sm font-medium">Language</span>
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  Language selection isn't supported for Parakeet. It always uses automatic detection.
-                </p>
-              </div>
-            )
-          )}
-
-          {!isProcessing && !error && !review && otherMeetingRunning && (
-            <p className="text-sm text-amber-700 dark:text-amber-300" role="status">Another meeting is being enhanced. Start this one after it finishes.</p>
-          )}
-          {!isProcessing && !error && !review && modelNotice && (
-            <p className="text-sm text-amber-700 dark:text-amber-300" role="status">{modelNotice}</p>
-          )}
-          {!isProcessing && !error && !review && availableModels.length > 0 && (
-            <div className="space-y-3">
-              <div className="flex items-center gap-2">
-                <Cpu className="h-4 w-4 text-muted-foreground" />
-                <span className="text-sm font-medium">Model</span>
-              </div>
-              <Select value={selectedModelKey} onValueChange={setSelectedModelKey} disabled={loadingModels}>
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder={loadingModels ? "Loading models..." : "Select model"} />
-                </SelectTrigger>
-                <SelectContent>
-                  {availableModels.map((model) => (
-                    <SelectItem key={`${model.provider}:${model.name}`} value={`${model.provider}:${model.name}`}>
-                      {model.displayName} ({Math.round(model.size_mb)} MB)
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <p className="text-xs text-muted-foreground">
-                Choose a transcription model
-              </p>
-            </div>
+            <>
+              {otherMeetingRunning && (
+                <p className="text-sm text-amber-700 dark:text-amber-300" role="status">Another meeting is being enhanced. Start this one after it finishes.</p>
+              )}
+              <TranscriptionOptionsFields
+                selectedModel={selectedModelDetails}
+                selectedLang={selectedLang}
+                onLangChange={setSelectedLang}
+                availableModels={availableModels}
+                selectedModelKey={selectedModelKey}
+                onModelKeyChange={setSelectedModelKey}
+                loadingModels={loadingModels}
+                modelNotice={modelNotice}
+                showLanguageHint
+                showModelHint
+                spacingClass="space-y-3"
+              />
+            </>
           )}
 
           {!isProcessing && !error && !review && (
@@ -429,23 +357,11 @@ export function RetranscribeDialog({
           )}
 
           {isProcessing && progress && (
-            <div className="space-y-2">
-              <div className="relative">
-                <div className="w-full bg-gray-200 dark:bg-ink-800 rounded-full h-3">
-                  <div
-                    className="bg-blue-600 h-3 rounded-full transition-all duration-300 ease-out"
-                    style={{ width: `${Math.min(progress.progress_percentage, 100)}%` }}
-                  />
-                </div>
-                <div className="flex justify-between text-xs text-gray-600 dark:text-ink-300 mt-1">
-                  <span>{progress.stage}</span>
-                  <span>{Math.round(progress.progress_percentage)}%</span>
-                </div>
-              </div>
-              <p className="text-sm text-muted-foreground text-center">
-                {progress.message}
-              </p>
-            </div>
+            <BatchProgressBar
+              stage={progress.stage}
+              progressPercentage={progress.progress_percentage}
+              message={progress.message}
+            />
           )}
 
           {review && comparison && (

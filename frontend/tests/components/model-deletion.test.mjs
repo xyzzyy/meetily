@@ -11,11 +11,9 @@ import { test } from 'node:test';
 const require = createRequire(import.meta.url);
 const ts = require(process.env.TYPESCRIPT_PATH || 'typescript');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-// Transcription managers keep the selected model: it must be changed before deletion.
+// Whisper and Parakeet deletion rules are tested with react-test-renderer in local-model-managers.test.tsx.
 const cases = [
   ['BuiltInModelManager', 'BuiltInModelManager', 'summary', 'builtin_ai_delete_model', false],
-  ['WhisperModelManager', 'ModelManager', 'small', 'whisper', true],
-  ['ParakeetModelManager', 'ParakeetModelManager', 'parakeet-tdt-0.6b-v3-int8', 'parakeet', true],
 ];
 
 function manager([file, component, name, command], options = {}) {

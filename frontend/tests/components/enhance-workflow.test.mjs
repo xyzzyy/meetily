@@ -52,6 +52,15 @@ function dialog(provider, loading = false, selected = true, supported = true, ch
       vm.runInNewContext(compiledHelper.outputText, { require, module: helper, exports: helper.exports });
       return helper.exports;
     }
+    if (name === '../TranscriptionOptionsFields') return {
+      findSelectedModelOption: (key, models) => {
+        const idx = key.indexOf(':');
+        if (idx === -1) return undefined;
+        return models.find(m => m.provider === key.slice(0, idx) && m.name === key.slice(idx + 1));
+      },
+      TranscriptionOptionsFields: 'TranscriptionOptionsFields',
+      BatchProgressBar: 'BatchProgressBar',
+    };
     if (name === '@/constants/languages') return { LANGUAGES: [] };
     if (name === '@/contexts/EnhancementRunContext') return { useEnhancementRun: () => ({ run: options.run ?? null,
       markStarted: id => runCalls.push(['markStarted', id]), markStartFailed: id => runCalls.push(['markStartFailed', id]),
