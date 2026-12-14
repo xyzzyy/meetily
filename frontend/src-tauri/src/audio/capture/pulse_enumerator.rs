@@ -373,3 +373,124 @@ fn list_sinks_impl(mainloop: &mut Mainloop, context: &Context) -> Result<Vec<Pul
 fn microphone_port_usable(availability: Option<libpulse_binding::def::PortAvailable>) -> bool {
     availability != Some(libpulse_binding::def::PortAvailable::No)
 }
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+    use libpulse_binding::def::PortAvailable;
+
+    #[test]
+    fn only_explicit_unavailability_excludes_a_microphone() {
+        assert!(!microphone_port_usable(Some(PortAvailable::No)));
+        assert!(microphone_port_usable(Some(PortAvailable::Yes)));
+        assert!(microphone_port_usable(Some(PortAvailable::Unknown)));
+        assert!(microphone_port_usable(None));
+    }
+}
+
+fn list_sources_impl(mainloop: &mut Mainloop, context: &Context) -> Result<Vec<PulseSource>> {
+    let sources = Rc::new(RefCell::new(Ok(Vec::new())));
+    let sources_cb = sources.clone();
+
+    let operation = context.introspect().get_source_info_list(move |result| {
+        collect_list_result(result, &mut sources_cb.borrow_mut(), |info| {
+            // Monitors of sinks are already exposed as "System Audio" devices
+            // through list_sinks(); ignore them here.
+            if info.monitor_of_sink.is_some() {
+                return None;
+            }
+            if !microphone_port_usable(info.active_port.as_ref().map(|port| port.available)) {
+                return None;
+            }
+
+            let source_name = info.name.as_deref().unwrap_or_default();
+            if source_name.is_empty() {
+                return None;
+            }
+
+            let description = info
+                .description
+                .as_deref()
+                .unwrap_or(source_name)
+                .to_string();
+
+            Some(PulseSource {
+                description,
+                source_name: source_name.to_string(),
+            })
+        });
+    });
+
+    let operation_result = run_operation_to_completion(mainloop, &operation);
+    drop(operation);
+
+    let result = sources
+        .replace(Ok(Vec::new()))
+        .map_err(anyhow::Error::from)
+        .context("Failed to list PulseAudio sources")?;
+    operation_result?;
+    Ok(result)
+}
+
+fn default_name_impl(
+    mainloop: &mut Mainloop,
+    context: &Context,
+    pick: impl Fn(&ServerInfo) -> Option<String> + 'static,
+) -> Result<Option<String>> {
+    let default_name: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let default_name_cb = default_name.clone();
+
+    let operation = context.introspect().get_server_info(move |info: &ServerInfo| {
+        *default_name_cb.borrow_mut() = pick(info);
+    });
+
+    run_operation_to_completion(mainloop, &operation)?;
+    drop(operation);
+
+    let result = default_name.borrow().clone();
+    Ok(result)
+}
+
+fn send_request<T>(make: impl FnOnce(mpsc::Sender<Result<T>>) -> Request) -> Result<T> {
+    let (tx, rx) = mpsc::channel();
+    get_sender()?
+        .send(make(tx))
+        .map_err(|e| anyhow!("PulseAudio enumerator request failed: {}", e))?;
+
+    rx.recv_timeout(CALLER_TIMEOUT)
+        .map_err(|e| match e {
+            RecvTimeoutError::Timeout => anyhow!(
+                "PulseAudio enumerator response timed out after {:?}",
+                CALLER_TIMEOUT
+            ),
+            RecvTimeoutError::Disconnected => {
+                anyhow!("PulseAudio enumerator thread disconnected")
+            }
+        })?
+}
+
+pub fn list_sinks() -> Result<Vec<PulseSink>> {
+    let result = send_request(Request::ListSinks);
+    debug!(
+        "pulse_linux::list_sinks: got {} sink(s)",
+        result.as_ref().map(|v| v.len()).unwrap_or(0)
+    );
+    result
+}
+
+pub fn list_sources() -> Result<Vec<PulseSource>> {
+    let result = send_request(Request::ListSources);
+    debug!(
+        "pulse_linux::list_sources: got {} source(s)",
+        result.as_ref().map(|v| v.len()).unwrap_or(0)
+    );
+    result
+}
+
+pub fn default_source_name() -> Result<Option<String>> {
+    send_request(Request::DefaultSourceName)
+}
+
+pub fn default_sink_name() -> Result<Option<String>> {
+    send_request(Request::DefaultSinkName)
+}
