@@ -10,9 +10,6 @@ pub mod capture;
 pub mod devices;
 pub mod permissions;
 
-// Device detection for adaptive buffering
-pub mod device_detection;
-
 // Simplified audio system
 pub mod buffer_pool;
 pub mod device_monitor;
@@ -49,21 +46,13 @@ pub mod import;
 
 pub use devices::{
     default_input_device, default_output_device, device_from_id, get_device_and_config,
-    list_audio_devices, parse_audio_device, trigger_audio_permission, AudioDevice,
-    AudioTranscriptionEngine, DeviceControl, DeviceType, LAST_AUDIO_CAPTURE,
-};
-
-// Export system audio capture functionality
-pub use capture::{
-    check_system_audio_permissions, list_system_audio_devices, start_system_audio_capture,
-    SystemAudioCapture, SystemAudioStream,
+    list_audio_devices, trigger_audio_permission, AudioDevice, DeviceType,
 };
 
 // Export simplified components
 pub use audio_processing::RNNOISE_APPLY_ENABLED;
 pub use buffer_pool::{AudioBufferPool, PooledBuffer};
 pub use device_monitor::{AudioDeviceMonitor, DeviceEvent, DeviceMonitorType};
-pub use encode::{encode_single_audio, AudioInput};
 pub use hardware_detector::{AdaptiveWhisperConfig, GpuType, HardwareProfile, PerformanceTier};
 pub use pipeline::AudioPipelineManager;
 pub use recording_commands::{
@@ -78,9 +67,6 @@ pub use recording_state::{
 };
 pub use simple_level_monitor::{AudioLevelData, AudioLevelUpdate};
 pub use stream::AudioStreamManager;
-
-// Export device detection
-pub use device_detection::{calculate_buffer_timeout, InputDeviceKind};
 
 pub use vad::extract_speech_16k;
 

@@ -82,17 +82,6 @@ impl IncrementalAudioSaver {
         })
     }
 
-    pub fn add_chunk(&mut self, chunk: AudioChunk) -> Result<()> {
-        self.samples_since_checkpoint_attempt += chunk.data.len();
-        self.checkpoint_buffer.push(chunk.data);
-        if self.samples_since_checkpoint_attempt >= self.checkpoint_interval_samples {
-            self.samples_since_checkpoint_attempt = 0;
-            self.save_checkpoint()?;
-            self.checkpoint_buffer.clear();
-        }
-        Ok(())
-    }
-
     pub async fn add_chunk_async(&mut self, chunk: AudioChunk) -> Result<()> {
         self.samples_since_checkpoint_attempt += chunk.data.len();
         self.checkpoint_buffer.push(chunk.data);
@@ -130,16 +119,6 @@ impl IncrementalAudioSaver {
         temporary_path
             .persist(&checkpoint_path)
             .with_context(|| format!("Failed to save checkpoint at {}", checkpoint_path.display()))?;
-        Ok(())
-    }
-
-    fn save_checkpoint(&mut self) -> Result<()> {
-        let audio_data = self.collect_buffered_samples();
-        if audio_data.is_empty() {
-            return Ok(());
-        }
-        Self::encode_checkpoint_blocking(&self.checkpoints_dir, self.checkpoint_count, self.sample_rate, &audio_data)?;
-        self.checkpoint_count += 1;
         Ok(())
     }
 
@@ -191,9 +170,6 @@ impl IncrementalAudioSaver {
             warn!("Failed to clean up checkpoints directory: {error}");
         }
     }
-
-    pub fn get_meeting_folder(&self) -> &PathBuf { &self.meeting_folder }
-    pub fn get_checkpoint_count(&self) -> u32 { self.checkpoint_count }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

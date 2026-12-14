@@ -87,13 +87,6 @@ impl AudioError {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct RecordingStats {
-    pub chunks_processed: u64,
-    pub total_duration: f64,
-    pub last_activity: Option<Instant>,
-}
-
 /// Unified state management for audio recording
 pub struct RecordingState {
     #[cfg(target_os = "linux")]
@@ -117,9 +110,6 @@ pub struct RecordingState {
     recoverable_error_count: AtomicU32,
     last_error: Mutex<Option<AudioError>>,
     error_callback: Mutex<Option<Box<dyn Fn(&AudioError) + Send + Sync>>>,
-
-    // Statistics
-    stats: Mutex<RecordingStats>,
 
     // Recording start time for accurate timestamps
     recording_start: Mutex<Option<Instant>>,
@@ -246,12 +236,6 @@ impl RecordingState {
             *sender = None;
             return Err(anyhow::anyhow!("Failed to send audio chunk: channel closed"));
         }
-        drop(sender);
-
-        // Update statistics
-        let mut stats = self.stats.lock().unwrap();
-        stats.chunks_processed += 1;
-        stats.last_activity = Some(Instant::now());
         Ok(())
     }
 
@@ -311,29 +295,8 @@ impl RecordingState {
         }
     }
 
-    pub fn get_error_count(&self) -> u32 {
-        self.error_count.load(Ordering::SeqCst)
-    }
-
-    pub fn get_recoverable_error_count(&self) -> u32 {
-        self.recoverable_error_count.load(Ordering::SeqCst)
-    }
-
     pub fn get_last_error(&self) -> Option<AudioError> {
         self.last_error.lock().unwrap().clone()
-    }
-
-    pub fn has_fatal_error(&self) -> bool {
-        if let Some(error) = &*self.last_error.lock().unwrap() {
-            !error.is_recoverable() && self.error_count.load(Ordering::SeqCst) > 0
-        } else {
-            false
-        }
-    }
-
-    // Statistics
-    pub fn get_stats(&self) -> RecordingStats {
-        self.stats.lock().unwrap().clone()
     }
 
     pub fn get_recording_duration(&self) -> Option<f64> {
@@ -388,7 +351,6 @@ impl RecordingState {
         *self.audio_sender.lock().unwrap() = None;
         *self.last_error.lock().unwrap() = None;
         *self.error_callback.lock().unwrap() = None;
-        *self.stats.lock().unwrap() = RecordingStats::default();
         *self.recording_start.lock().unwrap() = None;
         *self.pause_start.lock().unwrap() = None;
         *self.total_pause_duration.lock().unwrap() = std::time::Duration::ZERO;
@@ -415,7 +377,6 @@ impl Default for RecordingState {
             recoverable_error_count: AtomicU32::new(0),
             last_error: Mutex::new(None),
             error_callback: Mutex::new(None),
-            stats: Mutex::new(RecordingStats::default()),
             recording_start: Mutex::new(None),
             pause_start: Mutex::new(None),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),

@@ -447,7 +447,6 @@ impl AudioCapture {
         sample_rate: u32,
         channels: u16,
         device_type: DeviceType,
-        _recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
     ) -> Self {
         const TARGET_SAMPLE_RATE: u32 = 48000;
         let needs_resampling = sample_rate != TARGET_SAMPLE_RATE;
@@ -820,15 +819,9 @@ impl AudioPipeline {
     pub fn new(
         receiver: mpsc::UnboundedReceiver<AudioChunk>,
         transcription_sender: mpsc::UnboundedSender<AudioChunk>,
-        _state: Arc<RecordingState>,
-        _target_chunk_duration_ms: u32,
         sample_rate: u32,
-        _mic_device_name: String,
-        _mic_device_kind: super::device_detection::InputDeviceKind,
-        system_device_name: String,
-        _system_device_kind: super::device_detection::InputDeviceKind,
+        system_available: bool,
     ) -> Result<Self> {
-        let system_available = system_device_name != "No System Audio";
         let vad_processor = ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
         let source_gate = SourceGatedInput::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
         Ok(Self {
@@ -1139,40 +1132,18 @@ impl AudioPipelineManager {
         &mut self,
         state: Arc<RecordingState>,
         transcription_sender: mpsc::UnboundedSender<AudioChunk>,
-        target_chunk_duration_ms: u32,
         sample_rate: u32,
         recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
         stem_sender: Option<mpsc::UnboundedSender<StemWindow>>,
-        mic_device_name: String,
-        mic_device_kind: super::device_detection::InputDeviceKind,
-        system_device_name: String,
-        system_device_kind: super::device_detection::InputDeviceKind,
+        system_available: bool,
     ) -> Result<()> {
-        // Log device information for adaptive buffering
-        info!("🎙️ Starting pipeline with device info:");
-        info!(
-            "   Microphone: '{}' ({:?})",
-            mic_device_name, mic_device_kind
-        );
-        info!(
-            "   System Audio: '{}' ({:?})",
-            system_device_name, system_device_kind
-        );
-
-        // Create audio processing channel
         let (audio_sender, audio_receiver) = mpsc::unbounded_channel::<AudioChunk>();
 
-        // Create and start pipeline with device information for adaptive mixing
         let mut pipeline = AudioPipeline::new(
             audio_receiver,
             transcription_sender,
-            state.clone(),
-            target_chunk_duration_ms,
             sample_rate,
-            mic_device_name,
-            mic_device_kind,
-            system_device_name,
-            system_device_kind,
+            system_available,
         )?;
         state.set_audio_sender(audio_sender.clone());
 

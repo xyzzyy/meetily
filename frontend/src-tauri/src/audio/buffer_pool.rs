@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::collections::VecDeque;
 
 /// Audio buffer pool for reducing memory allocations during recording
+#[derive(Clone)]
 pub struct AudioBufferPool {
     pool: Arc<Mutex<VecDeque<Vec<f32>>>>,
     max_size: usize,
@@ -20,19 +21,9 @@ impl AudioBufferPool {
 
     /// Get a buffer from the pool, or create a new one if pool is empty
     pub fn get_buffer(&self) -> Vec<f32> {
-        let mut pool = self.pool.lock().unwrap();
-
-        match pool.pop_front() {
-            Some(mut buffer) => {
-                buffer.clear();
-                buffer.reserve(self.buffer_capacity);
-                buffer
-            }
-            None => {
-                // Pool is empty, create a new buffer
-                Vec::with_capacity(self.buffer_capacity)
-            }
-        }
+        let mut buffer = self.pool.lock().unwrap().pop_front().unwrap_or_default();
+        buffer.reserve(self.buffer_capacity);
+        buffer
     }
 
     /// Return a buffer to the pool for reuse
@@ -57,16 +48,6 @@ impl AudioBufferPool {
     /// Clear all buffers in the pool
     pub fn clear(&self) {
         self.pool.lock().unwrap().clear();
-    }
-}
-
-impl Clone for AudioBufferPool {
-    fn clone(&self) -> Self {
-        Self {
-            pool: Arc::clone(&self.pool),
-            max_size: self.max_size,
-            buffer_capacity: self.buffer_capacity,
-        }
     }
 }
 
@@ -129,34 +110,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_buffer_pool() {
-        let pool = AudioBufferPool::new(3, 1024);
-        assert_eq!(pool.pool_size(), 0);
-
-        // Get a buffer and return it
-        let buffer = pool.get_buffer();
-        assert_eq!(buffer.capacity(), 1024);
-        pool.return_buffer(buffer);
-        assert_eq!(pool.pool_size(), 1);
-
-        // Get it back
-        let buffer2 = pool.get_buffer();
-        assert_eq!(pool.pool_size(), 0);
-        pool.return_buffer(buffer2);
-    }
-
-    #[test]
-    fn test_pooled_buffer_raii() {
+    fn pooled_buffer_returns_empty_with_capacity() {
         let pool = AudioBufferPool::new(2, 512);
-
-        {
-            let mut pooled = PooledBuffer::new(pool.clone());
-            pooled.push(1.0);
-            pooled.push(2.0);
-            assert_eq!(pooled.len(), 2);
-        } // Buffer should be returned to pool here
-
+        PooledBuffer::new(pool.clone()).push(1.0);
         assert_eq!(pool.pool_size(), 1);
+        let buffer = pool.get_buffer();
+        assert!(buffer.is_empty());
+        assert!(buffer.capacity() >= 512);
+        assert_eq!(pool.pool_size(), 0);
     }
 
     #[test]

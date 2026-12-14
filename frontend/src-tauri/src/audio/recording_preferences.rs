@@ -5,11 +5,7 @@ use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
 
 use anyhow::Result;
-#[cfg(target_os = "macos")]
-use log::error;
-
-#[cfg(target_os = "macos")]
-use crate::audio::capture::AudioCaptureBackend;
+use super::capture::backend_config::{validate_backend, BACKEND_ID};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecordingPreferences {
@@ -44,7 +40,7 @@ impl Default for RecordingPreferences {
             preferred_mic_device: None,
             preferred_system_device: None,
             #[cfg(target_os = "macos")]
-            system_audio_backend: Some("coreaudio".to_string()),
+            system_audio_backend: Some(BACKEND_ID.to_string()),
         }
     }
 }
@@ -290,39 +286,21 @@ pub fn ensure_recordings_directory(path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// Generate a unique filename for a recording
-pub fn generate_recording_filename(format: &str) -> String {
-    let now = chrono::Utc::now();
-    let timestamp = now.format("%Y%m%d_%H%M%S");
-    format!("recording_{}.{}", timestamp, format)
-}
-
 /// Load recording preferences from store
 pub async fn load_recording_preferences<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<RecordingPreferences> {
-    // Try to load from Tauri store
-    let store = match app.store("recording_preferences.json") {
-        Ok(store) => store,
-        Err(e) => {
-            return Err(anyhow::anyhow!(
-                "Failed to access recording preferences: {}",
-                e
-            ));
-        }
-    };
-
-    // Try to get the preferences from store
+    let store = app.store("recording_preferences.json")
+        .map_err(|e| anyhow::anyhow!("Failed to access recording preferences: {e}"))?;
     let mut prefs = if let Some(value) = store.get("preferences") {
-        match serde_json::from_value::<RecordingPreferences>(value.clone()) {
+        match serde_json::from_value::<RecordingPreferences>(value) {
             Ok(mut p) => {
                 info!("Loaded recording preferences from store");
                 migrate_legacy_save_folder(&mut p);
                 // Update macOS backend to current value if needed
                 #[cfg(target_os = "macos")]
                 {
-                    let backend = crate::audio::capture::get_current_backend();
-                    p.system_audio_backend = Some(backend.to_string());
+                    p.system_audio_backend = Some(BACKEND_ID.to_string());
                 }
                 p
             }
@@ -350,9 +328,6 @@ pub async fn load_recording_preferences<R: Runtime>(
         }
     }
 
-    info!("Loaded recording preferences: save_folder={:?}, auto_save={}, format={}, mic={:?}, system={:?}",
-          prefs.save_folder, prefs.auto_save, prefs.file_format,
-          prefs.preferred_mic_device, prefs.preferred_system_device);
     Ok(prefs)
 }
 
@@ -361,11 +336,6 @@ pub async fn save_recording_preferences<R: Runtime>(
     app: &AppHandle<R>,
     preferences: &RecordingPreferences,
 ) -> Result<()> {
-    info!("Saving recording preferences: save_folder={:?}, auto_save={}, format={}, mic={:?}, system={:?}",
-          preferences.save_folder, preferences.auto_save, preferences.file_format,
-          preferences.preferred_mic_device, preferences.preferred_system_device);
-
-    // Get or create store
     let store = app
         .store("recording_preferences.json")
         .map_err(|e| anyhow::anyhow!("Failed to access store: {}", e))?;
@@ -407,21 +377,7 @@ pub async fn save_recording_preferences<R: Runtime>(
         return Err(anyhow::anyhow!("Failed to save store to disk: {}", e));
     }
 
-    info!("Successfully persisted recording preferences to disk");
-
-    // Save backend preference to global config
-    #[cfg(target_os = "macos")]
-    if let Some(backend_str) = &preferences.system_audio_backend {
-        if let Some(backend) = AudioCaptureBackend::from_string(backend_str) {
-            info!("Setting audio capture backend to: {:?}", backend);
-            crate::audio::capture::set_current_backend(backend);
-        }
-    }
-
-    // Ensure the directory exists
-    ensure_recordings_directory(&preferences.save_folder)?;
-
-    Ok(())
+    ensure_recordings_directory(&preferences.save_folder)
 }
 
 /// Tauri commands for recording preferences
@@ -480,89 +436,17 @@ pub async fn select_recording_folder<R: Runtime>(
 /// Get available audio capture backends for the current platform
 #[tauri::command]
 pub async fn get_available_audio_backends() -> Result<Vec<String>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let backends = crate::audio::capture::get_available_backends();
-        Ok(backends.iter().map(|b| b.to_string()).collect())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        // Only ScreenCaptureKit available on non-macOS
-        Ok(vec!["screencapturekit".to_string()])
-    }
+    Ok(vec![BACKEND_ID.to_string()])
 }
 
-/// Get current audio capture backend
 #[tauri::command]
 pub async fn get_current_audio_backend() -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let backend = crate::audio::capture::get_current_backend();
-        Ok(backend.to_string())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok("screencapturekit".to_string())
-    }
+    Ok(BACKEND_ID.to_string())
 }
 
-/// Set audio capture backend
 #[tauri::command]
 pub async fn set_audio_backend(backend: String) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        use crate::audio::capture::AudioCaptureBackend;
-        use crate::audio::permissions::{
-            check_screen_recording_permission, request_screen_recording_permission,
-        };
-
-        let backend_enum = AudioCaptureBackend::from_string(&backend)
-            .ok_or_else(|| format!("Invalid backend: {}", backend))?;
-
-        // If switching to Core Audio, log information about Audio Capture permission
-        if backend_enum == AudioCaptureBackend::CoreAudio {
-            info!("🔐 Core Audio backend requires Audio Capture permission (macOS 14.4+)");
-            info!("📍 Permission dialog will appear automatically when recording starts");
-
-            // Check if permission is already granted (this is informational only)
-            if !check_screen_recording_permission() {
-                warn!("⚠️  Audio Capture permission may not be granted");
-
-                // Attempt to open System Settings (opens System Settings)
-                if let Err(e) = request_screen_recording_permission() {
-                    error!("Failed to open System Settings: {}", e);
-                }
-
-                return Err(
-                    "Core Audio requires Audio Capture permission. \
-                    The permission dialog will appear when you start recording. \
-                    If already denied, enable it in System Settings → Privacy & Security → Audio Capture, \
-                    then restart the app.".to_string()
-                );
-            }
-
-            info!(
-                "✅ Core Audio backend selected - permission check will occur at recording start"
-            );
-        }
-
-        info!("Setting audio backend to: {:?}", backend_enum);
-        crate::audio::capture::set_current_backend(backend_enum);
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        if backend != "screencapturekit" {
-            return Err(format!(
-                "Backend {} not available on this platform",
-                backend
-            ));
-        }
-        Ok(())
-    }
+    validate_backend(&backend)
 }
 
 /// Get backend information (name and description)
@@ -576,27 +460,19 @@ pub struct BackendInfo {
 #[tauri::command]
 pub async fn get_audio_backend_info() -> Result<Vec<BackendInfo>, String> {
     #[cfg(target_os = "macos")]
-    {
-        use crate::audio::capture::AudioCaptureBackend;
-
-        let backends = AudioCaptureBackend::available_backends().into_iter().map(|backend| BackendInfo {
-            id: backend.to_string(),
-            name: backend.name().to_string(),
-            description: backend.description().to_string(),
-        }).collect();
-        Ok(backends)
-    }
-
+    let (name, description) = (
+        "Core Audio",
+        "Direct Core Audio API - Lower latency, more control over audio pipeline",
+    );
     #[cfg(not(target_os = "macos"))]
-    {
-        Ok(vec![BackendInfo {
-            id: "screencapturekit".to_string(),
-            name: "ScreenCaptureKit".to_string(),
-            description: "Default system audio capture".to_string(),
-        }])
-    }
-}
+    let (name, description) = ("ScreenCaptureKit", "Default system audio capture");
 
+    Ok(vec![BackendInfo {
+        id: BACKEND_ID.to_string(),
+        name: name.to_string(),
+        description: description.to_string(),
+    }])
+}
 
 #[cfg(test)]
 mod tests {

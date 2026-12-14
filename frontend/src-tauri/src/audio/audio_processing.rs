@@ -8,8 +8,6 @@ use rubato::{
 use std::path::PathBuf;
 use nnnoiseless::DenoiseState;
 
-use super::encode::encode_single_audio; // Correct path to encode module
-
 /// Configuration flag for optional RNNoise noise suppression (disabled by default)
 pub const RNNOISE_APPLY_ENABLED: bool = false;
 
@@ -264,10 +262,6 @@ impl NoiseSuppressionProcessor {
 /// High-pass filter to remove low-frequency rumble and noise
 /// Removes frequencies below cutoff_hz (typically 80-100 Hz for speech)
 pub struct HighPassFilter {
-    #[allow(dead_code)]
-    sample_rate: f32,
-    #[allow(dead_code)]
-    cutoff_hz: f32,
     // First-order IIR filter coefficients
     alpha: f32,
     prev_input: f32,
@@ -289,8 +283,6 @@ impl HighPassFilter {
         info!("Initializing high-pass filter: cutoff={}Hz @ {}Hz", cutoff_hz, sample_rate);
 
         Self {
-            sample_rate: sample_rate_f,
-            cutoff_hz,
             alpha,
             prev_input: 0.0,
             prev_output: 0.0,
@@ -306,19 +298,6 @@ impl HighPassFilter {
             self.prev_output = filtered;
             *sample = filtered;
         }
-    }
-
-    /// Apply high-pass filter to audio samples
-    pub fn process(&mut self, samples: &[f32]) -> Vec<f32> {
-        let mut output = samples.to_vec();
-        self.process_in_place(&mut output);
-        output
-    }
-
-    /// Reset filter state (call when starting new recording)
-    pub fn reset(&mut self) {
-        self.prev_input = 0.0;
-        self.prev_output = 0.0;
     }
 }
 
@@ -365,56 +344,6 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
     }
 
     let ratio = to_sample_rate as f64 / from_sample_rate as f64;
-
-    // Adaptive parameters based on sample rate ratio
-    let (sinc_len, interpolation_type, oversampling) = if ratio >= 2.0 {
-        // Large upsampling (e.g., 8kHz → 16kHz, 16kHz → 48kHz, 24kHz → 48kHz)
-        // Needs high quality to avoid artifacts
-        debug!("High-quality upsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            512,                              // Longer sinc for smoother interpolation
-            SincInterpolationType::Cubic,     // Cubic for best quality
-            512,                              // Higher oversampling
-        )
-    } else if ratio >= 1.5 {
-        // Moderate upsampling (e.g., 32kHz → 48kHz)
-        debug!("Moderate upsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            384,
-            SincInterpolationType::Cubic,
-            384,
-        )
-    } else if ratio > 1.0 {
-        // Small upsampling (e.g., 44.1kHz → 48kHz)
-        debug!("Small upsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            256,
-            SincInterpolationType::Linear,
-            256,
-        )
-    } else if ratio <= 0.5 {
-        // Large downsampling (e.g., 48kHz → 16kHz, 48kHz → 8kHz)
-        // Needs strong anti-aliasing
-        debug!("Anti-aliased downsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            512,                              // Longer sinc for anti-aliasing
-            SincInterpolationType::Cubic,     // Cubic for quality
-            512,
-        )
-    } else {
-        // Moderate downsampling (e.g., 48kHz → 24kHz, 48kHz → 32kHz)
-        debug!("Moderate downsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            384,
-            SincInterpolationType::Linear,
-            384,
-        )
-    };
 
     // Fast FFT-based anti-aliased resampling for standard fixed ratios (5x-10x faster than SincFixedIn).
     if input.len() >= 4096 {
@@ -470,11 +399,21 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
         }
     }
 
+    // Larger ratios need a longer filter. The oversampling factor follows its length.
+    let (sinc_len, interpolation) = if ratio >= 2.0 || ratio <= 0.5 {
+        (512, SincInterpolationType::Cubic)
+    } else if ratio >= 1.5 {
+        (384, SincInterpolationType::Cubic)
+    } else if ratio > 1.0 {
+        (256, SincInterpolationType::Linear)
+    } else {
+        (384, SincInterpolationType::Linear)
+    };
     let params = SincInterpolationParameters {
         sinc_len,
         f_cutoff: 0.95,                      // Preserve most of the frequency content
-        interpolation: interpolation_type,
-        oversampling_factor: oversampling,
+        interpolation,
+        oversampling_factor: sinc_len,
         window: WindowFunction::BlackmanHarris2,  // Best window for audio
     };
 
@@ -503,139 +442,6 @@ pub fn resample_audio(input: &[f32], from_sample_rate: u32, to_sample_rate: u32)
             input.to_vec()
         }
     }
-}
-
-/// Fast resampling optimized for transcription preprocessing
-///
-pub fn write_audio_to_file(
-    audio: &[f32],
-    sample_rate: u32,
-    output_path: &PathBuf,
-    device: &str,
-    skip_encoding: bool,
-) -> Result<String> {
-    write_audio_to_file_with_meeting_name(audio, sample_rate, output_path, device, skip_encoding, None)
-}
-
-pub fn write_audio_to_file_with_meeting_name(
-    audio: &[f32],
-    sample_rate: u32,
-    output_path: &PathBuf,
-    device: &str,
-    skip_encoding: bool,
-    meeting_name: Option<&str>,
-) -> Result<String> {
-    let timestamp = Utc::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-    let sanitized_device_name = device.replace(['/', '\\'], "_");
-
-    // Create meeting folder if meeting name is provided
-    let final_output_path = if let Some(name) = meeting_name {
-        let sanitized_meeting_name = sanitize_filename(name);
-        let meeting_folder = output_path.join(&sanitized_meeting_name);
-
-        // Create the meeting folder if it doesn't exist
-        if !meeting_folder.exists() {
-            std::fs::create_dir_all(&meeting_folder)?;
-        }
-
-        meeting_folder
-    } else {
-        output_path.clone()
-    };
-
-    let file_path = final_output_path
-        .join(format!("{}_{}.mp4", sanitized_device_name, timestamp))
-        .to_str()
-        .expect("Failed to create valid path")
-        .to_string();
-    let file_path_clone = file_path.clone();
-    // Run FFmpeg in a separate task
-    if !skip_encoding {
-        encode_single_audio(
-            bytemuck::cast_slice(audio),
-            sample_rate,
-            1,
-            &file_path.into(),
-        )?;
-    }
-    Ok(file_path_clone)
-}
-
-/// Write transcript text to a file alongside the recording (legacy plain text format)
-pub fn write_transcript_to_file(
-    transcript_text: &str,
-    output_path: &PathBuf,
-    meeting_name: Option<&str>,
-) -> Result<String> {
-    let timestamp = Utc::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-
-    // Create meeting folder if meeting name is provided (same logic as audio)
-    let final_output_path = if let Some(name) = meeting_name {
-        let sanitized_meeting_name = sanitize_filename(name);
-        let meeting_folder = output_path.join(&sanitized_meeting_name);
-
-        // Create the meeting folder if it doesn't exist
-        if !meeting_folder.exists() {
-            std::fs::create_dir_all(&meeting_folder)?;
-        }
-
-        meeting_folder
-    } else {
-        output_path.clone()
-    };
-
-    let file_path = final_output_path.join(format!("transcript_{}.txt", timestamp));
-
-    // Write transcript to file
-    std::fs::write(&file_path, transcript_text)?;
-
-    Ok(file_path.to_string_lossy().to_string())
-}
-
-/// Write structured transcript with timestamps to JSON file
-pub fn write_transcript_json_to_file(
-    segments: &[super::recording_saver::TranscriptSegment],
-    output_path: &PathBuf,
-    meeting_name: Option<&str>,
-    audio_filename: &str,
-    recording_duration: f64,
-) -> Result<String> {
-    use serde_json::json;
-
-    let timestamp = Utc::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-
-    // Create meeting folder if meeting name is provided
-    let final_output_path = if let Some(name) = meeting_name {
-        let sanitized_meeting_name = sanitize_filename(name);
-        let meeting_folder = output_path.join(&sanitized_meeting_name);
-
-        if !meeting_folder.exists() {
-            std::fs::create_dir_all(&meeting_folder)?;
-        }
-
-        meeting_folder
-    } else {
-        output_path.clone()
-    };
-
-    let file_path = final_output_path.join(format!("transcript_{}.json", timestamp));
-
-    // Create structured JSON transcript
-    let transcript_json = json!({
-        "version": "1.0",
-        "recording_duration": recording_duration,
-        "audio_file": audio_filename,
-        "sample_rate": 48000,
-        "created_at": Utc::now().to_rfc3339(),
-        "meeting_name": meeting_name,
-        "segments": segments,
-    });
-
-    // Write JSON to file with pretty formatting
-    let json_string = serde_json::to_string_pretty(&transcript_json)?;
-    std::fs::write(&file_path, json_string)?;
-
-    Ok(file_path.to_string_lossy().to_string())
 }
 
 #[cfg(test)]

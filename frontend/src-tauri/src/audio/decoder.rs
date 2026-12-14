@@ -5,7 +5,6 @@
 use anyhow::{anyhow, Result};
 use log::{debug, error, info, warn};
 use rayon::prelude::*;
-use std::borrow::Cow;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -40,112 +39,63 @@ pub struct DecodedAudio {
 }
 
 impl DecodedAudio {
-    /// Convert decoded audio to Whisper-compatible 16kHz mono f32 format.
     pub fn to_whisper_format(&self) -> Vec<f32> {
         self.to_whisper_format_with_progress(None)
     }
 
-    /// Consume `DecodedAudio` and convert to 16kHz mono f32 without cloning mono buffers.
-    pub fn into_whisper_format(self) -> Vec<f32> {
-        self.into_whisper_format_with_progress(None)
-    }
-
-    pub fn into_whisper_format_with_progress(
-        self,
-        progress_callback: Option<ProgressCallback>,
-    ) -> Vec<f32> {
-        let mono_samples = if self.channels > 1 {
-            info!(
-                "Converting {} channels to mono ({} samples)",
-                self.channels,
-                self.samples.len()
-            );
-            audio_to_mono(&self.samples, self.channels)
-        } else {
-            self.samples
-        };
-        finish_whisper_format(mono_samples, self.sample_rate, progress_callback)
-    }
-
-    /// Convert decoded audio to Whisper format with optional progress callback
-    pub fn to_whisper_format_with_progress(&self, progress_callback: Option<ProgressCallback>) -> Vec<f32> {
-        let mono_samples = if self.channels > 1 {
-            info!(
-                "Converting {} channels to mono ({} samples)",
-                self.channels,
-                self.samples.len()
-            );
+    pub fn to_whisper_format_with_progress(&self, progress: Option<ProgressCallback>) -> Vec<f32> {
+        let mono = if self.channels > 1 {
             audio_to_mono(&self.samples, self.channels)
         } else {
             self.samples.clone()
         };
-        finish_whisper_format(mono_samples, self.sample_rate, progress_callback)
+        finish_whisper_format(mono, self.sample_rate, progress)
+    }
+
+    pub fn into_whisper_format(self) -> Vec<f32> {
+        self.into_whisper_format_with_progress(None)
+    }
+
+    pub fn into_whisper_format_with_progress(self, progress: Option<ProgressCallback>) -> Vec<f32> {
+        let mono = if self.channels > 1 {
+            audio_to_mono(&self.samples, self.channels)
+        } else {
+            self.samples
+        };
+        finish_whisper_format(mono, self.sample_rate, progress)
     }
 }
 
 fn finish_whisper_format(
-    mono_samples: Vec<f32>,
+    samples: Vec<f32>,
     sample_rate: u32,
-    progress_callback: Option<ProgressCallback>,
+    progress: Option<ProgressCallback>,
 ) -> Vec<f32> {
-    let mono_samples = normalize_audio_samples(mono_samples);
-
     const WHISPER_SAMPLE_RATE: u32 = 16000;
-    if sample_rate != WHISPER_SAMPLE_RATE {
-        const LARGE_FILE_THRESHOLD: usize = 14_400_000;
-
-        let mut resampled = if mono_samples.len() > LARGE_FILE_THRESHOLD {
-            info!(
-                "Chunked resampling {} samples from {}Hz to {}Hz (large file mode)",
-                mono_samples.len(),
-                sample_rate,
-                WHISPER_SAMPLE_RATE
-            );
-            chunked_resample_with_progress(&mono_samples, sample_rate, WHISPER_SAMPLE_RATE, progress_callback)
-        } else {
-            info!(
-                "Resampling {} samples from {}Hz to {}Hz",
-                mono_samples.len(),
-                sample_rate,
-                WHISPER_SAMPLE_RATE
-            );
-            resample_audio(&mono_samples, sample_rate, WHISPER_SAMPLE_RATE)
-        };
-
-        for s in &mut resampled {
-            *s = s.clamp(-1.0, 1.0);
-        }
-        resampled
-    } else {
-        mono_samples
+    const LARGE_FILE_THRESHOLD: usize = 14_400_000;
+    let mono = normalize_audio_samples(samples);
+    if sample_rate == WHISPER_SAMPLE_RATE {
+        return mono;
     }
+
+    let mut resampled = if mono.len() > LARGE_FILE_THRESHOLD {
+        chunked_resample(&mono, sample_rate, WHISPER_SAMPLE_RATE, progress)
+    } else {
+        resample_audio(&mono, sample_rate, WHISPER_SAMPLE_RATE)
+    };
+    for sample in &mut resampled {
+        *sample = sample.clamp(-1.0, 1.0);
+    }
+    resampled
 }
 
-/// Resample large audio files in fixed-size chunks through the sinc resampler.
-///
-/// Processes `input` in 60-second chunks using the high-quality sinc resampler
-/// from [`resample_audio`], concatenating the results. This avoids the memory
-/// spike of resampling the entire file at once while preserving anti-aliasing
-/// quality that is critical for downstream VAD accuracy.
-///
-/// Chunked resampling with optional progress callback.
-///
-/// Resamples `input` in parallel 60-second chunks via [`rayon`], then merges
-/// the results sequentially with a 100ms cross-fade to eliminate discontinuities
-/// at chunk boundaries. Each chunk's [`resample`] call is independent and
-/// CPU-bound, making this ideal for data parallelism.
-///
-/// Falls back to [`resample_audio`] (single-pass sinc) if any chunk fails.
-fn chunked_resample_with_progress(
+/// Resample 60-second chunks in parallel and cross-fade 100 ms at each boundary.
+fn chunked_resample(
     input: &[f32],
     from_rate: u32,
     to_rate: u32,
-    progress_callback: Option<ProgressCallback>,
+    progress: Option<ProgressCallback>,
 ) -> Vec<f32> {
-    if input.is_empty() || from_rate == to_rate {
-        return input.to_vec();
-    }
-
     // 60 seconds of audio at the source sample rate per chunk
     let chunk_samples = from_rate as usize * 60;
     // 100ms overlap in the input domain to cross-fade between chunks
@@ -154,89 +104,37 @@ fn chunked_resample_with_progress(
     let overlap_output = (overlap_input as f64 * ratio) as usize;
     let estimated_output = (input.len() as f64 * ratio) as usize + 1024;
 
-    // Build overlapping chunk boundaries
-    let mut chunk_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut start = 0usize;
-    while start < input.len() {
-        let end = (start + chunk_samples + overlap_input).min(input.len());
-        chunk_ranges.push((start, end));
-        start += chunk_samples;
-    }
-
-    let total_chunks = chunk_ranges.len();
-    info!(
-        "Parallel chunked sinc resampling: {} chunks of ~60s each with 100ms cross-fade ({} total samples)",
-        total_chunks,
-        input.len()
-    );
-
-    // Resample all chunks in parallel — each is independent and CPU-bound
-    let resampled_chunks: Vec<Result<Vec<f32>>> = chunk_ranges
-        .par_iter()
-        .map(|&(chunk_start, chunk_end)| {
-            let chunk = &input[chunk_start..chunk_end];
-            resample(chunk, from_rate, to_rate)
+    let total_chunks = input.len().div_ceil(chunk_samples);
+    let chunks: Vec<_> = (0..total_chunks)
+        .into_par_iter()
+        .map(|index| {
+            let start = index * chunk_samples;
+            let end = (start + chunk_samples + overlap_input).min(input.len());
+            resample(&input[start..end], from_rate, to_rate)
         })
         .collect();
 
-    // Merge sequentially with cross-fade (order-dependent, must be serial)
     let mut output = Vec::with_capacity(estimated_output);
-    for (chunk_idx, result) in resampled_chunks.into_iter().enumerate() {
-        match result {
-            Ok(resampled) => {
-                if chunk_idx == 0 {
-                    output.extend_from_slice(&resampled);
-                } else {
-                    // Cross-fade the overlap region with the tail of the previous output
-                    let fade_len = overlap_output.min(resampled.len()).min(output.len());
-                    if fade_len > 0 {
-                        let out_start = output.len() - fade_len;
-                        for i in 0..fade_len {
-                            let t = i as f32 / fade_len as f32;
-                            output[out_start + i] =
-                                output[out_start + i] * (1.0 - t) + resampled[i] * t;
-                        }
-                        if fade_len < resampled.len() {
-                            output.extend_from_slice(&resampled[fade_len..]);
-                        }
-                    } else {
-                        output.extend_from_slice(&resampled);
-                    }
-                }
-            }
-            Err(e) => {
-                warn!(
-                    "Resampling failed on chunk {}/{}: {}, falling back to single-pass sinc resampler",
-                    chunk_idx + 1,
-                    total_chunks,
-                    e
-                );
+    for (index, result) in chunks.into_iter().enumerate() {
+        let samples = match result {
+            Ok(samples) => samples,
+            Err(error) => {
+                warn!("Resampling chunk {} failed: {error}. Retrying in one pass.", index + 1);
                 return resample_audio(input, from_rate, to_rate);
             }
+        };
+        let fade_len = overlap_output.min(samples.len()).min(output.len());
+        let start = output.len() - fade_len;
+        for i in 0..fade_len {
+            let t = i as f32 / fade_len as f32;
+            output[start + i] = output[start + i] * (1.0 - t) + samples[i] * t;
         }
-
-        if let Some(callback) = &progress_callback {
-            let progress_pct = ((chunk_idx + 1) as f64 / total_chunks as f64) * 100.0;
-            if (chunk_idx + 1) % 10 == 0 || chunk_idx + 1 == total_chunks {
-                info!(
-                    "Resampling progress: {}/{} chunks ({:.0}%)",
-                    chunk_idx + 1,
-                    total_chunks,
-                    progress_pct
-                );
-            }
-            callback(
-                progress_pct as u32,
-                &format!("Resampling audio: {:.0}%", progress_pct),
-            );
+        output.extend_from_slice(&samples[fade_len..]);
+        if let Some(callback) = &progress {
+            let percent = (index + 1) as f64 / total_chunks as f64 * 100.0;
+            callback(percent as u32, &format!("Resampling audio: {percent:.0}%"));
         }
     }
-
-    info!(
-        "Parallel chunked sinc resampling complete: {} -> {} samples",
-        input.len(),
-        output.len()
-    );
     output
 }
 
@@ -423,25 +321,11 @@ pub fn decode_audio_file_with_progress(
 
     // FFmpeg preserves AAC features and packet timing that the native path
     // cannot reproduce. Decode its temporary float WAV with Symphonia.
-    // The _temp_wav_guard keeps the temp file alive until decoding completes,
-    // then auto-deletes it when dropped (even on error/panic).
-    let (_temp_wav_guard, decode_path): (Option<tempfile::TempPath>, Cow<'_, Path>) =
-        if needs_ffmpeg_conversion(path) {
-            info!(
-                "Format requires ffmpeg pre-conversion: .{}",
-                path.extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("unknown")
-            );
-            let temp_path = convert_to_wav_with_ffmpeg(path, progress_callback.as_ref())?;
-            let wav_path = temp_path.to_path_buf();
-            (Some(temp_path), Cow::Owned(wav_path))
-        } else {
-            (None, Cow::Borrowed(path))
-        };
-
-    // Open the file (use decode_path which may be the temp WAV)
-    let file = std::fs::File::open(decode_path.as_ref())
+    let temp_wav = needs_ffmpeg_conversion(path)
+        .then(|| convert_to_wav_with_ffmpeg(path, progress_callback.as_ref()))
+        .transpose()?;
+    let decode_path = temp_wav.as_deref().unwrap_or(path);
+    let file = std::fs::File::open(decode_path)
         .map_err(|e| anyhow!("Failed to open audio file '{}': {}", decode_path.display(), e))?;
 
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -608,4 +492,24 @@ pub fn decode_audio_file_with_progress(
         channels,
         duration_seconds,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_resampling_keeps_the_boundary_and_partial_tail() {
+        let mut input = vec![0.0; 61 * 8_000];
+        input[60 * 8_000] = 1.0;
+        *input.last_mut().unwrap() = 1.0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let progress: ProgressCallback = Box::new(move |percent, _| tx.send(percent).unwrap());
+
+        let output = chunked_resample(&input, 8_000, 16_000, Some(progress));
+        assert_eq!(output.len(), 61 * 16_000);
+        assert!(output[60 * 16_000].abs() > 0.4);
+        assert!(output[output.len() - 2].abs() > 0.4);
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), [50, 100]);
+    }
 }

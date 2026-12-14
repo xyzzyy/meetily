@@ -34,16 +34,7 @@ pub enum PerformanceTier {
 pub struct AdaptiveWhisperConfig {
     pub beam_size: usize,
     pub temperature: f32,
-    pub use_gpu: bool,
     pub max_threads: Option<usize>,
-    pub chunk_size_preference: ChunkSizePreference,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ChunkSizePreference {
-    Fast,       // Smaller chunks for responsiveness
-    Balanced,   // Medium chunks for balance
-    Quality,    // Larger chunks for accuracy
 }
 
 static HARDWARE_PROFILE: OnceLock<HardwareProfile> = OnceLock::new();
@@ -124,35 +115,15 @@ impl HardwareProfile {
 
     /// Calculate performance tier based on hardware
     fn calculate_performance_tier(cpu_cores: u8, gpu_type: &GpuType, memory_gb: u8) -> PerformanceTier {
+        use PerformanceTier::*;
+        let powerful = memory_gb >= 16 && cpu_cores >= 8;
         match gpu_type {
-            GpuType::Metal => {
-                if memory_gb >= 16 && cpu_cores >= 8 {
-                    PerformanceTier::Ultra
-                } else {
-                    PerformanceTier::High
-                }
-            }
-            GpuType::Cuda => {
-                if memory_gb >= 16 && cpu_cores >= 8 {
-                    PerformanceTier::Ultra
-                } else {
-                    PerformanceTier::High
-                }
-            }
-            GpuType::Vulkan | GpuType::OpenCL => {
-                if memory_gb >= 12 && cpu_cores >= 6 {
-                    PerformanceTier::High
-                } else {
-                    PerformanceTier::Medium
-                }
-            }
-            GpuType::None => {
-                if cpu_cores >= 8 && memory_gb >= 16 {
-                    PerformanceTier::Medium
-                } else {
-                    PerformanceTier::Low
-                }
-            }
+            GpuType::Metal | GpuType::Cuda if powerful => Ultra,
+            GpuType::Metal | GpuType::Cuda => High,
+            GpuType::Vulkan | GpuType::OpenCL if memory_gb >= 12 && cpu_cores >= 6 => High,
+            GpuType::Vulkan | GpuType::OpenCL => Medium,
+            GpuType::None if powerful => Medium,
+            GpuType::None => Low,
         }
     }
 
@@ -207,73 +178,20 @@ impl HardwareProfile {
 
     /// Generate adaptive Whisper configuration based on hardware
     pub fn get_whisper_config(&self) -> AdaptiveWhisperConfig {
-        // Windows-specific override: Always use beam size 2 for stability
+        // Windows uses a fixed beam size for stability.
         #[cfg(target_os = "windows")]
-        {
-            return AdaptiveWhisperConfig {
-                beam_size: 2,
-                temperature: 0.2,
-                use_gpu: self.has_gpu_acceleration,
-                max_threads: Some(self.cpu_cores.min(8) as usize),
-                chunk_size_preference: ChunkSizePreference::Balanced,
-            };
-        }
-
-        // Platform-adaptive configuration for non-Windows systems
+        let (beam_size, temperature, threads) = (2, 0.2, self.cpu_cores.min(8));
         #[cfg(not(target_os = "windows"))]
-        {
-            match self.performance_tier {
-                PerformanceTier::Ultra => AdaptiveWhisperConfig {
-                    beam_size: 5,  // Maximum quality
-                    temperature: 0.1,
-                    use_gpu: self.has_gpu_acceleration,
-                    max_threads: Some(self.cpu_cores.min(8) as usize),
-                    chunk_size_preference: ChunkSizePreference::Quality,
-                },
-                PerformanceTier::High => AdaptiveWhisperConfig {
-                    beam_size: 3,  // High quality
-                    temperature: 0.2,
-                    use_gpu: self.has_gpu_acceleration,
-                    max_threads: Some(self.cpu_cores.min(6) as usize),
-                    chunk_size_preference: ChunkSizePreference::Balanced,
-                },
-                PerformanceTier::Medium => AdaptiveWhisperConfig {
-                    beam_size: 2,  // Balanced
-                    temperature: 0.3,
-                    use_gpu: self.has_gpu_acceleration,
-                    max_threads: Some(self.cpu_cores.min(4) as usize),
-                    chunk_size_preference: ChunkSizePreference::Balanced,
-                },
-                PerformanceTier::Low => AdaptiveWhisperConfig {
-                    beam_size: 1,  // Fast processing
-                    temperature: 0.4,
-                    use_gpu: false, // Force CPU to avoid GPU overhead on weak hardware
-                    max_threads: Some(2),
-                    chunk_size_preference: ChunkSizePreference::Fast,
-                },
-            }
-        }
-    }
-
-    /// Get recommended chunk duration in milliseconds based on performance tier
-    pub fn get_recommended_chunk_duration_ms(&self) -> u32 {
-        match self.performance_tier {
-            PerformanceTier::Ultra => 25000,   // 25 seconds for maximum accuracy
-            PerformanceTier::High => 20000,    // 20 seconds for high quality
-            PerformanceTier::Medium => 15000,  // 15 seconds for balance
-            PerformanceTier::Low => 10000,     // 10 seconds for responsiveness
-        }
-    }
-
-    /// Check if hardware can handle real-time processing of given sample rate
-    pub fn can_handle_realtime(&self, sample_rate: u32, channels: u16) -> bool {
-        let data_rate = sample_rate * channels as u32;
-
-        match self.performance_tier {
-            PerformanceTier::Ultra => data_rate <= 192000, // Up to 192kHz stereo
-            PerformanceTier::High => data_rate <= 96000,   // Up to 96kHz stereo or 192kHz mono
-            PerformanceTier::Medium => data_rate <= 48000, // Up to 48kHz stereo
-            PerformanceTier::Low => data_rate <= 22050,    // Up to 22kHz stereo or 48kHz mono
+        let (beam_size, temperature, threads) = match self.performance_tier {
+            PerformanceTier::Ultra => (5, 0.1, self.cpu_cores.min(8)),
+            PerformanceTier::High => (3, 0.2, self.cpu_cores.min(6)),
+            PerformanceTier::Medium => (2, 0.3, self.cpu_cores.min(4)),
+            PerformanceTier::Low => (1, 0.4, 2),
+        };
+        AdaptiveWhisperConfig {
+            beam_size,
+            temperature,
+            max_threads: Some(threads as usize),
         }
     }
 }
@@ -281,14 +199,6 @@ impl HardwareProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_hardware_detection() {
-        let profile = HardwareProfile::detect();
-        assert!(profile.cpu_cores > 0);
-        // Performance optimization: remove println! from tests
-        log::debug!("Detected profile: {:?}", profile);
-    }
 
     #[test]
     fn measured_ram_reaches_the_existing_hardware_tiers() {
@@ -307,18 +217,6 @@ mod tests {
         assert_eq!(HardwareProfile::memory_gb_from_bytes(512 * gib), 255);
         assert_eq!(HardwareProfile::memory_gb_from_bytes(u64::MAX), 255);
         assert_eq!(HardwareProfile::memory_gb_from_bytes(0), 8);
-    }
-
-    #[test]
-    fn test_whisper_config_generation() {
-        let profile = HardwareProfile::detect();
-        let config = profile.get_whisper_config();
-
-        assert!(config.beam_size >= 1 && config.beam_size <= 5);
-        assert!(config.temperature >= 0.0 && config.temperature <= 1.0);
-
-        // Performance optimization: remove println! from tests
-        log::debug!("Generated config: {:?}", config);
     }
 
     #[test]

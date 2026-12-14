@@ -179,22 +179,6 @@ impl RecordingSaver {
         }
     }
 
-    /// Legacy method for backward compatibility - converts text to basic segment
-    pub fn add_transcript_chunk(&self, text: String) {
-        let segment = TranscriptSegment {
-            id: format!("seg_{}", chrono::Utc::now().timestamp_millis()),
-            text,
-            audio_start_time: 0.0,
-            audio_end_time: 0.0,
-            duration: 0.0,
-            display_time: "[00:00]".to_string(),
-            confidence: 1.0,
-            sequence_id: 0,
-            ..Default::default()
-        };
-        self.add_transcript_segment(segment);
-    }
-
     /// Create the meeting folder (and checkpoints when `auto_save` is on) so
     /// other recorders, like the diarization stem saver, can write into it
     /// before accumulation starts. `start_accumulation` calls this itself if
@@ -372,15 +356,6 @@ impl RecordingSaver {
             "total_segments": segments_clone.len()
         });
         Self::write_atomic(folder, "transcripts.json", &serde_json::to_vec(&json)?)
-    }
-
-    pub fn get_stats(&self) -> (usize, u32) {
-        let count = self
-            .incremental_saver
-            .as_ref()
-            .and_then(|s| s.try_lock().ok())
-            .map_or(0, |g| g.get_checkpoint_count() as usize);
-        (count, 48000)
     }
 
     /// Stop and save using incremental saving approach

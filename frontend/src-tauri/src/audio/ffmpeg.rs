@@ -18,147 +18,71 @@ const EXECUTABLE_NAME: &str = "ffmpeg.exe";
 static FFMPEG_PATH: Lazy<Option<PathBuf>> = Lazy::new(find_ffmpeg_path_internal);
 
 pub fn find_ffmpeg_path() -> Option<PathBuf> {
-    FFMPEG_PATH.as_ref().map(|p| p.clone())
+    FFMPEG_PATH.clone()
 }
 
 fn find_ffmpeg_path_internal() -> Option<PathBuf> {
-    debug!("Starting search for ffmpeg executable");
-
-    // ============================================================
-    // PRIORITY 1: Bundled Binary (Production)
-    // ============================================================
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_folder) = exe_path.parent() {
-            let bundled = exe_folder.join(EXECUTABLE_NAME);
-            if bundled.exists() && bundled.is_file() {
-                debug!("Found bundled ffmpeg: {:?}", bundled);
-                return Some(bundled);
-            }
-        }
-    }
-
-
-    // ============================================================
-    // PRIORITY 2: Fallback to Existing Logic
-    // ============================================================
-
-    // Check if `ffmpeg` is in the PATH environment variable
-    if let Ok(path) = which(EXECUTABLE_NAME) {
-        debug!("Found ffmpeg in PATH: {:?}", path);
+    let executable = std::env::current_exe().ok();
+    let folder = executable.as_deref().and_then(std::path::Path::parent);
+    if let Some(path) = folder.map(|dir| dir.join(EXECUTABLE_NAME)).filter(|p| p.is_file()) {
         return Some(path);
     }
-    debug!("ffmpeg not found in PATH");
-
-    // Check in $HOME/.local/bin on macOS
+    if let Ok(path) = which(EXECUTABLE_NAME) {
+        return Some(path);
+    }
     #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            let local_bin = PathBuf::from(home).join(".local").join("bin");
-            debug!("Checking $HOME/.local/bin: {:?}", local_bin);
-            let ffmpeg_in_local_bin = local_bin.join(EXECUTABLE_NAME);
-            if ffmpeg_in_local_bin.exists() {
-                debug!("Found ffmpeg in $HOME/.local/bin: {:?}", ffmpeg_in_local_bin);
-                return Some(ffmpeg_in_local_bin);
-            }
-            debug!("ffmpeg not found in $HOME/.local/bin");
+    if let Ok(home) = std::env::var("HOME") {
+        let path = PathBuf::from(home).join(".local/bin").join(EXECUTABLE_NAME);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    if let Ok(dir) = std::env::current_dir() {
+        let path = dir.join(EXECUTABLE_NAME);
+        if path.is_file() {
+            return Some(path);
         }
     }
 
-    // Check in current working directory
-    if let Ok(cwd) = std::env::current_dir() {
-        debug!("Current working directory: {:?}", cwd);
-        let ffmpeg_in_cwd = cwd.join(EXECUTABLE_NAME);
-        if ffmpeg_in_cwd.is_file() && ffmpeg_in_cwd.exists() {
-            debug!(
-                "Found ffmpeg in current working directory: {:?}",
-                ffmpeg_in_cwd
-            );
-            return Some(ffmpeg_in_cwd);
-        }
-        debug!("ffmpeg not found in current working directory");
-    }
-
-    // Check in the same folder as the executable
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_folder) = exe_path.parent() {
-            debug!("Executable folder: {:?}", exe_folder);
-
-            // Platform-specific checks
-            #[cfg(target_os = "macos")]
-            {
-                let resources_folder = exe_folder.join("../Resources");
-                debug!("Resources folder: {:?}", resources_folder);
-                let ffmpeg_in_resources = resources_folder.join(EXECUTABLE_NAME);
-                if ffmpeg_in_resources.exists() {
-                    debug!(
-                        "Found ffmpeg in Resources folder: {:?}",
-                        ffmpeg_in_resources
-                    );
-                    return Some(ffmpeg_in_resources);
-                }
-                debug!("ffmpeg not found in Resources folder");
-            }
-
-            #[cfg(target_os = "linux")]
-            {
-                let lib_folder = exe_folder.join("lib");
-                debug!("Lib folder: {:?}", lib_folder);
-                let ffmpeg_in_lib = lib_folder.join(EXECUTABLE_NAME);
-                if ffmpeg_in_lib.exists() {
-                    debug!("Found ffmpeg in lib folder: {:?}", ffmpeg_in_lib);
-                    return Some(ffmpeg_in_lib);
-                }
-                debug!("ffmpeg not found in lib folder");
-            }
+    #[cfg(target_os = "macos")]
+    let resources = folder.map(|dir| dir.join("../Resources"));
+    #[cfg(target_os = "linux")]
+    let resources = folder.map(|dir| dir.join("lib"));
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(dir) = resources {
+        let path = dir.join(EXECUTABLE_NAME);
+        if path.exists() {
+            return Some(path);
         }
     }
-
-    debug!("ffmpeg not found. installing...");
 
     if let Err(error) = handle_ffmpeg_installation() {
-        error!("failed to install ffmpeg: {}", error);
+        error!("Failed to install FFmpeg: {error}");
         return None;
     }
-
     if let Ok(path) = which(EXECUTABLE_NAME) {
-        debug!("found ffmpeg after installation: {:?}", path);
+        return Some(path);
+    }
+    let dir = sidecar_dir().ok()?;
+    let path = dir.join(EXECUTABLE_NAME);
+    if path.is_file() {
         return Some(path);
     }
 
-    let installation_dir = sidecar_dir().map_err(|e| e.to_string()).unwrap();
-    let ffmpeg_in_installation = installation_dir.join(EXECUTABLE_NAME);
-    if ffmpeg_in_installation.is_file() {
-        debug!("found ffmpeg in directory: {:?}", ffmpeg_in_installation);
-        return Some(ffmpeg_in_installation);
-    }
-
-    // Windows often has nested structure like ffmpeg-6.0-full_build/bin/ffmpeg.exe
+    // Windows archives can contain a versioned directory with a bin subdirectory.
     #[cfg(windows)]
-    {
-        debug!("Searching for nested ffmpeg in {:?}", installation_dir);
-        if let Ok(entries) = std::fs::read_dir(&installation_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    // Check bin/ffmpeg.exe
-                    let bin_ffmpeg = path.join("bin").join(EXECUTABLE_NAME);
-                    if bin_ffmpeg.exists() {
-                        debug!("found ffmpeg in nested bin: {:?}", bin_ffmpeg);
-                        return Some(bin_ffmpeg);
-                    }
-                    // Check root of subdir
-                    let root_ffmpeg = path.join(EXECUTABLE_NAME);
-                    if root_ffmpeg.exists() {
-                        debug!("found ffmpeg in nested root: {:?}", root_ffmpeg);
-                        return Some(root_ffmpeg);
-                    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for child in entries.flatten().map(|entry| entry.path()).filter(|p| p.is_dir()) {
+            for folder in [child.join("bin"), child] {
+                let path = folder.join(EXECUTABLE_NAME);
+                if path.exists() {
+                    return Some(path);
                 }
             }
         }
     }
-
-    error!("ffmpeg not found even after installation");
-    None // Return None if ffmpeg is not found
+    error!("FFmpeg not found after installation");
+    None
 }
 
 fn handle_ffmpeg_installation() -> Result<(), anyhow::Error> {
