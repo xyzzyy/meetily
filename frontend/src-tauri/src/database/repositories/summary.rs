@@ -1,3 +1,4 @@
+use super::meeting::MeetingsRepository;
 use crate::database::models::SummaryProcess;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -126,6 +127,7 @@ impl SummaryProcessesRepository {
         meeting_id: &str,
         started_at: DateTime<Utc>,
         result: Value,
+        generated_title: Option<&str>,
         chunk_count: i64,
         processing_time: f64,
     ) -> Result<bool, sqlx::Error> {
@@ -133,6 +135,7 @@ impl SummaryProcessesRepository {
         let result_str = serde_json::to_string(&result)
             .map_err(|e| sqlx::Error::Protocol(format!("Failed to serialize result: {}", e)))?;
 
+        let mut transaction = pool.begin().await?;
         let update = sqlx::query(
             r#"
             UPDATE summary_processes
@@ -147,9 +150,18 @@ impl SummaryProcessesRepository {
         .bind(processing_time)
         .bind(meeting_id)
         .bind(started_at)
-        .execute(pool)
+        .execute(&mut *transaction)
         .await?;
-        Ok(update.rows_affected() == 1)
+        let completed = update.rows_affected() == 1;
+        if let Some(title) = generated_title.filter(|_| completed) {
+            if let Err(error) =
+                MeetingsRepository::replace_default_title(&mut transaction, meeting_id, title).await
+            {
+                error!("Failed to name meeting {}: {}", meeting_id, error);
+            }
+        }
+        transaction.commit().await?;
+        Ok(completed)
     }
 
     pub async fn update_process_failed(
@@ -268,6 +280,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_current_completion_can_replace_a_recording_timestamp() {
+        let pool = test_pool().await;
+        sqlx::query("CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT, updated_at TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for (id, original, expected) in [
+            ("frontend", "Meeting 15_12_26_14_30_00", "Launch plan"),
+            ("native", "Meeting 2026-12-15_14-30-00", "Launch plan"),
+            ("custom", "Meeting with Sales", "Meeting with Sales"),
+            (
+                "edited",
+                "Meeting 15_12_26_14_30_00 A",
+                "Meeting 15_12_26_14_30_00 A",
+            ),
+        ] {
+            let start = Utc::now();
+            seed_pending(&pool, id, start, None, None).await;
+            sqlx::query("INSERT INTO meetings (id, title) VALUES (?, ?)")
+                .bind(id)
+                .bind(original)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            for (attempt, title, accepted) in [
+                (start - chrono::Duration::seconds(1), "Stale title", false),
+                (start, "Launch plan", true),
+            ] {
+                let completed = SummaryProcessesRepository::update_process_completed(
+                    &pool,
+                    id,
+                    attempt,
+                    json!({"markdown": "Notes"}),
+                    Some(title),
+                    1,
+                    1.0,
+                )
+                .await
+                .unwrap();
+                assert_eq!(completed, accepted);
+                let saved: String = sqlx::query_scalar("SELECT title FROM meetings WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(saved, if accepted { expected } else { original });
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn terminal_compare_and_set_preserves_first_writer() {
         let pool = test_pool().await;
         let completed_start = Utc::now();
@@ -278,6 +343,7 @@ mod tests {
                 "completed-first",
                 completed_start,
                 json!({"markdown": "completed"}),
+                None,
                 1,
                 1.0,
             )
@@ -326,6 +392,7 @@ mod tests {
                 "cancelled-first",
                 cancelled_start,
                 json!({"markdown": "completed"}),
+                None,
                 1,
                 1.0,
             )
