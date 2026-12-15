@@ -349,18 +349,18 @@ pub fn chunk_text(text: &str, chunk_size_tokens: usize, overlap_tokens: usize) -
     chunks
 }
 
-/// Extracts meeting name from the first heading in markdown
-///
-/// # Arguments
-/// * `markdown` - Markdown content
-///
-/// # Returns
-/// Meeting name if found, None otherwise
+/// Only the leading H1 is a meeting title. Later headings belong to the notes.
 pub fn extract_meeting_name_from_markdown(markdown: &str) -> Option<String> {
-    markdown
+    let title = markdown
+        .trim_start()
         .lines()
-        .find(|line| line.starts_with("# "))
-        .map(|line| line.trim_start_matches("# ").trim().to_string())
+        .next()?
+        .strip_prefix("# ")?
+        .trim();
+    match title {
+        "" | "<Add Title here>" | "[AI-Generated Title]" => None,
+        _ => Some(title.to_owned()),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

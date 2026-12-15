@@ -206,37 +206,39 @@ impl MeetingsRepository {
         Ok(true)
     }
 
-    pub async fn update_meeting_name(
-        pool: &SqlitePool,
+    pub(super) async fn replace_default_title(
+        conn: &mut SqliteConnection,
         meeting_id: &str,
         new_title: &str,
-    ) -> Result<bool, SqlxError> {
-        let mut transaction = pool.begin().await?;
-        let now = Utc::now();
-
-        // Update meetings table
-        let meeting_update =
-            sqlx::query("UPDATE meetings SET title = ?, updated_at = ? WHERE id = ?")
-                .bind(new_title)
-                .bind(now)
-                .bind(meeting_id)
-                .execute(&mut *transaction)
-                .await?;
-
-        if meeting_update.rows_affected() == 0 {
-            transaction.rollback().await?;
-            return Ok(false); // Meeting not found
+    ) -> Result<(), SqlxError> {
+        // Summary completion already holds the SQLite write lock. Check the
+        // current title here so a rename during generation takes precedence.
+        let title: Option<String> = sqlx::query_scalar("SELECT title FROM meetings WHERE id = ?")
+            .bind(meeting_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some(title) = title else {
+            return Ok(());
+        };
+        // There is no title origin flag. A manual title in either exact
+        // recording timestamp format is indistinguishable from a default.
+        let is_default = ["Meeting %d_%m_%y_%H_%M_%S", "Meeting %Y-%m-%d_%H-%M-%S"]
+            .iter()
+            .any(|format| {
+                chrono::NaiveDateTime::parse_from_str(&title, format)
+                    .is_ok_and(|date| date.format(format).to_string() == title)
+            });
+        if !is_default {
+            return Ok(());
         }
 
-        // Update transcript_chunks table
-        sqlx::query("UPDATE transcript_chunks SET meeting_name = ? WHERE meeting_id = ?")
+        sqlx::query("UPDATE meetings SET title = ?, updated_at = ? WHERE id = ?")
             .bind(new_title)
+            .bind(Utc::now())
             .bind(meeting_id)
-            .execute(&mut *transaction)
+            .execute(&mut *conn)
             .await?;
-
-        transaction.commit().await?;
-        Ok(true)
+        Ok(())
     }
 }
 

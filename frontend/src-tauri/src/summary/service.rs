@@ -5,7 +5,7 @@ use crate::summary::llm_client::LLMProvider;
 use crate::summary::language_detection::detect_summary_language;
 use crate::summary::metadata::read_detected_summary_language_from_metadata;
 use crate::summary::processor::{
-    clean_llm_markdown_detailed, generate_meeting_summary,
+    clean_llm_markdown_detailed, extract_meeting_name_from_markdown, generate_meeting_summary,
     language_name_from_code, require_visible_markdown,
 };
 use crate::summary::templates::{self, Template};
@@ -600,13 +600,13 @@ impl SummaryService {
                     &meeting_id,
                     started_at,
                     result_json,
+                    extract_meeting_name_from_markdown(&generated.final_markdown).as_deref(),
                     generated.successful_chunk_count,
                     duration,
                 )
                 .await
                 {
                     Ok(true) => {
-                        // Summary generation must preserve the saved meeting title.
                         info!("Summary saved successfully for meeting_id: {}", meeting_id);
                     }
                     Ok(false) => warn!("Skipped stale summary completion for meeting_id: {}", meeting_id),
@@ -766,10 +766,27 @@ mod tests {
 
     #[test]
     fn test_strip_title_if_present_mid_document_h1_preserved() {
-        // H1 after body content must NOT be stripped — guards the asymmetry where
-        // extract_meeting_name_from_markdown scans every line for "# ".
         let input = "Some paragraph\n\n# H1 on line 3\n## Section\nbody";
         assert_eq!(strip_title_if_present(input), input);
+        assert_eq!(extract_meeting_name_from_markdown(input), None);
+    }
+
+    #[test]
+    fn only_a_nonempty_leading_title_can_name_a_meeting() {
+        assert_eq!(
+            extract_meeting_name_from_markdown("  # Launch plan  \n## Actions").as_deref(),
+            Some("Launch plan")
+        );
+        for input in [
+            "## Actions",
+            "#   \nBody",
+            "Body",
+            "",
+            "# <Add Title here>",
+            "# [AI-Generated Title]",
+        ] {
+            assert_eq!(extract_meeting_name_from_markdown(input), None);
+        }
     }
 
     #[test]
