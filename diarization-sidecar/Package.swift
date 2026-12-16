@@ -7,7 +7,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/FluidInference/FluidAudio.git",
-            exact: "0.12.4"
+            exact: "0.18.7"
         )
     ],
     targets: [

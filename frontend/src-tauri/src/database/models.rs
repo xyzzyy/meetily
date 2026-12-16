@@ -129,8 +129,20 @@ pub struct TranscriptSetting {
     pub openai_api_key: Option<String>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "camelCase")]
+#[sqlx(rename_all = "camelCase", type_name = "TEXT")]
+pub enum SpeakerModel {
+    #[default]
+    Wespeaker,
+    Pyannote,
+    NemotronInt8,
+    NemotronFp16,
+}
+
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct DiarizationSetting {
+    pub model: SpeakerModel,
     pub id: String,
     pub enabled: i64,
     pub mode: String,
