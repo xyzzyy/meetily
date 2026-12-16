@@ -669,41 +669,47 @@ impl EnhancementSpeakerAnalysis {
         if sources.iter().all(Option::is_none) {
             return self.label(rows);
         }
-        let mut transcripts = Vec::new();
+        // Pre-partition windows by source once (O(W)) instead of cloning all windows per row (O(R * W)).
+        let mut raw_by_source: HashMap<&str, Vec<&FinalWindow>> = HashMap::new();
+        let mut isolated_by_source: HashMap<&str, Vec<FinalWindow>> = HashMap::new();
+        for w in &self.windows {
+            raw_by_source.entry(w.source.as_str()).or_default().push(w);
+            let mut isolated = w.clone();
+            if isolated.speaker_id.is_some() {
+                isolated.is_overlap = false;
+                isolated.candidate_speaker_ids = isolated.speaker_id.iter().cloned().collect();
+            }
+            isolated_by_source
+                .entry(w.source.as_str())
+                .or_default()
+                .push(isolated);
+        }
+
+        let mut transcripts = Vec::with_capacity(rows.len());
         let mut covered = 0.0;
         let mut duration = 0.0;
         for (row, source) in rows.iter().zip(sources) {
-            let windows: Vec<_> = self
-                .windows
-                .iter()
-                .filter(|w| source.as_deref().map_or(true, |s| w.source == s))
-                .cloned()
-                .collect();
-            let source_overlap = source.is_some()
-                && windows.iter().any(|w| {
-                    w.is_overlap
-                        && w.end > row.audio_start_time.unwrap_or(0.0)
-                        && w.start < row.audio_end_time.unwrap_or(0.0)
-                });
-            let windows: Vec<_> = windows
-                .into_iter()
-                .map(|mut w| {
-                    // A different capture input can overlap this input without
-                    // making the isolated text ambiguous. Within-input overlap
-                    // still has no single speaker ID and remains ambiguous.
-                    if source.is_some() && w.speaker_id.is_some() {
-                        w.is_overlap = false;
-                        w.candidate_speaker_ids = w.speaker_id.iter().cloned().collect();
-                    }
-                    w
-                })
-                .collect();
-            let seconds =
-                (row.audio_end_time.unwrap_or(0.0) - row.audio_start_time.unwrap_or(0.0)).max(0.0);
-            covered += enhancement_coverage(&windows, std::slice::from_ref(row)) * seconds;
+            let row_start = row.audio_start_time.unwrap_or(0.0);
+            let row_end = row.audio_end_time.unwrap_or(0.0);
+            let (windows_slice, source_overlap): (&[FinalWindow], bool) = match source.as_deref() {
+                Some(src) => {
+                    let overlap = raw_by_source.get(src).is_some_and(|list| {
+                        list.iter()
+                            .any(|w| w.is_overlap && w.end > row_start && w.start < row_end)
+                    });
+                    let slice = isolated_by_source
+                        .get(src)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    (slice, overlap)
+                }
+                None => (self.windows.as_slice(), false),
+            };
+            let seconds = (row_end - row_start).max(0.0);
+            covered += enhancement_coverage(windows_slice, std::slice::from_ref(row)) * seconds;
             duration += seconds;
             let mut labeled =
-                label_existing_transcripts(std::slice::from_ref(row), &windows, &self.labels);
+                label_existing_transcripts(std::slice::from_ref(row), windows_slice, &self.labels);
             if source_overlap {
                 // Keep the existing restriction on automatic voice enrollment.
                 for label in &mut labeled {
@@ -1420,17 +1426,32 @@ async fn recognize_final_profiles<R: Runtime>(
         .filter_map(|window| window.speaker_id.clone())
         .filter(|speaker_id| speaker_id != "local-you")
         .collect();
-    let mut names = HashMap::new();
-    let mut matches_by_speaker = HashMap::new();
+
+    // Collect each speaker's bounded 30-second sample slices, then run ONNX
+    // extraction off the Tokio worker thread.
+    let mut speaker_samples: Vec<(String, Vec<f32>)> = Vec::with_capacity(speaker_ids.len());
     for speaker_id in speaker_ids {
         let samples =
             load_profile_samples(&ffmpeg, sources, windows, &speaker_id, cancelled).await?;
-        if samples.len() < 16_000 {
-            continue;
+        if samples.len() >= 16_000 {
+            speaker_samples.push((speaker_id, samples));
         }
-        let Ok(embedding) = extractor.compute(&samples) else {
-            continue;
-        };
+    }
+    let embeddings = tokio::task::spawn_blocking(move || {
+        let mut results = Vec::with_capacity(speaker_samples.len());
+        for (speaker_id, samples) in speaker_samples {
+            if let Ok(embedding) = extractor.compute(&samples) {
+                results.push((speaker_id, embedding));
+            }
+        }
+        results
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut names = HashMap::new();
+    let mut matches_by_speaker = HashMap::new();
+    for (speaker_id, embedding) in embeddings {
         let mut matches = profiles
             .iter()
             .map(|profile| {
