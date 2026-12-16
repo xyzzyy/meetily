@@ -155,7 +155,7 @@ The audio pipeline splits into two paths. The **recording path** mixes microphon
 
 For more detail, see [docs/architecture.md](docs/architecture.md).
 
-> **Note:** The `backend/` directory holds the old Python/FastAPI server. It is archived and **not supported**. The current app doesn't use it, so don't run or deploy it.
+> **Note:** The retired Python/FastAPI server is available in Git history. The desktop app runs without it.
 
 ## Where data lives
 
