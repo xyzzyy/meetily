@@ -16,7 +16,10 @@ impl SpeakerFeatureStore {
             Sqlite::create_database(&url).await?;
         }
         let pool = SqlitePool::connect(&url).await?;
-        sqlx::migrate!("./speaker-migrations").run(&pool).await?;
+        if let Err(error) = super::indexes::speakers(&pool).await {
+            pool.close().await;
+            return Err(error);
+        }
         Ok(Self { pool })
     }
 

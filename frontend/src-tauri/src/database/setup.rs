@@ -5,6 +5,15 @@ use super::manager::DatabaseManager;
 use super::speaker_store::SpeakerFeatureStore;
 use crate::state::AppState;
 
+fn startup_message(context: &str, error: &(dyn std::error::Error + 'static)) -> String {
+    // Protocol errors already contain recovery instructions. SQLx's default
+    // prefix would incorrectly suggest that the data is invalid.
+    if let Some(sqlx::Error::Protocol(message)) = error.downcast_ref::<sqlx::Error>() {
+        return message.clone();
+    }
+    format!("{context}: {error}")
+}
+
 /// Initialize database on app startup
 /// Handles first launch detection and conditional initialization
 pub async fn initialize_database_on_startup(app: &AppHandle) -> Result<(), String> {
@@ -29,11 +38,11 @@ pub async fn initialize_database_on_startup(app: &AppHandle) -> Result<(), Strin
         // Normal flow - initialize database immediately
         let db_manager = DatabaseManager::new_from_app_handle(app)
             .await
-            .map_err(|e| format!("Failed to initialize database manager: {}", e))?;
+            .map_err(|e| startup_message("Could not open the meeting database", &e))?;
 
         let speaker_store = SpeakerFeatureStore::new_from_app_handle(app)
             .await
-            .map_err(|e| format!("Failed to initialize speaker feature store: {e}"))?;
+            .map_err(|e| startup_message("Could not open the speaker database", e.as_ref()))?;
         crate::diarization::finalize::reconcile_interrupted_runs(
             db_manager.pool(),
             speaker_store.pool(),

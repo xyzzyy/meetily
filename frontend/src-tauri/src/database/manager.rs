@@ -47,11 +47,11 @@ impl DatabaseManager {
 
         let pool = SqlitePool::connect(tauri_db_path).await?;
 
-        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+        if let Err(error) = super::indexes::core(&pool).await {
             // Close before returning so no connection still has the file open if
             // the caller goes on to inspect or repair it.
             pool.close().await;
-            return Err(error.into());
+            return Err(error);
         }
 
         Ok(DatabaseManager { pool })

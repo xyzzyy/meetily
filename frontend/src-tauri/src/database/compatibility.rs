@@ -106,8 +106,7 @@ async fn separate_legacy_speaker_data(
     write_marker(marker_path, &marker)?;
 
     clean_core_schema(pool).await?;
-    sqlx::migrate!("./migrations")
-        .run(pool)
+    super::indexes::core(pool)
         .await
         .map_err(|error| format!("Official Meetily migration verification failed: {error}"))?;
     verify_pool(pool).await?;

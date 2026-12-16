@@ -767,10 +767,9 @@ pub fn run() {
             // }
 
             // Initialize database (handles first launch detection and conditional setup)
-            tauri::async_runtime::block_on(async {
+            if let Err(message) = tauri::async_runtime::block_on(async {
                 database::setup::initialize_database_on_startup(&_app.handle()).await
-            })
-            .map_err(|message| {
+            }) {
                 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
                 _app.dialog()
                     .message(&message)
@@ -778,8 +777,9 @@ pub fn run() {
                     .kind(MessageDialogKind::Error)
                     .buttons(MessageDialogButtons::Ok)
                     .blocking_show();
-                message
-            })?;
+                _app.handle().exit(1);
+                return Ok(());
+            }
 
             // Initialize bundled templates directory for dynamic template discovery
             log::info!("Initializing bundled templates directory...");
