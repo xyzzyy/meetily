@@ -8,7 +8,16 @@
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Runtime};
+
+type VerifiedModelStamp = (PathBuf, u64, Option<SystemTime>);
+static VERIFIED_MODEL_CACHE: OnceLock<Mutex<Option<VerifiedModelStamp>>> = OnceLock::new();
+
+fn verified_model_cache() -> &'static Mutex<Option<VerifiedModelStamp>> {
+    VERIFIED_MODEL_CACHE.get_or_init(|| Mutex::new(None))
+}
 
 /// WeSpeaker CAM++ speaker-embedding model (Apache-2.0, exported to ONNX by
 /// the sherpa-onnx project). ~28 MB. Input: fbank [1, T, 80]; output: [1, 512].
@@ -44,11 +53,31 @@ pub fn embedding_model_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, S
 
 pub fn is_embedding_model_present<R: Runtime>(app: &AppHandle<R>) -> bool {
     embedding_model_path(app)
+        .ok()
         .map(|p| validate_model_file(&p).is_ok())
         .unwrap_or(false)
 }
 
 pub fn validate_model_file(path: &std::path::Path) -> Result<(), String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("Failed to read diarization model: {error}"))?;
+    if !metadata.is_file() {
+        return Err("Diarization model path is not a file".to_string());
+    }
+    let len = metadata.len();
+    if len != EMBEDDING_MODEL_SIZE {
+        return Err(format!(
+            "Diarization model size mismatch: expected {EMBEDDING_MODEL_SIZE}, got {len}"
+        ));
+    }
+    let modified = metadata.modified().ok();
+    if let Ok(guard) = verified_model_cache().lock() {
+        if let Some((cached_path, cached_len, cached_modified)) = guard.as_ref() {
+            if cached_path == path && *cached_len == len && *cached_modified == modified {
+                return Ok(());
+            }
+        }
+    }
     let bytes = std::fs::read(path)
         .map_err(|error| format!("Failed to read diarization model: {error}"))?;
     let expected_hash = match bytes.len() as u64 {
@@ -59,6 +88,9 @@ pub fn validate_model_file(path: &std::path::Path) -> Result<(), String> {
     let digest = format!("{:x}", Sha256::digest(&bytes));
     if digest != expected_hash {
         return Err("Diarization model checksum mismatch".to_string());
+    }
+    if let Ok(mut guard) = verified_model_cache().lock() {
+        *guard = Some((path.to_path_buf(), len, modified));
     }
     Ok(())
 }
@@ -83,18 +115,14 @@ pub async fn download_embedding_model<R: Runtime>(app: &AppHandle<R>) -> Result<
         "Downloading diarization embedding model from {}",
         EMBEDDING_MODEL_URL
     );
-    // A stalled download would otherwise hold the speaker processing slot
-    // until the app restarts. Same limits as the Parakeet downloader.
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .timeout(std::time::Duration::from_secs(3600))
-        .build()
-        .map_err(|e| format!("Failed to prepare the download: {}", e))?;
-    let response = client
-        .get(EMBEDDING_MODEL_URL)
-        .send()
-        .await
-        .map_err(|e| format!("Download request failed: {}", e))?;
+    let client = crate::http::download_client();
+    let response = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.get(EMBEDDING_MODEL_URL).send(),
+    )
+    .await
+    .map_err(|_| "Download timed out waiting for response headers".to_string())?
+    .map_err(|e| format!("Download request failed: {}", e))?;
 
     if !response.status().is_success() {
         return Err(format!("Download failed with HTTP {}", response.status()));
@@ -103,10 +131,15 @@ pub async fn download_embedding_model<R: Runtime>(app: &AppHandle<R>) -> Result<
     let total_bytes = response.content_length().unwrap_or(0);
     let mut downloaded: u64 = 0;
     let mut last_emitted_percent: i64 = -1;
+    let mut hasher = Sha256::new();
 
-    let mut file = tokio::fs::File::create(&tmp_path)
+    let raw_file = tokio::fs::File::create(&tmp_path)
         .await
         .map_err(|e| format!("Failed to create temp file: {}", e))?;
+    let mut file = tokio::io::BufWriter::with_capacity(
+        crate::http::DOWNLOAD_WRITE_BUFFER,
+        raw_file,
+    );
 
     let mut stream = response.bytes_stream();
     loop {
@@ -123,6 +156,7 @@ pub async fn download_embedding_model<R: Runtime>(app: &AppHandle<R>) -> Result<
         tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
             .await
             .map_err(|e| format!("Failed to write model file: {}", e))?;
+        hasher.update(&chunk);
         downloaded += chunk.len() as u64;
 
         let percent = if total_bytes > 0 {
@@ -147,9 +181,16 @@ pub async fn download_embedding_model<R: Runtime>(app: &AppHandle<R>) -> Result<
         .map_err(|e| format!("Failed to flush model file: {}", e))?;
     drop(file);
 
-    if let Err(error) = validate_model_file(&tmp_path) {
+    let digest = format!("{:x}", hasher.finalize());
+    if downloaded != EMBEDDING_MODEL_SIZE {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(error);
+        return Err(format!(
+            "Diarization model size mismatch: expected {EMBEDDING_MODEL_SIZE}, got {downloaded}"
+        ));
+    }
+    if digest != EMBEDDING_MODEL_SHA256 {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("Diarization model checksum mismatch".to_string());
     }
 
     std::fs::rename(&tmp_path, &final_path)

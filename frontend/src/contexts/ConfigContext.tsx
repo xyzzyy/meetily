@@ -200,19 +200,24 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
 
   // Load Ollama models (uses saved endpoint, re-runs when endpoint changes after config load)
   useEffect(() => {
+    if (isModelConfigLoading || modelConfig.provider !== 'ollama') return;
+    let active = true;
     const loadModels = async () => {
       try {
         const endpoint = modelConfig.ollamaEndpoint || null;
         const modelList = await invoke<OllamaModel[]>('get_ollama_models', { endpoint });
+        if (!active) return;
         setModels(modelList);
         setError('');
       } catch (err) {
+        if (!active) return;
         setError(err instanceof Error ? err.message : 'Failed to load Ollama models');
         console.error('Error loading models:', err);
       }
     };
     loadModels();
-  }, [modelConfig.ollamaEndpoint]);
+    return () => { active = false; };
+  }, [isModelConfigLoading, modelConfig.provider, modelConfig.ollamaEndpoint]);
 
   // Load transcript configuration on mount
   useEffect(() => {
@@ -413,8 +418,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     loadDiarizationSettings();
   }, []);
 
-  // Calculate model options based on available models
-  const modelOptions: Record<ModelConfig['provider'], string[]> = {
+  // Calculate model options based on available models (memoized so context value stays stable)
+  const modelOptions: Record<ModelConfig['provider'], string[]> = useMemo(() => ({
     ollama: models.map(model => model.name),
     claude: ['claude-3-5-sonnet-latest'],
     groq: ['llama-3.3-70b-versatile'],
@@ -422,7 +427,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     openai: ['gpt-4', 'gpt-4-turbo', 'gpt-3.5-turbo'],
     'builtin-ai': [],
     'custom-openai': [],
-  };
+  }), [models]);
 
   // Toggle confidence indicator with localStorage persistence
   const toggleConfidenceIndicator = useCallback((checked: boolean) => {

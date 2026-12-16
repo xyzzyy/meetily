@@ -48,6 +48,8 @@ pub mod groq;
 pub mod model_storage;
 pub mod doodle;
 pub mod notifications;
+pub mod http;
+mod gguf_server;
 pub mod ollama;
 pub mod onboarding;
 pub mod openai;
