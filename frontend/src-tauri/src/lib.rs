@@ -623,13 +623,14 @@ pub fn run() {
                 }
             });
 
-            tauri::async_runtime::block_on(async {
-                database::setup::initialize_database_on_startup(app.handle()).await
-            })
-            .map_err(|message| {
+            if let Err(message) = tauri::async_runtime::block_on(
+                database::setup::initialize_database_on_startup(app.handle()),
+            ) {
                 show_startup_error(app.handle(), "Meetily Branch could not open its data", &message);
-                message
-            })?;
+                // Tauri panics on a setup error. Request normal shutdown instead.
+                app.handle().exit(1);
+                return Ok(());
+            }
 
             if let Ok(resource_path) = app.handle().path().resource_dir() {
                 summary::templates::set_bundled_templates_dir(resource_path.join("templates"));

@@ -20,7 +20,10 @@ impl SpeakerFeatureStore {
         let pool = SqlitePoolOptions::new()
             .connect_with(tuned_sqlite_options(path))
             .await?;
-        sqlx::migrate!("./speaker-migrations").run(&pool).await?;
+        if let Err(error) = super::indexes::speakers(&pool).await {
+            pool.close().await;
+            return Err(error);
+        }
         Ok(Self { pool })
     }
 
