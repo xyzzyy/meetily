@@ -1,10 +1,17 @@
-export interface Message {
-  id: string;
-  content: string;
-  timestamp: string;
+interface SpeakerAttribution {
+  speaker_id?: string | null;
+  speaker_label?: string | null;
+  speaker_profile_id?: string | null;
+  speaker_source?: 'microphone' | 'system' | 'mixed' | null;
+  speaker_color?: string | null;
+  is_overlap?: boolean | null;
+  candidate_speaker_ids?: string[] | null;
+  diarization_status?: 'none' | 'provisional' | 'final' | 'fallback_to_live' | 'failed' | 'needs_review' | null;
+  diarization_method?: string | null;
+  diarization_confidence?: number | null;
 }
 
-export interface Transcript {
+export interface Transcript extends SpeakerAttribution {
   id: string;
   text: string;
   timestamp: string; // Wall-clock time (e.g., "14:30:05")
@@ -16,19 +23,9 @@ export interface Transcript {
   audio_start_time?: number; // Seconds from recording start (e.g., 125.3)
   audio_end_time?: number;   // Seconds from recording start (e.g., 128.6)
   duration?: number;          // Segment duration in seconds (e.g., 3.3)
-  speaker_id?: string | null;
-  speaker_label?: string | null;
-  speaker_profile_id?: string | null;
-  speaker_source?: 'microphone' | 'system' | 'mixed' | null;
-  speaker_color?: string | null;
-  is_overlap?: boolean | null;
-  candidate_speaker_ids?: string[] | null;
-  diarization_status?: 'none' | 'provisional' | 'final' | 'fallback_to_live' | 'failed' | 'needs_review' | null;
-  diarization_method?: string | null;
-  diarization_confidence?: number | null;
 }
 
-export interface TranscriptUpdate {
+export interface TranscriptUpdate extends SpeakerAttribution {
   text: string;
   timestamp: string; // Wall-clock time for reference
   source: string;
@@ -40,16 +37,6 @@ export interface TranscriptUpdate {
   audio_start_time: number; // Seconds from recording start
   audio_end_time: number;   // Seconds from recording start
   duration: number;          // Segment duration in seconds
-  speaker_id?: string | null;
-  speaker_label?: string | null;
-  speaker_profile_id?: string | null;
-  speaker_source?: 'microphone' | 'system' | 'mixed' | null;
-  speaker_color?: string | null;
-  is_overlap?: boolean | null;
-  candidate_speaker_ids?: string[] | null;
-  diarization_status?: 'none' | 'provisional' | 'final' | 'fallback_to_live' | 'failed' | 'needs_review' | null;
-  diarization_method?: string | null;
-  diarization_confidence?: number | null;
 }
 
 export interface Block {
@@ -66,23 +53,6 @@ export interface Section {
 
 export interface Summary {
   [key: string]: Section;
-}
-
-export interface ApiResponse {
-  message: string;
-  num_chunks: number;
-  data: any[];
-}
-
-export interface SummaryResponse {
-  status: string;
-  summary: Summary;
-  raw_summary?: string;
-  usage?: {
-    prompt_tokens: number;
-    completion_tokens: number;
-    total_tokens: number;
-  };
 }
 
 // BlockNote-specific types
@@ -155,22 +125,12 @@ export interface PaginatedTranscriptsResponse {
 }
 
 // Transcript segment data for virtualized display
-export interface TranscriptSegmentData {
+export interface TranscriptSegmentData extends SpeakerAttribution {
   id: string;
   timestamp: number; // audio_start_time in seconds
   endTime?: number; // audio_end_time in seconds
   text: string;
   confidence?: number;
-  speaker_id?: string | null;
-  speaker_label?: string | null;
-  speaker_profile_id?: string | null;
-  speaker_source?: 'microphone' | 'system' | 'mixed' | null;
-  speaker_color?: string | null;
-  is_overlap?: boolean | null;
-  candidate_speaker_ids?: string[] | null;
-  diarization_status?: 'none' | 'provisional' | 'final' | 'fallback_to_live' | 'failed' | 'needs_review' | null;
-  diarization_method?: string | null;
-  diarization_confidence?: number | null;
 }
 
 export interface MeetingSpeaker {
