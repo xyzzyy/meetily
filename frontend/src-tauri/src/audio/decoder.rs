@@ -41,17 +41,34 @@ pub struct DecodedAudio {
 
 impl DecodedAudio {
     /// Convert decoded audio to Whisper-compatible 16kHz mono f32 format.
-    ///
-    /// Performs mono conversion, normalization, and resampling. Large files
-    /// (>5 min at 48kHz) use chunked sinc resampling to keep memory bounded
-    /// while preserving audio quality for downstream VAD and transcription.
     pub fn to_whisper_format(&self) -> Vec<f32> {
         self.to_whisper_format_with_progress(None)
     }
 
+    /// Consume `DecodedAudio` and convert to 16kHz mono f32 without cloning mono buffers.
+    pub fn into_whisper_format(self) -> Vec<f32> {
+        self.into_whisper_format_with_progress(None)
+    }
+
+    pub fn into_whisper_format_with_progress(
+        self,
+        progress_callback: Option<ProgressCallback>,
+    ) -> Vec<f32> {
+        let mono_samples = if self.channels > 1 {
+            info!(
+                "Converting {} channels to mono ({} samples)",
+                self.channels,
+                self.samples.len()
+            );
+            audio_to_mono(&self.samples, self.channels)
+        } else {
+            self.samples
+        };
+        finish_whisper_format(mono_samples, self.sample_rate, progress_callback)
+    }
+
     /// Convert decoded audio to Whisper format with optional progress callback
     pub fn to_whisper_format_with_progress(&self, progress_callback: Option<ProgressCallback>) -> Vec<f32> {
-        // Step 1: Convert to mono if needed
         let mono_samples = if self.channels > 1 {
             info!(
                 "Converting {} channels to mono ({} samples)",
@@ -62,49 +79,45 @@ impl DecodedAudio {
         } else {
             self.samples.clone()
         };
+        finish_whisper_format(mono_samples, self.sample_rate, progress_callback)
+    }
+}
 
-        // Step 1.5: Normalize samples to valid range (-1.0 to 1.0)
-        // Some audio files may have samples slightly outside this range
-        let mono_samples = normalize_audio_samples(mono_samples);
+fn finish_whisper_format(
+    mono_samples: Vec<f32>,
+    sample_rate: u32,
+    progress_callback: Option<ProgressCallback>,
+) -> Vec<f32> {
+    let mono_samples = normalize_audio_samples(mono_samples);
 
-        // Step 2: Resample to 16kHz if needed
-        const WHISPER_SAMPLE_RATE: u32 = 16000;
-        if self.sample_rate != WHISPER_SAMPLE_RATE {
-            // Large files are processed in chunks through the sinc resampler
-            // to keep memory bounded while preserving audio quality.
-            // Linear interpolation (fast_resample) was removed because it lacks
-            // an anti-aliasing filter, causing aliasing artifacts that make VAD
-            // miss ~99% of speech in long recordings.
-            const LARGE_FILE_THRESHOLD: usize = 14_400_000;
+    const WHISPER_SAMPLE_RATE: u32 = 16000;
+    if sample_rate != WHISPER_SAMPLE_RATE {
+        const LARGE_FILE_THRESHOLD: usize = 14_400_000;
 
-            let mut resampled = if mono_samples.len() > LARGE_FILE_THRESHOLD {
-                info!(
-                    "Chunked sinc resampling {} samples from {}Hz to {}Hz (large file mode)",
-                    mono_samples.len(),
-                    self.sample_rate,
-                    WHISPER_SAMPLE_RATE
-                );
-                chunked_resample_with_progress(&mono_samples, self.sample_rate, WHISPER_SAMPLE_RATE, progress_callback)
-            } else {
-                info!(
-                    "Resampling {} samples from {}Hz to {}Hz",
-                    mono_samples.len(),
-                    self.sample_rate,
-                    WHISPER_SAMPLE_RATE
-                );
-                resample_audio(&mono_samples, self.sample_rate, WHISPER_SAMPLE_RATE)
-            };
-
-            // Clamp after resampling: the sinc resampler can overshoot
-            // slightly beyond [-1.0, 1.0] (Gibbs phenomenon), which causes
-            // VAD to reject samples with "Float sample must be in the range -1.0 to 1.0"
-            for s in &mut resampled {
-                *s = s.clamp(-1.0, 1.0);
-            }
-            resampled
+        let mut resampled = if mono_samples.len() > LARGE_FILE_THRESHOLD {
+            info!(
+                "Chunked resampling {} samples from {}Hz to {}Hz (large file mode)",
+                mono_samples.len(),
+                sample_rate,
+                WHISPER_SAMPLE_RATE
+            );
+            chunked_resample_with_progress(&mono_samples, sample_rate, WHISPER_SAMPLE_RATE, progress_callback)
         } else {
-            mono_samples
+            info!(
+                "Resampling {} samples from {}Hz to {}Hz",
+                mono_samples.len(),
+                sample_rate,
+                WHISPER_SAMPLE_RATE
+            );
+            resample_audio(&mono_samples, sample_rate, WHISPER_SAMPLE_RATE)
+        };
+
+        for s in &mut resampled {
+            *s = s.clamp(-1.0, 1.0);
         }
+        resampled
+    } else {
+        mono_samples
     }
 }
 
@@ -389,6 +402,141 @@ fn convert_to_wav_with_ffmpeg(
     Ok(temp_path)
 }
 
+/// Decode an audio file directly to 16 kHz mono f32 when FFmpeg is needed,
+/// avoiding the temporary gigabyte WAV disk round-trip, Symphonia re-decode,
+/// and Rust resampling.
+pub fn decode_audio_to_16k_mono(
+    path: &Path,
+    progress_callback: Option<ProgressCallback>,
+) -> Result<DecodedAudio> {
+    if !needs_ffmpeg_conversion(path) {
+        let decoded = decode_audio_file_with_progress(path, progress_callback)?;
+        let duration_seconds = decoded.duration_seconds;
+        let samples = decoded.into_whisper_format();
+        return Ok(DecodedAudio {
+            samples,
+            sample_rate: 16000,
+            channels: 1,
+            duration_seconds,
+        });
+    }
+
+    let ffmpeg_path = find_ffmpeg_path().ok_or_else(|| {
+        anyhow!(
+            "FFmpeg not found. FFmpeg is required to decode .{} files.",
+            path.extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("this format")
+        )
+    })?;
+
+    if let Some(cb) = &progress_callback {
+        cb(0, "Decoding audio with FFmpeg...");
+    }
+
+    let input_str = path
+        .to_str()
+        .ok_or_else(|| anyhow!("Invalid input path (non-UTF8)"))?;
+
+    let mut command = Command::new(&ffmpeg_path);
+    command
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-copyts",
+            "-i",
+            input_str,
+            "-vn",
+            "-af",
+            "aresample=async=1000:first_pts=0",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = command
+        .output()
+        .map_err(|e| anyhow!("Failed to run ffmpeg decode: {}", e))?;
+    if !output.status.success() {
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!(
+            "FFmpeg decode failed with exit code {}: {}",
+            output.status,
+            stderr_text.trim()
+        ));
+    }
+
+    let raw = output.stdout;
+    if raw.len() < 4 {
+        return Err(anyhow!(
+            "FFmpeg produced empty audio output. The input may contain no audio."
+        ));
+    }
+
+    let mut samples: Vec<f32> = raw
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    samples = normalize_audio_samples(samples);
+    let duration_seconds = samples.len() as f64 / 16000.0;
+
+    if let Some(cb) = &progress_callback {
+        cb(100, "FFmpeg decode complete");
+    }
+
+    Ok(DecodedAudio {
+        samples,
+        sample_rate: 16000,
+        channels: 1,
+        duration_seconds,
+    })
+}
+
+/// Probe lightweight audio metadata (duration, sample rate, channels) via FFmpeg
+/// stderr without decoding audio samples.
+pub fn probe_duration_with_ffmpeg(path: &Path) -> Option<f64> {
+    let ffmpeg_path = find_ffmpeg_path()?;
+    let mut command = Command::new(&ffmpeg_path);
+    command
+        .args(["-hide_banner", "-i"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output = command.output().ok()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let marker = "Duration: ";
+    let idx = stderr.find(marker)?;
+    let rest = &stderr[idx + marker.len()..];
+    let token = rest.split(',').next()?.trim();
+    let mut parts = token.split(':');
+    let hours: f64 = parts.next()?.parse().ok()?;
+    let mins: f64 = parts.next()?.parse().ok()?;
+    let secs: f64 = parts.next()?.parse().ok()?;
+    let total = hours * 3600.0 + mins * 60.0 + secs;
+    (total.is_finite() && total > 0.0).then_some(total)
+}
+
 /// Decode an audio file (MP4, M4A, WAV, etc.) to raw samples
 pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio> {
     decode_audio_file_with_progress(path, None)
@@ -475,15 +623,15 @@ pub fn decode_audio_file_with_progress(
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| anyhow!("Failed to create decoder: {}", e))?;
 
-    // Decode all packets
-    let mut all_samples: Vec<f32> = Vec::new();
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
-
-    // Calculate expected samples for progress tracking
+    // Calculate expected samples for pre-allocation and progress tracking
     let expected_duration = track.codec_params.n_frames
         .map(|frames| frames as f64 / sample_rate as f64);
     let expected_samples = expected_duration
         .map(|dur| (dur * sample_rate as f64 * channels as f64) as usize);
+
+    // Pre-allocate to avoid repeated multi-hundred-MB reallocations on long recordings
+    let mut all_samples: Vec<f32> = Vec::with_capacity(expected_samples.unwrap_or(0).min(128_000_000));
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
     let mut last_progress = 0u32;
 
@@ -749,7 +897,7 @@ mod tests {
     #[test]
     fn test_chunked_resample_downsamples_correctly() {
         // 48kHz to 16kHz = 3x downsampling with a 2-second signal
-        let input: Vec<f32> = (0..96000).map(|i| (i as f32 / 96000.0)).collect();
+        let input: Vec<f32> = (0..96000).map(|i| i as f32 / 96000.0).collect();
         let result = chunked_resample_with_progress(&input, 48000, 16000, None);
 
         // Output should be approximately 1/3 the length
