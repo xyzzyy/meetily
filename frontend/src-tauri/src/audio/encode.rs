@@ -24,6 +24,18 @@ pub fn encode_single_audio(
     channels: u16,
     output_path: &PathBuf,
 ) -> anyhow::Result<()> {
+    encode_single_audio_with_options(data, sample_rate, channels, output_path, true)
+}
+
+/// Encode PCM samples as AAC in an MP4 file with optional `+faststart`.
+/// Intermediate checkpoints skip `+faststart` to avoid a second pass over disk.
+pub fn encode_single_audio_with_options(
+    data: &[u8],
+    sample_rate: u32,
+    channels: u16,
+    output_path: &PathBuf,
+    faststart: bool,
+) -> anyhow::Result<()> {
     debug!("Starting FFmpeg process for {} bytes of audio data", data.len());
 
     if data.is_empty() {
@@ -57,8 +69,12 @@ pub fn encode_single_audio(
             "192k", // Increased from 64k for better audio quality (especially for speech)
             "-profile:a",
             "aac_low", // Use AAC-LC profile for better compatibility
-            "-movflags",
-            "+faststart", // Optimize for web streaming
+        ]);
+    if faststart {
+        command.args(["-movflags", "+faststart"]);
+    }
+    command
+        .args([
             "-f",
             "mp4",
             output_path.to_str().unwrap(),

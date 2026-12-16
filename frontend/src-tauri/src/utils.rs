@@ -115,6 +115,29 @@ mod tests {
     }
 }
 
+/// Open a folder in the OS file manager, optionally creating it first.
+pub fn open_folder_in_file_manager(
+    path: &std::path::Path,
+    create_if_missing: bool,
+) -> Result<(), String> {
+    if create_if_missing && !path.exists() {
+        std::fs::create_dir_all(path)
+            .map_err(|e| format!("Failed to create directory: {}", e))?;
+    }
+    #[cfg(target_os = "windows")]
+    let cmd = "explorer";
+    #[cfg(target_os = "macos")]
+    let cmd = "open";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let cmd = "xdg-open";
+
+    std::process::Command::new(cmd)
+        .arg(path)
+        .spawn()
+        .map_err(|e| format!("Failed to open folder: {}", e))?;
+    Ok(())
+}
+
 /// Opens macOS System Settings to a specific privacy preference pane
 #[cfg(target_os = "macos")]
 #[tauri::command]

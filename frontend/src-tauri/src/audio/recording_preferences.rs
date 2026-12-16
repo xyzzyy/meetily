@@ -456,37 +456,11 @@ pub async fn open_recordings_folder<R: Runtime>(app: AppHandle<R>) -> Result<(),
         .await
         .map_err(|e| format!("Failed to load preferences: {}", e))?;
 
-    // Ensure directory exists before trying to open it
     ensure_recordings_directory(&preferences.save_folder)
         .map_err(|e| format!("Failed to create directory: {}", e))?;
 
-    let folder_path = preferences.save_folder.to_string_lossy().to_string();
-
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .arg(&folder_path)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&folder_path)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&folder_path)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
-    }
-
-    info!("Opened recordings folder: {}", folder_path);
+    crate::utils::open_folder_in_file_manager(&preferences.save_folder, false)?;
+    info!("Opened recordings folder: {}", preferences.save_folder.display());
     Ok(())
 }
 
