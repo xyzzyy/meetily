@@ -393,124 +393,69 @@ pub(crate) async fn generate_summary(
 
     info!("🐞 LLM Request to {}: model={}", provider_name(provider), model_name);
 
-    // Send request with timeout and cancellation support
-    let request_future = client
-        .post(api_url.clone())
-        .headers(headers.clone())
-        .json(&request_body)
-        .timeout(REQUEST_TIMEOUT_DURATION)
-        .send();
-
-    // Use tokio::select to race between cancellation and request completion
-    let response = if let Some(token) = cancellation_token {
-        tokio::select! {
-            result = request_future => {
-                result.map_err(|e| {
+    let send = |url: &str, hdrs: &header::HeaderMap, body: &serde_json::Value, label: &'static str| {
+        let req = client
+            .post(url)
+            .headers(hdrs.clone())
+            .json(body)
+            .timeout(REQUEST_TIMEOUT_DURATION)
+            .send();
+        async move {
+            await_or_cancel(req, cancellation_token)
+                .await?
+                .map_err(|e| {
                     if e.is_timeout() {
                         format!(
-                            "LLM request timed out after {} seconds",
+                            "LLM {label} timed out after {} seconds",
                             REQUEST_TIMEOUT_DURATION.as_secs()
                         )
                     } else {
-                        format!("Failed to send request to LLM: {}", e)
+                        format!("Failed to send {label} to LLM: {e}")
                     }
-                })?
-            }
-            _ = token.cancelled() => {
-                return Err("Summary generation was cancelled".to_string());
-            }
+                })
         }
-    } else {
-        request_future.await.map_err(|e| {
-            if e.is_timeout() {
-                format!(
-                    "LLM request timed out after {} seconds",
-                    REQUEST_TIMEOUT_DURATION.as_secs()
-                )
-            } else {
-                format!("Failed to send request to LLM: {}", e)
-            }
-        })?
     };
 
+    let response = send(&api_url, &headers, &request_body, "request").await?;
     let response = if response.status().is_success() {
         response
     } else {
         let status = response.status();
         let error_body = await_or_cancel(response.text(), cancellation_token)
             .await?
-            .unwrap_or_else(|error| format!("Failed to read LLM error response body: {error}"));
+            .unwrap_or_else(|e| format!("Failed to read LLM error response body: {e}"));
         if provider != &LLMProvider::Ollama || !ollama_rejects_reasoning_effort(status, &error_body) {
             warn!("{}", llm_http_failure_log_message(provider, status, error_body.len()));
-            return Err(format!(
-                "LLM API request failed with status {}: {}",
-                status, error_body
-            ));
+            return Err(format!("LLM API request failed with status {status}: {error_body}"));
         }
-
         warn!("Ollama rejected reasoning_effort; retrying once without it");
         let mut retry_body = request_body;
         retry_body
             .as_object_mut()
             .ok_or_else(|| "Failed to prepare Ollama compatibility retry".to_string())?
             .remove("reasoning_effort");
-        let retry_future = client
-            .post(api_url)
-            .headers(headers)
-            .json(&retry_body)
-            .timeout(REQUEST_TIMEOUT_DURATION)
-            .send();
-        await_or_cancel(retry_future, cancellation_token)
-            .await?
-            .map_err(|e| {
-                if e.is_timeout() {
-                    format!(
-                        "LLM retry request timed out after {} seconds",
-                        REQUEST_TIMEOUT_DURATION.as_secs()
-                    )
-                } else {
-                    format!("Failed to send retry request to LLM: {}", e)
-                }
-            })?
+        send(&api_url, &headers, &retry_body, "retry request").await?
     };
 
     if !response.status().is_success() {
         let status = response.status();
         let error_body = await_or_cancel(response.text(), cancellation_token)
             .await?
-            .unwrap_or_else(|error| format!("Failed to read LLM error response body: {error}"));
+            .unwrap_or_else(|e| format!("Failed to read LLM error response body: {e}"));
         warn!("{}", llm_http_failure_log_message(provider, status, error_body.len()));
-        return Err(format!(
-            "LLM API request failed with status {}: {}",
-            status, error_body
-        ));
+        return Err(format!("LLM API request failed with status {status}: {error_body}"));
     }
 
-    // Parse response based on provider
     if provider == &LLMProvider::Claude {
-        let chat_response = await_or_cancel(
-            response.json::<ClaudeChatResponse>(),
-            cancellation_token,
-        )
-        .await?
-        .map_err(|e| format!("Failed to parse LLM response: {}", e))?;
-
-        info!("🐞 LLM Response received from Claude");
-
-        let completion = chat_response
-            .completion()
-            .ok_or("No text content in LLM response")?;
-        Ok(completion)
+        let parsed = await_or_cancel(response.json::<ClaudeChatResponse>(), cancellation_token)
+            .await?
+            .map_err(|e| format!("Failed to parse LLM response: {e}"))?;
+        parsed.completion().ok_or_else(|| "No text content in LLM response".to_string())
     } else {
-        let chat_response = await_or_cancel(
-            response.json::<ChatResponse>(),
-            cancellation_token,
-        )
-        .await?
-        .map_err(|e| format!("Failed to parse LLM response: {}", e))?;
-
-        info!("🐞 LLM Response received from {}", provider_name(provider));
-        chat_response.completion()
+        let parsed = await_or_cancel(response.json::<ChatResponse>(), cancellation_token)
+            .await?
+            .map_err(|e| format!("Failed to parse LLM response: {e}"))?;
+        parsed.completion()
     }
 }
 

@@ -547,9 +547,10 @@ impl SummaryService {
             }),
         };
 
-        let client = reqwest::Client::new();
+        static CLIENT: once_cell::sync::Lazy<reqwest::Client> = once_cell::sync::Lazy::new(reqwest::Client::new);
+        let client = &*CLIENT;
         let result = generate_meeting_summary(
-            &client,
+            client,
             &provider,
             &model_name,
             &final_api_key,

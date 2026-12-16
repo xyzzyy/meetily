@@ -296,9 +296,10 @@ pub fn chunk_text(text: &str, chunk_size_tokens: usize, overlap_tokens: usize) -
     let chunk_size_chars = (chunk_size_tokens as f64 * chars_per_token).ceil() as usize;
     let overlap_chars = (overlap_tokens as f64 * chars_per_token).ceil() as usize;
 
-    // Collect characters for indexing (needed for proper Unicode support)
-    let chars: Vec<char> = text.chars().collect();
-    let total_chars = chars.len();
+    // Precompute char -> byte offset table once in O(N) instead of rescanning from 0 per chunk.
+    let mut byte_offsets: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+    let total_chars = byte_offsets.len();
+    byte_offsets.push(text.len());
 
     if total_chars <= chunk_size_chars {
         info!("Text is shorter than chunk size, returning as a single chunk.");
@@ -312,11 +313,9 @@ pub fn chunk_text(text: &str, chunk_size_tokens: usize, overlap_tokens: usize) -
         let end_char = (start_char + chunk_size_chars).min(total_chars);
         let mut emitted_end_char = end_char;
 
-        // Convert character indices to byte indices for string slicing
-        let start_byte: usize = chars[..start_char].iter().map(|c| c.len_utf8()).sum();
-        let mut end_byte: usize = chars[..end_char].iter().map(|c| c.len_utf8()).sum();
+        let start_byte = byte_offsets[start_char];
+        let mut end_byte = byte_offsets[end_char];
 
-        // Try to break at sentence or word boundary for cleaner chunks
         if end_char < total_chars {
             let slice = &text[start_byte..end_byte];
             let sentence_boundary = slice.rfind(". ").map(|index| index + 2);
@@ -329,11 +328,12 @@ pub fn chunk_text(text: &str, chunk_size_tokens: usize, overlap_tokens: usize) -
 
             if let Some(boundary) = boundary {
                 end_byte = start_byte + boundary;
-                emitted_end_char = start_char + slice[..boundary].chars().count();
+                emitted_end_char = byte_offsets
+                    .binary_search(&end_byte)
+                    .unwrap_or_else(|_| start_char + slice[..boundary].chars().count());
             }
         }
 
-        // Extract chunk
         chunks.push(text[start_byte..end_byte].to_string());
 
         if emitted_end_char >= total_chars {
