@@ -61,17 +61,11 @@ function formatRecordingTime(seconds: number | undefined): string {
     return `[${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}]`;
 }
 
+const STOP_WORDS_RE = /\b(?:uh|um|er|ah|hmm|hm|eh|oh)\b[,\s]*/gi;
+
 // Helper function to remove filler words and repetitions
 function cleanStopWords(text: string): string {
-    const stopWords = ['uh', 'um', 'er', 'ah', 'hmm', 'hm', 'eh', 'oh'];
-
-    let cleanedText = text;
-    stopWords.forEach(word => {
-        const pattern = new RegExp(`\\b${word}\\b[,\\s]*`, 'gi');
-        cleanedText = cleanedText.replace(pattern, ' ');
-    });
-
-    return cleanedText.replace(/\s+/g, ' ').trim();
+    return text.replace(STOP_WORDS_RE, ' ').replace(/\s+/g, ' ').trim();
 }
 
 type VisibleDiarizationStatus = Exclude<DiarizationStatus, 'none'>;

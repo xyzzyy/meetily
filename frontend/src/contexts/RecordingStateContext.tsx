@@ -75,16 +75,18 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   const lifecycleVersionRef = useRef(0);
   const pauseVersionRef = useRef(0);
 
-  // NEW: Status setter with logging
+  // Stable status setter: avoids recreating context value on every state transition.
   const setStatus = useCallback((status: RecordingStatus, message?: string) => {
-    console.log(`[RecordingState] Status: ${state.status} → ${status}`, message || '');
-
-    setState(prev => ({
-      ...prev,
-      status,
-      statusMessage: message,
-    }));
-  }, [state.status, state.isRecording, state.isPaused]);
+    setState(prev => {
+      if (prev.status === status && prev.statusMessage === message) return prev;
+      console.log(`[RecordingState] Status: ${prev.status} → ${status}`, message || '');
+      return {
+        ...prev,
+        status,
+        statusMessage: message,
+      };
+    });
+  }, []);
 
   /**
    * Sync recording state with backend
@@ -102,13 +104,24 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         // Pause events must not discard the mount sync that restores recording
         // controls after a refresh. Keep the newer pause state instead.
         const pauseChanged = pauseVersion !== pauseVersionRef.current;
+        const nextPaused = pauseChanged ? prev.isPaused : backendState.is_paused;
+        const nextActive = pauseChanged
+          ? backendState.is_recording && !prev.isPaused
+          : backendState.is_active;
+        if (
+          prev.isRecording === backendState.is_recording &&
+          prev.isPaused === nextPaused &&
+          prev.isActive === nextActive &&
+          prev.recordingDuration === backendState.recording_duration &&
+          prev.activeDuration === backendState.active_duration
+        ) {
+          return prev;
+        }
         return {
           ...prev,
           isRecording: backendState.is_recording,
-          isPaused: pauseChanged ? prev.isPaused : backendState.is_paused,
-          isActive: pauseChanged
-            ? backendState.is_recording && !prev.isPaused
-            : backendState.is_active,
+          isPaused: nextPaused,
+          isActive: nextActive,
           recordingDuration: backendState.recording_duration,
           activeDuration: backendState.active_duration,
         };
@@ -129,8 +142,8 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
       clearInterval(pollingIntervalRef.current);
     }
 
-    console.log('[RecordingStateContext] Starting state polling (500ms interval)');
-    pollingIntervalRef.current = setInterval(syncWithBackend, 500);
+    console.log('[RecordingStateContext] Starting drift-sync polling (15s interval)');
+    pollingIntervalRef.current = setInterval(syncWithBackend, 15000);
   };
 
   /**
@@ -162,7 +175,9 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
             isRecording: true,
             isPaused: false,
             isActive: true,
-            status: RecordingStatus.RECORDING,  // NEW: Set status to RECORDING
+            recordingDuration: 0,
+            activeDuration: 0,
+            status: RecordingStatus.RECORDING,
           }));
           startPolling();
         });
