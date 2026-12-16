@@ -802,10 +802,10 @@ impl AudioCapture {
         // Processing order is critical: high-pass → noise suppression → normalization
         // This ensures noise is removed before being amplified by the normalizer
         if matches!(self.device_type, DeviceType::Microphone) {
-            // STEP 1: Apply high-pass filter to remove low-frequency rumble (< 80 Hz)
+            // STEP 1: Apply high-pass filter in-place to remove low-frequency rumble (< 80 Hz)
             if let Ok(mut hpf_lock) = self.high_pass_filter.lock() {
                 if let Some(ref mut filter) = *hpf_lock {
-                    mono_data = filter.process(&mono_data);
+                    filter.process_in_place(&mut mono_data);
                 }
             }
 
@@ -848,10 +848,10 @@ impl AudioCapture {
 
     fn normalize_and_send(&self, mut mono_data: Vec<f32>, timestamp: Option<f64>) {
         if matches!(self.device_type, DeviceType::Microphone) {
-            // STEP 3: Apply EBU R128 normalization (professional loudness standard)
+            // STEP 3: Apply EBU R128 normalization in-place (professional loudness standard)
             if let Ok(mut normalizer_lock) = self.normalizer.lock() {
                 if let Some(ref mut normalizer) = *normalizer_lock {
-                    mono_data = normalizer.normalize_loudness(&mono_data);
+                    normalizer.normalize_loudness_in_place(&mut mono_data);
 
                     // Log normalization occasionally for debugging
                     let chunk_id = self.chunk_counter.load(std::sync::atomic::Ordering::SeqCst);
@@ -1252,7 +1252,7 @@ impl AudioPipeline {
         // STEP 4: Send mixed audio for recording (WAV file)
         if let Some(ref sender) = self.recording_sender_for_mixed {
             let recording_chunk = AudioChunk {
-                data: mixed_with_gain.clone(),
+                data: mixed_with_gain,
                 sample_rate: self.sample_rate,
                 timestamp,
                 end_timestamp: None,

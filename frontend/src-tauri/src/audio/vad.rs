@@ -83,11 +83,14 @@ pub(crate) fn batch_speech_segments(
     // (start sample, speech samples so far, minimum length reached)
     let mut speech: Option<(usize, usize, bool)> = None;
     let mut silent = 0;
+    let mut last_pct: u32 = u32::MAX;
     for (index, chunk) in samples_16k.chunks(FRAME).enumerate() {
-        let mut frame: Vec<f32> = chunk
-            .iter()
-            .map(|s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
-            .collect();
+        let mut frame = Vec::with_capacity(FRAME);
+        frame.extend(
+            chunk
+                .iter()
+                .map(|s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 }),
+        );
         frame.resize(FRAME, 0.0);
         let output = session
             .forward(frame)
@@ -125,12 +128,14 @@ pub(crate) fn batch_speech_segments(
                 }
             }
         }
-        if (index % 100 == 0 || index + 1 == count)
-            && !progress(((index + 1) * 100 / count) as u32, segments.len())
-        {
-            return Err(anyhow!(
-                "Enhancement cancelled. The saved transcript was kept."
-            ));
+        let pct = ((index + 1) * 100 / count) as u32;
+        if pct != last_pct || index + 1 == count {
+            last_pct = pct;
+            if !progress(pct, segments.len()) {
+                return Err(anyhow!(
+                    "Enhancement cancelled. The saved transcript was kept."
+                ));
+            }
         }
     }
     if let Some((start, _, true)) = speech {
@@ -203,26 +208,55 @@ impl ContinuousVadProcessor {
     pub(crate) fn process_audio_with_observer(
         &mut self, samples: &[f32], observe: impl FnOnce(&[f32]),
     ) -> Result<Vec<SpeechSegment>> {
-        // Resample to 16kHz if needed
-        let resampled_audio = if self.sample_rate == 16000 {
-            samples.to_vec()
+        // Avoid cloning when input is already 16kHz.
+        let resampled_audio: std::borrow::Cow<'_, [f32]> = if self.sample_rate == 16000 {
+            std::borrow::Cow::Borrowed(samples)
         } else {
-            self.resample_to_16k(samples)?
+            std::borrow::Cow::Owned(self.resample_to_16k(samples)?)
         };
 
         observe(&resampled_audio);
         self.buffer.extend_from_slice(&resampled_audio);
+        self.drain_buffered_frames(|this, frame| this.process_chunk(frame))
+    }
+
+    fn drain_buffered_frames(
+        &mut self,
+        mut on_frame: impl FnMut(&mut Self, &[f32]) -> Result<()>,
+    ) -> Result<Vec<SpeechSegment>> {
         let mut completed_segments = Vec::new();
+        // Advance with a read cursor and compact once after the loop (O(N) instead of O(N^2) drain).
+        // On error, discard all remaining complete frames (keeping only the trailing partial frame)
+        // so a persistent VAD error can never replay old frames or grow `self.buffer` unboundedly.
+        let mut offset = 0;
+        let mut chunk_error = None;
+        while offset + self.chunk_size <= self.buffer.len() {
+            let mut frame = [0.0f32; 480];
+            let step_result = if self.chunk_size == frame.len() {
+                frame.copy_from_slice(&self.buffer[offset..offset + self.chunk_size]);
+                on_frame(self, &frame)
+            } else {
+                let chunk = self.buffer[offset..offset + self.chunk_size].to_vec();
+                on_frame(self, &chunk)
+            };
+            offset += self.chunk_size;
+            if let Err(err) = step_result {
+                offset = self.buffer.len() - (self.buffer.len() % self.chunk_size);
+                chunk_error = Some(err);
+                break;
+            }
 
-        // Process complete 30ms chunks (480 samples at 16kHz)
-        while self.buffer.len() >= self.chunk_size {
-            let chunk: Vec<f32> = self.buffer.drain(..self.chunk_size).collect();
-            self.process_chunk(&chunk)?;
-
-            // Extract any completed speech segments
             while let Some(segment) = self.speech_segments.pop_front() {
                 completed_segments.push(segment);
             }
+        }
+        if offset > 0 {
+            let remaining = self.buffer.len() - offset;
+            self.buffer.copy_within(offset.., 0);
+            self.buffer.truncate(remaining);
+        }
+        if let Some(err) = chunk_error {
+            return Err(err);
         }
 
         Ok(completed_segments)
@@ -878,5 +912,34 @@ mod tests {
             processor.flush().expect("second flush failed").is_empty(),
             "flush() must not emit the same forced segment twice"
         );
+    }
+
+    #[test]
+    fn persistent_vad_error_discards_complete_frames_and_bounds_buffer() {
+        let mut processor = ContinuousVadProcessor::new(16_000, 500)
+            .expect("VAD processor should initialize");
+        let window = vec![0.1f32; 9_637]; // 600ms (20 frames) + 37 trailing samples
+        let mut calls = 0usize;
+        for round in 0..5 {
+            processor.buffer.extend_from_slice(&window);
+            let res = processor.drain_buffered_frames(|_, _| {
+                calls += 1;
+                if round == 0 && calls <= 2 {
+                    Ok(())
+                } else {
+                    Err(anyhow!("synthetic VAD error"))
+                }
+            });
+            assert!(res.is_err());
+            assert!(
+                processor.buffer.len() < processor.chunk_size,
+                "round {round}: buffer grew to {} samples (>= chunk_size {})",
+                processor.buffer.len(),
+                processor.chunk_size
+            );
+        }
+        // Round 0 ran 2 OK frames + 1 failing frame; rounds 1..5 each failed on frame 1
+        // without replaying previously consumed or discarded frames.
+        assert_eq!(calls, 7);
     }
 }
