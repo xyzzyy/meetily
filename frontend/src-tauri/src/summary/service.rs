@@ -5,7 +5,7 @@ use crate::summary::llm_client::LLMProvider;
 use crate::summary::language_detection::detect_summary_language;
 use crate::summary::metadata::read_detected_summary_language_from_metadata;
 use crate::summary::processor::{
-    clean_llm_markdown_detailed, generate_meeting_summary,
+    clean_llm_markdown_detailed, extract_meeting_name_from_markdown, generate_meeting_summary,
     language_name_from_code, require_visible_markdown,
 };
 use crate::summary::templates::{self, Template};
@@ -297,9 +297,9 @@ impl SummaryService {
         let duration = start_time.elapsed().as_secs_f64();
 
         match outcome {
-            Ok((result_json, chunks)) => {
+            Ok((result_json, chunks, title)) => {
                 match SummaryProcessesRepository::update_process_completed(
-                    &pool, &meeting_id, started_at, result_json, chunks, duration,
+                    &pool, &meeting_id, started_at, result_json, title.as_deref(), chunks, duration,
                 )
                 .await
                 {
@@ -332,7 +332,7 @@ impl SummaryService {
         custom_prompt: &str,
         template_id: &str,
         summary_language: Option<&str>,
-    ) -> Result<(serde_json::Value, i64), String> {
+    ) -> Result<(serde_json::Value, i64, Option<String>), String> {
         let provider = LLMProvider::from_str(model_provider)?;
         let mut final_api_key = if matches!(provider, LLMProvider::Ollama | LLMProvider::BuiltInAI | LLMProvider::CustomOpenAI) {
             String::new()
@@ -411,7 +411,8 @@ impl SummaryService {
             generated.reasoning_stripped,
             generated.normalization_fallback,
         )?;
-        Ok((result_json, generated.successful_chunk_count))
+        let title = extract_meeting_name_from_markdown(&generated.final_markdown);
+        Ok((result_json, generated.successful_chunk_count, title))
     }
 
     async fn update_process_failed(
@@ -425,6 +426,37 @@ impl SummaryService {
             Ok(false) => warn!("Skipped stale summary failure for meeting_id: {}", meeting_id),
             Ok(true) => {}
             Err(e) => error!("Failed to update DB status to failed for {}: {}", meeting_id, e),
+        }
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_strip_title_if_present_mid_document_h1_preserved() {
+        let input = "Some paragraph\n\n# H1 on line 3\n## Section\nbody";
+        assert_eq!(strip_title_if_present(input), input);
+        assert_eq!(extract_meeting_name_from_markdown(input), None);
+    }
+
+    #[test]
+    fn only_a_nonempty_leading_title_can_name_a_meeting() {
+        assert_eq!(
+            extract_meeting_name_from_markdown("  # Launch plan  \n## Actions").as_deref(),
+            Some("Launch plan")
+        );
+        for input in [
+            "## Actions",
+            "#   \nBody",
+            "Body",
+            "",
+            "# <Add Title here>",
+            "# [AI-Generated Title]",
+        ] {
+            assert_eq!(extract_meeting_name_from_markdown(input), None);
         }
     }
 }
