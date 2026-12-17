@@ -31,7 +31,6 @@ pub mod recording_state;
 pub mod simple_level_monitor;
 pub(crate) mod source_gate;
 pub mod stream;
-pub mod system_audio_commands;
 
 // Transcription module (provider abstraction, engine management, worker pool)
 pub mod transcription;
@@ -54,18 +53,6 @@ pub use devices::{
     default_input_device, default_output_device, device_from_id, get_device_and_config,
     list_audio_devices, parse_audio_device, trigger_audio_permission, AudioDevice,
     AudioTranscriptionEngine, DeviceControl, DeviceType, LAST_AUDIO_CAPTURE,
-};
-
-// Export system audio capture functionality
-pub use capture::{
-    check_system_audio_permissions, list_system_audio_devices, start_system_audio_capture,
-    SystemAudioCapture, SystemAudioStream,
-};
-
-// Export system audio commands
-pub use system_audio_commands::{
-    check_system_audio_permissions_command,
-    list_system_audio_devices_command, start_system_audio_capture_command,
 };
 
 // Export new simplified components
