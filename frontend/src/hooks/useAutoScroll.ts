@@ -3,7 +3,7 @@ import { Virtualizer } from "@tanstack/react-virtual";
 
 interface UseAutoScrollProps {
   scrollRef: RefObject<HTMLDivElement | null>;
-  segments: readonly unknown[];
+  segmentCount: number;
   isRecording: boolean;
   isPaused: boolean;
   virtualizer?: Virtualizer<HTMLDivElement, Element>;
@@ -15,14 +15,13 @@ const SCROLL_THRESHOLD = 100;
 
 export function useAutoScroll({
   scrollRef,
-  segments,
+  segmentCount,
   isRecording,
   isPaused,
   virtualizer,
   virtualizationThreshold = 10,
   disableAutoScroll = false,
 }: UseAutoScrollProps) {
-  const segmentCount = segments.length;
   const useVirtualization = Boolean(virtualizer && segmentCount >= virtualizationThreshold);
   const autoScrollRef = useRef(true);
   const isProgrammaticScrollRef = useRef(false);
