@@ -9,6 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::Connection;
+use crate::database::repositories::diarization::{DiarizationRepository, TranscriptSpeakerMetadata};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::Command};
 use uuid::Uuid;
@@ -63,8 +64,10 @@ struct SidecarInterval {
     start: f64,
     end: f64,
     confidence: f64,
+    #[allow(dead_code)]
     #[serde(default)]
     is_overlap: bool,
+    #[allow(dead_code)]
     #[serde(default)]
     candidate_speaker_ids: Vec<String>,
 }
@@ -265,10 +268,7 @@ pub async fn run<R: Runtime>(
     let state = app.state::<AppState>();
     let core_pool = state.db_manager.pool();
     let feature_pool = state.speaker_store.pool();
-    let settings = crate::database::repositories::diarization::DiarizationRepository::get_settings(
-        feature_pool,
-    )
-    .await?;
+    let settings = DiarizationRepository::get_settings(feature_pool).await?;
     if settings.enabled == 0 || settings.mode == "off" {
         return Err(anyhow!("Final speaker refinement is disabled"));
     }
@@ -294,17 +294,7 @@ pub async fn run<R: Runtime>(
     let folder =
         PathBuf::from(folder_path.ok_or_else(|| anyhow!("This meeting has no retained audio"))?);
     let (sources, quality_flags) = discover_sources(&folder)?;
-    let live_transcripts = load_transcripts(core_pool, &request.meeting_id).await?;
-    let live_ids = live_transcripts
-        .iter()
-        .map(|row| row.id.clone())
-        .collect::<Vec<_>>();
-    let live_speakers =
-        crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-            feature_pool,
-            &live_ids,
-        )
-        .await?;
+    let (live_transcripts, live_speakers) = load_live_speakers(&state, &request.meeting_id).await?;
     let live_backup = load_core_backup(core_pool, &request.meeting_id).await?;
     let backup = serde_json::to_string(&live_backup)?;
     let run_id = format!("diarization-run-{}", Uuid::new_v4());
@@ -392,6 +382,26 @@ pub async fn run<R: Runtime>(
     }
 }
 
+fn process_request<R: Runtime>(
+    app: &AppHandle<R>,
+    model: SpeakerModel,
+    meeting_id: &str,
+    folder: &Path,
+    sources: Vec<SidecarSource>,
+) -> Result<SidecarRequest> {
+    let cache = model_cache(app, model)?;
+    let directory = folder.join(".diarization");
+    std::fs::create_dir_all(&directory)?;
+    Ok(SidecarRequest {
+        model,
+        action: "process".into(),
+        meeting_id: meeting_id.into(),
+        model_cache_path: cache.to_string_lossy().into_owned(),
+        output_path: directory.join("final-intervals.json").to_string_lossy().into_owned(),
+        sources,
+    })
+}
+
 async fn run_inner<R: Runtime>(
     app: &AppHandle<R>,
     meeting_id: &str,
@@ -400,22 +410,11 @@ async fn run_inner<R: Runtime>(
     model: SpeakerModel,
     sources: Vec<SidecarSource>,
     live_transcripts: &[Transcript],
-    live_speakers: &[crate::database::repositories::diarization::TranscriptSpeakerMetadata],
+    live_speakers: &[TranscriptSpeakerMetadata],
     mut quality_flags: Vec<String>,
 ) -> Result<FinalDiarizationResult> {
     check_cancelled()?;
-    let cache = model_cache(app, model)?;
-    let diarization_dir = folder.join(".diarization");
-    std::fs::create_dir_all(&diarization_dir)?;
-    let output_path = diarization_dir.join("final-intervals.json");
-    let sidecar_request = SidecarRequest {
-        model,
-        action: "process".to_string(),
-        meeting_id: meeting_id.to_string(),
-        model_cache_path: cache.to_string_lossy().into_owned(),
-        output_path: output_path.to_string_lossy().into_owned(),
-        sources,
-    };
+    let sidecar_request = process_request(app, model, meeting_id, folder, sources)?;
     let response = invoke_sidecar(&sidecar_request).await?;
     if !response.ok {
         return Err(anyhow!(
@@ -494,6 +493,16 @@ pub(crate) struct EnhancementSpeakerLabels {
     coverage: f64,
 }
 
+async fn load_live_speakers(
+    state: &AppState,
+    meeting_id: &str,
+) -> Result<(Vec<Transcript>, Vec<TranscriptSpeakerMetadata>)> {
+    let rows = load_transcripts(state.db_manager.pool(), meeting_id).await?;
+    let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
+    let speakers = DiarizationRepository::get_transcript_metadata(state.speaker_store.pool(), &ids).await?;
+    Ok((rows, speakers))
+}
+
 pub(crate) async fn prepare_enhancement<R: Runtime>(
     app: &AppHandle<R>,
     meeting_id: &str,
@@ -503,32 +512,10 @@ pub(crate) async fn prepare_enhancement<R: Runtime>(
 ) -> Result<EnhancementSpeakerAnalysis> {
     check_cancelled_flag(cancelled)?;
     let state = app.state::<AppState>();
-    let old_rows = load_transcripts(state.db_manager.pool(), meeting_id).await?;
-    let ids = old_rows
-        .iter()
-        .map(|row| row.id.clone())
-        .collect::<Vec<_>>();
-    let old_speakers =
-        crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-            state.speaker_store.pool(),
-            &ids,
-        )
-        .await?;
+    let (_, old_speakers) = load_live_speakers(&state, meeting_id).await?;
     let (sources, quality_flags) = discover_sources(folder)?;
-    let directory = folder.join(".diarization");
-    std::fs::create_dir_all(&directory)?;
     let model = selected_model(app).await?;
-    let request = SidecarRequest {
-        model,
-        action: "process".into(),
-        meeting_id: meeting_id.into(),
-        model_cache_path: model_cache(app, model)?.to_string_lossy().into_owned(),
-        output_path: directory
-            .join("final-intervals.json")
-            .to_string_lossy()
-            .into_owned(),
-        sources,
-    };
+    let request = process_request(app, model, meeting_id, folder, sources)?;
     check_cancelled_flag(cancelled)?;
     let response = invoke_sidecar_with_cancellation(&request, cancelled).await?;
     if !response.ok || response.intervals.is_empty() {
@@ -617,7 +604,7 @@ fn enhancement_windows(intervals: &[SidecarInterval], mixed_capture: bool) -> Ve
 
 async fn analysis_from_intervals<R: Runtime>(
     app: &AppHandle<R>,
-    old_speakers: &[crate::database::repositories::diarization::TranscriptSpeakerMetadata],
+    old_speakers: &[TranscriptSpeakerMetadata],
     sources: &[SidecarSource],
     intervals: &[SidecarInterval],
     mixed_capture: bool,
@@ -1286,7 +1273,7 @@ fn merge_adjacent_windows(windows: Vec<FinalWindow>) -> Vec<FinalWindow> {
 
 fn stabilize_speaker_ids(
     windows: &mut [FinalWindow],
-    live: &[crate::database::repositories::diarization::TranscriptSpeakerMetadata],
+    live: &[TranscriptSpeakerMetadata],
 ) {
     // Reuse each old ID at most once. A previous run can have merged several
     // voices; mapping every new voice to its best old row repeats that merge.
@@ -1381,7 +1368,7 @@ fn stabilize_speaker_ids(
 
 fn speaker_labels(
     windows: &[FinalWindow],
-    live: &[crate::database::repositories::diarization::TranscriptSpeakerMetadata],
+    live: &[TranscriptSpeakerMetadata],
     profile_labels: &HashMap<String, String>,
 ) -> HashMap<String, String> {
     let mut labels = HashMap::new();
@@ -1968,16 +1955,6 @@ fn check_cancelled_flag(cancelled: &AtomicBool) -> Result<()> {
     }
 }
 
-fn format_timestamp(seconds: f64) -> String {
-    let total = seconds.max(0.0) as u64;
-    format!(
-        "{:02}:{:02}:{:02}",
-        total / 3600,
-        (total % 3600) / 60,
-        total % 60
-    )
-}
-
 fn hash_json(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
@@ -1986,6 +1963,7 @@ fn hash_json(value: &str) -> String {
 struct InterruptedRun {
     id: String,
     meeting_id: String,
+    #[allow(dead_code)]
     transcript_backup: String,
     proposed_transcripts: String,
     proposed_speaker_metadata: String,
