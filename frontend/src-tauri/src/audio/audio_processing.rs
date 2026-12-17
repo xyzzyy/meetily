@@ -1,16 +1,12 @@
 use anyhow::Result;
 use chrono::Utc;
 use log::{debug, info, warn};
-use realfft::num_complex::{Complex32, ComplexFloat};
-use realfft::RealFftPlanner;
 use rubato::{
     FftFixedIn, Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType,
     WindowFunction,
 };
 use std::path::PathBuf;
 use nnnoiseless::DenoiseState;
-
-use super::encode::encode_single_audio; // Correct path to encode module
 
 /// Sanitize a filename to be safe for filesystem use
 pub fn sanitize_filename(name: &str) -> String {
@@ -57,46 +53,6 @@ pub fn create_meeting_folder(
 
     Ok(meeting_folder)
 }
-pub fn normalize_v2(audio: &[f32]) -> Vec<f32> {
-    let rms = (audio.iter().map(|&x| x * x).sum::<f32>() / audio.len() as f32).sqrt();
-    let peak = audio
-        .iter()
-        .fold(0.0f32, |max, &sample| max.max(sample.abs()));
-
-    // Return the original audio if it's completely silent
-    if rms == 0.0 || peak == 0.0 {
-        return audio.to_vec();
-    }
-
-    // Increase target RMS for better voice volume while keeping peak in check
-    let target_rms = 0.9;  // Increased from 0.6
-    let target_peak = 0.95; // Slightly reduced to prevent clipping
-
-    let rms_scaling = target_rms / rms;
-    let peak_scaling = target_peak / peak;
-
-    // Apply a minimum scaling factor to boost very quiet audio
-    let min_scaling = 1.5; // Minimum boost for quiet audio
-    let scaling_factor = (rms_scaling.min(peak_scaling)).max(min_scaling);
-
-    // Apply scaling with soft clipping to prevent harsh distortion
-    audio
-        .iter()
-        .map(|&sample| {
-            let scaled = sample * scaling_factor;
-            // Soft clip at ±0.95 to prevent harsh distortion
-            if scaled > 0.95 {
-                0.95 + (scaled - 0.95) * 0.05
-            } else if scaled < -0.95 {
-                -0.95 + (scaled + 0.95) * 0.05
-            } else {
-                scaled
-            }
-        })
-        .collect()
-}
-
-
 /// Scale a sample down so it does not exceed the true peak limit.
 /// Each output sample depends only on its own input, so the limiter has no latency or tail.
 fn limit_true_peak(sample: f32, true_peak_limit: f32) -> f32 {
@@ -302,10 +258,6 @@ impl NoiseSuppressionProcessor {
 /// High-pass filter to remove low-frequency rumble and noise
 /// Removes frequencies below cutoff_hz (typically 80-100 Hz for speech)
 pub struct HighPassFilter {
-    #[allow(dead_code)]
-    sample_rate: f32,
-    #[allow(dead_code)]
-    cutoff_hz: f32,
     // First-order IIR filter coefficients
     alpha: f32,
     prev_input: f32,
@@ -327,8 +279,6 @@ impl HighPassFilter {
         info!("Initializing high-pass filter: cutoff={}Hz @ {}Hz", cutoff_hz, sample_rate);
 
         Self {
-            sample_rate: sample_rate_f,
-            cutoff_hz,
             alpha,
             prev_input: 0.0,
             prev_output: 0.0,
@@ -344,19 +294,6 @@ impl HighPassFilter {
             self.prev_output = filtered;
             *sample = filtered;
         }
-    }
-
-    /// Apply high-pass filter to audio samples
-    pub fn process(&mut self, samples: &[f32]) -> Vec<f32> {
-        let mut output = samples.to_vec();
-        self.process_in_place(&mut output);
-        output
-    }
-
-    /// Reset filter state (call when starting new recording)
-    pub fn reset(&mut self) {
-        self.prev_input = 0.0;
-        self.prev_output = 0.0;
     }
 }
 
@@ -382,79 +319,6 @@ pub fn audio_to_mono(audio: &[f32], channels: u16) -> Vec<f32> {
     }
 
     mono_samples
-}
-
-pub fn spectral_subtraction(audio: &[f32], d: f32) -> Result<Vec<f32>> {
-    let mut real_planner = RealFftPlanner::<f32>::new();
-    let window_size = 1600; // 16k sample rate - 100ms
-
-    // CRITICAL FIX: Handle cases where audio is longer than window size
-    if audio.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // If audio is longer than window size, truncate to prevent overflow
-    let processed_audio = if audio.len() > window_size {
-        warn!("Audio length {} exceeds window size {}, truncating", audio.len(), window_size);
-        &audio[..window_size]
-    } else {
-        audio
-    };
-
-    let r2c = real_planner.plan_fft_forward(window_size);
-    let mut y = r2c.make_output_vec();
-
-    // Safe padding: only pad if audio is shorter than window size
-    let mut padded_audio = processed_audio.to_vec();
-    if processed_audio.len() < window_size {
-        let padding_needed = window_size - processed_audio.len();
-        padded_audio.extend(vec![0.0f32; padding_needed]);
-    }
-
-    let mut indata = padded_audio;
-    r2c.process(&mut indata, &mut y)?;
-
-    let mut processed_audio = y
-        .iter()
-        .map(|&x| {
-            let magnitude_y = x.abs().powf(2.0);
-
-            let div = 1.0 - (d / magnitude_y);
-
-            let gain = {
-                if div > 0.0 {
-                    f32::sqrt(div)
-                } else {
-                    0.0f32
-                }
-            };
-
-            x * gain
-        })
-        .collect::<Vec<Complex32>>();
-
-    let c2r = real_planner.plan_fft_inverse(window_size);
-
-    let mut outdata = c2r.make_output_vec();
-
-    c2r.process(&mut processed_audio, &mut outdata)?;
-
-    Ok(outdata)
-}
-
-// not an average of non-speech segments, but I don't know how much pause time we
-// get. for now, we will just assume the noise is constant (kinda defeats the purpose)
-// but oh well
-pub fn average_noise_spectrum(audio: &[f32]) -> f32 {
-    let mut total_sum = 0.0f32;
-
-    for sample in audio {
-        let magnitude = sample.abs();
-
-        total_sum += magnitude.powf(2.0);
-    }
-
-    total_sum / audio.len() as f32
 }
 
 /// High-quality audio resampling with adaptive parameters based on sample rate ratio
@@ -616,139 +480,6 @@ pub fn resample_audio(input: &[f32], from_sample_rate: u32, to_sample_rate: u32)
     }
 }
 
-/// Fast resampling optimized for transcription preprocessing
-///
-pub fn write_audio_to_file(
-    audio: &[f32],
-    sample_rate: u32,
-    output_path: &PathBuf,
-    device: &str,
-    skip_encoding: bool,
-) -> Result<String> {
-    write_audio_to_file_with_meeting_name(audio, sample_rate, output_path, device, skip_encoding, None)
-}
-
-pub fn write_audio_to_file_with_meeting_name(
-    audio: &[f32],
-    sample_rate: u32,
-    output_path: &PathBuf,
-    device: &str,
-    skip_encoding: bool,
-    meeting_name: Option<&str>,
-) -> Result<String> {
-    let timestamp = Utc::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-    let sanitized_device_name = device.replace(['/', '\\'], "_");
-
-    // Create meeting folder if meeting name is provided
-    let final_output_path = if let Some(name) = meeting_name {
-        let sanitized_meeting_name = sanitize_filename(name);
-        let meeting_folder = output_path.join(&sanitized_meeting_name);
-
-        // Create the meeting folder if it doesn't exist
-        if !meeting_folder.exists() {
-            std::fs::create_dir_all(&meeting_folder)?;
-        }
-
-        meeting_folder
-    } else {
-        output_path.clone()
-    };
-
-    let file_path = final_output_path
-        .join(format!("{}_{}.mp4", sanitized_device_name, timestamp))
-        .to_str()
-        .expect("Failed to create valid path")
-        .to_string();
-    let file_path_clone = file_path.clone();
-    // Run FFmpeg in a separate task
-    if !skip_encoding {
-        encode_single_audio(
-            bytemuck::cast_slice(audio),
-            sample_rate,
-            1,
-            &file_path.into(),
-        )?;
-    }
-    Ok(file_path_clone)
-}
-
-/// Write transcript text to a file alongside the recording (legacy plain text format)
-pub fn write_transcript_to_file(
-    transcript_text: &str,
-    output_path: &PathBuf,
-    meeting_name: Option<&str>,
-) -> Result<String> {
-    let timestamp = Utc::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-
-    // Create meeting folder if meeting name is provided (same logic as audio)
-    let final_output_path = if let Some(name) = meeting_name {
-        let sanitized_meeting_name = sanitize_filename(name);
-        let meeting_folder = output_path.join(&sanitized_meeting_name);
-
-        // Create the meeting folder if it doesn't exist
-        if !meeting_folder.exists() {
-            std::fs::create_dir_all(&meeting_folder)?;
-        }
-
-        meeting_folder
-    } else {
-        output_path.clone()
-    };
-
-    let file_path = final_output_path.join(format!("transcript_{}.txt", timestamp));
-
-    // Write transcript to file
-    std::fs::write(&file_path, transcript_text)?;
-
-    Ok(file_path.to_string_lossy().to_string())
-}
-
-/// Write structured transcript with timestamps to JSON file
-pub fn write_transcript_json_to_file(
-    segments: &[super::recording_saver::TranscriptSegment],
-    output_path: &PathBuf,
-    meeting_name: Option<&str>,
-    audio_filename: &str,
-    recording_duration: f64,
-) -> Result<String> {
-    use serde_json::json;
-
-    let timestamp = Utc::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-
-    // Create meeting folder if meeting name is provided
-    let final_output_path = if let Some(name) = meeting_name {
-        let sanitized_meeting_name = sanitize_filename(name);
-        let meeting_folder = output_path.join(&sanitized_meeting_name);
-
-        if !meeting_folder.exists() {
-            std::fs::create_dir_all(&meeting_folder)?;
-        }
-
-        meeting_folder
-    } else {
-        output_path.clone()
-    };
-
-    let file_path = final_output_path.join(format!("transcript_{}.json", timestamp));
-
-    // Create structured JSON transcript
-    let transcript_json = json!({
-        "version": "1.0",
-        "recording_duration": recording_duration,
-        "audio_file": audio_filename,
-        "sample_rate": 48000,
-        "created_at": Utc::now().to_rfc3339(),
-        "meeting_name": meeting_name,
-        "segments": segments,
-    });
-
-    // Write JSON to file with pretty formatting
-    let json_string = serde_json::to_string_pretty(&transcript_json)?;
-    std::fs::write(&file_path, json_string)?;
-
-    Ok(file_path.to_string_lossy().to_string())
-}
-
 #[cfg(test)]
 mod terminal_drain_tests {
     use super::*;
@@ -757,8 +488,6 @@ mod terminal_drain_tests {
     fn mono_conversion_ignores_auxiliary_channels() {
         let frames = [0.75, 0.25, -1.0, -0.5, 0.0, 1.0];
         assert_eq!(audio_to_mono(&frames, 3), vec![0.5, -0.25]);
-        assert_eq!(average_noise_spectrum(&[0.5, -0.5]), 0.25);
-        assert!(spectral_subtraction(&[], 0.0).unwrap().is_empty());
     }
 
     #[test]
