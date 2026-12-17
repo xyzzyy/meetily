@@ -714,8 +714,8 @@ async fn collect_speaker_voice<R: Runtime>(
         let mut sample_count = 0i64;
         let max_samples = 30 * 16_000;
         for (path, mut intervals) in ranges {
-            let audio = crate::audio::decoder::decode_audio_file(&path)
-                .map_err(|error| error.to_string())?.to_whisper_format();
+            let audio = crate::audio::decoder::speaker_samples(&path)
+                .map_err(|error| error.to_string())?;
             intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut previous_end = 0usize;
             for (start, end) in intervals {
