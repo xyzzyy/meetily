@@ -115,28 +115,12 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
   };
 
   // Handle microphone device selection
-  const handleMicDeviceChange = (optionValue: string) => {
+  const handleDeviceChange = (field: 'micDevice' | 'systemDevice', optionValue: string) => {
     const deviceName = decodeDeviceOption(optionValue);
     if (deviceName === undefined) return;
-    const newDevices = {
-      ...selectedDevices,
-      micDevice: deviceName
-    };
-    onDeviceChange(newDevices);
+    onDeviceChange({ ...selectedDevices, [field]: deviceName });
   };
 
-  // Handle system audio device selection
-  const handleSystemDeviceChange = (optionValue: string) => {
-    const deviceName = decodeDeviceOption(optionValue);
-    if (deviceName === undefined) return;
-    const newDevices = {
-      ...selectedDevices,
-      systemDevice: deviceName
-    };
-    onDeviceChange(newDevices);
-  };
-
-  // Start audio level monitoring
   const startAudioLevelMonitoring = async () => {
     try {
       // Only monitor input devices for now (microphones)
@@ -181,40 +165,82 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
     return (
       <div className="p-4 space-y-4">
         <div className="animate-pulse">
-          <div className="h-4 bg-gray-200 dark:bg-ink-800 rounded w-1/3 mb-4"></div>
-          <div className="h-10 bg-gray-200 dark:bg-ink-800 rounded mb-3"></div>
-          <div className="h-10 bg-gray-200 dark:bg-ink-800 rounded"></div>
+          <div className="h-4 bg-gray-200 dark:bg-ink-800 rounded w-1/3 mb-4" />
+          <div className="h-10 bg-gray-200 dark:bg-ink-800 rounded mb-3" />
+          <div className="h-10 bg-gray-200 dark:bg-ink-800 rounded" />
         </div>
       </div>
     );
   }
 
+  const renderSelect = (opts: {
+    id: string;
+    label: string;
+    icon: React.ReactNode;
+    ariaLabel: string;
+    tooltip: string;
+    placeholder: string;
+    defaultLabel: string;
+    emptyText: string;
+    deviceType: 'Input' | 'Output';
+    list: AudioDevice[];
+    selected: string | null;
+    field: 'micDevice' | 'systemDevice';
+  }) => (
+    <div className="space-y-2">
+      <div className="flex items-center gap-2">
+        {opts.icon}
+        <Label htmlFor={opts.id} className="text-sm font-medium text-gray-700 dark:text-ink-200">{opts.label}</Label>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              aria-label={opts.ariaLabel}
+              className="text-gray-400 dark:text-ink-500 hover:text-gray-600 dark:hover:text-ink-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-full"
+            >
+              <CircleHelp aria-hidden="true" className="h-4 w-4" />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-xs">{opts.tooltip}</TooltipContent>
+        </Tooltip>
+      </div>
+      <Select
+        value={encodeDeviceOption(opts.selected)}
+        onValueChange={val => handleDeviceChange(opts.field, val)}
+        disabled={disabled}
+      >
+        <SelectTrigger id={opts.id} className="w-full">
+          <SelectValue placeholder={opts.placeholder} />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={encodeDeviceOption(null)}>{opts.defaultLabel}</SelectItem>
+          {opts.selected && !isDeviceAvailable(devices, opts.deviceType, opts.selected) && (
+            <SelectItem value={encodeDeviceOption(opts.selected)}>
+              {cachedDeviceLabel(opts.selected)} — Unavailable — choose a device
+            </SelectItem>
+          )}
+          {opts.list.map(device => (
+            <SelectItem key={device.name} value={encodeDeviceOption(device.name)}>
+              {deviceLabel(device)}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {opts.list.length === 0 && <p className="text-xs text-gray-500 dark:text-ink-400">{opts.emptyText}</p>}
+    </div>
+  );
+
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <h4 className="text-sm font-medium text-gray-900 dark:text-ink-100">Audio Devices</h4>
-        <div className="flex items-center space-x-2">
-          {/* TODO: Monitoring */}
-          {/* <button */}
-          {/*   onClick={toggleAudioLevelMonitoring} */}
-          {/*   disabled={disabled || inputDevices.length === 0} */}
-          {/*   className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${ */}
-          {/*     isMonitoring */}
-          {/*       ? 'bg-red-100 text-red-700 hover:bg-red-200' */}
-          {/*       : 'bg-green-100 text-green-700 hover:bg-green-200' */}
-          {/*   } disabled:pointer-events-none disabled:opacity-50`} */}
-          {/*   title={inputDevices.length === 0 ? 'No microphones available to test' : ''} */}
-          {/* > */}
-          {/*   {isMonitoring ? 'Stop Test' : 'Test Mic'} */}
-          {/* </button> */}
-          <button
-            onClick={handleRefresh}
-            disabled={refreshing || disabled}
-            className="h-8 w-8 p-0 inline-flex items-center justify-center rounded-md text-sm font-medium transition-colors hover:bg-gray-100 dark:hover:bg-ink-800 disabled:pointer-events-none disabled:opacity-50"
-          >
-            <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
+        <button
+          onClick={handleRefresh}
+          disabled={refreshing || disabled}
+          className="h-8 w-8 p-0 inline-flex items-center justify-center rounded-md text-sm font-medium transition-colors hover:bg-gray-100 dark:hover:bg-ink-800 disabled:pointer-events-none disabled:opacity-50"
+        >
+          <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+        </button>
       </div>
 
       {error && (
@@ -224,58 +250,20 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
       )}
 
       <div className="space-y-3">
-        {/* Microphone Selection */}
-        <div className="space-y-2">
-          <div className="flex items-center gap-2">
-            <Mic className="h-4 w-4 text-gray-600 dark:text-ink-300" />
-            <Label htmlFor="mic-selection" className="text-sm font-medium text-gray-700 dark:text-ink-200">
-              Microphone
-            </Label>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="About microphone selection"
-                  className="text-gray-400 dark:text-ink-500 hover:text-gray-600 dark:hover:text-ink-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-full"
-                >
-                  <CircleHelp aria-hidden="true" className="h-4 w-4" />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent className="max-w-xs">
-                Choose a mic to record. Default follows your system’s selected microphone.
-              </TooltipContent>
-            </Tooltip>
-          </div>
-          <Select
-            value={encodeDeviceOption(selectedDevices.micDevice)}
-            onValueChange={handleMicDeviceChange}
-            disabled={disabled}
-          >
-            <SelectTrigger id="mic-selection" className="w-full">
-              <SelectValue placeholder="Select Microphone" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={encodeDeviceOption(null)}>Default Microphone</SelectItem>
-              {selectedDevices.micDevice &&
-                !isDeviceAvailable(devices, 'Input', selectedDevices.micDevice) && (
-                  <SelectItem value={encodeDeviceOption(selectedDevices.micDevice)}>
-                    {cachedDeviceLabel(selectedDevices.micDevice)} — Unavailable — choose a device
-                  </SelectItem>
-                )}
-              {inputDevices.map((device) => (
-                <SelectItem
-                  key={device.name}
-                  value={encodeDeviceOption(device.name)}
-                >
-                  {deviceLabel(device)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          {inputDevices.length === 0 && (
-            <p className="text-xs text-gray-500 dark:text-ink-400">No microphone devices found</p>
-          )}
-
+        {renderSelect({
+          id: 'mic-selection',
+          label: 'Microphone',
+          icon: <Mic className="h-4 w-4 text-gray-600 dark:text-ink-300" />,
+          ariaLabel: 'About microphone selection',
+          tooltip: 'Choose a mic to record. Default follows your system’s selected microphone.',
+          placeholder: 'Select Microphone',
+          defaultLabel: 'Default Microphone',
+          emptyText: 'No microphone devices found',
+          deviceType: 'Input',
+          list: inputDevices,
+          selected: selectedDevices.micDevice,
+          field: 'micDevice',
+        })}
           {/* Audio Level Meters for Input Devices */}
           {showLevels && inputDevices.length > 0 && (
             <div className="space-y-2 pt-2 border-t border-gray-100 dark:border-ink-800">
@@ -310,72 +298,27 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
               })}
             </div>
           )}
-        </div>
-
-        {/* System Audio Selection */}
-        <div className="space-y-2">
-          <div className="flex items-center gap-2">
-            <Speaker className="h-4 w-4 text-gray-600 dark:text-ink-300" />
-            <Label htmlFor="system-selection" className="text-sm font-medium text-gray-700 dark:text-ink-200">
-              System Audio
-            </Label>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="About system audio selection"
-                  className="text-gray-400 dark:text-ink-500 hover:text-gray-600 dark:hover:text-ink-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-full"
-                >
-                  <CircleHelp aria-hidden="true" className="h-4 w-4" />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent className="max-w-xs">
-                Choose audio to record. Default follows your system’s selected output.
-              </TooltipContent>
-            </Tooltip>
+        {renderSelect({
+          id: 'system-selection',
+          label: 'System Audio',
+          icon: <Speaker className="h-4 w-4 text-gray-600 dark:text-ink-300" />,
+          ariaLabel: 'About system audio selection',
+          tooltip: 'Choose audio to record. Default follows your system’s selected output.',
+          placeholder: 'Select System Audio',
+          defaultLabel: 'Default System Audio',
+          emptyText: 'No system audio devices found',
+          deviceType: 'Output',
+          list: outputDevices,
+          selected: selectedDevices.systemDevice,
+          field: 'systemDevice',
+        })}
+        {!disabled && (
+          <div className="pt-3 border-t border-gray-100 dark:border-ink-800">
+            <AudioBackendSelector disabled={disabled} />
           </div>
-
-          <Select
-            value={encodeDeviceOption(selectedDevices.systemDevice)}
-            onValueChange={handleSystemDeviceChange}
-            disabled={disabled}
-          >
-            <SelectTrigger id="system-selection" className="w-full">
-              <SelectValue placeholder="Select System Audio" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={encodeDeviceOption(null)}>Default System Audio</SelectItem>
-              {selectedDevices.systemDevice &&
-                !isDeviceAvailable(devices, 'Output', selectedDevices.systemDevice) && (
-                  <SelectItem value={encodeDeviceOption(selectedDevices.systemDevice)}>
-                    {cachedDeviceLabel(selectedDevices.systemDevice)} — Unavailable — choose a device
-                  </SelectItem>
-                )}
-              {outputDevices.map((device) => (
-                <SelectItem
-                  key={device.name}
-                  value={encodeDeviceOption(device.name)}
-                >
-                  {deviceLabel(device)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-
-          {outputDevices.length === 0 && (
-            <p className="text-xs text-gray-500 dark:text-ink-400">No system audio devices found</p>
-          )}
-
-          {/* Backend Selection - available on all platforms */}
-          {!disabled && (
-            <div className="pt-3 border-t border-gray-100 dark:border-ink-800">
-              <AudioBackendSelector disabled={disabled} />
-            </div>
-          )}
-        </div>
+        )}
       </div>
 
-      {/* Info text */}
       <div className="text-xs text-gray-500 dark:text-ink-400 space-y-1">
         <p>• <strong>Microphone:</strong> Records your voice and ambient sound</p>
         <p>• <strong>System Audio:</strong> Records computer audio (music, calls, etc.)</p>
