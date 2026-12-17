@@ -140,8 +140,8 @@ export async function installUsageDesktop(page: Page, provider = 'localWhisper')
             case 'get_enhancement_review':
             case 'get_meeting_diarization_status': return null;
             case 'get_recording_preferences': return { preferred_mic_device: null, preferred_system_device: null };
-            case 'get_diarization_settings': return { enabled: false, mode: 'off', showProvisionalLabels: false };
-            case 'get_diarization_model_status': return { installed: false, refinementSupported: false };
+            case 'get_diarization_settings': return { model: 'wespeaker', enabled: false, mode: 'off', showProvisionalLabels: false };
+            case 'get_diarization_model_status': return { installed: false, embeddingInstalled: false, installedModels: [], refinementSupported: false };
             case 'get_audio_devices': return [{ name: 'Fixture microphone', device_type: 'Input' }];
             case 'whisper_has_available_models': return true;
             case 'is_recording': return state.recording;

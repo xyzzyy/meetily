@@ -11,14 +11,18 @@ use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Runtime};
 
 /// WeSpeaker CAM++ speaker-embedding model (Apache-2.0, exported to ONNX by
-/// the sherpa-onnx project). ~28 MB. Input: fbank [1, T, 80]; output: [1, 192].
+/// the sherpa-onnx project). ~28 MB. Input: fbank [1, T, 80]; output: [1, 512].
 /// NOTE: "recongition" is the canonical (misspelled) sherpa-onnx release tag.
 pub const EMBEDDING_MODEL_FILENAME: &str = "wespeaker_en_voxceleb_CAM++.onnx";
 pub const EMBEDDING_MODEL_URL: &str =
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_CAM%2B%2B.onnx";
+pub const EMBEDDING_MODEL_SIZE: u64 = 29_281_675;
 pub const EMBEDDING_MODEL_SHA256: &str =
+    "00eddc01af58afef93d870df1138e41711619b4b7c1c505b48106ee003daa833";
+// The December 2026 re-export keeps the same embeddings. Accept installed copies.
+const ORIGINAL_MODEL_SHA256: &str =
     "c46fad10b5f81e1aa4a60c162714208577093655076c5450f8c469e522ec54ef";
-pub const EMBEDDING_MODEL_SIZE: u64 = 29_292_684;
+const ORIGINAL_MODEL_SIZE: u64 = 29_292_684;
 pub const EMBEDDING_MODEL_VERSION: &str = "wespeaker-campp-voxceleb-2023";
 
 /// Branch-owned diarization model directory. Downloads and deletions use this.
@@ -47,14 +51,13 @@ pub fn is_embedding_model_present<R: Runtime>(app: &AppHandle<R>) -> bool {
 pub fn validate_model_file(path: &std::path::Path) -> Result<(), String> {
     let bytes = std::fs::read(path)
         .map_err(|error| format!("Failed to read diarization model: {error}"))?;
-    if bytes.len() as u64 != EMBEDDING_MODEL_SIZE {
-        return Err(format!(
-            "Diarization model size mismatch: expected {EMBEDDING_MODEL_SIZE}, got {}",
-            bytes.len()
-        ));
-    }
+    let expected_hash = match bytes.len() as u64 {
+        EMBEDDING_MODEL_SIZE => EMBEDDING_MODEL_SHA256,
+        ORIGINAL_MODEL_SIZE => ORIGINAL_MODEL_SHA256,
+        size => return Err(format!("Unexpected speaker model size ({size} bytes)")),
+    };
     let digest = format!("{:x}", Sha256::digest(&bytes));
-    if digest != EMBEDDING_MODEL_SHA256 {
+    if digest != expected_hash {
         return Err("Diarization model checksum mismatch".to_string());
     }
     Ok(())

@@ -12,10 +12,22 @@ import { SettingsStatusBadge } from '@/components/settings/SettingsStatusBadge';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useSpeakerRefinementAvailability } from '@/hooks/useSpeakerRefinementAvailability';
 import { RememberedVoices } from '@/components/RememberedVoices';
+import type { SpeakerModel } from '@/types/diarization';
+
+const models = {
+  wespeaker: ['WeSpeaker + Meetily preset', 'Use WeSpeaker CAM++ live and Community-1 with Meetily’s clustering settings after recording.'],
+  nemotronInt8: ['Nemotron 3 INT8', 'Post-call analysis with 99 MB of model files. Supports up to eight speakers.'],
+  nemotronFp16: ['Nemotron 3 FP16', 'Post-call analysis with 193 MB of model files. Supports up to eight speakers.'],
+  pyannote: ['Pyannote Community-1', 'Use the same files as the Meetily preset with Pyannote’s default clustering settings.'],
+} satisfies Record<SpeakerModel, [string, string]>;
+
+type ModelStatus = { installedModels: SpeakerModel[]; embeddingInstalled: boolean };
 
 export function SpeakerDiarizationSettings() {
   const { supported: refinementSupported, unavailableReason } = useSpeakerRefinementAvailability();
-  const [modelInstalled, setModelInstalled] = useState(false);
+  const [status, setStatus] = useState<ModelStatus>({ installedModels: [], embeddingInstalled: false });
+  const installed = status.installedModels;
+  const [pending, setPending] = useState<SpeakerModel | null>(null);
   const [modelBusy, setModelBusy] = useState(false);
   const [downloadPercent, setDownloadPercent] = useState<number | null>(null);
   const {
@@ -24,23 +36,33 @@ export function SpeakerDiarizationSettings() {
     updateDiarizationSettings,
   } = useConfig();
 
+  const active = refinementSupported ? diarizationSettings.model : 'wespeaker';
+  const selected = pending ?? active;
+
   useEffect(() => {
-    invoke<{ installed: boolean }>('get_diarization_model_status')
-      .then(status => setModelInstalled(status.installed))
+    let disposed = false;
+    invoke<ModelStatus>('get_diarization_model_status')
+      .then(status => { if (!disposed) setStatus(status); })
       .catch(error => console.error('[SpeakerDiarizationSettings] Model status failed:', error));
 
     const unlistenPromise = listen<{ percent: number }>('diarization-model-download-progress', event => {
       setDownloadPercent(event.payload.percent);
     });
-    return () => { unlistenPromise.then(unlisten => unlisten()); };
+    return () => { disposed = true; unlistenPromise.then(unlisten => unlisten()); };
   }, []);
 
   const downloadModel = async () => {
     setModelBusy(true);
     setDownloadPercent(0);
     try {
-      await invoke('download_diarization_model');
-      setModelInstalled(true);
+      await invoke('download_diarization_model', { model: selected });
+      const status = await invoke<ModelStatus>('get_diarization_model_status');
+      if (!status.installedModels.includes(selected)) {
+        throw new Error('The speaker model is incomplete. Download it again.');
+      }
+      setStatus(status);
+      if (selected !== active) update({ model: selected });
+      setPending(null);
       setDownloadPercent(null);
     } catch (error) {
       setDownloadPercent(null);
@@ -54,7 +76,7 @@ export function SpeakerDiarizationSettings() {
     setModelBusy(true);
     try {
       await invoke('delete_diarization_model');
-      setModelInstalled(false);
+      setStatus({ installedModels: [], embeddingInstalled: false });
     } catch (error) {
       await message(String(error), { title: 'Could not delete speaker model', kind: 'error' });
     } finally {
@@ -83,17 +105,48 @@ export function SpeakerDiarizationSettings() {
       description="Identify who spoke. You can correct speaker labels after the meeting."
       badge={<SettingsStatusBadge tone="beta">Beta</SettingsStatusBadge>}
     >
+      {refinementSupported && (
+        <SettingsRow
+          title="Diarization model"
+          description={`${models[selected][1]} Enhance with Nemotron Transcribe uses its own speaker labels.`}
+          control={
+            <select
+              aria-label="Diarization model"
+              className="rounded-md border border-border bg-background px-3 py-2 text-sm"
+              disabled={modelBusy || isLoadingDiarizationSettings}
+              value={selected}
+              onChange={event => {
+                const model = event.target.value as SpeakerModel;
+                if (installed.includes(model) || model === active) {
+                  setPending(null);
+                  if (model !== active) update({ model });
+                } else {
+                  setPending(model);
+                }
+              }}
+            >
+              {(Object.keys(models) as SpeakerModel[]).map(model => (
+                <option key={model} value={model}>
+                  {models[model][0]}{installed.includes(model) ? ' · Installed' : ''}
+                </option>
+              ))}
+            </select>
+          }
+        />
+      )}
       <SettingsRow
-        title="Local speaker model"
-        description={modelInstalled ? 'Installed locally.' : 'Required to identify speakers and remember voices.'}
-        control={modelInstalled ? (
+        title="Local speaker models"
+        description={pending
+          ? `Download to switch models. Current selection is ${models[active][0]}.`
+          : 'WeSpeaker CAM++ provides live labels and recognizes remembered voices.'}
+        control={installed.includes(selected) ? (
           <div className="flex items-center gap-2">
             <SettingsStatusBadge tone="local">Installed</SettingsStatusBadge>
-            <Button variant="outline" size="sm" disabled={modelBusy} onClick={deleteModel}>Delete</Button>
+            <Button variant="outline" size="sm" disabled={modelBusy} onClick={deleteModel}>Delete speaker models</Button>
           </div>
         ) : (
-          <Button size="sm" disabled={modelBusy} onClick={downloadModel}>
-            {downloadPercent !== null ? `Downloading ${downloadPercent}%` : 'Download model'}
+          <Button size="sm" disabled={modelBusy || isLoadingDiarizationSettings} onClick={downloadModel}>
+            {downloadPercent !== null ? (downloadPercent === 0 || downloadPercent === 100 ? 'Preparing…' : `Downloading ${downloadPercent}%`) : pending ? 'Download and use' : 'Download model'}
           </Button>
         )}
       />
@@ -104,7 +157,7 @@ export function SpeakerDiarizationSettings() {
         control={
           <Switch
             checked={diarizationSettings.enabled}
-            disabled={isLoadingDiarizationSettings || (!modelInstalled && !diarizationSettings.enabled)}
+            disabled={modelBusy || isLoadingDiarizationSettings || (!status.embeddingInstalled && !diarizationSettings.enabled)}
             onCheckedChange={handleEnabledChange}
           />
         }
@@ -116,7 +169,7 @@ export function SpeakerDiarizationSettings() {
         control={
           <Switch
             checked={showLiveLabels}
-            disabled={!diarizationSettings.enabled || isLoadingDiarizationSettings}
+            disabled={modelBusy || !diarizationSettings.enabled || isLoadingDiarizationSettings}
             onCheckedChange={(showProvisionalLabels) => update({
               showProvisionalLabels,
               mode: showProvisionalLabels ? 'live_plus_post_call' : 'post_call_only',
@@ -131,7 +184,7 @@ export function SpeakerDiarizationSettings() {
         control={
           <Switch
             checked={refinementSupported && diarizationSettings.postCallRefinementEnabled}
-            disabled={!refinementSupported || !diarizationSettings.enabled || isLoadingDiarizationSettings}
+            disabled={modelBusy || !refinementSupported || !diarizationSettings.enabled || isLoadingDiarizationSettings}
             onCheckedChange={(postCallRefinementEnabled) => update({ postCallRefinementEnabled })}
           />
         }
