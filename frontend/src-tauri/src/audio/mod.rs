@@ -93,7 +93,7 @@ pub use recording_manager::RecordingManager;
 pub use recording_preferences::{get_default_recordings_folder, RecordingPreferences};
 pub use recording_saver::RecordingSaver;
 pub use recording_state::{
-    AudioChunk, AudioError, DeviceType as RecordingDeviceType, ProcessedAudioChunk, RecordingState,
+    AudioChunk, AudioError, DeviceType as RecordingDeviceType, RecordingState,
 };
 pub use stream::AudioStreamManager;
 
