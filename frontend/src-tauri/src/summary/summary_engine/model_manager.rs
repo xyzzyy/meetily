@@ -295,7 +295,7 @@ impl ModelManager {
             fs::create_dir_all(&self.models_dir).await?;
         }
         let existing_size = fs::metadata(&file_path).await.map(|m| m.len()).unwrap_or(0);
-        let mut request = reqwest::Client::new().get(&model_def.download_url);
+        let mut request = model_download_request(&model_def.download_url)?;
         if existing_size > 0 {
             request = request.header("Range", format!("bytes={}-", existing_size));
         }
@@ -469,9 +469,29 @@ impl ModelManager {
     }
 }
 
+// The overall deadline also bounds a slow stream that never hits the idle timeout.
+fn model_download_request(url: &str) -> Result<reqwest::RequestBuilder> {
+    let client = reqwest::Client::builder()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(1)
+        .connect_timeout(Duration::from_secs(30))
+        .build()?;
+    Ok(client.get(url).timeout(Duration::from_secs(3600)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumed_download_keeps_the_total_deadline() {
+        let request = model_download_request("https://example.invalid/model")
+            .unwrap()
+            .header("Range", "bytes=4096-")
+            .build()
+            .unwrap();
+        assert_eq!(request.timeout().copied(), Some(Duration::from_secs(3600)));
+    }
 
     #[tokio::test]
     async fn failed_write_or_flush_leaves_a_pollable_error_without_an_event() {
