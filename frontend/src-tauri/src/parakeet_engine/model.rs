@@ -354,6 +354,7 @@ impl ParakeetModel {
             }
 
             if let Some(duration_logits) = duration_logits {
+                // TDT: advance by the model's predicted duration (frames to skip).
                 let dur_idx = duration_logits
                     .iter()
                     .enumerate()
@@ -361,6 +362,9 @@ impl ParakeetModel {
                     .map(|(idx, _)| idx)
                     .unwrap_or(0);
                 let mut skip = TDT_DURATIONS.get(dur_idx).copied().unwrap_or(1);
+
+                // Ensure forward progress on blank-with-zero-duration, and cap
+                // same-frame emissions to avoid runaway repetition.
                 if skip == 0 && (token == self.blank_idx || emitted_tokens >= MAX_TOKENS_PER_STEP) {
                     skip = 1;
                 }

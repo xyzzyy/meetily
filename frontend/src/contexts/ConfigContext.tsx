@@ -174,7 +174,10 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
         const data = await configService.getModelConfig();
         if (data?.provider) {
           if (data.provider === 'custom-openai') {
-            const custom = await configService.getCustomOpenAIConfig().catch(() => null);
+            const custom = await configService.getCustomOpenAIConfig().catch(err => {
+              console.error('[ConfigContext] Failed to fetch custom OpenAI config:', err);
+              return null;
+            });
             if (custom) {
               const resolvedModel = custom.model || data.model || '';
               setModelConfig(prev => ({
@@ -208,6 +211,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
       setProviderApiKeys(prev => {
         const next = { ...prev };
         providers.forEach((p, i) => {
+          // Do not restore a key changed while this startup request was pending.
           if (changes[p] === providerApiKeyChangesRef.current[p]) next[p] = keys[i] || null;
         });
         return next;
@@ -225,7 +229,10 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     setIsLoadingDiarizationSettings(true);
     configService.getDiarizationSettings()
       .then(settings => { savedDiarizationSettingsRef.current = settings; setDiarizationSettings(settings); })
-      .catch(() => { savedDiarizationSettingsRef.current = DEFAULT_DIARIZATION_SETTINGS; setDiarizationSettings(DEFAULT_DIARIZATION_SETTINGS); })
+      .catch(err => {
+        console.error('[ConfigContext] Failed to load diarization settings:', err);
+        savedDiarizationSettingsRef.current = DEFAULT_DIARIZATION_SETTINGS; setDiarizationSettings(DEFAULT_DIARIZATION_SETTINGS);
+      })
       .finally(() => setIsLoadingDiarizationSettings(false));
   }, []);
 
@@ -263,6 +270,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const updateDiarizationSettings = useCallback(async (settings: DiarizationSettings) => {
     const version = ++diarizationSaveVersionRef.current;
     setDiarizationSettings(settings);
+    // Save in order so an older request cannot overwrite a newer setting.
     const save = diarizationSaveQueueRef.current.then(async () => {
       await configService.saveDiarizationSettings(settings);
       savedDiarizationSettingsRef.current = settings;
@@ -271,6 +279,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     try {
       await save;
     } catch (err) {
+      // An older failure must not replace a newer edit that is still pending.
       if (version === diarizationSaveVersionRef.current) setDiarizationSettings(savedDiarizationSettingsRef.current);
       throw err;
     }
@@ -281,6 +290,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     []
   );
 
+  // Settings can be open in more than one place. Do not let a save started
+  // in one view restore a key removed from another view.
   const runModelSettingsOperation = useCallback(async (operation: () => Promise<void>) => {
     if (modelSettingsBusyRef.current) return false;
     modelSettingsBusyRef.current = true;
@@ -299,13 +310,17 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     isLoadingRef.current = true;
     setIsLoadingPreferences(true);
     try {
-      const [settings, dbDir, modelsDir, recordingsDir] = await Promise.all([
-        invoke<NotificationSettings>('get_notification_settings').catch(() => null),
+      const [, dbDir, modelsDir, recordingsDir] = await Promise.all([
+        invoke<NotificationSettings>('get_notification_settings')
+          .catch(err => {
+            console.error('[ConfigContext] Failed to load notification settings:', err);
+            return null;
+          })
+          .then(setNotificationSettings),
         invoke<string>('get_database_directory'),
         invoke<string>('whisper_get_models_directory'),
         invoke<string>('get_default_recordings_folder_path'),
       ]);
-      setNotificationSettings(settings);
       setStorageLocations({ database: dbDir, models: modelsDir, recordings: recordingsDir });
       preferencesLoadedRef.current = true;
     } catch (err) {
@@ -329,6 +344,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     );
   }, []);
 
+  // FUN-ASR rejects other languages, and recording would refuse to start, so
+  // fall back to auto-detect when it is selected with an unsupported language.
   useEffect(() => {
     if (transcriptModelConfig.provider === 'nemotron' && !NEMOTRON_SUPPORTED_LANGUAGES.has(selectedLanguage)) {
       handleSetSelectedLanguage('auto');

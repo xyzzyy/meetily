@@ -482,6 +482,8 @@ impl FunAsrEngine {
         let mut last_report = Instant::now();
         let mut stream = response.bytes_stream();
         loop {
+            // Wait on cancellation and a stall timeout too, so Cancel works and
+            // a dead connection fails instead of blocking forever.
             let chunk = tokio::select! {
                 _ = token.cancelled() => return Err(anyhow!("FUN-ASR model download cancelled")),
                 next = tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, stream.next()) => match next {

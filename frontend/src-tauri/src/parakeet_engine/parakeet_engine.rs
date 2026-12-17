@@ -282,7 +282,7 @@ impl From<std::io::Error> for ParakeetEngineError {
 pub struct ParakeetEngine {
     models_dir: PathBuf,
     shared_models_dir: Option<PathBuf>,
-    current_model: Arc<RwLock<Option<Arc<std::sync::Mutex<ParakeetModel>>>>>,
+    current_model: Arc<RwLock<Option<std::sync::Mutex<ParakeetModel>>>>,
     current_model_name: Arc<RwLock<Option<String>>>,
     model_lifecycle_lock: Mutex<()>,
     pub(crate) available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
@@ -524,7 +524,7 @@ impl ParakeetEngine {
                     anyhow!("Failed to load Parakeet model {}: {}", model_name, error)
                 })?;
 
-                *self.current_model.write().await = Some(Arc::new(std::sync::Mutex::new(model)));
+                *self.current_model.write().await = Some(std::sync::Mutex::new(model));
                 *self.current_model_name.write().await = Some(model_name.to_string());
 
                 log::info!(
@@ -588,18 +588,21 @@ impl ParakeetEngine {
         &self,
         audio_data: Vec<f32>,
     ) -> Result<super::model::TimestampedResult> {
-        let model = self
-            .current_model
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| anyhow!("No Parakeet model loaded. Please load a model first."))?;
+        // The owned guard moves into the blocking task, so unload_model still
+        // waits for an active transcription before it frees the model.
+        let loaded = self.current_model.clone().read_owned().await;
+        if loaded.is_none() {
+            return Err(anyhow!("No Parakeet model loaded. Please load a model first."));
+        }
 
         tokio::task::spawn_blocking(move || {
-            let mut guard = model
+            // Decoder state is local to each request, so a panic in an earlier
+            // request must not make the model unusable.
+            loaded
+                .as_ref()
+                .ok_or_else(|| anyhow!("No Parakeet model loaded. Please load a model first."))?
                 .lock()
-                .map_err(|_| anyhow!("Parakeet model lock poisoned"))?;
-            guard
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .transcribe_samples(audio_data)
                 .map_err(|e| anyhow!("Parakeet transcription failed: {}", e))
         })

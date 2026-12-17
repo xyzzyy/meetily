@@ -78,7 +78,8 @@ const CANCEL_DOWNLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct WhisperEngine {
     models_dir: PathBuf,
     shared_models_dir: Option<PathBuf>,
-    current_context: Arc<RwLock<Option<Arc<std::sync::Mutex<whisper_rs::WhisperState>>>>>,
+    // One state is reused between requests. It keeps its context alive.
+    current_context: Arc<RwLock<Option<std::sync::Mutex<whisper_rs::WhisperState>>>>,
     current_model: Arc<RwLock<Option<String>>>,
     available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
     // A model remains active until its owning worker has completed cleanup.
@@ -358,7 +359,7 @@ impl WhisperEngine {
                     let state = ctx
                         .create_state()
                         .map_err(|e| anyhow!("Failed to create whisper state for {}: {}", model_name_owned, e))?;
-                    Ok(Arc::new(std::sync::Mutex::new(state)))
+                    Ok(std::sync::Mutex::new(state))
                 })
                 .await
                 .map_err(|e| anyhow!("Model load task failed: {}", e))??;
@@ -592,12 +593,12 @@ impl WhisperEngine {
 
     async fn transcribe_with_param_overrides(&self,audio_data:Vec<f32>,language:Option<String>,batch:bool,
         beam_override:Option<i32>,configure:impl FnOnce(&mut FullParams<'_, '_>) + Send + 'static) -> Result<(String,f32,bool)> {
-        let loaded = self
-            .current_context
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
+        // The owned guard moves into the blocking task, so unload_model still
+        // waits for an active transcription before it frees the model.
+        let loaded = self.current_context.clone().read_owned().await;
+        if loaded.is_none() {
+            return Err(anyhow!("No model loaded. Please load a model first."));
+        }
 
         let hardware_profile = crate::audio::HardwareProfile::detect();
         let adaptive_config = hardware_profile.get_whisper_config();
@@ -624,8 +625,10 @@ impl WhisperEngine {
             params.set_language(language_code);
             params.set_translate(should_translate);
 
-            // Disable timestamp tokens to prevent whisper.cpp chunking heuristics,
-            // and skip unused token-level timestamp alignment unless explicitly requested.
+            // CRITICAL: Disable timestamp tokens to prevent whisper.cpp chunking heuristics.
+            // The "single timestamp ending - skip entire chunk" optimization incorrectly
+            // discards complete, valid transcriptions. Nothing reads token-level
+            // timestamps, so skip that alignment as well.
             params.set_no_timestamps(true);
             params.set_token_timestamps(false);
 
@@ -640,20 +643,28 @@ impl WhisperEngine {
             params.set_max_initial_ts(1.0);
             params.set_entropy_thold(2.4);
             params.set_logprob_thold(-1.0);
+            // 0.75 rejected valid quiet speech. 0.55 keeps it and still prevents hallucinations.
             params.set_no_speech_thold(0.55);
+            // Batch decoding must not inherit the live display's character limit.
             params.set_max_len(if batch { 0 } else { 200 });
             params.set_single_segment(false);
 
             if let Some(max_threads) = adaptive_config.max_threads {
-                params.set_n_threads(max_threads.max(1) as i32);
+                // Do not go below whisper.cpp's own default of min(4, cores).
+                let default_threads = hardware_profile.cpu_cores.min(4) as usize;
+                params.set_n_threads(max_threads.max(default_threads).max(1) as i32);
             }
 
             // Reuse the allocation without retaining prompts from previous recordings.
             params.set_no_context(true);
             configure(&mut params);
+            // whisper.cpp resets the state for each request, so a panic in an
+            // earlier request must not make the model unusable.
             let mut state = loaded
+                .as_ref()
+                .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?
                 .lock()
-                .map_err(|_| anyhow!("Whisper state lock poisoned"))?;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.full(params, &audio_data)?;
             let num_segments = state.full_n_segments()?;
 
