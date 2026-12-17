@@ -89,8 +89,8 @@ pub use stream::AudioStreamManager;
 // Export device detection
 pub use device_detection::{calculate_buffer_timeout, InputDeviceKind};
 
-// Export FFmpeg mixer
-pub use ffmpeg_mixer::{BufferStats, FFmpegAudioMixer, RNNOISE_APPLY_ENABLED};
+// Microphone processing configuration
+pub use ffmpeg_mixer::RNNOISE_APPLY_ENABLED;
 
 pub use vad::extract_speech_16k;
 
