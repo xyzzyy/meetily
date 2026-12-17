@@ -2263,6 +2263,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_preserves_legacy_null_overlap_labels() -> Result<()> {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::migrate!("./speaker-migrations").run(&pool).await?;
+        let staged = EnhancementSpeakerLabels {
+            windows: vec![FinalWindow {
+                source: "mixed".into(),
+                start: 0.0,
+                end: 1.0,
+                speaker_id: None,
+                speaker_profile_id: None,
+                candidate_speaker_ids: vec![],
+                confidence: 1.0,
+                is_overlap: true,
+            }],
+            transcripts: vec![],
+            quality_flags: vec![],
+            coverage: 1.0,
+        };
+        let mut tx = pool.begin().await?;
+        staged.write(&mut tx, "m").await?;
+        let label = "SELECT speaker_label FROM speaker_segments WHERE meeting_id = 'm'";
+        let saved: String = sqlx::query_scalar(label).fetch_one(&mut *tx).await?;
+        assert_eq!(saved, "Multiple speakers");
+        let run = InterruptedRun {
+            id: sqlx::query_scalar("SELECT id FROM diarization_runs WHERE meeting_id = 'm'")
+                .fetch_one(&mut *tx)
+                .await?,
+            meeting_id: "m".into(),
+            transcript_backup: String::new(),
+            proposed_transcripts: String::new(),
+            proposed_speaker_metadata: String::new(),
+            live_rows_hash: String::new(),
+            final_rows_hash: String::new(),
+            quality_flags: None,
+            assigned_coverage: None,
+            transcription_success_rate: None,
+        };
+        tx.commit().await?;
+        publish_recovered_metadata(&pool, &run, &staged.windows, &[]).await?;
+        let recovered: Option<String> = sqlx::query_scalar(label).fetch_one(&pool).await?;
+        assert_eq!(recovered, None);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn profile_audio_seeks_into_a_long_track_and_stops_at_thirty_seconds() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("long recording.wav");
