@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -112,47 +111,24 @@ pub struct ModelManager {
     shared_models_dir: Option<PathBuf>,
 
     /// Currently available models with their status
-    available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
+    available_models: RwLock<HashMap<String, ModelInfo>>,
 
     /// Active downloads (model names)
-    active_downloads: Arc<RwLock<HashSet<String>>>,
+    active_downloads: RwLock<HashSet<String>>,
 
     /// Cancellation flag for current download
-    cancel_download_flag: Arc<RwLock<Option<String>>>,
+    cancel_download_flag: RwLock<Option<String>>,
 }
 
 impl ModelManager {
-    pub fn new() -> Result<Self> {
-        Self::new_with_models_dir(None)
-    }
-
-    pub fn new_with_models_dir(models_dir: Option<PathBuf>) -> Result<Self> {
-        let models_dir = match models_dir {
-            Some(dir) => dir,
-            None if cfg!(debug_assertions) => std::env::current_dir()
-                .map_err(|e| anyhow!("Failed to get current directory: {}", e))?
-                .join("models")
-                .join("summary"),
-            None => dirs::data_dir()
-                .or_else(dirs::home_dir)
-                .ok_or_else(|| anyhow!("Could not find system data directory"))?
-                .join("Meetily")
-                .join("models")
-                .join("summary"),
-        };
-
-        Ok(Self {
+    pub fn new(models_dir: PathBuf, shared_models_dir: Option<PathBuf>) -> Self {
+        Self {
             models_dir,
-            shared_models_dir: None,
-            available_models: Arc::new(RwLock::new(HashMap::new())),
-            active_downloads: Arc::new(RwLock::new(HashSet::new())),
-            cancel_download_flag: Arc::new(RwLock::new(None)),
-        })
-    }
-
-    pub fn with_shared_models_dir(mut self, shared_models_dir: Option<PathBuf>) -> Self {
-        self.shared_models_dir = shared_models_dir;
-        self
+            shared_models_dir,
+            available_models: Default::default(),
+            active_downloads: Default::default(),
+            cancel_download_flag: Default::default(),
+        }
     }
 
     pub async fn init(&self) -> Result<()> {
@@ -228,16 +204,6 @@ impl ModelManager {
             return false;
         }
         self.get_model_info(model_name).await.is_some_and(|i| i.status == ModelStatus::Available)
-    }
-
-    pub async fn download_model(
-        &self,
-        model_name: &str,
-        progress_callback: Option<Box<dyn Fn(u8) + Send>>,
-    ) -> Result<()> {
-        let detailed = progress_callback
-            .map(|cb| Box::new(move |p: DownloadProgress| cb(p.percent)) as Box<dyn Fn(DownloadProgress) + Send>);
-        self.download_model_detailed(model_name, detailed).await
     }
 
     pub async fn download_model_detailed(
@@ -464,6 +430,7 @@ impl ModelManager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn get_models_directory(&self) -> PathBuf {
         self.models_dir.clone()
     }
@@ -496,7 +463,7 @@ mod tests {
     #[tokio::test]
     async fn failed_write_or_flush_leaves_a_pollable_error_without_an_event() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = ModelManager::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap();
+        let manager = ModelManager::new(dir.path().to_path_buf(), None);
         manager.init().await.unwrap();
         let name = "gemma3:1b";
         let file_path = dir.path().join("read-only-output");
@@ -530,7 +497,7 @@ mod tests {
     #[tokio::test]
     async fn failed_request_is_serializable_and_can_be_retried() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = ModelManager::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap();
+        let manager = ModelManager::new(dir.path().to_path_buf(), None);
         manager.init().await.unwrap();
         let mut model = get_model_by_name("gemma3:1b").unwrap();
         model.download_url = "://invalid".to_string();
@@ -560,7 +527,7 @@ mod tests {
             socket.write_all(b"latechunk").await.unwrap();
         });
         let dir = tempfile::tempdir().unwrap();
-        let manager = ModelManager::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap();
+        let manager = ModelManager::new(dir.path().to_path_buf(), None);
         manager.init().await.unwrap();
         let mut model = get_model_by_name("gemma3:1b").unwrap();
         model.download_url = format!("http://{endpoint}/model");
@@ -596,9 +563,7 @@ mod tests {
             .unwrap()
             .set_len(expected_size)
             .unwrap();
-        let manager = ModelManager::new_with_models_dir(Some(owned.clone()))
-            .unwrap()
-            .with_shared_models_dir(Some(shared));
+        let manager = ModelManager::new(owned.clone(), Some(shared));
         manager.init().await.unwrap();
 
         let info = manager.get_model_info(&model_def.name).await.unwrap();
