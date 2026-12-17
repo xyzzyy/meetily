@@ -254,6 +254,16 @@ mod onnx_runtime_tests {
     }
 }
 
+fn show_startup_error<R: Runtime>(app: &AppHandle<R>, title: &str, message: &str) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    app.dialog()
+        .message(message)
+        .title(title)
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::Ok)
+        .blocking_show();
+}
+
 // Global language preference storage (default to "auto-translate" for automatic translation to English)
 static LANGUAGE_PREFERENCE: std::sync::LazyLock<StdMutex<String>> =
     std::sync::LazyLock::new(|| StdMutex::new("auto-translate".to_string()));
@@ -594,204 +604,110 @@ pub fn run() {
         .manage(summary::summary_engine::ModelManagerState(Arc::new(
             tokio::sync::Mutex::new(None),
         )))
-        .setup(|_app| {
+        .setup(|app| {
             // This is the first operation in setup. Do not move any app-data,
             // database, settings, notification, recovery, or model work above it.
-            if let Err(message) = storage_safety::validate_runtime_identity(_app.handle()) {
-                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-                _app.dialog()
-                    .message(&message)
-                    .title("Meetily Branch safety check")
-                    .kind(MessageDialogKind::Error)
-                    .buttons(MessageDialogButtons::Ok)
-                    .blocking_show();
+            if let Err(message) = storage_safety::validate_runtime_identity(app.handle()) {
+                show_startup_error(app.handle(), "Meetily Branch safety check", &message);
                 return Err(message.into());
             }
-
-            if let Err(message) =
-                storage_safety::adopt_legacy_speaker_test_installation(_app.handle())
-            {
-                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-                _app.dialog()
-                    .message(&message)
-                    .title("Meetily Branch storage needs attention")
-                    .kind(MessageDialogKind::Error)
-                    .buttons(MessageDialogButtons::Ok)
-                    .blocking_show();
+            if let Err(message) = storage_safety::adopt_legacy_speaker_test_installation(app.handle()) {
+                show_startup_error(app.handle(), "Meetily Branch storage needs attention", &message);
                 return Err(message.into());
             }
 
             let verbose = cfg!(debug_assertions)
                 || std::env::var("MEETILY_DEBUG_LOG")
-                    .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false);
-            let app_data_dir = _app.path().app_data_dir().ok();
-            match split_startup_logger(_app.handle(), app_data_dir, verbose) {
-                Ok(((level, logger), persistent)) => {
-                    if tauri_plugin_log::attach_logger(level, logger).is_err() || !persistent {
-                        eprintln!("Meetily logging is unavailable or degraded.");
-                    }
-                }
-                Err(_) => eprintln!("Meetily logging is unavailable or degraded."),
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let app_data_dir = app.path().app_data_dir().ok();
+            let ok = split_startup_logger(app.handle(), app_data_dir, verbose)
+                .ok()
+                .is_some_and(|((level, logger), persistent)| {
+                    tauri_plugin_log::attach_logger(level, logger).is_ok() && persistent
+                });
+            if !ok {
+                eprintln!("Meetily logging is unavailable or degraded.");
             }
 
             log::info!("Starting application...");
 
             #[cfg(target_os = "windows")]
-            match _app.path().resolve(
-                "onnxruntime.dll",
-                tauri::path::BaseDirectory::Resource,
-            ) {
-                Ok(runtime_path) => {
-                    match catch_onnx_runtime_init(|| {
-                        ort::init_from(runtime_path.to_string_lossy().into_owned())
-                            .with_telemetry(false)
-                            .commit()
-                            .map(|_| ())
-                    }) {
-                        Ok(()) => log::info!(
-                            "Initialized bundled ONNX Runtime from {}",
-                            runtime_path.display()
-                        ),
-                        Err(error) => record_onnx_runtime_failure(format!(
-                            "Failed to initialize bundled ONNX Runtime from {}: {}",
-                            runtime_path.display(),
-                            error
-                        )),
-                    }
-                }
+            match app.path().resolve("onnxruntime.dll", tauri::path::BaseDirectory::Resource) {
+                Ok(runtime_path) => match catch_onnx_runtime_init(|| {
+                    ort::init_from(runtime_path.to_string_lossy().into_owned())
+                        .with_telemetry(false)
+                        .commit()
+                        .map(|_| ())
+                }) {
+                    Ok(()) => log::info!("Initialized bundled ONNX Runtime from {}", runtime_path.display()),
+                    Err(error) => record_onnx_runtime_failure(format!(
+                        "Failed to initialize bundled ONNX Runtime from {}: {error}",
+                        runtime_path.display()
+                    )),
+                },
                 Err(error) => record_onnx_runtime_failure(format!(
-                    "Failed to resolve bundled ONNX Runtime resource: {}",
-                    error
+                    "Failed to resolve bundled ONNX Runtime resource: {error}"
                 )),
-            };
-            log::info!("Application setup complete");
-
-            // Initialize system tray
-            if let Err(e) = tray::create_tray(_app.handle()) {
-                log::error!("Failed to create system tray: {}", e);
             }
 
-            // Initialize notification system with proper defaults
-            log::info!("Initializing notification system...");
-            let app_for_notif = _app.handle().clone();
+            if let Err(e) = tray::create_tray(app.handle()) {
+                log::error!("Failed to create system tray: {e}");
+            }
+
+            let app_for_notif = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let notif_state = app_for_notif.state::<NotificationManagerState<tauri::Wry>>();
-                match notifications::commands::initialize_notification_manager(
-                    app_for_notif.clone(),
-                )
-                .await
-                {
+                match notifications::commands::initialize_notification_manager(app_for_notif.clone()).await {
                     Ok(manager) => {
-                        // Set default consent and permissions on first launch
-                        if let Err(e) = manager.set_consent(true).await {
-                            log::error!("Failed to set initial consent: {}", e);
-                        }
-                        if let Err(e) = manager.request_permission().await {
-                            log::error!("Failed to request initial permission: {}", e);
-                        }
-
-                        // Store the initialized manager
-                        let mut state_lock = notif_state.write().await;
-                        *state_lock = Some(manager);
-                        log::info!("Notification system initialized with default permissions");
+                        let _ = manager.set_consent(true).await;
+                        let _ = manager.request_permission().await;
+                        *notif_state.write().await = Some(manager);
                     }
-                    Err(e) => {
-                        log::error!("Failed to initialize notification manager: {}", e);
-                    }
+                    Err(e) => log::error!("Failed to initialize notification manager: {e}"),
                 }
             });
 
-            // Set Whisper, Parakeet and FUN-ASR models directories. These resolve
-            // branch storage again, so a failure stops startup like the checks above.
-            if let Err(message) = whisper_engine::commands::set_models_directory(_app.handle())
-                .and_then(|()| parakeet_engine::commands::set_models_directory(_app.handle()))
-                .and_then(|()| funasr_engine::commands::set_models_directory(_app.handle()))
+            if let Err(message) = whisper_engine::commands::set_models_directory(app.handle())
+                .and_then(|()| parakeet_engine::commands::set_models_directory(app.handle()))
+                .and_then(|()| funasr_engine::commands::set_models_directory(app.handle()))
             {
-                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-                _app.dialog()
-                    .message(&message)
-                    .title("Meetily Branch storage needs attention")
-                    .kind(MessageDialogKind::Error)
-                    .buttons(MessageDialogButtons::Ok)
-                    .blocking_show();
+                show_startup_error(app.handle(), "Meetily Branch storage needs attention", &message);
                 return Err(message.into());
             }
 
-            // Initialize Whisper engine on startup
             tauri::async_runtime::spawn(async {
                 if let Err(e) = whisper_engine::commands::whisper_init().await {
-                    log::error!("Failed to initialize Whisper engine on startup: {}", e);
+                    log::error!("Failed to initialize Whisper engine on startup: {e}");
                 }
             });
-
-            // Initialize Parakeet engine on startup
             tauri::async_runtime::spawn(async {
                 if let Err(e) = parakeet_engine::commands::parakeet_init().await {
-                    log::error!("Failed to initialize Parakeet engine on startup: {}", e);
+                    log::error!("Failed to initialize Parakeet engine on startup: {e}");
                 }
             });
-
-            // Initialize the FUN-ASR engine. It only starts its helper process
-            // when a model is loaded.
             tauri::async_runtime::spawn(async {
                 if let Err(e) = funasr_engine::commands::funasr_init().await {
-                    log::error!("Failed to initialize FUN-ASR engine on startup: {}", e);
+                    log::error!("Failed to initialize FUN-ASR engine on startup: {e}");
                 }
             });
-
-            // Initialize ModelManager for summary engine (async, non-blocking)
-            let app_handle_for_model_manager = _app.handle().clone();
+            let app_for_models = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                match summary::summary_engine::commands::init_model_manager_at_startup(
-                    &app_handle_for_model_manager,
-                )
-                .await
-                {
-                    Ok(_) => log::info!("ModelManager initialized successfully at startup"),
-                    Err(e) => {
-                        log::warn!("Failed to initialize ModelManager at startup: {}", e);
-                        log::warn!("ModelManager will be lazy-initialized on first use");
-                    }
+                if let Err(e) = summary::summary_engine::commands::init_model_manager_at_startup(&app_for_models).await {
+                    log::warn!("Failed to initialize ModelManager at startup: {e}");
                 }
             });
 
-            // Trigger system audio permission request on startup (similar to microphone permission)
-            // #[cfg(target_os = "macos")]
-            // {
-            //     tauri::async_runtime::spawn(async {
-            //         if let Err(e) = audio::permissions::trigger_system_audio_permission() {
-            //             log::warn!("Failed to trigger system audio permission: {}", e);
-            //         }
-            //     });
-            // }
-
-            // Initialize database (handles first launch detection and conditional setup)
-            if let Err(message) = tauri::async_runtime::block_on(async {
-                database::setup::initialize_database_on_startup(&_app.handle()).await
-            }) {
-                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-                _app.dialog()
-                    .message(&message)
-                    .title("Meetily Branch could not open its data")
-                    .kind(MessageDialogKind::Error)
-                    .buttons(MessageDialogButtons::Ok)
-                    .blocking_show();
-                _app.handle().exit(1);
+            if let Err(message) = tauri::async_runtime::block_on(
+                database::setup::initialize_database_on_startup(app.handle()),
+            ) {
+                show_startup_error(app.handle(), "Meetily Branch could not open its data", &message);
+                // Tauri panics on a setup error. Request normal shutdown instead.
+                app.handle().exit(1);
                 return Ok(());
             }
 
-            // Initialize bundled templates directory for dynamic template discovery
-            log::info!("Initializing bundled templates directory...");
-            if let Ok(resource_path) = _app.handle().path().resource_dir() {
-                let templates_dir = resource_path.join("templates");
-                log::info!(
-                    "Setting bundled templates directory to: {:?}",
-                    templates_dir
-                );
-                summary::templates::set_bundled_templates_dir(templates_dir);
-            } else {
-                log::warn!("Failed to resolve resource directory for templates");
+            if let Ok(resource_path) = app.handle().path().resource_dir() {
+                summary::templates::set_bundled_templates_dir(resource_path.join("templates"));
             }
 
             Ok(())
