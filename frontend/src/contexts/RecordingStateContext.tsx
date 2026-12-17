@@ -157,10 +157,13 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     }
   };
 
+  // The mount-once listeners below cannot read state directly. They would
+  // capture the initial value.
   const isRecordingRef = useRef(false);
   useEffect(() => { isRecordingRef.current = state.isRecording; }, [state.isRecording]);
 
   useEffect(() => {
+    // Do not leak a listener when cleanup runs before its registration resolves.
     let cancelled = false;
     const unsubscribers: (() => void)[] = [];
     const register = (promise: Promise<() => void>) =>
@@ -229,6 +232,8 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
             if (payload.error) toast.error(payload.message, { duration: 8000 });
             else toast.info(payload.message, { duration: 6000 });
           })),
+          // Nothing else reports these microphone changes. Without the toasts, a
+          // fallback or a dead microphone would be silent.
           register(recordingService.onMicDeviceSwitched(async ({ device_name, device_label }) => {
             const label = device_label || await resolveDeviceLabel(device_name);
             toast.info(`Microphone switched to ${label} for this meeting.`, { duration: 6000 });
@@ -236,10 +241,12 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
           register(recordingService.onMicSwapFailed(async ({ error, device_name, device_label }) => {
             console.error('[RecordingStateContext] mic-swap-failed →', device_name, error);
             const label = device_label || await resolveDeviceLabel(device_name);
+            // A Stop during a swap also fails here. That is expected, so stay quiet.
             if (isRecordingRef.current) {
               toast.error(`Microphone fallback failed for ${label}: ${error}`, { duration: 8000 });
             }
           })),
+          // Fires at start, before isRecording is true, so do not gate it.
           register(recordingService.onMicUnavailable(() => {
             toast.error('No microphone available — recording system audio only.', { duration: 8000 });
           })),
@@ -260,6 +267,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     };
 
     void setup();
+    // A refresh during a recording must restore the recording state.
     void syncWithBackend();
 
     return () => {
