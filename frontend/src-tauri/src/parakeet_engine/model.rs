@@ -63,16 +63,12 @@ impl Drop for ParakeetModel {
 impl ParakeetModel {
     pub fn new<P: AsRef<Path>>(model_dir: P, quantized: bool) -> Result<Self, ParakeetError> {
         let dir = model_dir.as_ref();
-        let encoder_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 8))
-            .unwrap_or(4);
-
-        // Load all three ONNX sessions concurrently; decoder_joint and preprocessor
-        // run tiny sequential ops so 1 intra-op thread avoids thread-pool barrier overhead.
+        // Load all three ONNX sessions concurrently. ONNX Runtime picks the thread count:
+        // a fixed 8 threads was slower than its default in an M-series benchmark.
         let (encoder, decoder_joint, preprocessor) = std::thread::scope(|scope| {
-            let enc = scope.spawn(|| Self::init_session(dir, "encoder-model", Some(encoder_threads), quantized));
-            let dec = scope.spawn(|| Self::init_session(dir, "decoder_joint-model", Some(1), quantized));
-            let pre = scope.spawn(|| Self::init_session(dir, "nemo128", Some(1), false));
+            let enc = scope.spawn(|| Self::init_session(dir, "encoder-model", quantized));
+            let dec = scope.spawn(|| Self::init_session(dir, "decoder_joint-model", quantized));
+            let pre = scope.spawn(|| Self::init_session(dir, "nemo128", false));
             (
                 enc.join().unwrap_or_else(|_| Err(ParakeetError::OutputNotFound("encoder thread panicked".into()))),
                 dec.join().unwrap_or_else(|_| Err(ParakeetError::OutputNotFound("decoder thread panicked".into()))),
@@ -105,7 +101,6 @@ impl ParakeetModel {
     fn init_session<P: AsRef<Path>>(
         model_dir: P,
         model_name: &str,
-        intra_threads: Option<usize>,
         try_quantized: bool,
     ) -> Result<Session, ParakeetError> {
         crate::ensure_onnx_runtime_available()
@@ -121,16 +116,10 @@ impl ParakeetModel {
         };
         log::info!("Loading Parakeet model from {model_filename}...");
 
-        let mut builder = Session::builder()?
+        let builder = Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_execution_providers(providers)?
             .with_parallel_execution(false)?;
-
-        if let Some(threads) = intra_threads {
-            builder = builder
-                .with_intra_threads(threads)?
-                .with_inter_threads(1)?;
-        }
 
         let session = builder.commit_from_file(model_dir.as_ref().join(&model_filename))?;
 
