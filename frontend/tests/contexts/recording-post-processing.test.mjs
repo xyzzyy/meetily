@@ -4,6 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 import React from 'react';
+import * as jsxRuntime from 'react/jsx-runtime';
 import { act, create } from 'react-test-renderer';
 
 /** Mount the provider with controllable event registration and stop callbacks. */
@@ -16,10 +17,11 @@ async function mountProvider({ deferRegistration = false } = {}) {
   let renderer;
   const source = fs.readFileSync(new URL('../../src/contexts/RecordingPostProcessingProvider.tsx', import.meta.url), 'utf8');
   const compiled = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, esModuleInterop: true },
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
   });
   const require = name => {
     if (name === 'react') return React;
+    if (name === 'react/jsx-runtime') return jsxRuntime;
     if (name === '@/hooks/useRecordingStop') return { useRecordingStop: () => {
       const current = handler;
       return { handleRecordingStop: value => current(value) };
@@ -33,6 +35,13 @@ async function mountProvider({ deferRegistration = false } = {}) {
         ? new Promise(resolve => pending.push(() => resolve(unlisten)))
         : Promise.resolve(unlisten);
     } };
+    if (name === '@/hooks/useTauriEvent') {
+      const hook = { exports: {} };
+      const hookSource = fs.readFileSync(new URL('../../src/hooks/useTauriEvent.ts', import.meta.url), 'utf8');
+      const compiledHook = ts.transpileModule(hookSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, esModuleInterop: true } });
+      vm.runInNewContext(compiledHook.outputText, { module: hook, exports: hook.exports, require, console: { log() {}, error() {} } });
+      return hook.exports;
+    }
     throw new Error(`Unexpected import: ${name}`);
   };
   const module = { exports: {} };
