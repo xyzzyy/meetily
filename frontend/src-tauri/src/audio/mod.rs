@@ -105,8 +105,8 @@ pub use diagnostics::{
     log_performance_summary,
 };
 
-// Export FFmpeg mixer
-pub use ffmpeg_mixer::{BufferStats, FFmpegAudioMixer, RNNOISE_APPLY_ENABLED};
+// Microphone processing configuration
+pub use ffmpeg_mixer::RNNOISE_APPLY_ENABLED;
 
 pub use vad::extract_speech_16k;
 
