@@ -3,21 +3,17 @@
 /// These templates are bundled into the binary and serve as fallbacks
 /// when custom templates are not available.
 
-/// Daily standup template for engineering/product teams
-pub const DAILY_STANDUP: &str = include_str!("../../../templates/daily_standup.json");
-
-/// Standard meeting notes template
-pub const STANDARD_MEETING: &str = include_str!("../../../templates/standard_meeting.json");
-
-/// Registry of all built-in templates
-///
-/// Maps template identifiers to their embedded JSON content
-pub fn get_builtin_templates() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("daily_standup", DAILY_STANDUP),
-        ("standard_meeting", STANDARD_MEETING),
-    ]
-}
+/// Registry of all built-in templates, mapping identifiers to embedded JSON content
+pub const BUILTINS: &[(&str, &str)] = &[
+    (
+        "daily_standup",
+        include_str!("../../../templates/daily_standup.json"),
+    ),
+    (
+        "standard_meeting",
+        include_str!("../../../templates/standard_meeting.json"),
+    ),
+];
 
 /// Get a built-in template by identifier
 ///
@@ -27,16 +23,10 @@ pub fn get_builtin_templates() -> Vec<(&'static str, &'static str)> {
 /// # Returns
 /// The template JSON content if found, None otherwise
 pub fn get_builtin_template(id: &str) -> Option<&'static str> {
-    match id {
-        "daily_standup" => Some(DAILY_STANDUP),
-        "standard_meeting" => Some(STANDARD_MEETING),
-        _ => None,
-    }
-}
-
-/// List all built-in template identifiers
-pub fn list_builtin_template_ids() -> Vec<&'static str> {
-    vec!["daily_standup", "standard_meeting"]
+    BUILTINS
+        .iter()
+        .find(|(key, _)| *key == id)
+        .map(|(_, json)| *json)
 }
 
 #[cfg(test)]
@@ -45,7 +35,7 @@ mod tests {
 
     #[test]
     fn test_builtin_templates_valid_json() {
-        for (id, content) in get_builtin_templates() {
+        for (id, content) in BUILTINS {
             let result = serde_json::from_str::<serde_json::Value>(content);
             assert!(
                 result.is_ok(),
