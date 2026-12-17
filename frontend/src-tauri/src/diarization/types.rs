@@ -4,21 +4,16 @@ pub fn should_show_live_labels(enabled: bool, mode: &str, show_labels: bool) -> 
     enabled && mode == "live_plus_post_call" && show_labels
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiarizationStatus {
+    #[default]
     None,
     Provisional,
     Final,
     FallbackToLive,
     Failed,
     NeedsReview,
-}
-
-impl Default for DiarizationStatus {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,7 +41,7 @@ pub struct TranscriptWindow {
     pub audio_end_time: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SpeakerAssignment {
     pub speaker_id: Option<String>,
     pub speaker_label: Option<String>,
@@ -63,31 +58,22 @@ pub struct SpeakerAssignment {
 impl SpeakerAssignment {
     pub fn unknown(status: DiarizationStatus, method: Option<impl Into<String>>) -> Self {
         Self {
-            speaker_id: None,
             speaker_label: Some("Unknown speaker".to_string()),
-            speaker_profile_id: None,
-            speaker_source: None,
-            speaker_color: None,
-            is_overlap: false,
-            candidate_speaker_ids: Vec::new(),
             diarization_status: status,
             diarization_method: method.map(Into::into),
-            diarization_confidence: None,
+            ..Self::default()
         }
     }
 
     pub fn overlap(confidence: f64, status: DiarizationStatus, method: impl Into<String>) -> Self {
         Self {
-            speaker_id: None,
             speaker_label: Some("Multiple speakers".to_string()),
-            speaker_profile_id: None,
-            speaker_source: None,
             speaker_color: Some("#f97316".to_string()),
             is_overlap: true,
-            candidate_speaker_ids: Vec::new(),
             diarization_status: status,
             diarization_method: Some(method.into()),
             diarization_confidence: Some(confidence),
+            ..Self::default()
         }
     }
 }
