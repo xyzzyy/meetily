@@ -580,30 +580,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_options_stay_on_their_own_requests() {
-        let body = |provider| {
-            build_openai_compat_chat_body(
-                &provider,
-                "model",
-                "system",
-                "user",
-                Some(42),
-                None,
-                Some(0.5),
-            )
-        };
-        let custom = body(LLMProvider::CustomOpenAI);
-        assert_eq!(custom["max_tokens"], 42);
-        assert_eq!(custom["top_p"], 0.5);
-        assert!(custom.get("temperature").is_none());
-        assert!(custom.get("reasoning_effort").is_none());
-        let ollama = body(LLMProvider::Ollama);
-        assert_eq!(ollama["reasoning_effort"], "none");
-        assert!(ollama.get("max_tokens").is_none());
-        assert!(body(LLMProvider::OpenAI).get("reasoning_effort").is_none());
-    }
-
-    #[test]
     fn only_ollama_disables_reasoning_and_custom_sampling_is_preserved() {
         for provider in [
             LLMProvider::OpenAI,
