@@ -21,21 +21,9 @@ use crate::{
 const APP_SERVER_URL: &str = "http://localhost:5167";
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ApiResponse<T> {
-    pub success: bool,
-    pub data: Option<T>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
 pub struct Meeting {
     pub id: String,
     pub title: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SearchRequest {
-    pub query: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -80,41 +68,11 @@ pub struct ModelConfig {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct SaveModelConfigRequest {
-    pub provider: String,
-    pub model: String,
-    #[serde(rename = "whisperModel")]
-    pub whisper_model: String,
-    #[serde(rename = "apiKey")]
-    pub api_key: Option<String>,
-    #[serde(rename = "ollamaEndpoint")]
-    pub ollama_endpoint: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct GetApiKeyRequest {
-    pub provider: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
 pub struct TranscriptConfig {
     pub provider: String,
     pub model: String,
     #[serde(rename = "apiKey")]
     pub api_key: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveTranscriptConfigRequest {
-    pub provider: String,
-    pub model: String,
-    #[serde(rename = "apiKey")]
-    pub api_key: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DeleteMeetingRequest {
-    pub meeting_id: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -150,10 +108,15 @@ pub struct MeetingTranscript {
     pub diarization_confidence: Option<f64>,
 }
 
-fn apply_speaker_metadata(
+async fn enrich_with_speaker_metadata(
+    state: &AppState,
     transcripts: &mut [MeetingTranscript],
-    metadata: Vec<crate::database::repositories::diarization::TranscriptSpeakerMetadata>,
-) {
+) -> Result<(), String> {
+    use crate::database::repositories::diarization::DiarizationRepository;
+    let ids = transcripts.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+    let metadata = DiarizationRepository::get_transcript_metadata(state.speaker_store.pool(), &ids)
+        .await
+        .map_err(|error| format!("Failed to retrieve speaker metadata: {error}"))?;
     let by_id: HashMap<_, _> = metadata
         .into_iter()
         .map(|item| (item.transcript_id.clone(), item))
@@ -176,6 +139,7 @@ fn apply_speaker_metadata(
         transcript.diarization_method = item.diarization_method.clone();
         transcript.diarization_confidence = item.diarization_confidence;
     }
+    Ok(())
 }
 
 /// Meeting metadata without transcripts (for pagination)
@@ -197,47 +161,7 @@ pub struct PaginatedTranscriptsResponse {
     pub has_more: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveMeetingTitleRequest {
-    pub meeting_id: String,
-    pub title: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveMeetingSummaryRequest {
-    pub meeting_id: String,
-    pub summary: serde_json::Value,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveTranscriptRequest {
-    pub meeting_title: String,
-    pub transcripts: Vec<TranscriptSegment>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TranscriptSegment {
-    pub id: String,
-    pub text: String,
-    pub timestamp: String,
-    // NEW: Recording-relative timestamps for playback synchronization
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_start_time: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_end_time: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration: Option<f64>,
-    pub speaker_id: Option<String>,
-    pub speaker_label: Option<String>,
-    pub speaker_profile_id: Option<String>,
-    pub speaker_source: Option<String>,
-    pub speaker_color: Option<String>,
-    pub is_overlap: Option<bool>,
-    pub candidate_speaker_ids: Option<Vec<String>>,
-    pub diarization_status: Option<String>,
-    pub diarization_method: Option<String>,
-    pub diarization_confidence: Option<f64>,
-}
+pub type TranscriptSegment = MeetingTranscript;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Profile {
@@ -895,18 +819,7 @@ pub async fn api_get_meeting<R: Runtime>(
 
     match MeetingsRepository::get_meeting(pool, &meeting_id).await {
         Ok(Some(mut meeting)) => {
-            let ids = meeting
-                .transcripts
-                .iter()
-                .map(|transcript| transcript.id.clone())
-                .collect::<Vec<_>>();
-            let metadata = crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-                state.speaker_store.pool(),
-                &ids,
-            )
-            .await
-            .map_err(|error| format!("Failed to retrieve speaker metadata: {error}"))?;
-            apply_speaker_metadata(&mut meeting.transcripts, metadata);
+            enrich_with_speaker_metadata(&state, &mut meeting.transcripts).await?;
             log_info!("Successfully retrieved meeting {}", meeting_id);
             Ok(meeting)
         }
@@ -1009,17 +922,7 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
                 })
                 .collect::<Vec<_>>();
 
-            let ids = meeting_transcripts
-                .iter()
-                .map(|transcript| transcript.id.clone())
-                .collect::<Vec<_>>();
-            let metadata = crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-                state.speaker_store.pool(),
-                &ids,
-            )
-            .await
-            .map_err(|error| format!("Failed to retrieve speaker metadata: {error}"))?;
-            apply_speaker_metadata(&mut meeting_transcripts, metadata);
+            enrich_with_speaker_metadata(&state, &mut meeting_transcripts).await?;
 
             let has_more = (offset + meeting_transcripts.len() as i64) < total_count;
 

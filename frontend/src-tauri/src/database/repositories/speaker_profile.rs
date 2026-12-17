@@ -533,6 +533,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blob_roundtrip_and_blending() {
+        let embedding = vec![0.5f32, -1.25, 3.75, 0.0];
+        assert_eq!(blob_to_embedding(&embedding_to_blob(&embedding)), embedding);
+        let blended = blend_embeddings(&[1.0, 0.0], 30.0, &[0.0, 1.0], 10.0);
+        let norm = blended.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-6);
+        assert!((blended[0] / blended[1] - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
     fn blob_roundtrip() {
         let embedding = vec![0.5f32, -1.25, 3.75, 0.0];
         let blob = embedding_to_blob(&embedding);
