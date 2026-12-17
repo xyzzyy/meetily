@@ -3,17 +3,23 @@
 /// These templates are bundled into the binary and serve as fallbacks
 /// when custom templates are not available.
 
+/// Daily standup template for engineering/product teams
+pub const DAILY_STANDUP: &str = include_str!("../../../templates/daily_standup.json");
+
+/// Standard meeting notes template
+pub const STANDARD_MEETING: &str = include_str!("../../../templates/standard_meeting.json");
+
 /// Registry of all built-in templates, mapping identifiers to embedded JSON content
 pub const BUILTINS: &[(&str, &str)] = &[
-    (
-        "daily_standup",
-        include_str!("../../../templates/daily_standup.json"),
-    ),
-    (
-        "standard_meeting",
-        include_str!("../../../templates/standard_meeting.json"),
-    ),
+    ("daily_standup", DAILY_STANDUP),
+    ("standard_meeting", STANDARD_MEETING),
 ];
+
+/// The registry as a vector, for tests that iterate over every built-in template
+#[cfg(test)]
+pub fn get_builtin_templates() -> Vec<(&'static str, &'static str)> {
+    BUILTINS.to_vec()
+}
 
 /// Get a built-in template by identifier
 ///
@@ -35,7 +41,7 @@ mod tests {
 
     #[test]
     fn test_builtin_templates_valid_json() {
-        for (id, content) in BUILTINS {
+        for (id, content) in get_builtin_templates() {
             let result = serde_json::from_str::<serde_json::Value>(content);
             assert!(
                 result.is_ok(),
