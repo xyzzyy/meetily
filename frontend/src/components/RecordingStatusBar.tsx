@@ -10,28 +10,19 @@ interface RecordingStatusBarProps {
 
 export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({ isPaused = false }) => {
   // Get recording duration from backend-synced context (in seconds)
+  // Backend polls every 500ms, providing smooth updates
   const { activeDuration, isRecording } = useRecordingState();
 
-  // Display state synced from backend, incremented locally every 1s while active
-  const [displaySeconds, setDisplaySeconds] = useState(() =>
-    activeDuration !== null ? Math.floor(activeDuration) : 0
-  );
+  // Display state synced from backend
+  const [displaySeconds, setDisplaySeconds] = useState(0);
 
-  // Sync with backend duration when it changes (handles start/pause/resume/refresh/drift-sync)
+  // Sync with backend duration when it changes (handles refresh/navigation)
   useEffect(() => {
     if (activeDuration !== null) {
+      // Round to nearest second to avoid decimal issues
       setDisplaySeconds(Math.floor(activeDuration));
     }
   }, [activeDuration]);
-
-  // Tick locally every second while actively recording so only this status bar re-renders
-  useEffect(() => {
-    if (!isRecording || isPaused) return;
-    const interval = setInterval(() => {
-      setDisplaySeconds((prev) => prev + 1);
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [isRecording, isPaused]);
 
   const formatDuration = (seconds: number): string => {
     const mins = Math.floor(seconds / 60);
