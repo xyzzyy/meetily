@@ -267,7 +267,10 @@ impl SummaryService {
     }
 
     async fn read_detected_summary_language(pool: &SqlitePool, meeting_id: &str) -> Option<String> {
-        let meeting = MeetingsRepository::get_meeting_metadata(pool, meeting_id).await.ok()??;
+        let meeting = MeetingsRepository::get_meeting_metadata(pool, meeting_id)
+            .await
+            .map_err(|e| warn!("Failed to read meeting metadata for detected summary language (meeting_id={}): {}", meeting_id, e))
+            .ok()??;
         let folder_path = meeting.folder_path.filter(|p| !p.trim().is_empty())?;
         read_detected_summary_language_from_metadata(Path::new(&folder_path))
             .map_err(|e| warn!("Failed to read detected summary language metadata for meeting_id={}: {}", meeting_id, e))
@@ -309,8 +312,10 @@ impl SummaryService {
                 }
             }
             Err(_) if cancellation_token.is_cancelled() => {
-                if let Err(e) = SummaryProcessesRepository::update_process_cancelled(&pool, &meeting_id, started_at).await {
-                    error!("Failed to update DB status to cancelled for {}: {}", meeting_id, e);
+                match SummaryProcessesRepository::update_process_cancelled(&pool, &meeting_id, started_at).await {
+                    Ok(true) => info!("Summary generation was cancelled for meeting_id: {}", meeting_id),
+                    Ok(false) => warn!("Skipped stale summary cancellation for meeting_id: {}", meeting_id),
+                    Err(e) => error!("Failed to update DB status to cancelled for {}: {}", meeting_id, e),
                 }
             }
             Err(error) => {
@@ -345,7 +350,12 @@ impl SummaryService {
         };
 
         let ollama_endpoint = if provider == LLMProvider::Ollama {
-            SettingsRepository::get_model_config(pool).await.ok().flatten().and_then(|c| c.ollama_endpoint)
+            SettingsRepository::get_model_config(pool)
+                .await
+                .map_err(|e| info!("Failed to retrieve Ollama endpoint: {}, using default", e))
+                .ok()
+                .flatten()
+                .and_then(|c| c.ollama_endpoint)
         } else {
             None
         };
@@ -368,10 +378,16 @@ impl SummaryService {
                 .get_or_fetch(model_name, ollama_endpoint.as_deref())
                 .await
                 .map(|m| m.context_size.saturating_sub(300))
-                .unwrap_or(4000),
+                .unwrap_or_else(|e| {
+                    warn!("Failed to fetch context for {}: {}. Using default 4000", model_name, e);
+                    4000
+                }),
             LLMProvider::BuiltInAI => crate::summary::summary_engine::models::get_model_by_name(model_name)
                 .map(|m| m.context_size.saturating_sub(300) as usize)
-                .unwrap_or(1748),
+                .unwrap_or_else(|| {
+                    warn!("Unknown model: {}, using default 2048", model_name);
+                    1748
+                }),
             _ => 100000,
         };
 
@@ -387,12 +403,18 @@ impl SummaryService {
             model_provider, model_name, ollama_endpoint.as_deref(), custom_endpoint.as_deref(),
             custom_max_tokens, custom_temperature, custom_top_p,
         );
-        let cached_english = SummaryProcessesRepository::get_summary_data(pool, meeting_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|p| p.result)
-            .and_then(|raw| extract_cached_english_markdown(&raw, &cache_source, summary_language).ok().flatten());
+        let cached_english = match SummaryProcessesRepository::get_summary_data(pool, meeting_id).await {
+            Err(e) => {
+                warn!("Failed to load prior summary row for cache lookup (meeting_id={}): {}. Falling back to full pass-1 generation.", meeting_id, e);
+                None
+            }
+            Ok(process) => process.and_then(|p| p.result).and_then(|raw| {
+                extract_cached_english_markdown(&raw, &cache_source, summary_language)
+                    .map_err(|e| warn!("Cached summary result for meeting_id={} is not valid JSON ({}); ignoring cache.", meeting_id, e))
+                    .ok()
+                    .flatten()
+            }),
+        };
 
         static CLIENT: once_cell::sync::Lazy<reqwest::Client> = once_cell::sync::Lazy::new(reqwest::Client::new);
         let generated = generate_meeting_summary(

@@ -330,7 +330,7 @@ pub fn chunk_text(text: &str, chunk_size_tokens: usize, overlap_tokens: usize) -
                 end_byte = start_byte + boundary;
                 emitted_end_char = byte_offsets
                     .binary_search(&end_byte)
-                    .unwrap_or(start_char + slice[..boundary].chars().count());
+                    .unwrap_or_else(|_| start_char + slice[..boundary].chars().count());
             }
         }
 
@@ -470,9 +470,15 @@ pub(crate) async fn generate_meeting_summary(
                     }
                     let prompt = build_chunk_summary_user_prompt(chunk);
                     for attempt in 1..=MAX_CHUNK_ATTEMPTS {
-                        match llm.run_visible("Summary chunk", "You are an expert meeting summarizer.", &prompt).await {
+                        let attempt_result = match llm.run("You are an expert meeting summarizer.", &prompt).await {
                             Ok(cleaned) => {
                                 stage_reasoning_stripped |= cleaned.reasoning_stripped;
+                                require_visible_markdown("Summary chunk", &cleaned).map(|()| cleaned)
+                            }
+                            Err(error) => Err(error),
+                        };
+                        match attempt_result {
+                            Ok(cleaned) => {
                                 chunk_summaries.push(cleaned.markdown);
                                 break;
                             }
