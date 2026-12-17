@@ -5,7 +5,6 @@
 use anyhow::{anyhow, Result};
 use log::{debug, error, info, warn};
 use rayon::prelude::*;
-use std::borrow::Cow;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -40,102 +39,57 @@ pub struct DecodedAudio {
 }
 
 impl DecodedAudio {
-    /// Convert decoded audio to Whisper-compatible 16kHz mono f32 format.
     pub fn to_whisper_format(&self) -> Vec<f32> {
         self.to_whisper_format_with_progress(None)
     }
 
-    /// Consume `DecodedAudio` and convert to 16kHz mono f32 without cloning mono buffers.
-    pub fn into_whisper_format(self) -> Vec<f32> {
-        self.into_whisper_format_with_progress(None)
-    }
-
-    pub fn into_whisper_format_with_progress(
-        self,
-        progress_callback: Option<ProgressCallback>,
-    ) -> Vec<f32> {
-        let mono_samples = if self.channels > 1 {
-            info!(
-                "Converting {} channels to mono ({} samples)",
-                self.channels,
-                self.samples.len()
-            );
-            audio_to_mono(&self.samples, self.channels)
-        } else {
-            self.samples
-        };
-        finish_whisper_format(mono_samples, self.sample_rate, progress_callback)
-    }
-
-    /// Convert decoded audio to Whisper format with optional progress callback
-    pub fn to_whisper_format_with_progress(&self, progress_callback: Option<ProgressCallback>) -> Vec<f32> {
-        let mono_samples = if self.channels > 1 {
-            info!(
-                "Converting {} channels to mono ({} samples)",
-                self.channels,
-                self.samples.len()
-            );
+    pub fn to_whisper_format_with_progress(&self, progress: Option<ProgressCallback>) -> Vec<f32> {
+        let mono = if self.channels > 1 {
             audio_to_mono(&self.samples, self.channels)
         } else {
             self.samples.clone()
         };
-        finish_whisper_format(mono_samples, self.sample_rate, progress_callback)
+        finish_whisper_format(mono, self.sample_rate, progress)
+    }
+
+    pub fn into_whisper_format(self) -> Vec<f32> {
+        self.into_whisper_format_with_progress(None)
+    }
+
+    pub fn into_whisper_format_with_progress(self, progress: Option<ProgressCallback>) -> Vec<f32> {
+        let mono = if self.channels > 1 {
+            audio_to_mono(&self.samples, self.channels)
+        } else {
+            self.samples
+        };
+        finish_whisper_format(mono, self.sample_rate, progress)
     }
 }
 
 fn finish_whisper_format(
-    mono_samples: Vec<f32>,
+    samples: Vec<f32>,
     sample_rate: u32,
-    progress_callback: Option<ProgressCallback>,
+    progress: Option<ProgressCallback>,
 ) -> Vec<f32> {
-    let mono_samples = normalize_audio_samples(mono_samples);
-
     const WHISPER_SAMPLE_RATE: u32 = 16000;
-    if sample_rate != WHISPER_SAMPLE_RATE {
-        const LARGE_FILE_THRESHOLD: usize = 14_400_000;
-
-        let mut resampled = if mono_samples.len() > LARGE_FILE_THRESHOLD {
-            info!(
-                "Chunked resampling {} samples from {}Hz to {}Hz (large file mode)",
-                mono_samples.len(),
-                sample_rate,
-                WHISPER_SAMPLE_RATE
-            );
-            chunked_resample_with_progress(&mono_samples, sample_rate, WHISPER_SAMPLE_RATE, progress_callback)
-        } else {
-            info!(
-                "Resampling {} samples from {}Hz to {}Hz",
-                mono_samples.len(),
-                sample_rate,
-                WHISPER_SAMPLE_RATE
-            );
-            resample_audio(&mono_samples, sample_rate, WHISPER_SAMPLE_RATE)
-        };
-
-        for s in &mut resampled {
-            *s = s.clamp(-1.0, 1.0);
-        }
-        resampled
-    } else {
-        mono_samples
+    const LARGE_FILE_THRESHOLD: usize = 14_400_000;
+    let mono = normalize_audio_samples(samples);
+    if sample_rate == WHISPER_SAMPLE_RATE {
+        return mono;
     }
+
+    let mut resampled = if mono.len() > LARGE_FILE_THRESHOLD {
+        chunked_resample_with_progress(&mono, sample_rate, WHISPER_SAMPLE_RATE, progress)
+    } else {
+        resample_audio(&mono, sample_rate, WHISPER_SAMPLE_RATE)
+    };
+    for sample in &mut resampled {
+        *sample = sample.clamp(-1.0, 1.0);
+    }
+    resampled
 }
 
-/// Resample large audio files in fixed-size chunks through the sinc resampler.
-///
-/// Processes `input` in 60-second chunks using the high-quality sinc resampler
-/// from [`resample_audio`], concatenating the results. This avoids the memory
-/// spike of resampling the entire file at once while preserving anti-aliasing
-/// quality that is critical for downstream VAD accuracy.
-///
-/// Chunked resampling with optional progress callback.
-///
-/// Resamples `input` in parallel 60-second chunks via [`rayon`], then merges
-/// the results sequentially with a 100ms cross-fade to eliminate discontinuities
-/// at chunk boundaries. Each chunk's [`resample`] call is independent and
-/// CPU-bound, making this ideal for data parallelism.
-///
-/// Falls back to [`resample_audio`] (single-pass sinc) if any chunk fails.
+/// Resample 60-second chunks in parallel and cross-fade 100 ms at each boundary.
 fn chunk_range(index: usize, chunk_samples: usize, overlap: usize, len: usize) -> (usize, usize) {
     let start = index * chunk_samples;
     (start, (start + chunk_samples + overlap).min(len))
@@ -145,12 +99,8 @@ fn chunked_resample_with_progress(
     input: &[f32],
     from_rate: u32,
     to_rate: u32,
-    progress_callback: Option<ProgressCallback>,
+    progress: Option<ProgressCallback>,
 ) -> Vec<f32> {
-    if input.is_empty() || from_rate == to_rate {
-        return input.to_vec();
-    }
-
     // 60 seconds of audio at the source sample rate per chunk
     let chunk_samples = from_rate as usize * 60;
     // 100ms overlap in the input domain to cross-fade between chunks
@@ -184,7 +134,7 @@ fn chunked_resample_with_progress(
             output[start + i] = output[start + i] * (1.0 - t) + samples[i] * t;
         }
         output.extend_from_slice(&samples[fade_len..]);
-        if let Some(callback) = &progress_callback {
+        if let Some(callback) = &progress {
             let percent = (index + 1) as f64 / total_chunks as f64 * 100.0;
             callback(percent as u32, &format!("Resampling audio: {percent:.0}%"));
         }
@@ -281,123 +231,59 @@ fn needs_ffmpeg_conversion(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Decode to float WAV on the container timeline, including gaps and drift.
-///
-/// Returns a `TempPath` that auto-deletes the temporary WAV file when dropped.
-/// The caller must keep the `TempPath` alive until decoding of the WAV is complete.
+fn ffmpeg_cmd(ffmpeg_path: &Path) -> Command {
+    let mut command = Command::new(ffmpeg_path);
+    command.stdin(Stdio::null()).stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    command
+}
+
 fn convert_to_wav_with_ffmpeg(
     input_path: &Path,
     progress_callback: Option<&ProgressCallback>,
 ) -> Result<tempfile::TempPath> {
+    let ext = input_path.extension().and_then(|e| e.to_str()).unwrap_or("this format");
     let ffmpeg_path = find_ffmpeg_path().ok_or_else(|| {
-        anyhow!(
-            "FFmpeg not found. FFmpeg is required to decode .{} files. \
-             It will be downloaded automatically on next launch, or install it manually.",
-            input_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("this format")
-        )
+        anyhow!("FFmpeg not found. FFmpeg is required to decode .{ext} files. It will be downloaded automatically on next launch, or install it manually.")
     })?;
 
-    // The input can be read-only. Keep conversion output in the system temp directory.
-    let temp_file = tempfile::Builder::new()
+    let temp_path = tempfile::Builder::new()
         .prefix(".meetily_decode_")
         .suffix(".wav")
         .tempfile()
-        .map_err(|e| anyhow!("Failed to create temporary WAV file: {}", e))?;
-
-    let temp_path = temp_file.into_temp_path();
-
-    info!(
-        "Converting .{} to temporary WAV via ffmpeg: {} -> {}",
-        input_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("unknown"),
-        input_path.display(),
-        temp_path.display()
-    );
+        .map_err(|e| anyhow!("Failed to create temporary WAV file: {}", e))?
+        .into_temp_path();
 
     if let Some(cb) = progress_callback {
         cb(0, "Converting audio format with FFmpeg...");
     }
 
-    let input_str = input_path
-        .to_str()
-        .ok_or_else(|| anyhow!("Invalid input path (non-UTF8)"))?;
-    let output_str = temp_path
-        .to_str()
-        .ok_or_else(|| anyhow!("Invalid temp path (non-UTF8)"))?;
+    let input_str = input_path.to_str().ok_or_else(|| anyhow!("Invalid input path (non-UTF8)"))?;
+    let output_str = temp_path.to_str().ok_or_else(|| anyhow!("Invalid temp path (non-UTF8)"))?;
 
-    let mut command = Command::new(&ffmpeg_path);
+    let mut command = ffmpeg_cmd(&ffmpeg_path);
     command
-        .args([
-            "-copyts",             // Keep the container's recording timeline
-            "-i", input_str,
-            "-vn",                  // Strip video tracks
-            "-af", "aresample=async=1000:first_pts=0",
-            "-acodec", "pcm_f32le", // Keep float precision through conversion
-            "-y",                   // Overwrite without prompt
-            output_str,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .args(["-copyts", "-i", input_str, "-vn", "-af", "aresample=async=1000:first_pts=0", "-acodec", "pcm_f32le", "-y", output_str])
+        .stdout(Stdio::piped());
 
-    // Hide console window on Windows
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    debug!("FFmpeg conversion command: {:?}", command);
-
-    #[allow(clippy::zombie_processes)]
-    let child = command
-        .spawn()
-        .map_err(|e| anyhow!("Failed to spawn ffmpeg process: {}", e))?;
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| anyhow!("Failed to wait for ffmpeg process: {}", e))?;
-
-    let stderr_text = String::from_utf8_lossy(&output.stderr);
-    debug!("FFmpeg stderr: {}", stderr_text);
-
+    let output = command.output().map_err(|e| anyhow!("Failed to run ffmpeg process: {}", e))?;
     if !output.status.success() {
-        error!(
-            "FFmpeg conversion failed (exit code: {}): {}",
-            output.status, stderr_text
-        );
-        return Err(anyhow!(
-            "FFmpeg conversion failed with exit code: {}. \
-             The file may be corrupted or in an unsupported format.",
-            output.status
-        ));
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        error!("FFmpeg conversion failed (exit code: {}): {}", output.status, stderr_text);
+        return Err(anyhow!("FFmpeg conversion failed with exit code: {}. The file may be corrupted or in an unsupported format.", output.status));
     }
 
-    // Verify output file exists and has content
-    let output_meta = std::fs::metadata(&temp_path)
-        .map_err(|e| anyhow!("FFmpeg output file not found: {}", e))?;
-
+    let output_meta = std::fs::metadata(&temp_path).map_err(|e| anyhow!("FFmpeg output file not found: {}", e))?;
     if output_meta.len() == 0 {
-        return Err(anyhow!(
-            "FFmpeg produced an empty output file. The input may contain no audio."
-        ));
+        return Err(anyhow!("FFmpeg produced an empty output file. The input may contain no audio."));
     }
-
     if let Some(cb) = progress_callback {
         cb(100, "FFmpeg conversion complete");
     }
-
-    info!(
-        "FFmpeg conversion complete: {} bytes output",
-        output_meta.len()
-    );
-
     Ok(temp_path)
 }
 
@@ -412,127 +298,63 @@ pub fn decode_audio_to_16k_mono(
         let decoded = decode_audio_file_with_progress(path, progress_callback)?;
         let duration_seconds = decoded.duration_seconds;
         let samples = decoded.into_whisper_format();
-        return Ok(DecodedAudio {
-            samples,
-            sample_rate: 16000,
-            channels: 1,
-            duration_seconds,
-        });
+        return Ok(DecodedAudio { samples, sample_rate: 16000, channels: 1, duration_seconds });
     }
 
-    let ffmpeg_path = find_ffmpeg_path().ok_or_else(|| {
-        anyhow!(
-            "FFmpeg not found. FFmpeg is required to decode .{} files.",
-            path.extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("this format")
-        )
-    })?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("this format");
+    let ffmpeg_path = find_ffmpeg_path()
+        .ok_or_else(|| anyhow!("FFmpeg not found. FFmpeg is required to decode .{ext} files."))?;
 
     if let Some(cb) = &progress_callback {
         cb(0, "Decoding audio with FFmpeg...");
     }
 
-    let input_str = path
-        .to_str()
-        .ok_or_else(|| anyhow!("Invalid input path (non-UTF8)"))?;
-
-    let mut command = Command::new(&ffmpeg_path);
+    let input_str = path.to_str().ok_or_else(|| anyhow!("Invalid input path (non-UTF8)"))?;
+    let mut command = ffmpeg_cmd(&ffmpeg_path);
     command
         .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-copyts",
-            "-i",
-            input_str,
-            "-vn",
-            "-af",
-            "aresample=async=1000:first_pts=0",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-f",
-            "f32le",
-            "pipe:1",
+            "-hide_banner", "-loglevel", "error", "-copyts", "-i", input_str, "-vn",
+            "-af", "aresample=async=1000:first_pts=0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
         ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::piped());
 
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let output = command
-        .output()
-        .map_err(|e| anyhow!("Failed to run ffmpeg decode: {}", e))?;
+    let output = command.output().map_err(|e| anyhow!("Failed to run ffmpeg decode: {}", e))?;
     if !output.status.success() {
-        let stderr_text = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!(
             "FFmpeg decode failed with exit code {}: {}",
             output.status,
-            stderr_text.trim()
+            String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
 
     let raw = output.stdout;
     if raw.len() < 4 {
-        return Err(anyhow!(
-            "FFmpeg produced empty audio output. The input may contain no audio."
-        ));
+        return Err(anyhow!("FFmpeg produced empty audio output. The input may contain no audio."));
     }
 
-    let mut samples: Vec<f32> = raw
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
-    samples = normalize_audio_samples(samples);
+    let samples = normalize_audio_samples(
+        raw.chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+    );
     let duration_seconds = samples.len() as f64 / 16000.0;
-
     if let Some(cb) = &progress_callback {
         cb(100, "FFmpeg decode complete");
     }
-
-    Ok(DecodedAudio {
-        samples,
-        sample_rate: 16000,
-        channels: 1,
-        duration_seconds,
-    })
+    Ok(DecodedAudio { samples, sample_rate: 16000, channels: 1, duration_seconds })
 }
 
-/// Probe lightweight audio metadata (duration, sample rate, channels) via FFmpeg
-/// stderr without decoding audio samples.
 pub fn probe_duration_with_ffmpeg(path: &Path) -> Option<f64> {
     let ffmpeg_path = find_ffmpeg_path()?;
-    let mut command = Command::new(&ffmpeg_path);
-    command
-        .args(["-hide_banner", "-i"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
+    let mut command = ffmpeg_cmd(&ffmpeg_path);
+    command.args(["-hide_banner", "-i"]).arg(path).stdout(Stdio::null());
     let output = command.output().ok()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let marker = "Duration: ";
-    let idx = stderr.find(marker)?;
-    let rest = &stderr[idx + marker.len()..];
-    let token = rest.split(',').next()?.trim();
-    let mut parts = token.split(':');
-    let hours: f64 = parts.next()?.parse().ok()?;
-    let mins: f64 = parts.next()?.parse().ok()?;
-    let secs: f64 = parts.next()?.parse().ok()?;
-    let total = hours * 3600.0 + mins * 60.0 + secs;
+    let rest = &stderr[stderr.find("Duration: ")? + 10..];
+    let mut parts = rest.split(',').next()?.trim().split(':');
+    let total = parts.next()?.parse::<f64>().ok()? * 3600.0
+        + parts.next()?.parse::<f64>().ok()? * 60.0
+        + parts.next()?.parse::<f64>().ok()?;
     (total.is_finite() && total > 0.0).then_some(total)
 }
 
@@ -550,25 +372,11 @@ pub fn decode_audio_file_with_progress(
 
     // FFmpeg preserves AAC features and packet timing that the native path
     // cannot reproduce. Decode its temporary float WAV with Symphonia.
-    // The _temp_wav_guard keeps the temp file alive until decoding completes,
-    // then auto-deletes it when dropped (even on error/panic).
-    let (_temp_wav_guard, decode_path): (Option<tempfile::TempPath>, Cow<'_, Path>) =
-        if needs_ffmpeg_conversion(path) {
-            info!(
-                "Format requires ffmpeg pre-conversion: .{}",
-                path.extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("unknown")
-            );
-            let temp_path = convert_to_wav_with_ffmpeg(path, progress_callback.as_ref())?;
-            let wav_path = temp_path.to_path_buf();
-            (Some(temp_path), Cow::Owned(wav_path))
-        } else {
-            (None, Cow::Borrowed(path))
-        };
-
-    // Open the file (use decode_path which may be the temp WAV)
-    let file = std::fs::File::open(decode_path.as_ref())
+    let temp_wav = needs_ffmpeg_conversion(path)
+        .then(|| convert_to_wav_with_ffmpeg(path, progress_callback.as_ref()))
+        .transpose()?;
+    let decode_path = temp_wav.as_deref().unwrap_or(path);
+    let file = std::fs::File::open(decode_path)
         .map_err(|e| anyhow!("Failed to open audio file '{}': {}", decode_path.display(), e))?;
 
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
