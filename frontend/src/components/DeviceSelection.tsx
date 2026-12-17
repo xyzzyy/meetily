@@ -48,17 +48,14 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
   const [isMonitoring, setIsMonitoring] = useState(false);
   const [showLevels, setShowLevels] = useState(false);
 
-  // Filter devices by type
-  const inputDevices = devices.filter(device => device.device_type === 'Input');
-  const outputDevices = devices.filter(device => device.device_type === 'Output');
+  const inputDevices = devices.filter(d => d.device_type === 'Input');
+  const outputDevices = devices.filter(d => d.device_type === 'Output');
 
   // Fetch available audio devices
   const fetchDevices = async () => {
     try {
       setError(null);
-      const result = await fetchAudioDevices();
-      setDevices(result);
-      console.log('Fetched audio devices:', result);
+      setDevices(await fetchAudioDevices());
     } catch (err) {
       console.error('Failed to fetch audio devices:', err);
       setError('Failed to load audio devices. Please check your system audio settings.');
@@ -68,10 +65,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
     }
   };
 
-  // Load devices on component mount
-  useEffect(() => {
-    fetchDevices();
-  }, []);
+  useEffect(() => { void fetchDevices(); }, []);
 
   // Set up audio level event listener
   useEffect(() => {
