@@ -274,6 +274,53 @@ fn normalize_audio_samples(mut samples: Vec<f32>) -> Vec<f32> {
     samples
 }
 
+/// Decode speaker sample sources on the recording timeline without a temporary WAV.
+pub(crate) fn speaker_samples(path: &Path) -> Result<Vec<f32>> {
+    use std::io::Read;
+    if !needs_ffmpeg_conversion(path) {
+        return Ok(decode_audio_file(path)?.to_whisper_format());
+    }
+    let mut command = Command::new(find_ffmpeg_path().ok_or_else(|| anyhow!("FFmpeg not found"))?);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command
+        .args(["-v", "error", "-copyts", "-i"])
+        .arg(path)
+        .args(["-vn", "-af", "aresample=async=1000:first_pts=0", "-ac", "1",
+            "-ar", "16000", "-f", "f32le", "pipe:1"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut pipe = child.stdout.take().expect("piped FFmpeg output");
+    let mut samples = Vec::new();
+    let mut buf = [0u8; 16384];
+    let mut carry = 0;
+    loop {
+        let read = match pipe.read(&mut buf[carry..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
+        };
+        let end = carry + read;
+        samples.extend(buf[..end].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        carry = end % 4;
+        buf.copy_within(end - carry..end, 0);
+    }
+    if !child.wait()?.success() || carry != 0 || samples.is_empty() {
+        return Err(anyhow!("Could not decode audio for this speaker"));
+    }
+    Ok(normalize_audio_samples(samples))
+}
+
 /// Check if a file extension requires ffmpeg pre-conversion
 fn needs_ffmpeg_conversion(path: &Path) -> bool {
     path.extension()
@@ -789,6 +836,10 @@ mod tests {
                 "-af", "asetpts=PTS+0.5/TB", "-c:a", "aac"])
             .arg(&source).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let samples = speaker_samples(&source).unwrap();
+        assert!(samples.len().abs_diff(24_000) < 960);
+        assert!(samples[..6400].iter().all(|v| v.abs() < 0.001));
+        assert!(samples[9600..14400].iter().any(|v| v.abs() > 0.01));
         let decoded = decode_audio_file(&source).unwrap();
         let rate = decoded.sample_rate as usize;
         assert!((decoded.duration_seconds - 1.5).abs() < 0.06,
