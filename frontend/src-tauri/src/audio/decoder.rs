@@ -163,80 +163,37 @@ fn chunked_resample_with_progress(
         start += chunk_samples;
     }
 
-    let total_chunks = chunk_ranges.len();
-    info!(
-        "Parallel chunked sinc resampling: {} chunks of ~60s each with 100ms cross-fade ({} total samples)",
-        total_chunks,
-        input.len()
-    );
-
-    // Resample all chunks in parallel — each is independent and CPU-bound
-    let resampled_chunks: Vec<Result<Vec<f32>>> = chunk_ranges
-        .par_iter()
-        .map(|&(chunk_start, chunk_end)| {
-            let chunk = &input[chunk_start..chunk_end];
-            resample(chunk, from_rate, to_rate)
+    let total_chunks = input.len().div_ceil(chunk_samples);
+    let chunks: Vec<_> = (0..total_chunks)
+        .into_par_iter()
+        .map(|index| {
+            let start = index * chunk_samples;
+            let end = (start + chunk_samples + overlap_input).min(input.len());
+            resample(&input[start..end], from_rate, to_rate)
         })
         .collect();
 
-    // Merge sequentially with cross-fade (order-dependent, must be serial)
     let mut output = Vec::with_capacity(estimated_output);
-    for (chunk_idx, result) in resampled_chunks.into_iter().enumerate() {
-        match result {
-            Ok(resampled) => {
-                if chunk_idx == 0 {
-                    output.extend_from_slice(&resampled);
-                } else {
-                    // Cross-fade the overlap region with the tail of the previous output
-                    let fade_len = overlap_output.min(resampled.len()).min(output.len());
-                    if fade_len > 0 {
-                        let out_start = output.len() - fade_len;
-                        for i in 0..fade_len {
-                            let t = i as f32 / fade_len as f32;
-                            output[out_start + i] =
-                                output[out_start + i] * (1.0 - t) + resampled[i] * t;
-                        }
-                        if fade_len < resampled.len() {
-                            output.extend_from_slice(&resampled[fade_len..]);
-                        }
-                    } else {
-                        output.extend_from_slice(&resampled);
-                    }
-                }
-            }
-            Err(e) => {
-                warn!(
-                    "Resampling failed on chunk {}/{}: {}, falling back to single-pass sinc resampler",
-                    chunk_idx + 1,
-                    total_chunks,
-                    e
-                );
+    for (index, result) in chunks.into_iter().enumerate() {
+        let samples = match result {
+            Ok(samples) => samples,
+            Err(error) => {
+                warn!("Resampling chunk {} failed: {error}. Retrying in one pass.", index + 1);
                 return resample_audio(input, from_rate, to_rate);
             }
+        };
+        let fade_len = overlap_output.min(samples.len()).min(output.len());
+        let start = output.len() - fade_len;
+        for i in 0..fade_len {
+            let t = i as f32 / fade_len as f32;
+            output[start + i] = output[start + i] * (1.0 - t) + samples[i] * t;
         }
-
+        output.extend_from_slice(&samples[fade_len..]);
         if let Some(callback) = &progress_callback {
-            let progress_pct = ((chunk_idx + 1) as f64 / total_chunks as f64) * 100.0;
-            if (chunk_idx + 1) % 10 == 0 || chunk_idx + 1 == total_chunks {
-                info!(
-                    "Resampling progress: {}/{} chunks ({:.0}%)",
-                    chunk_idx + 1,
-                    total_chunks,
-                    progress_pct
-                );
-            }
-            callback(
-                progress_pct as u32,
-                &format!("Resampling audio: {:.0}%", progress_pct),
-            );
+            let percent = (index + 1) as f64 / total_chunks as f64 * 100.0;
+            callback(percent as u32, &format!("Resampling audio: {percent:.0}%"));
         }
     }
-
-    info!(
-        "Parallel chunked sinc resampling complete: {} -> {} samples",
-        input.len(),
-        output.len()
-    );
     output
 }
 
