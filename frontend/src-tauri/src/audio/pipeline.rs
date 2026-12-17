@@ -379,6 +379,7 @@ impl AudioMixerRingBuffer {
         if !self.can_mix() {
             return None;
         }
+        // Pad a short window with silence. Repeating the last sample causes artifacts.
         let n = self.window_size_samples;
         let drain_padded = |buf: &mut VecDeque<f32>| -> Vec<f32> {
             let take = buf.len().min(n);
@@ -401,6 +402,8 @@ impl ProfessionalAudioMixer {
         (0..max_len)
             .map(|i| {
                 let sum = mic_window.get(i).copied().unwrap_or(0.0) + sys_window.get(i).copied().unwrap_or(0.0);
+                // Scale down proportionally instead of hard clipping, which sounds
+                // like "radio breaks".
                 let abs = sum.abs();
                 if abs > 1.0 { sum / abs } else { sum }
             })
@@ -448,8 +451,15 @@ impl AudioCapture {
         channels: u16,
         device_type: DeviceType,
     ) -> Self {
+        // The pipeline expects 48 kHz, but Bluetooth devices often report 8, 16 or 44.1 kHz.
         const TARGET_SAMPLE_RATE: u32 = 48000;
         let needs_resampling = sample_rate != TARGET_SAMPLE_RATE;
+        if needs_resampling {
+            warn!(
+                "[{:?}] Audio device '{}' reports {} Hz; resampling to {} Hz",
+                device_type, device.name, sample_rate, TARGET_SAMPLE_RATE
+            );
+        }
 
         let (noise_suppressor, high_pass_filter, normalizer) = if matches!(device_type, DeviceType::Microphone) {
             let ns = if super::RNNOISE_APPLY_ENABLED {
@@ -468,6 +478,8 @@ impl AudioCapture {
             (None, None, None)
         };
 
+        // Keep one resampler for the stream. A new resampler per chunk amplifies
+        // energy and gives wrong output sizes. It buffers variable-size input.
         let resampler = if needs_resampling {
             let ratio = TARGET_SAMPLE_RATE as f64 / sample_rate as f64;
             let (sinc_len, interpolation, oversampling) = if ratio >= 2.0 || ratio <= 0.5 {
@@ -709,6 +721,9 @@ impl AudioCapture {
             source_activity: None,
         };
 
+        // Raw streams go only to transcription. Only the mixed audio from
+        // AudioPipeline is saved, so the recording has no echo. The state keeps
+        // its sender open after recording stops, so finish() can drain.
         if let Err(e) = self.state.send_captured_chunk(audio_chunk) {
             if e.to_string().contains("Audio pipeline not ready") {
                 return;
@@ -823,6 +838,14 @@ impl AudioPipeline {
         sample_rate: u32,
         system_available: bool,
     ) -> Result<Self> {
+        // Redemption time is how long a silence must last before the VAD closes a
+        // speech segment, so it sets the length of the clips sent to the ASR engine.
+        // 400ms split a 26-minute meeting into 322 requests with a median of 3.5s.
+        // Whisper zero-pads short clips and then returns memorised subtitle text
+        // ("subscribe to the channel") instead of speech. 47% of measured segment
+        // boundaries sat at 0.42-0.75s. The batch value (2000ms) kept a segment open
+        // indefinitely under continuous system audio and withheld live transcripts,
+        // so live and batch deliberately diverge. See the constant's doc comment.
         let vad_processor = ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
         let source_gate = SourceGatedInput::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
         Ok(Self {
