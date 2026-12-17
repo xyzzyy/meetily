@@ -408,8 +408,7 @@ pub(crate) fn use_mixed_capture(audio: &EnhancementAudio) -> bool {
     false
 }
 
-/// Detect speech on each retained input. A quiet microphone must not change
-/// the words decoded from the system input. Keep both inputs on one timeline.
+#[cfg(test)]
 pub(crate) fn recognition_inputs(
     audio: &EnhancementAudio,
     engine: super::common::BatchEngine,
@@ -652,8 +651,7 @@ fn outside_inputs(
         .collect()
 }
 
-/// Use the full-quality batch conversion for every engine. Capture-rate audio
-/// is resampled once; retained 16 kHz source tracks need no extra conversion.
+#[cfg(test)]
 pub(crate) fn recognition_speech_segments(
     decoded: &super::decoder::DecodedAudio,
     pause_ms: u32,
@@ -1115,6 +1113,7 @@ async fn restore_core(core: &SqlitePool, publication: &Publication) -> Result<()
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn publish(
     core: &SqlitePool,
     feature: &SqlitePool,
