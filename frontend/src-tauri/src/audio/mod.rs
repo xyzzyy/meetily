@@ -58,7 +58,7 @@ pub use devices::{
 // Export new simplified components
 pub use buffer_pool::{AudioBufferPool, PooledBuffer};
 pub use device_monitor::{AudioDeviceMonitor, DeviceEvent, DeviceMonitorType};
-pub use encode::{encode_single_audio, AudioInput};
+pub use encode::encode_single_audio;
 pub use hardware_detector::{AdaptiveWhisperConfig, GpuType, HardwareProfile, PerformanceTier};
 pub use pipeline::AudioPipelineManager;
 pub use recording_commands::{
