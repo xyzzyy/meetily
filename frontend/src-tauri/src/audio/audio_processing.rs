@@ -369,6 +369,21 @@ pub fn audio_to_mono(audio: &[f32], channels: u16) -> Vec<f32> {
     // interference resulting in near-zero output.
     let effective_channels = if channels > 2 { 2 } else { channels };
 
+    // Iterate over the audio slice in chunks, each containing `channels` samples
+    for chunk in audio.chunks(channels as usize) {
+        // Sum only the first effective_channels (typically 1-2 for mic arrays)
+        let sum: f32 = chunk.iter().take(effective_channels as usize).sum();
+
+        // Calculate the average mono sample using effective channel count
+        let mono_sample = sum / effective_channels as f32;
+
+        // Store the computed mono sample
+        mono_samples.push(mono_sample);
+    }
+
+    mono_samples
+}
+
 pub fn spectral_subtraction(audio: &[f32], d: f32) -> Result<Vec<f32>> {
     let mut real_planner = RealFftPlanner::<f32>::new();
     let window_size = 1600; // 16k sample rate - 100ms
@@ -440,21 +455,6 @@ pub fn average_noise_spectrum(audio: &[f32]) -> f32 {
     }
 
     total_sum / audio.len() as f32
-}
-
-    // Iterate over the audio slice in chunks, each containing `channels` samples
-    for chunk in audio.chunks(channels as usize) {
-        // Sum only the first effective_channels (typically 1-2 for mic arrays)
-        let sum: f32 = chunk.iter().take(effective_channels as usize).sum();
-
-        // Calculate the average mono sample using effective channel count
-        let mono_sample = sum / effective_channels as f32;
-
-        // Store the computed mono sample
-        mono_samples.push(mono_sample);
-    }
-
-    mono_samples
 }
 
 /// High-quality audio resampling with adaptive parameters based on sample rate ratio
@@ -752,6 +752,14 @@ pub fn write_transcript_json_to_file(
 #[cfg(test)]
 mod terminal_drain_tests {
     use super::*;
+
+    #[test]
+    fn mono_conversion_ignores_auxiliary_channels() {
+        let frames = [0.75, 0.25, -1.0, -0.5, 0.0, 1.0];
+        assert_eq!(audio_to_mono(&frames, 3), vec![0.5, -0.25]);
+        assert_eq!(average_noise_spectrum(&[0.5, -0.5]), 0.25);
+        assert!(spectral_subtraction(&[], 0.0).unwrap().is_empty());
+    }
 
     #[test]
     fn limiter_keeps_every_sample_without_delay() {
