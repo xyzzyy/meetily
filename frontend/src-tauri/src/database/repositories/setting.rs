@@ -24,6 +24,9 @@ fn summary_key(provider: &str) -> Result<Option<&'static str>, sqlx::Error> {
 fn transcript_key(provider: &str) -> Result<Option<&'static str>, sqlx::Error> {
     Ok(Some(match provider {
         "localWhisper" => "whisperApiKey",
+        // Local models do not use an API key. FUN-ASR used to fall through
+        // to the error arm, which made api_get_transcript_config fail for
+        // every saved FUN-ASR configuration.
         "parakeet" | "funasr" | "nemotron" | "cohere" => return Ok(None),
         "deepgram" => "deepgramApiKey",
         "elevenLabs" => "elevenLabsApiKey",
