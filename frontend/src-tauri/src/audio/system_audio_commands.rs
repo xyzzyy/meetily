@@ -1,13 +1,7 @@
-use tauri::{command, AppHandle, Emitter, State};
 use crate::audio::{
-    start_system_audio_capture, list_system_audio_devices, check_system_audio_permissions,
-    SystemAudioDetector, SystemAudioEvent, new_system_audio_callback
+    check_system_audio_permissions, list_system_audio_devices, start_system_audio_capture,
 };
-use std::sync::{Arc, Mutex};
-use anyhow::Result;
-
-// Global state for system audio detector
-type SystemAudioDetectorState = Arc<Mutex<Option<SystemAudioDetector>>>;
+use tauri::command;
 
 /// Start system audio capture (for capturing system output audio)
 #[command]
@@ -33,84 +27,6 @@ pub async fn list_system_audio_devices_command() -> Result<Vec<String>, String> 
 pub async fn check_system_audio_permissions_command() -> bool {
     check_system_audio_permissions()
 }
-
-/// Start monitoring system audio usage by other applications
-#[command]
-pub async fn start_system_audio_monitoring(
-    app_handle: AppHandle,
-    detector_state: State<'_, SystemAudioDetectorState>
-) -> Result<(), String> {
-    let mut detector_guard = detector_state.lock()
-        .map_err(|e| format!("Failed to acquire detector lock: {}", e))?;
-
-    if detector_guard.is_some() {
-        return Err("System audio monitoring is already active".to_string());
-    }
-
-    let mut detector = SystemAudioDetector::new();
-
-    // Create callback that emits events to the frontend
-    let callback = new_system_audio_callback(move |event| {
-        match event {
-            SystemAudioEvent::SystemAudioStarted(apps) => {
-                log::info!("System audio started; app_count={}", apps.len());
-                #[cfg(debug_assertions)]
-                log::debug!("System audio processes: {:?}", apps);
-                let _ = app_handle.emit("system-audio-started", apps);
-            }
-            SystemAudioEvent::SystemAudioStopped => {
-                let _ = app_handle.emit("system-audio-stopped", ());
-                log::info!("System audio stopped");
-            }
-        }
-    });
-
-    detector.start(callback);
-    *detector_guard = Some(detector);
-
-    Ok(())
-}
-
-/// Stop monitoring system audio usage
-#[command]
-pub async fn stop_system_audio_monitoring(
-    detector_state: State<'_, SystemAudioDetectorState>
-) -> Result<(), String> {
-    let mut detector_guard = detector_state.lock()
-        .map_err(|e| format!("Failed to acquire detector lock: {}", e))?;
-
-    if let Some(mut detector) = detector_guard.take() {
-        detector.stop();
-        Ok(())
-    } else {
-        Err("System audio monitoring is not active".to_string())
-    }
-}
-
-/// Get the current status of system audio monitoring
-#[command]
-pub async fn get_system_audio_monitoring_status(
-    detector_state: State<'_, SystemAudioDetectorState>
-) -> Result<bool, String> {
-    let detector_guard = detector_state.lock()
-        .map_err(|e| format!("Failed to acquire detector lock: {}", e))?;
-
-    Ok(detector_guard.is_some())
-}
-
-/// Initialize the system audio detector state in Tauri app
-pub fn init_system_audio_state() -> SystemAudioDetectorState {
-    Arc::new(Mutex::new(None))
-}
-
-// Event payload types for frontend
-#[derive(serde::Serialize, Clone)]
-pub struct SystemAudioStartedPayload {
-    pub apps: Vec<String>,
-}
-
-#[derive(serde::Serialize, Clone)]
-pub struct SystemAudioStoppedPayload;
 
 #[cfg(test)]
 mod tests {

@@ -10,9 +10,8 @@ pub mod capture;
 pub mod devices;
 pub mod permissions;
 
-// NEW: Device detection and diagnostics for adaptive buffering
+// Device detection for adaptive buffering
 pub mod device_detection;
-pub mod diagnostics;
 pub mod ffmpeg_mixer; // NEW: FFmpeg-style adaptive audio mixer
 
 // New simplified audio system
@@ -35,7 +34,6 @@ pub mod simple_level_monitor;
 pub(crate) mod source_gate;
 pub mod stream;
 pub mod system_audio_commands;
-pub mod system_detector; // NEW: Playback device detection for BT warnings
 
 // Transcription module (provider abstraction, engine management, worker pool)
 pub mod transcription;
@@ -66,16 +64,10 @@ pub use capture::{
     SystemAudioCapture, SystemAudioStream,
 };
 
-// Export system audio detection functionality
-pub use system_detector::{
-    new_system_audio_callback, SystemAudioCallback, SystemAudioDetector, SystemAudioEvent,
-};
-
 // Export system audio commands
 pub use system_audio_commands::{
-    check_system_audio_permissions_command, get_system_audio_monitoring_status,
-    init_system_audio_state, list_system_audio_devices_command, start_system_audio_capture_command,
-    start_system_audio_monitoring, stop_system_audio_monitoring,
+    check_system_audio_permissions_command,
+    list_system_audio_devices_command, start_system_audio_capture_command,
 };
 
 // Export new simplified components
@@ -98,12 +90,8 @@ pub use recording_state::{
 };
 pub use stream::AudioStreamManager;
 
-// Export device detection and diagnostics
+// Export device detection
 pub use device_detection::{calculate_buffer_timeout, InputDeviceKind};
-pub use diagnostics::{
-    log_buffer_health, log_detection_summary, log_device_capabilities, log_mixer_status,
-    log_performance_summary,
-};
 
 // Export FFmpeg mixer
 pub use ffmpeg_mixer::{BufferStats, FFmpegAudioMixer, RNNOISE_APPLY_ENABLED};
