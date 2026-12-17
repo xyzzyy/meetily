@@ -39,7 +39,7 @@ for (const result of ['stopped', 'already_stopping', 'not_active']) {
     const initiate = mock(() => {});
     await act(async () => {
       renderer = create(<RecordingControls isRecording barHeights={[]} onRecordingStop={postprocess}
-        onRecordingStart={() => {}} onTranscriptReceived={() => {}}
+        onRecordingStart={() => {}}
         isRecordingDisabled={false} isParentProcessing={false} onStopInitiated={initiate} />);
     });
     await act(async () => {
@@ -60,7 +60,7 @@ test('owner completion waits for the native stop and preserves errors', async ()
     const postprocess = mock(() => {});
     await act(async () => {
       renderer = create(<RecordingControls isRecording barHeights={[]} onRecordingStop={postprocess}
-        onRecordingStart={() => {}} onTranscriptReceived={() => {}}
+        onRecordingStart={() => {}}
         isRecordingDisabled={false} isParentProcessing={false} />);
     });
     await act(async () => { renderer!.root.findAllByType('button')[1].props.onClick(); });
@@ -83,7 +83,7 @@ for (const message of [
   test(`Start preserves migration repair guidance: ${message}`, async () => {
     await act(async () => {
       renderer = create(<RecordingControls isRecording={false} barHeights={[]} onRecordingStop={() => {}}
-        onRecordingStart={() => { throw new Error(message); }} onTranscriptReceived={() => {}}
+        onRecordingStart={() => { throw new Error(message); }}
         isRecordingDisabled={false} isParentProcessing={false} />);
     });
     await act(async () => { renderer!.root.findAllByType('button')[0].props.onClick(); });
@@ -96,7 +96,7 @@ test('global stopping keeps the processing indicator after a losing Stop', async
   globalStopping = false;
   const postprocess = mock(() => {});
   const props = { isRecording: true, barHeights: [], onRecordingStop: postprocess,
-    onRecordingStart: () => {}, onTranscriptReceived: () => {},
+    onRecordingStart: () => {},
     isRecordingDisabled: false, isParentProcessing: false };
   await act(async () => { renderer = create(<RecordingControls {...props} />); });
   await act(async () => { renderer!.root.findAllByType('button')[1].props.onClick(); });
