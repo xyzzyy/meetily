@@ -42,7 +42,6 @@ pub mod api;
 pub mod audio;
 pub mod config;
 pub mod custom_openai;
-pub mod console_utils;
 pub mod database;
 pub mod diarization;
 pub mod groq;
@@ -845,9 +844,6 @@ pub fn run() {
             audio::incremental_saver::recover_audio_from_checkpoints,
             audio::incremental_saver::cleanup_checkpoints,
             audio::incremental_saver::has_audio_checkpoints,
-            console_utils::show_console,
-            console_utils::hide_console,
-            console_utils::toggle_console,
             ollama::get_ollama_models,
             ollama::get_ollama_download_status,
             ollama::pull_ollama_model,
