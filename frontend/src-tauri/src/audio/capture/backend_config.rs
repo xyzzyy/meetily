@@ -160,6 +160,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accepts_current_and_legacy_backend_ids() {
+        assert!(AudioCaptureBackend::from_string(&get_current_backend().to_string()).is_some());
+        assert!(AudioCaptureBackend::from_string("screencapturekit").is_some());
+        assert!(AudioCaptureBackend::from_string("unknown").is_none());
+        #[cfg(target_os = "macos")]
+        assert!(AudioCaptureBackend::from_string("Core_Audio").is_some());
+    }
+
+    #[test]
     fn test_backend_to_string() {
         assert_eq!(AudioCaptureBackend::ScreenCaptureKit.to_string(), "screencapturekit");
         #[cfg(target_os = "macos")]
