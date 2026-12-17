@@ -52,6 +52,14 @@ function dialog(provider, loading = false, selected = true, supported = true, ch
       vm.runInNewContext(compiledHelper.outputText, { require, module: helper, exports: helper.exports });
       return helper.exports;
     }
+    if (name === '../TranscriptionOptionsFields') {
+      const helper = { exports: {} };
+      const helperSource = fs.readFileSync(new URL('../../src/components/TranscriptionOptionsFields.tsx', import.meta.url), 'utf8');
+      const compiledHelper = ts.transpileModule(helperSource, { compilerOptions: { module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX } });
+      vm.runInNewContext(compiledHelper.outputText, { require, module: helper, exports: helper.exports });
+      return helper.exports;
+    }
     if (name === '@/constants/languages') return { LANGUAGES: [] };
     if (name === '@/contexts/EnhancementRunContext') return { useEnhancementRun: () => ({ run: options.run ?? null,
       markStarted: id => runCalls.push(['markStarted', id]), markStartFailed: id => runCalls.push(['markStartFailed', id]),
