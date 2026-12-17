@@ -20,12 +20,10 @@ pub mod device_monitor; // NEW: Device disconnect/reconnect monitoring
 pub mod diarization_stems;
 pub mod hardware_detector;
 pub mod incremental_saver; // NEW: Incremental audio saving with checkpoints
-pub mod level_monitor;
 pub(crate) mod lifecycle;
 mod capture_resampler;
 pub mod pipeline;
 pub mod playback_monitor;
-pub mod post_processor;
 pub mod recording_commands;
 pub mod recording_manager;
 pub mod recording_preferences;
@@ -76,9 +74,7 @@ pub use buffer_pool::{AudioBufferPool, PooledBuffer};
 pub use device_monitor::{AudioDeviceMonitor, DeviceEvent, DeviceMonitorType};
 pub use encode::{encode_single_audio, AudioInput};
 pub use hardware_detector::{AdaptiveWhisperConfig, GpuType, HardwareProfile, PerformanceTier};
-pub use level_monitor::{AudioLevelData, AudioLevelMonitor, AudioLevelUpdate};
 pub use pipeline::AudioPipelineManager;
-pub use post_processor::{PostProcessRequest, PostProcessResponse, PostProcessor};
 pub use recording_commands::{
     is_recording, start_recording, start_recording_with_devices,
     stop_recording, RecordingArgs, TranscriptUpdate,
