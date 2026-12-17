@@ -136,6 +136,11 @@ fn finish_whisper_format(
 /// CPU-bound, making this ideal for data parallelism.
 ///
 /// Falls back to [`resample_audio`] (single-pass sinc) if any chunk fails.
+fn chunk_range(index: usize, chunk_samples: usize, overlap: usize, len: usize) -> (usize, usize) {
+    let start = index * chunk_samples;
+    (start, (start + chunk_samples + overlap).min(len))
+}
+
 fn chunked_resample_with_progress(
     input: &[f32],
     from_rate: u32,
@@ -154,21 +159,11 @@ fn chunked_resample_with_progress(
     let overlap_output = (overlap_input as f64 * ratio) as usize;
     let estimated_output = (input.len() as f64 * ratio) as usize + 1024;
 
-    // Build overlapping chunk boundaries
-    let mut chunk_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut start = 0usize;
-    while start < input.len() {
-        let end = (start + chunk_samples + overlap_input).min(input.len());
-        chunk_ranges.push((start, end));
-        start += chunk_samples;
-    }
-
     let total_chunks = input.len().div_ceil(chunk_samples);
     let chunks: Vec<_> = (0..total_chunks)
         .into_par_iter()
         .map(|index| {
-            let start = index * chunk_samples;
-            let end = (start + chunk_samples + overlap_input).min(input.len());
+            let (start, end) = chunk_range(index, chunk_samples, overlap_input, input.len());
             resample(&input[start..end], from_rate, to_rate)
         })
         .collect();
@@ -932,6 +927,23 @@ mod tests {
                 "Sample {} out of expected range",
                 sample
             );
+        }
+    }
+
+    #[test]
+    fn chunk_ranges_match_the_previous_loop_at_chunk_boundaries() {
+        let (chunk, overlap) = (60 * 48_000usize, 4_800usize);
+        for len in [chunk - 1, chunk, chunk + 1, 2 * chunk - 1, 2 * chunk, 2 * chunk + 1, 1] {
+            let mut old = Vec::new();
+            let mut start = 0usize;
+            while start < len {
+                old.push((start, (start + chunk + overlap).min(len)));
+                start += chunk;
+            }
+            let new: Vec<_> = (0..len.div_ceil(chunk))
+                .map(|i| chunk_range(i, chunk, overlap, len))
+                .collect();
+            assert_eq!(old, new, "len={len}");
         }
     }
 
