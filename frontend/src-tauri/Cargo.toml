@@ -75,12 +75,6 @@ uuid = { version = "1.0", features = ["v4", "serde"] }
 # Cross-platform audio capture
 cpal = "0.15.3"
 
-# Wav encoding - now using manual WAV creation instead of hound
-# hound = "3.5"
-
-# Cli ! shouldn't be required if using as lib
-clap = { version = "4.3", features = ["derive"] }
-
 # Dates
 chrono = { version = "0.4.31", features = ["serde"] }
 
@@ -117,7 +111,6 @@ reqwest = { version = "0.11", features = ["blocking", "multipart", "json", "stre
 
 # crossbeam
 crossbeam = "0.8.4"
-dashmap = "6.1.0"
 
 # Directories
 dirs = "5.0.1"
@@ -171,7 +164,6 @@ time = { version = "0.3", features = ["formatting"] }
 reqwest = { version = "0.11", features = ["multipart", "json"] }
 core-graphics = "0.23"
 cidre = { git = "https://github.com/yury/cidre", rev = "a9587fa", features = ["av"] }
-dasp = "0.11.0"
 futures-channel = "0.3.31"
 
 # PERFORMANCE: Enable Metal GPU + CoreML acceleration automatically on macOS
@@ -207,10 +199,6 @@ libpulse-binding = "2.30.1"
 [dev-dependencies]
 tauri = { version = "2.6.2", features = ["test"] }
 tempfile = "3.3.0"
-infer = "0.15"
-criterion = { version = "0.5.1", features = ["async_tokio"] }
-memory-stats = "1.0"
-strsim = "0.10.0"
 futures = "0.3.31"
 
 [patch.crates-io]
