@@ -52,7 +52,6 @@ pub mod http;
 mod gguf_server;
 pub mod ollama;
 pub mod onboarding;
-pub mod openrouter;
 pub mod parakeet_engine;
 pub mod funasr_engine;
 pub mod nemotron;
@@ -874,7 +873,7 @@ pub fn run() {
             summary::summary_engine::commands::builtin_ai_is_model_ready,
             summary::summary_engine::commands::builtin_ai_get_available_summary_model,
             summary::summary_engine::commands::builtin_ai_get_recommended_model,
-            openrouter::get_openrouter_models,
+            cloud_models::get_openrouter_models,
             audio::recording_preferences::get_recording_preferences,
             audio::recording_preferences::set_recording_preferences,
             audio::recording_preferences::get_default_recordings_folder_path,
