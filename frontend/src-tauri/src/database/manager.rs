@@ -7,19 +7,18 @@ use std::time::Duration;
 
 use super::recovery;
 
-/// Connection options for the core database. WAL with `synchronous = NORMAL`
-/// cannot corrupt the database; an operating-system crash can lose only the
-/// most recent commits. The larger page cache and memory map keep transcript
-/// paging and search reads fast while a recording writes.
+/// Connection options for the core database. The app sets WAL mode itself
+/// because sqlx keeps the journal mode stored in the file, and a new database
+/// would otherwise use the rollback journal, where a write blocks every read.
+/// `synchronous = FULL` syncs the WAL at each commit, so a saved meeting
+/// survives a power loss. `NORMAL` was measured and gave no gain, because the
+/// app commits only a few times per meeting.
 pub(crate) fn tuned_sqlite_options(path: &Path) -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .filename(path)
         .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
+        .synchronous(SqliteSynchronous::Full)
         .busy_timeout(Duration::from_secs(5))
-        .pragma("cache_size", "-32000")
-        .pragma("temp_store", "MEMORY")
-        .pragma("mmap_size", "268435456")
 }
 
 #[derive(Clone)]
@@ -273,11 +272,8 @@ mod tests {
         for connection in [&mut *first, &mut *second] {
             for (pragma, expected) in [
                 ("journal_mode", "wal"),
-                ("synchronous", "1"),
+                ("synchronous", "2"),
                 ("busy_timeout", "5000"),
-                ("cache_size", "-32000"),
-                ("temp_store", "2"),
-                ("mmap_size", "268435456"),
                 ("foreign_keys", "1"),
             ] {
                 let row = sqlx::query(&format!("PRAGMA {pragma}"))
