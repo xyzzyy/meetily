@@ -82,7 +82,7 @@ function makePanel(overrides = {}, command = async () => undefined, extraProps =
   });
   const props = {
     meetingId: 'meeting', meetingFolderPath: '/retained-audio', isRecording: false,
-    transcripts: [{ id: 'r1', text: 'Example', audio_start_time: 0 }],
+    segments: [{ id: 'r1', text: 'Example', audio_start_time: 0 }],
     customPrompt: '', onPromptChange() {}, onCopyTranscript() {}, onOpenMeetingFolder() {},
     ...extraProps,
   };
@@ -135,7 +135,7 @@ const attribute = tree => nodes(tree).find(node => node.type === 'SpeakerAttribu
   await settle();
   assert.equal(panel.states.get('diarizationStatus'), savedStatus);
   assert.equal(panel.states.get('speakers'), savedSpeakers);
-  assert.equal(refetches, 2);
+  assert.equal(refetches, 0, "The pagination listener already refreshes the transcript on completion");
 }
 
 // Attributing shows pending state, prevents duplicate commands, and permits a
@@ -178,7 +178,7 @@ const attribute = tree => nodes(tree).find(node => node.type === 'SpeakerAttribu
 // Overlap-only and unlabelled transcripts must keep a route back to correction.
 for (const overlap of [true, false]) {
   const panel = makePanel({}, async () => [], {
-    transcripts: [{ id: 'r1', text: 'Example', audio_start_time: 0, is_overlap: overlap,
+    segments: [{ id: 'r1', text: 'Example', audio_start_time: 0, is_overlap: overlap,
       speaker_id: null, speaker_label: overlap ? 'Multiple speakers' : null }],
   });
   button(panel.render(), 'Correct rows').props.onClick();
@@ -286,7 +286,7 @@ for (const currentStatus of ['processing', 'preparing_models', 'rebuilding_windo
 {
   const blueAlice = { ...alice, speakerColor: '#2563eb' };
   const panel = makePanel({ speakers: [blueAlice] }, async () => [], {
-    transcripts: [{ id: 'r1', text: 'Example', speaker_id: 'alice', speaker_color: '#2563eb' }],
+    segments: [{ id: 'r1', text: 'Example', speaker_id: 'alice', speaker_color: '#2563eb' }],
   });
   const picker = tree => nodes(tree).find(node => node.type === 'SpeakerColorPicker');
   assert.equal(await picker(panel.render()).props.onChange('#be185d'), true);
