@@ -909,14 +909,9 @@ impl ParakeetEngine {
             .await
             .map_err(|error| anyhow!("Failed to create model directory: {}", error))?;
 
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("Meetily/", env!("CARGO_PKG_VERSION")))
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(1)
-            .timeout(Duration::from_secs(3600))
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|error| anyhow!("Failed to create HTTP client: {}", error))?;
+        // The shared download client has no total timeout; the 30-second
+        // stall timeout below stops a download that receives no data.
+        let client = crate::http::download_client();
         let total_bytes: u64 = artifacts.iter().map(|artifact| artifact.exact_bytes).sum();
         let download_started = Instant::now();
         let mut confirmed_bytes = 0u64;
@@ -961,7 +956,7 @@ impl ParakeetEngine {
             let range_start = (local_bytes > 0 && local_bytes < artifact.exact_bytes)
                 .then_some(local_bytes);
             let response = self
-                .send_download_request(&client, &file_url, range_start, active_download)
+                .send_download_request(client, &file_url, range_start, active_download)
                 .await?;
 
             let (response, mut artifact_bytes, append) = match range_start {
@@ -988,7 +983,7 @@ impl ParakeetEngine {
                     reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
                         Self::validate_unsatisfied_response(&response, artifact.exact_bytes)?;
                         let retry = self
-                            .send_download_request(&client, &file_url, None, active_download)
+                            .send_download_request(client, &file_url, None, active_download)
                             .await?;
                         Self::validate_full_response(&retry, artifact.exact_bytes)?;
                         (retry, 0, false)
