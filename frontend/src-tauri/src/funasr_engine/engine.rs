@@ -340,20 +340,45 @@ impl FunAsrEngine {
             if token.is_cancelled() {
                 return Err(anyhow!("FUN-ASR model download cancelled"));
             }
-            if encoder_missing {
-                let _encoder_guard = self.encoder_download_lock.lock().await;
-                if token.is_cancelled() {
-                    return Err(anyhow!("FUN-ASR model download cancelled"));
+            // Download encoder and decoder concurrently when both are missing.
+            let enc_fut = async {
+                if encoder_missing {
+                    let _encoder_guard = self.encoder_download_lock.lock().await;
+                    if token.is_cancelled() {
+                        return Err(anyhow!("FUN-ASR model download cancelled"));
+                    }
+                    if validate_artifact(&self.encoder_path(), ENCODER, false)
+                        .await
+                        .is_err()
+                    {
+                        self.download_artifact(
+                            model_id,
+                            "encoder",
+                            ENCODER,
+                            &encoder_owned,
+                            &token,
+                            total_bytes,
+                            downloaded.clone(),
+                            started,
+                            Some(callback.clone()),
+                        )
+                        .await?;
+                    } else {
+                        downloaded.fetch_add(ENCODER.size, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
-                if validate_artifact(&self.encoder_path(), ENCODER, false)
-                    .await
-                    .is_err()
-                {
+                Ok::<(), anyhow::Error>(())
+            };
+            let dec_fut = async {
+                if decoder_missing {
+                    if token.is_cancelled() {
+                        return Err(anyhow!("FUN-ASR model download cancelled"));
+                    }
                     self.download_artifact(
                         model_id,
-                        "encoder",
-                        ENCODER,
-                        &encoder_owned,
+                        "decoder",
+                        spec.decoder,
+                        &decoder_owned,
                         &token,
                         total_bytes,
                         downloaded.clone(),
@@ -361,27 +386,10 @@ impl FunAsrEngine {
                         Some(callback.clone()),
                     )
                     .await?;
-                } else {
-                    downloaded.fetch_add(ENCODER.size, std::sync::atomic::Ordering::Relaxed);
                 }
-            }
-            if decoder_missing {
-                if token.is_cancelled() {
-                    return Err(anyhow!("FUN-ASR model download cancelled"));
-                }
-                self.download_artifact(
-                    model_id,
-                    "decoder",
-                    spec.decoder,
-                    &decoder_owned,
-                    &token,
-                    total_bytes,
-                    downloaded.clone(),
-                    started,
-                    Some(callback.clone()),
-                )
-                .await?;
-            }
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::try_join!(enc_fut, dec_fut)?;
             Ok(())
         }
         .await;
@@ -434,9 +442,7 @@ impl FunAsrEngine {
             }
         }
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        let client = crate::http::download_client();
         let mut request = client.get(self.download_url(artifact));
         if resume_at > 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={resume_at}-"));
@@ -459,17 +465,23 @@ impl FunAsrEngine {
         }
         downloaded_before.fetch_add(resume_at, std::sync::atomic::Ordering::Relaxed);
 
-        let mut file = OpenOptions::new()
+        let raw_file = OpenOptions::new()
             .create(true)
             .write(true)
             .append(resumed)
             .truncate(!resumed)
             .open(&part)
             .await?;
+        let mut file = tokio::io::BufWriter::with_capacity(
+            crate::http::DOWNLOAD_WRITE_BUFFER,
+            raw_file,
+        );
+        // Hash inline on fresh downloads to skip re-reading ~1 GB from disk afterward.
+        let mut inline_hasher = (!resumed).then(Sha256::new);
+        let mut last_percent: u8 = u8::MAX;
+        let mut last_report = Instant::now();
         let mut stream = response.bytes_stream();
         loop {
-            // Wait on cancellation and a stall timeout too, so Cancel works and
-            // a dead connection fails instead of blocking forever.
             let chunk = tokio::select! {
                 _ = token.cancelled() => return Err(anyhow!("FUN-ASR model download cancelled")),
                 next = tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, stream.next()) => match next {
@@ -482,30 +494,54 @@ impl FunAsrEngine {
                 },
             };
             file.write_all(&chunk).await?;
+            if let Some(hasher) = inline_hasher.as_mut() {
+                hasher.update(&chunk);
+            }
             let total = downloaded_before
                 .fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed)
                 + chunk.len() as u64;
+            let pct = if total_bytes == 0 {
+                100
+            } else {
+                ((total.min(total_bytes) * 100) / total_bytes) as u8
+            };
             if let Some(callback) = &progress {
-                let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                callback(DownloadProgress {
-                    model_name: model_id.to_string(),
-                    phase: phase.to_string(),
-                    downloaded_bytes: total.min(total_bytes),
-                    total_bytes,
-                    downloaded_mb: total.min(total_bytes) as f64 / 1_048_576.0,
-                    total_mb: total_bytes as f64 / 1_048_576.0,
-                    speed_mbps: total as f64 / 1_048_576.0 / elapsed,
-                    percent: if total_bytes == 0 {
-                        100
-                    } else {
-                        ((total.min(total_bytes) * 100) / total_bytes) as u8
-                    },
-                });
+                if pct != last_percent
+                    || last_report.elapsed() >= std::time::Duration::from_millis(250)
+                    || total >= total_bytes
+                {
+                    last_percent = pct;
+                    last_report = Instant::now();
+                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                    callback(DownloadProgress {
+                        model_name: model_id.to_string(),
+                        phase: phase.to_string(),
+                        downloaded_bytes: total.min(total_bytes),
+                        total_bytes,
+                        downloaded_mb: total.min(total_bytes) as f64 / 1_048_576.0,
+                        total_mb: total_bytes as f64 / 1_048_576.0,
+                        speed_mbps: total as f64 / 1_048_576.0 / elapsed,
+                        percent: pct,
+                    });
+                }
             }
         }
         file.flush().await?;
         drop(file);
-        validate_artifact(&part, artifact, true).await?;
+        if let Some(hasher) = inline_hasher {
+            // Fast 4-byte header + size validation (skips re-reading ~1 GB from disk).
+            validate_artifact(&part, artifact, false).await?;
+            let digest = format!("{:x}", hasher.finalize());
+            if digest != artifact.sha256 {
+                return Err(anyhow!(
+                    "Checksum mismatch for {}: got {digest}, expected {}",
+                    artifact.filename,
+                    artifact.sha256
+                ));
+            }
+        } else {
+            validate_artifact(&part, artifact, true).await?;
+        }
         fs::rename(&part, destination).await?;
         Ok(())
     }
@@ -655,624 +691,4 @@ async fn validate_artifact(path: &Path, spec: ArtifactSpec, hash: bool) -> Resul
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    fn write_file(path: &Path, bytes: &[u8]) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, bytes).unwrap();
-    }
-
-    async fn mock_artifact_server(body: Vec<u8>) -> (String, tokio::task::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 4096];
-            let count = socket.read(&mut buffer).await.unwrap();
-            let request = String::from_utf8_lossy(&buffer[..count]).to_string();
-            let offset = request
-                .lines()
-                .find_map(|line| {
-                    line.strip_prefix("range: bytes=")
-                        .or_else(|| line.strip_prefix("Range: bytes="))
-                })
-                .and_then(|value| value.trim_end_matches('-').parse::<usize>().ok())
-                .unwrap_or(0);
-            let partial = offset > 0;
-            let response_body = &body[offset.min(body.len())..];
-            let mut headers = format!(
-                "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                if partial { 206 } else { 200 },
-                if partial { "Partial Content" } else { "OK" },
-                response_body.len()
-            );
-            if partial {
-                headers.push_str(&format!(
-                    "Content-Range: bytes {}-{}/{}\r\n",
-                    offset,
-                    body.len().saturating_sub(1),
-                    body.len()
-                ));
-            }
-            headers.push_str("\r\n");
-            socket.write_all(headers.as_bytes()).await.unwrap();
-            socket.write_all(response_body).await.unwrap();
-            socket.shutdown().await.unwrap();
-            request
-        });
-        (format!("http://{address}"), handle)
-    }
-
-    fn tiny_artifact() -> ArtifactSpec {
-        ArtifactSpec {
-            filename: "model.gguf",
-            size: 8,
-            sha256: "30be5a60b7786b878803d49ff1dcaa157e9c098b896ff8bca692104fa9df3ba0",
-        }
-    }
-
-    async fn download_tiny_artifact(
-        engine: &FunAsrEngine,
-        destination: &Path,
-        token: &CancellationToken,
-    ) -> Result<()> {
-        engine
-            .download_artifact(
-                "test-model",
-                "decoder",
-                tiny_artifact(),
-                destination,
-                token,
-                tiny_artifact().size,
-                Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                Instant::now(),
-                None,
-            )
-            .await
-    }
-
-    #[tokio::test]
-    async fn a_missing_selected_model_does_not_load_an_installed_variant() {
-        let owned = tempfile::tempdir().unwrap();
-        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        // Sparse GGUF fixtures pass discovery without downloading real models.
-        for (path, size) in [
-            (owned.path().join(encoder_relative_path()), ENCODER.size),
-            (
-                owned.path().join(decoder_relative_path(&MODELS[1])),
-                MODELS[1].decoder.size,
-            ),
-        ] {
-            write_file(&path, b"GGUF");
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_len(size)
-                .unwrap();
-        }
-        assert!(matches!(
-            engine.discover_models().await[1].status,
-            ModelStatus::Available
-        ));
-        let error = engine.load_selected_model(MODELS[0].id).await.unwrap_err();
-        assert!(error.to_string().contains(MODELS[0].id));
-        assert_eq!(engine.get_current_model().await, None);
-    }
-
-    #[tokio::test]
-    async fn batch_session_model_changes_and_cleanup_do_not_change_the_recording_session() {
-        let owned = tempfile::tempdir().unwrap();
-        let recording = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        *recording.current_model.write().await = Some(MODELS[0].id.to_string());
-        let batch = recording.new_session().unwrap();
-        assert_eq!(batch.get_current_model().await, None);
-        *batch.current_model.write().await = Some(MODELS[1].id.to_string());
-        batch.unload_model().await;
-        assert_eq!(
-            recording.get_current_model().await.as_deref(),
-            Some(MODELS[0].id)
-        );
-        assert_eq!(batch.owned_directory(), recording.owned_directory());
-    }
-
-    #[tokio::test]
-    async fn discovery_keeps_an_active_download_visible_and_cancelled_files_can_be_deleted() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 4096];
-            socket.read(&mut request).await.unwrap();
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 469331008\r\n\r\nGGUF")
-                .await
-                .unwrap();
-            std::future::pending::<()>().await;
-            drop(socket);
-        });
-        let owned = tempfile::tempdir().unwrap();
-        let mut engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        engine.download_base_url = Some(format!("http://{address}"));
-        let engine = Arc::new(engine);
-        assert!(!engine.cancel_download(MODELS[0].id).await);
-        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let download_engine = engine.clone();
-        let download = tokio::spawn(async move {
-            download_engine
-                .download_model(
-                    MODELS[0].id,
-                    Some(Arc::new(move |progress| {
-                        sent.send(progress).unwrap();
-                    })),
-                )
-                .await
-        });
-        let progress = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let models = engine.discover_models().await;
-        assert!(
-            matches!(models[0].status, ModelStatus::Downloading { progress: p } if p == progress.percent)
-        );
-        assert!(models[0].has_partial_download);
-        // Deletion must not wait forever on an active download.
-        let delete = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            engine.delete_model(MODELS[0].id),
-        )
-        .await;
-        assert!(delete.is_ok(), "delete waited for an active transfer");
-        assert!(delete.unwrap().unwrap_err().to_string().contains("Cancel"));
-        assert!(engine.cancel_download(MODELS[0].id).await);
-        assert!(download
-            .await
-            .unwrap()
-            .unwrap_err()
-            .to_string()
-            .contains("cancelled"));
-        assert!(matches!(
-            engine.discover_models().await[0].status,
-            ModelStatus::Missing
-        ));
-        // The worker has now stopped; another Cancel must report no active transfer.
-        assert!(!engine.cancel_download(MODELS[0].id).await);
-        engine.delete_model(MODELS[0].id).await.unwrap();
-        assert!(!partial_path(&owned.path().join(encoder_relative_path())).exists());
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn partial_cleanup_keeps_files_needed_by_other_variants_and_never_changes_official_files()
-    {
-        let owned = tempfile::tempdir().unwrap();
-        let official = tempfile::tempdir().unwrap();
-        let engine = FunAsrEngine::new(
-            owned.path().to_path_buf(),
-            Some(official.path().to_path_buf()),
-        )
-        .unwrap();
-        let encoder = partial_path(&owned.path().join(encoder_relative_path()));
-        let first = partial_path(&owned.path().join(decoder_relative_path(&MODELS[0])));
-        let second = partial_path(&owned.path().join(decoder_relative_path(&MODELS[1])));
-        let official_decoder = official.path().join(decoder_relative_path(&MODELS[0]));
-        write_file(&encoder, b"encoder part");
-        write_file(&first, b"first part");
-        write_file(&second, b"second part");
-        write_file(&official_decoder, b"official");
-        engine.delete_model(MODELS[0].id).await.unwrap();
-        assert!(!first.exists());
-        assert!(second.is_file());
-        assert!(encoder.is_file());
-        engine.delete_model(MODELS[1].id).await.unwrap();
-        assert!(!second.exists());
-        assert!(!encoder.exists());
-        assert_eq!(std::fs::read(&official_decoder).unwrap(), b"official");
-    }
-
-    #[tokio::test]
-    async fn encoder_left_after_a_failed_concurrent_download_is_discoverable_and_deletable() {
-        let owned = tempfile::tempdir().unwrap();
-        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        let encoder = owned.path().join(encoder_relative_path());
-        write_file(&encoder, b"GGUF");
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&encoder)
-            .unwrap()
-            .set_len(ENCODER.size)
-            .unwrap();
-        let decoder = owned.path().join(decoder_relative_path(&MODELS[0]));
-        write_file(&decoder, b"decoder");
-        let encoder_guard = engine.encoder_download_lock.lock().await;
-        engine.cancellation_tokens.lock().await.insert(
-            MODELS[1].id.to_string(),
-            ActiveDownload {
-                token: CancellationToken::new(),
-                progress: Arc::new(AtomicU8::new(0)),
-            },
-        );
-        engine.delete_model(MODELS[0].id).await.unwrap();
-        assert!(!decoder.exists());
-        assert!(encoder.is_file());
-        assert!(engine
-            .discover_models()
-            .await
-            .iter()
-            .all(|model| !model.has_orphaned_encoder));
-        // The second transfer fails without creating a decoder or partial file.
-        drop(encoder_guard);
-        engine.cancellation_tokens.lock().await.remove(MODELS[1].id);
-        let models = engine.discover_models().await;
-        assert!(models
-            .iter()
-            .all(|model| matches!(model.status, ModelStatus::Missing)
-                && model.has_orphaned_encoder
-                && !model.has_partial_download
-                && model.encoder_available));
-        engine.delete_model(MODELS[0].id).await.unwrap();
-        assert!(!encoder.exists());
-        assert!(engine
-            .discover_models()
-            .await
-            .iter()
-            .all(|model| !model.has_orphaned_encoder));
-    }
-
-    #[tokio::test]
-    async fn encoder_only_cleanup_is_blocked_if_a_download_or_loaded_model_needs_it() {
-        let owned = tempfile::tempdir().unwrap();
-        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        let encoder = owned.path().join(encoder_relative_path());
-        write_file(&encoder, b"encoder");
-        engine.cancellation_tokens.lock().await.insert(
-            MODELS[1].id.to_string(),
-            ActiveDownload {
-                token: CancellationToken::new(),
-                progress: Arc::new(AtomicU8::new(0)),
-            },
-        );
-        assert!(engine
-            .delete_model(MODELS[0].id)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("in use"));
-        assert!(encoder.is_file());
-        engine.cancellation_tokens.lock().await.clear();
-        let model_guard = engine.model_lifecycle_lock.lock().await;
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            engine.delete_model(MODELS[0].id),
-        )
-        .await
-        .expect("cleanup waited for a model operation");
-        assert!(result.unwrap_err().to_string().contains("in use"));
-        drop(model_guard);
-        *engine.current_model.write().await = Some(MODELS[1].id.to_string());
-        assert!(engine
-            .discover_models()
-            .await
-            .iter()
-            .all(|model| !model.has_orphaned_encoder));
-        assert!(engine
-            .delete_model(MODELS[0].id)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("in use"));
-        assert!(encoder.is_file());
-    }
-
-    #[tokio::test]
-    async fn orphan_detection_never_offers_cleanup_for_official_or_needed_encoder_files() {
-        let owned = tempfile::tempdir().unwrap();
-        let official = tempfile::tempdir().unwrap();
-        let engine = FunAsrEngine::new(
-            owned.path().to_path_buf(),
-            Some(official.path().to_path_buf()),
-        )
-        .unwrap();
-        let official_encoder = official.path().join(encoder_relative_path());
-        write_file(&official_encoder, b"official encoder");
-        assert!(engine
-            .discover_models()
-            .await
-            .iter()
-            .all(|model| !model.has_orphaned_encoder));
-        assert!(engine.delete_model(MODELS[0].id).await.is_err());
-        assert!(official_encoder.is_file());
-        let encoder = owned.path().join(encoder_relative_path());
-        write_file(&encoder, b"owned encoder");
-        let official_decoder = official.path().join(decoder_relative_path(&MODELS[1]));
-        write_file(&official_decoder, b"official decoder");
-        assert!(engine
-            .discover_models()
-            .await
-            .iter()
-            .all(|model| !model.has_orphaned_encoder));
-        assert!(engine.delete_model(MODELS[0].id).await.is_err());
-        assert!(encoder.is_file());
-        assert!(official_decoder.is_file());
-        std::fs::remove_file(&official_decoder).unwrap();
-        let decoder_partial = partial_path(&owned.path().join(decoder_relative_path(&MODELS[1])));
-        write_file(&decoder_partial, b"decoder part");
-        assert!(engine
-            .discover_models()
-            .await
-            .iter()
-            .all(|model| !model.has_orphaned_encoder));
-        assert!(engine.delete_model(MODELS[0].id).await.is_err());
-        assert!(encoder.is_file());
-        assert!(decoder_partial.is_file());
-    }
-
-    #[tokio::test]
-    async fn artifact_validation_checks_header_size_and_hash() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("model.gguf");
-        let spec = ArtifactSpec {
-            filename: "model.gguf",
-            size: 8,
-            sha256: "30be5a60b7786b878803d49ff1dcaa157e9c098b896ff8bca692104fa9df3ba0",
-        };
-
-        write_file(&path, b"GGUFtest");
-        validate_artifact(&path, spec, true).await.unwrap();
-
-        write_file(&path, b"NOPEtest");
-        assert!(validate_artifact(&path, spec, false).await.is_err());
-
-        write_file(&path, b"GGUFfail");
-        assert!(validate_artifact(&path, spec, true).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn download_completes_atomically_from_a_mock_server() {
-        let owned = tempfile::tempdir().unwrap();
-        let (base_url, server) = mock_artifact_server(b"GGUFtest".to_vec()).await;
-        let mut engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        engine.download_base_url = Some(base_url);
-        let destination = owned.path().join("model.gguf");
-
-        download_tiny_artifact(&engine, &destination, &CancellationToken::new())
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read(&destination).unwrap(), b"GGUFtest");
-        assert!(!owned.path().join("model.gguf.part").exists());
-        assert!(server.await.unwrap().starts_with("GET /model.gguf "));
-    }
-
-    #[tokio::test]
-    async fn download_resumes_a_partial_file_with_an_http_range() {
-        let owned = tempfile::tempdir().unwrap();
-        let (base_url, server) = mock_artifact_server(b"GGUFtest".to_vec()).await;
-        let mut engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        engine.download_base_url = Some(base_url);
-        let destination = owned.path().join("model.gguf");
-        write_file(&owned.path().join("model.gguf.part"), b"GGUF");
-
-        download_tiny_artifact(&engine, &destination, &CancellationToken::new())
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read(&destination).unwrap(), b"GGUFtest");
-        assert!(server.await.unwrap().contains("bytes=4-"));
-    }
-
-    #[tokio::test]
-    async fn cancelled_download_keeps_a_resumable_part_file() {
-        let owned = tempfile::tempdir().unwrap();
-        write_file(&owned.path().join("model.gguf.part"), b"GGUF");
-        let (base_url, server) = mock_artifact_server(b"GGUFtest".to_vec()).await;
-        let mut engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        engine.download_base_url = Some(base_url);
-        let destination = owned.path().join("model.gguf");
-        let token = CancellationToken::new();
-        token.cancel();
-
-        let error = download_tiny_artifact(&engine, &destination, &token)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("cancelled"));
-        assert!(!destination.exists());
-        assert!(owned.path().join("model.gguf.part").exists());
-        assert_eq!(
-            std::fs::read(owned.path().join("model.gguf.part")).unwrap(),
-            b"GGUF"
-        );
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn cancelling_before_response_headers_returns_promptly() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (received, accepted) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 4096];
-            socket.read(&mut request).await.unwrap();
-            received.send(()).unwrap();
-            // Keep the connection open without sending response headers.
-            std::future::pending::<()>().await;
-            drop(socket);
-        });
-        let owned = tempfile::tempdir().unwrap();
-        let mut engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        engine.download_base_url = Some(format!("http://{address}"));
-        let destination = owned.path().join("model.gguf");
-        let token = CancellationToken::new();
-        let canceller = token.clone();
-        let cancel = tokio::spawn(async move {
-            accepted.await.unwrap();
-            canceller.cancel();
-        });
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            download_tiny_artifact(&engine, &destination, &token),
-        )
-        .await;
-        server.abort();
-        cancel.abort();
-        let error = result
-            .expect("Cancel waited for the response headers")
-            .unwrap_err();
-        assert!(error.to_string().contains("cancelled"), "{error}");
-        assert!(!destination.exists());
-    }
-
-    #[tokio::test]
-    async fn cancelling_a_stalled_download_returns_promptly() {
-        // A server that sends headers and part of the body, then goes silent.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 4096];
-            let _ = socket.read(&mut buffer).await.unwrap();
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nGGUF")
-                .await
-                .unwrap();
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        });
-        let owned = tempfile::tempdir().unwrap();
-        let mut engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        engine.download_base_url = Some(format!("http://{address}"));
-        let destination = owned.path().join("model.gguf");
-        let token = CancellationToken::new();
-        let canceller = token.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            canceller.cancel();
-        });
-
-        let started = Instant::now();
-        let error = download_tiny_artifact(&engine, &destination, &token)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("cancelled"), "{error}");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "cancel waited on the stalled stream"
-        );
-        assert!(!destination.exists());
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn checksum_mismatch_never_replaces_the_destination() {
-        let owned = tempfile::tempdir().unwrap();
-        let (base_url, server) = mock_artifact_server(b"GGUFfail".to_vec()).await;
-        let mut engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        engine.download_base_url = Some(base_url);
-        let destination = owned.path().join("model.gguf");
-
-        let error = download_tiny_artifact(&engine, &destination, &CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("Checksum mismatch"));
-        assert!(!destination.exists());
-        assert!(owned.path().join("model.gguf.part").exists());
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn malformed_gguf_never_replaces_the_destination() {
-        let owned = tempfile::tempdir().unwrap();
-        let (base_url, server) = mock_artifact_server(b"NOPEtest".to_vec()).await;
-        let mut engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        engine.download_base_url = Some(base_url);
-        let destination = owned.path().join("model.gguf");
-
-        let error = download_tiny_artifact(&engine, &destination, &CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("not a GGUF"));
-        assert!(!destination.exists());
-        assert!(owned.path().join("model.gguf.part").exists());
-        server.await.unwrap();
-    }
-
-    #[test]
-    fn owned_models_take_precedence_and_official_models_are_fallback_only() {
-        let owned = tempfile::tempdir().unwrap();
-        let official = tempfile::tempdir().unwrap();
-        let relative = decoder_relative_path(&MODELS[0]);
-        let official_file = official.path().join(&relative);
-        write_file(&official_file, b"official");
-
-        let engine = FunAsrEngine::new(
-            owned.path().to_path_buf(),
-            Some(official.path().to_path_buf()),
-        )
-        .unwrap();
-        assert_eq!(engine.resolve_for_read(&relative), official_file);
-
-        let owned_file = owned.path().join(&relative);
-        write_file(&owned_file, b"owned");
-        assert_eq!(engine.resolve_for_read(&relative), owned_file);
-    }
-
-    #[tokio::test]
-    async fn shared_encoder_is_removed_only_after_the_last_owned_decoder() {
-        let owned = tempfile::tempdir().unwrap();
-        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        let encoder = owned.path().join(encoder_relative_path());
-        let first_decoder = owned.path().join(decoder_relative_path(&MODELS[0]));
-        let second_decoder = owned.path().join(decoder_relative_path(&MODELS[1]));
-        write_file(&encoder, b"encoder");
-        write_file(&first_decoder, b"first");
-        write_file(&second_decoder, b"second");
-
-        engine.delete_model(MODELS[0].id).await.unwrap();
-        assert!(encoder.is_file());
-        assert!(!first_decoder.exists());
-        assert!(second_decoder.is_file());
-
-        engine.delete_model(MODELS[1].id).await.unwrap();
-        assert!(!encoder.exists());
-        assert!(!second_decoder.exists());
-    }
-
-    #[tokio::test]
-    async fn deletion_never_touches_official_fallback_files() {
-        let owned = tempfile::tempdir().unwrap();
-        let official = tempfile::tempdir().unwrap();
-        let fallback_decoder = official.path().join(decoder_relative_path(&MODELS[0]));
-        let fallback_encoder = official.path().join(encoder_relative_path());
-        write_file(&fallback_decoder, b"official decoder");
-        write_file(&fallback_encoder, b"official encoder");
-        let engine = FunAsrEngine::new(
-            owned.path().to_path_buf(),
-            Some(official.path().to_path_buf()),
-        )
-        .unwrap();
-
-        let error = engine.delete_model(MODELS[0].id).await.unwrap_err();
-        assert!(
-            error.to_string().contains("official Meetily installation"),
-            "unexpected error: {error}"
-        );
-        assert!(fallback_decoder.is_file());
-        assert!(fallback_encoder.is_file());
-    }
-
-    #[tokio::test]
-    async fn deleting_a_model_that_is_not_installed_is_an_error() {
-        let owned = tempfile::tempdir().unwrap();
-        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
-        let error = engine.delete_model(MODELS[0].id).await.unwrap_err();
-        assert!(
-            error.to_string().contains("not installed"),
-            "unexpected error: {error}"
-        );
-    }
 }

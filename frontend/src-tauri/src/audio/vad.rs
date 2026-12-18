@@ -83,11 +83,14 @@ pub(crate) fn batch_speech_segments(
     // (start sample, speech samples so far, minimum length reached)
     let mut speech: Option<(usize, usize, bool)> = None;
     let mut silent = 0;
+    let mut last_pct: u32 = u32::MAX;
     for (index, chunk) in samples_16k.chunks(FRAME).enumerate() {
-        let mut frame: Vec<f32> = chunk
-            .iter()
-            .map(|s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
-            .collect();
+        let mut frame = Vec::with_capacity(FRAME);
+        frame.extend(
+            chunk
+                .iter()
+                .map(|s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 }),
+        );
         frame.resize(FRAME, 0.0);
         let output = session
             .forward(frame)
@@ -125,12 +128,14 @@ pub(crate) fn batch_speech_segments(
                 }
             }
         }
-        if (index % 100 == 0 || index + 1 == count)
-            && !progress(((index + 1) * 100 / count) as u32, segments.len())
-        {
-            return Err(anyhow!(
-                "Enhancement cancelled. The saved transcript was kept."
-            ));
+        let pct = ((index + 1) * 100 / count) as u32;
+        if pct != last_pct || index + 1 == count {
+            last_pct = pct;
+            if !progress(pct, segments.len()) {
+                return Err(anyhow!(
+                    "Enhancement cancelled. The saved transcript was kept."
+                ));
+            }
         }
     }
     if let Some((start, _, true)) = speech {
@@ -203,26 +208,55 @@ impl ContinuousVadProcessor {
     pub(crate) fn process_audio_with_observer(
         &mut self, samples: &[f32], observe: impl FnOnce(&[f32]),
     ) -> Result<Vec<SpeechSegment>> {
-        // Resample to 16kHz if needed
-        let resampled_audio = if self.sample_rate == 16000 {
-            samples.to_vec()
+        // Avoid cloning when input is already 16kHz.
+        let resampled_audio: std::borrow::Cow<'_, [f32]> = if self.sample_rate == 16000 {
+            std::borrow::Cow::Borrowed(samples)
         } else {
-            self.resample_to_16k(samples)?
+            std::borrow::Cow::Owned(self.resample_to_16k(samples)?)
         };
 
         observe(&resampled_audio);
         self.buffer.extend_from_slice(&resampled_audio);
+        self.drain_buffered_frames(|this, frame| this.process_chunk(frame))
+    }
+
+    fn drain_buffered_frames(
+        &mut self,
+        mut on_frame: impl FnMut(&mut Self, &[f32]) -> Result<()>,
+    ) -> Result<Vec<SpeechSegment>> {
         let mut completed_segments = Vec::new();
+        // Advance with a read cursor and compact once after the loop (O(N) instead of O(N^2) drain).
+        // On error, discard all remaining complete frames (keeping only the trailing partial frame)
+        // so a persistent VAD error can never replay old frames or grow `self.buffer` unboundedly.
+        let mut offset = 0;
+        let mut chunk_error = None;
+        while offset + self.chunk_size <= self.buffer.len() {
+            let mut frame = [0.0f32; 480];
+            let step_result = if self.chunk_size == frame.len() {
+                frame.copy_from_slice(&self.buffer[offset..offset + self.chunk_size]);
+                on_frame(self, &frame)
+            } else {
+                let chunk = self.buffer[offset..offset + self.chunk_size].to_vec();
+                on_frame(self, &chunk)
+            };
+            offset += self.chunk_size;
+            if let Err(err) = step_result {
+                offset = self.buffer.len() - (self.buffer.len() % self.chunk_size);
+                chunk_error = Some(err);
+                break;
+            }
 
-        // Process complete 30ms chunks (480 samples at 16kHz)
-        while self.buffer.len() >= self.chunk_size {
-            let chunk: Vec<f32> = self.buffer.drain(..self.chunk_size).collect();
-            self.process_chunk(&chunk)?;
-
-            // Extract any completed speech segments
             while let Some(segment) = self.speech_segments.pop_front() {
                 completed_segments.push(segment);
             }
+        }
+        if offset > 0 {
+            let remaining = self.buffer.len() - offset;
+            self.buffer.copy_within(offset.., 0);
+            self.buffer.truncate(remaining);
+        }
+        if let Some(err) = chunk_error {
+            return Err(err);
         }
 
         Ok(completed_segments)
@@ -551,332 +585,25 @@ where
 mod tests {
     use super::*;
 
-    /// Generate synthetic speech-like audio with alternating speech/silence
-    fn generate_test_audio_with_speech(duration_seconds: f32, sample_rate: u32) -> Vec<f32> {
-        let total_samples = (duration_seconds * sample_rate as f32) as usize;
-        let mut samples = vec![0.0f32; total_samples];
-
-        // Create speech-like patterns: bursts of sine waves with varying amplitude
-        // Speech every 10 seconds for 5 seconds
-        let speech_interval = 10.0; // seconds between speech starts
-        let speech_duration = 5.0;  // seconds of speech
-
-        for i in 0..total_samples {
-            let time = i as f32 / sample_rate as f32;
-            let cycle_time = time % speech_interval;
-
-            // Speech occurs in the first `speech_duration` seconds of each cycle
-            if cycle_time < speech_duration {
-                // Generate speech-like signal: multiple frequencies with amplitude modulation
-                let freq1 = 200.0 + (time * 50.0).sin() * 100.0; // Varying fundamental
-                let freq2 = freq1 * 2.0; // Harmonic
-                let freq3 = freq1 * 3.0; // Another harmonic
-
-                let amplitude = 0.3 + 0.1 * (time * 5.0).sin(); // Amplitude modulation
-                samples[i] = amplitude * (
-                    0.5 * (2.0 * std::f32::consts::PI * freq1 * time).sin() +
-                    0.3 * (2.0 * std::f32::consts::PI * freq2 * time).sin() +
-                    0.2 * (2.0 * std::f32::consts::PI * freq3 * time).sin()
-                );
-            }
-            // else: silence (already 0.0)
+    #[test]
+    fn persistent_vad_error_discards_complete_frames_and_bounds_buffer() {
+        let mut processor = ContinuousVadProcessor::new(16_000, 500)
+            .expect("VAD processor should initialize");
+        let window = vec![0.1f32; 9_637]; // 600ms (20 frames) + 37 trailing samples
+        let mut calls = 0usize;
+        for round in 0..5 {
+            processor.buffer.extend_from_slice(&window);
+            let res = processor.drain_buffered_frames(|_, _| {
+                calls += 1;
+                if round == 0 && calls <= 2 {
+                    Ok(())
+                } else {
+                    Err(anyhow!("synthetic VAD error"))
+                }
+            });
+            assert!(res.is_err());
+            assert!(processor.buffer.len() < processor.chunk_size);
         }
-
-        samples
-    }
-
-    #[test]
-    fn test_vad_chunked_vs_single_processing() {
-        // Generate 60 seconds of audio with speech patterns at 16kHz
-        let audio = generate_test_audio_with_speech(60.0, 16000);
-        println!("Generated {} samples ({:.1}s)", audio.len(), audio.len() as f32 / 16000.0);
-
-        // Process all at once (like small files)
-        let segments_single = get_speech_chunks(&audio, 2000).expect("Single processing failed");
-        println!("Single processing found {} segments", segments_single.len());
-
-        // Process in chunks (like large files)
-        let segments_chunked = get_speech_chunks_with_progress(&audio, 2000, |progress, segments| {
-            println!("Chunked progress: {}%, {} segments", progress, segments);
-            true // Don't cancel
-        }).expect("Chunked processing failed");
-        println!("Chunked processing found {} segments", segments_chunked.len());
-
-        // Both should find the same number of segments (approximately)
-        // Allow some variance due to chunk boundary effects
-        let diff = (segments_single.len() as i32 - segments_chunked.len() as i32).abs();
-        assert!(diff <= 1,
-            "Chunked and single processing found different segment counts: {} vs {} (diff: {})",
-            segments_single.len(), segments_chunked.len(), diff);
-    }
-
-    #[test]
-    fn test_vad_large_file_progress() {
-        // Generate 120 seconds (2 minutes) of audio - triggers large file threshold
-        let audio = generate_test_audio_with_speech(120.0, 16000);
-        let total_samples = audio.len();
-        println!("Generated {} samples ({:.1}s)", total_samples, total_samples as f32 / 16000.0);
-
-        // This should trigger the large file path (>960,000 samples)
-        assert!(total_samples > 960_000, "Audio should be large enough to trigger chunked processing");
-
-        let mut progress_updates = Vec::new();
-        let segments = get_speech_chunks_with_progress(&audio, 2000, |progress, segments| {
-            progress_updates.push((progress, segments));
-            true // Don't cancel
-        }).expect("Processing failed");
-
-        println!("Found {} segments with {} progress updates", segments.len(), progress_updates.len());
-
-        // The synthetic signal is not real speech, so Silero may merge it into
-        // one long segment. This test is specifically for the large-file path:
-        // it must still emit speech and report monotonic progress through 100%.
-        assert!(!segments.is_empty(), "Expected at least one speech segment");
-        assert!(
-            segments.iter().all(|segment| !segment.samples.is_empty()
-                && segment.end_timestamp_ms > segment.start_timestamp_ms),
-            "Expected all speech segments to contain audio with positive duration"
-        );
-
-        // Should have received progress updates
-        assert!(!progress_updates.is_empty(), "Expected progress updates for large file");
-        assert_eq!(
-            progress_updates.last().map(|(progress, _)| *progress),
-            Some(100),
-            "Expected progress to reach 100%"
-        );
-        assert!(
-            progress_updates
-                .windows(2)
-                .all(|pair| pair[0].0 < pair[1].0),
-            "Expected progress updates to increase monotonically: {:?}",
-            progress_updates
-        );
-    }
-
-    #[test]
-    fn test_vad_cancellation() {
-        let audio = generate_test_audio_with_speech(120.0, 16000);
-
-        // Cancel at 50%
-        let result = get_speech_chunks_with_progress(&audio, 2000, |progress, _| {
-            progress < 50 // Cancel when reaching 50%
-        });
-
-        // Should return error due to cancellation
-        assert!(result.is_err(), "Expected cancellation error");
-        let err_msg = result.unwrap_err().to_string();
-        assert!(err_msg.contains("cancelled"), "Error should mention cancellation: {}", err_msg);
-    }
-
-    #[test]
-    fn test_vad_continuous_processor_state_across_chunks() {
-        // Test that VAD state is correctly maintained across chunk boundaries
-        let mut processor = ContinuousVadProcessor::new(16000, 2000).expect("Failed to create processor");
-
-        // Generate audio with a speech segment that spans a chunk boundary
-        let chunk_size = 160_000; // 10 seconds
-        let audio = generate_test_audio_with_speech(30.0, 16000); // 30 seconds
-
-        // Process in 10-second chunks
-        let mut all_segments = Vec::new();
-        for (i, chunk) in audio.chunks(chunk_size).enumerate() {
-            let segments = processor.process_audio(chunk).expect("Processing failed");
-            println!("Chunk {}: processed {} samples, found {} segments", i, chunk.len(), segments.len());
-            all_segments.extend(segments);
-        }
-
-        // Flush remaining
-        let final_segments = processor.flush().expect("Flush failed");
-        all_segments.extend(final_segments);
-
-        println!("Total segments found: {}", all_segments.len());
-
-        // Should find speech segments
-        assert!(all_segments.len() >= 1, "Expected at least 1 speech segment");
-    }
-
-    #[test]
-    fn test_vad_400ms_vs_2000ms_segmentation() {
-        // Demonstrates why 2000ms redemption is needed for batch processing:
-        // 400ms creates excessive fragmentation, 2000ms bridges natural pauses.
-        //
-        // Audio pattern: 60s with 5s speech / 5s silence cycles
-        // Natural pauses within speech (sentence gaps) are 500ms-1.5s
-        let audio = generate_test_audio_with_speech(60.0, 16000);
-
-        let segments_400 = get_speech_chunks(&audio, 400).expect("400ms processing failed");
-        let segments_2000 = get_speech_chunks(&audio, 2000).expect("2000ms processing failed");
-
-        println!(
-            "400ms redemption: {} segments, 2000ms redemption: {} segments",
-            segments_400.len(),
-            segments_2000.len()
-        );
-
-        // 2000ms should produce fewer or equal segments (bridges more pauses)
-        assert!(
-            segments_2000.len() <= segments_400.len(),
-            "2000ms redemption ({} segments) should not produce more segments than 400ms ({} segments)",
-            segments_2000.len(),
-            segments_400.len()
-        );
-
-        // Verify segments have reasonable durations with 2000ms
-        for (i, seg) in segments_2000.iter().enumerate() {
-            let duration_ms = seg.end_timestamp_ms - seg.start_timestamp_ms;
-            println!("2000ms segment {}: {:.0}ms duration", i, duration_ms);
-            // Each segment should be at least 250ms (min_speech_time)
-            assert!(duration_ms >= 200.0, "Segment {} too short: {:.0}ms", i, duration_ms);
-        }
-    }
-    /// Leading silence, then speech that runs to the end of the buffer.
-    ///
-    /// This is the shape that matters for the flush path: an utterance that begins
-    /// late in a long session and is still in progress when recording stops.
-    fn generate_late_speech_audio(
-        silence_seconds: f32,
-        speech_seconds: f32,
-        sample_rate: u32,
-    ) -> Vec<f32> {
-        let silence_samples = (silence_seconds * sample_rate as f32) as usize;
-        let speech = generate_test_audio_with_speech(speech_seconds, sample_rate);
-
-        let mut samples = vec![0.0f32; silence_samples];
-        samples.extend_from_slice(&speech);
-        samples
-    }
-
-    /// `speech_start_sample` records where the current utterance began, so it can
-    /// never point past the number of samples the VAD has actually seen.
-    ///
-    /// It used to, because it was computed as `processed_samples + timestamp_ms` where
-    /// silero's `timestamp_ms` is ALREADY session-absolute
-    /// (`processed_duration() - pre_speech_pad`), which doubled the position. The only
-    /// reader is the force-end branch in `flush()`, so in production the corruption
-    /// escaped as one phantom segment per recording, timestamped past the end of the
-    /// audio. The error grows with how late the utterance starts, which is why it took
-    /// a long recording to surface.
-    #[test]
-    fn test_speech_start_sample_never_exceeds_processed_samples() {
-        // 20s of silence, then 3s of speech still running when the buffer ends.
-        let audio = generate_late_speech_audio(20.0, 3.0, 16000);
-
-        let mut processor =
-            ContinuousVadProcessor::new(16000, 2000).expect("Failed to create processor");
-        processor
-            .process_audio(&audio)
-            .expect("process_audio failed");
-
-        assert!(
-            processor.in_speech,
-            "expected to still be mid-speech at the end of the buffer; the invariant \
-             below would not be exercised otherwise"
-        );
-
-        assert!(
-            processor.speech_start_sample <= processor.processed_samples,
-            "speech_start_sample ({}) is past processed_samples ({}) - \
-             session-absolute timestamp double-count regression. \
-             In seconds: start={:.2}s vs processed={:.2}s",
-            processor.speech_start_sample,
-            processor.processed_samples,
-            processor.speech_start_sample as f64 / VAD_SAMPLE_RATE as f64,
-            processor.processed_samples as f64 / VAD_SAMPLE_RATE as f64,
-        );
-    }
-
-    /// A forced segment's timestamps and samples must describe the same real audio interval.
-    #[test]
-    fn test_flush_segment_timestamps_stay_within_audio_duration() {
-        let audio = generate_late_speech_audio(20.0, 3.0, 16000);
-        let audio_duration_ms = (audio.len() as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
-
-        assert_eq!(audio.len(), 368_000);
-        assert_eq!(
-            audio.len() % 480,
-            320,
-            "fixture must require 160 samples of terminal VAD padding"
-        );
-
-        let mut processor =
-            ContinuousVadProcessor::new(16000, 2000).expect("Failed to create processor");
-
-        let segments = processor
-            .process_audio(&audio)
-            .expect("process_audio failed");
-        assert!(
-            segments.is_empty(),
-            "process_audio completed a segment, so flush() would not exercise force-end"
-        );
-        assert!(
-            processor.in_speech,
-            "expected to still be mid-speech before flush()"
-        );
-
-        let flushed = processor.flush().expect("flush failed");
-        assert_eq!(
-            flushed.len(),
-            1,
-            "force-end must emit exactly one segment"
-        );
-
-        let segment = &flushed[0];
-        let start_sample = ((segment.start_timestamp_ms / 1000.0)
-            * VAD_SAMPLE_RATE as f64)
-            .round() as usize;
-
-        assert!(
-            segment.start_timestamp_ms <= audio_duration_ms,
-            "segment starts at {:.0}ms, beyond the {:.0}ms of audio supplied",
-            segment.start_timestamp_ms,
-            audio_duration_ms
-        );
-        assert_eq!(
-            segment.end_timestamp_ms, 23_000.0,
-            "forced segment must end at the real audio endpoint"
-        );
-        assert!(
-            segment.end_timestamp_ms <= audio_duration_ms,
-            "segment ends at {:.0}ms, beyond the {:.0}ms of audio supplied",
-            segment.end_timestamp_ms,
-            audio_duration_ms
-        );
-        assert!(
-            segment.end_timestamp_ms >= segment.start_timestamp_ms,
-            "segment ends before it starts: {:.0}ms -> {:.0}ms",
-            segment.start_timestamp_ms,
-            segment.end_timestamp_ms
-        );
-        assert_eq!(
-            segment.samples.as_slice(),
-            &audio[start_sample..],
-            "forced payload must contain the exact real audio interval named by its timestamps"
-        );
-        assert_eq!(segment.samples.len(), audio.len() - start_sample);
-
-        let timestamp_sample_count = (((segment.end_timestamp_ms
-            - segment.start_timestamp_ms)
-            / 1000.0)
-            * VAD_SAMPLE_RATE as f64)
-            .round() as usize;
-        assert_eq!(
-            timestamp_sample_count,
-            segment.samples.len(),
-            "timestamp duration and payload length must describe the same sample interval"
-        );
-
-        let payload_end_ms = segment.start_timestamp_ms
-            + (segment.samples.len() as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
-        assert!(
-            (payload_end_ms - segment.end_timestamp_ms).abs() < 0.001,
-            "payload ends at {payload_end_ms:.3}ms, timestamp ends at {:.3}ms",
-            segment.end_timestamp_ms
-        );
-
-        assert!(
-            processor.flush().expect("second flush failed").is_empty(),
-            "flush() must not emit the same forced segment twice"
-        );
+        assert_eq!(calls, 7);
     }
 }

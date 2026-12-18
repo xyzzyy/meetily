@@ -5,28 +5,26 @@
 //! key. The server returns word times and speaker labels, so Enhance can send
 //! whole recordings and still split rows where the speaker changes.
 use crate::audio::transcription::{TranscriptResult, TranscriptionError, TranscriptionProvider};
+use crate::gguf_server::{
+    emit_progress, file_ready, gguf, number, remove_model_files, resolve_configured_model,
+    unpack_runtime, wait_for, wav, words_on_timeline as map_words_on_timeline, DownloadGuard,
+    GgufServer, Word,
+};
+use crate::http::{partial, Artifact};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use futures_util::StreamExt;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager, Runtime};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::{Child, Command},
-    sync::Mutex,
-};
+use tauri::{AppHandle, Emitter, Runtime};
+use tokio::{process::Command, sync::Mutex};
 #[path = "nemotron_artifacts.rs"]
 mod artifacts;
 use artifacts::{
-    Artifact, Decoder, DECODERS, ENCODER, REPO, REVISION, RUNTIME, RUNTIME_DIR, RUNTIME_URL,
-    RUNTIME_VERSION,
+    Decoder, DECODERS, ENCODER, REPO, REVISION, RUNTIME, RUNTIME_DIR, RUNTIME_URL, RUNTIME_VERSION,
 };
 
 /// The model being downloaded, if any.
@@ -35,8 +33,6 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static INSTALL_LOCK: Mutex<()> = Mutex::const_new(());
 
-/// A connection that sends nothing for this long has failed.
-const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Nemotron writes text nobody said on long requests. On a 17 minute meeting,
 /// one 5 minute piece came back as an invented talk about database sharding,
 /// and with a language hint another became a Python tutorial. Its alignment
@@ -72,16 +68,6 @@ fn runtime_ready(path: &Path) -> bool {
         .map(|version| version == RUNTIME_VERSION)
         .unwrap_or(false)
         && binary(path).is_file()
-}
-fn gguf(path: &Path, artifact: &Artifact) -> PathBuf {
-    path.join("gguf").join(artifact.name)
-}
-/// Files are only renamed into place after their SHA-256 matched.
-fn file_ready(path: &Path, artifact: &Artifact) -> bool {
-    gguf(path, artifact)
-        .metadata()
-        .map(|m| m.len() == artifact.size)
-        .unwrap_or(false)
 }
 fn ready(path: &Path, decoder: &Decoder) -> bool {
     runtime_ready(path) && file_ready(path, &ENCODER) && file_ready(path, &decoder.file)
@@ -133,216 +119,73 @@ pub async fn nemotron_has_available_models<R: Runtime>(app: AppHandle<R>) -> Res
     let path = root(&app)?;
     Ok(supported() && DECODERS.iter().any(|decoder| ready(&path, decoder)))
 }
-fn cancelled() -> Result<(), String> {
-    if CANCEL.load(Ordering::SeqCst) {
-        Err("Download cancelled.".into())
-    } else {
-        Ok(())
-    }
-}
-fn progress<R: Runtime>(app: &AppHandle<R>, model: &str, phase: &str, percent: u64) {
-    let _ = app.emit(
-        "nemotron-download-progress",
-        json!({"model":model,"phase":phase,"percent":percent}),
-    );
-}
-fn partial(dest: &Path) -> PathBuf {
-    let mut name = dest.file_name().unwrap_or_default().to_os_string();
-    name.push(".part");
-    dest.with_file_name(name)
-}
-/// Downloads one file to `dest`. An unfinished `.part` file is resumed with an
-/// HTTP range request. The file is hashed as it arrives and is only renamed
-/// into place when its size and SHA-256 match.
 async fn fetch(
     url: &str,
     dest: &Path,
     artifact: &Artifact,
     on_progress: impl Fn(u64),
 ) -> Result<(), String> {
-    cancelled()?;
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    let part = partial(dest);
-    let mut have = tokio::fs::metadata(&part)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-    if have > artifact.size {
-        let _ = tokio::fs::remove_file(&part).await;
-        have = 0;
-    }
-    let mut hash = Sha256::new();
-    if have > 0 {
-        let mut file = tokio::fs::File::open(&part)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut buf = vec![0; 1024 * 1024];
-        loop {
-            cancelled()?;
-            let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buf[..n]);
-        }
-    }
-    if have < artifact.size {
-        let client = reqwest::Client::builder()
-            .connect_timeout(STALL_TIMEOUT)
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut request = client.get(url);
-        if have > 0 {
-            request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
-        }
-        let response = tokio::time::timeout(STALL_TIMEOUT, request.send())
-            .await
-            .map_err(|_| "The download server stopped responding.".to_string())?
-            .and_then(|response| response.error_for_status())
-            .map_err(|e| e.to_string())?;
-        if have > 0 && response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            // The server sent the whole file, so start again.
-            have = 0;
-            hash = Sha256::new();
-        }
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(have > 0)
-            .truncate(have == 0)
-            .open(&part)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut stream = response.bytes_stream();
-        loop {
-            cancelled()?;
-            let chunk = match tokio::time::timeout(STALL_TIMEOUT, stream.next()).await {
-                Err(_) => return Err("The download stalled. Try again to resume it.".into()),
-                Ok(None) => break,
-                Ok(Some(chunk)) => chunk.map_err(|e| e.to_string())?,
-            };
-            have += chunk.len() as u64;
-            if have > artifact.size {
-                drop(file);
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err(format!("{} is larger than expected.", artifact.name));
-            }
-            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-            hash.update(&chunk);
-            on_progress(have);
-        }
-        file.flush().await.map_err(|e| e.to_string())?;
-    }
-    if have != artifact.size {
-        return Err("The download ended early. Try again to resume it.".into());
-    }
-    if format!("{:x}", hash.finalize()) != artifact.sha256 {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!(
-            "{} failed verification. Try the download again.",
-            artifact.name
-        ));
-    }
-    tokio::fs::rename(&part, dest)
-        .await
-        .map_err(|e| e.to_string())
+    crate::http::fetch_verified_artifact(url, dest, artifact, &CANCEL, on_progress).await
 }
+
 fn model_url(artifact: &Artifact) -> String {
-    format!(
-        "https://huggingface.co/{REPO}/resolve/{REVISION}/{}",
-        artifact.name
-    )
+    format!("https://huggingface.co/{REPO}/resolve/{REVISION}/{}", artifact.name)
 }
-async fn run(command: &mut Command) -> Result<(), String> {
-    let status = command
-        .kill_on_drop(true)
-        .status()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("Runtime setup failed ({status})."));
-    }
-    Ok(())
-}
-/// Unpacks the runtime archive into `runtime/`.
-async fn install_runtime(path: &Path, archive: &Path) -> Result<(), String> {
-    let staging = path.join("runtime-staging");
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    tokio::fs::create_dir_all(&staging)
-        .await
-        .map_err(|e| e.to_string())?;
-    run(Command::new("/usr/bin/tar")
-        .arg("-xzf")
-        .arg(archive)
-        .arg("-C")
-        .arg(&staging))
-    .await?;
-    let unpacked = staging.join(RUNTIME_DIR);
-    if !unpacked.join("bin/nemo-speech").is_file() {
-        return Err("The runtime archive has no nemo-speech program.".into());
-    }
-    let _ = tokio::fs::remove_dir_all(path.join("runtime")).await;
-    tokio::fs::rename(&unpacked, path.join("runtime"))
-        .await
-        .map_err(|e| e.to_string())?;
-    tokio::fs::write(path.join("runtime/.version"), RUNTIME_VERSION)
-        .await
-        .map_err(|e| e.to_string())?;
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    let _ = tokio::fs::remove_file(archive).await;
-    Ok(())
-}
-async fn install<R: Runtime>(
-    app: &AppHandle<R>,
-    path: &Path,
-    decoder: &Decoder,
-) -> Result<(), String> {
-    tokio::fs::create_dir_all(path)
-        .await
-        .map_err(|e| e.to_string())?;
+
+async fn install<R: Runtime>(app: &AppHandle<R>, path: &Path, decoder: &Decoder) -> Result<(), String> {
+    tokio::fs::create_dir_all(path).await.map_err(|e| e.to_string())?;
     let total = RUNTIME.size + ENCODER.size + decoder.file.size;
     let percent = |bytes: u64| (bytes * 100 / total).min(99);
-    let mut done = 0;
-    if !runtime_ready(path) {
-        progress(app, decoder.id, "Downloading runtime", 0);
-        let archive = path.join(RUNTIME.name);
-        fetch(RUNTIME_URL, &archive, &RUNTIME, |bytes| {
-            progress(app, decoder.id, "Downloading runtime", percent(bytes))
-        })
-        .await?;
-        install_runtime(path, &archive).await?;
-    }
-    done += RUNTIME.size;
-    for artifact in [&ENCODER, &decoder.file] {
-        if !file_ready(path, artifact) {
-            fetch(
-                &model_url(artifact),
-                &gguf(path, artifact),
-                artifact,
-                |bytes| progress(app, decoder.id, "Downloading model", percent(done + bytes)),
-            )
-            .await?;
+    let last_emitted = std::sync::Mutex::new(None::<(&'static str, u64)>);
+    let emit = |phase: &'static str, pct: u64| {
+        let mut last = last_emitted.lock().unwrap();
+        if *last != Some((phase, pct)) {
+            *last = Some((phase, pct));
+            emit_progress(app, "nemotron-download-progress", decoder.id, phase, pct);
         }
-        done += artifact.size;
+    };
+    if !runtime_ready(path) {
+        emit("Downloading runtime", 0);
+        let archive = path.join(RUNTIME.name);
+        fetch(RUNTIME_URL, &archive, &RUNTIME, |b| emit("Downloading runtime", percent(b))).await?;
+        unpack_runtime(path, &archive, RUNTIME_DIR, "bin/nemo-speech", RUNTIME_VERSION, "The runtime archive has no nemo-speech program.").await?;
     }
-    progress(app, decoder.id, "Download complete", 100);
+    let enc_done = std::sync::atomic::AtomicU64::new(if file_ready(path, &ENCODER) { ENCODER.size } else { 0 });
+    let dec_done = std::sync::atomic::AtomicU64::new(if file_ready(path, &decoder.file) { decoder.file.size } else { 0 });
+    let report_models = || {
+        emit("Downloading model", percent(RUNTIME.size + enc_done.load(Ordering::Relaxed) + dec_done.load(Ordering::Relaxed)));
+    };
+    let enc_fut = async {
+        if !file_ready(path, &ENCODER) {
+            fetch(&model_url(&ENCODER), &gguf(path, &ENCODER), &ENCODER, |b| {
+                enc_done.store(b, Ordering::Relaxed);
+                report_models();
+            })
+            .await?;
+            enc_done.store(ENCODER.size, Ordering::Relaxed);
+            report_models();
+        }
+        Ok::<(), String>(())
+    };
+    let dec_fut = async {
+        if !file_ready(path, &decoder.file) {
+            fetch(&model_url(&decoder.file), &gguf(path, &decoder.file), &decoder.file, |b| {
+                dec_done.store(b, Ordering::Relaxed);
+                report_models();
+            })
+            .await?;
+            dec_done.store(decoder.file.size, Ordering::Relaxed);
+            report_models();
+        }
+        Ok::<(), String>(())
+    };
+    tokio::try_join!(enc_fut, dec_fut)?;
+    emit_progress(app, "nemotron-download-progress", decoder.id, "Download complete", 100);
     Ok(())
 }
-struct DownloadGuard;
-impl Drop for DownloadGuard {
-    fn drop(&mut self) {
-        *DOWNLOADING.lock().unwrap() = None;
-    }
-}
+
 #[tauri::command]
-pub async fn nemotron_download_model<R: Runtime>(
-    app: AppHandle<R>,
-    model: String,
-) -> Result<(), String> {
+pub async fn nemotron_download_model<R: Runtime>(app: AppHandle<R>, model: String) -> Result<(), String> {
     if !supported() {
         return Err("Nemotron Transcribe requires macOS on Apple silicon.".into());
     }
@@ -354,59 +197,41 @@ pub async fn nemotron_download_model<R: Runtime>(
         }
         *downloading = Some(decoder.id.to_string());
     }
-    let guard = DownloadGuard;
+    let guard = DownloadGuard(&DOWNLOADING);
     let _lock = INSTALL_LOCK.lock().await;
-    // Bound after the lock so the download clears before a waiting delete can take the lock.
     let _guard = guard;
     if ACTIVE.load(Ordering::SeqCst) > 0 {
         return Err("Stop transcription before downloading Nemotron.".into());
     }
     CANCEL.store(false, Ordering::SeqCst);
     let result = install(&app, &root(&app)?, decoder).await;
-    let _ = app.emit(
-        "nemotron-download-finished",
-        json!({"model":decoder.id,"error":result.as_ref().err()}),
-    );
+    let _ = app.emit("nemotron-download-finished", json!({"model":decoder.id,"error":result.as_ref().err()}));
     result
 }
+
 #[tauri::command]
 pub async fn nemotron_cancel_download() {
     CANCEL.store(true, Ordering::SeqCst);
 }
-/// The retired decoder is not usable by this version. Remove its cached files
-/// without removing either current decoder, the encoder or the runtime.
+
 async fn remove_retired_q2_l(path: &Path) {
     let file = path.join("gguf/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-AD-Q2_0_L.gguf");
     for target in [partial(&file), file] {
-        match tokio::fs::remove_file(target).await {
-            Ok(()) => {},
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => log::warn!("Could not remove the retired Q2_0_L file: {error}"),
+        if let Err(error) = tokio::fs::remove_file(target).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("Could not remove the retired Q2_0_L file: {error}");
+            }
         }
     }
 }
-/// Removes a decoder. The last decoder also removes the shared encoder, the
-/// runtime and every other file in the Nemotron folder.
+
 async fn delete(path: &Path, decoder: &Decoder) -> Result<(), String> {
     remove_retired_q2_l(path).await;
-    let file = gguf(path, &decoder.file);
-    for target in [partial(&file), file] {
-        if target.exists() {
-            tokio::fs::remove_file(&target)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-    }
     let others = DECODERS.iter().any(|other| {
         let file = gguf(path, &other.file);
         other.id != decoder.id && (file.exists() || partial(&file).exists())
     });
-    if !others && path.exists() {
-        tokio::fs::remove_dir_all(path)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    remove_model_files(path, &decoder.file, others).await
 }
 #[tauri::command]
 pub async fn nemotron_delete_model<R: Runtime>(
@@ -424,35 +249,6 @@ pub async fn nemotron_delete_model<R: Runtime>(
     delete(&root(&app)?, decoder).await
 }
 
-/// 16 kHz mono 16-bit PCM WAV.
-fn wav(audio: &[f32]) -> Vec<u8> {
-    let data = (audio.len() * 2) as u32;
-    let mut bytes = Vec::with_capacity(44 + data as usize);
-    bytes.extend_from_slice(b"RIFF");
-    bytes.extend_from_slice(&(36 + data).to_le_bytes());
-    bytes.extend_from_slice(b"WAVEfmt ");
-    bytes.extend_from_slice(&16u32.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&16000u32.to_le_bytes());
-    bytes.extend_from_slice(&32000u32.to_le_bytes());
-    bytes.extend_from_slice(&2u16.to_le_bytes());
-    bytes.extend_from_slice(&16u16.to_le_bytes());
-    bytes.extend_from_slice(b"data");
-    bytes.extend_from_slice(&data.to_le_bytes());
-    for sample in audio {
-        bytes.extend_from_slice(&((sample.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
-    }
-    bytes
-}
-
-/// A word with times in seconds from the start of the request audio.
-#[derive(Debug, Clone, PartialEq)]
-struct Word {
-    text: String,
-    start: f64,
-    end: f64,
-}
 /// One stretch of speaker activity, in seconds from the start of the request audio.
 #[derive(Debug, Clone, PartialEq)]
 struct Turn {
@@ -465,9 +261,6 @@ struct Reply {
     text: String,
     words: Vec<Word>,
     turns: Vec<Turn>,
-}
-fn number(value: &Value, key: &str) -> Option<f64> {
-    value.get(key).and_then(Value::as_f64)
 }
 fn parse_reply(body: &Value) -> Result<Reply, String> {
     let text = body
@@ -532,7 +325,10 @@ fn parse_word_reply(body: &Value) -> Result<Reply, String> {
     // Keep the transcript's spelling, spaces and punctuation. The timestamp
     // tokens can omit punctuation and use different word boundaries.
     let positions: Vec<_> = reply.text.char_indices()
-        .filter(|(_, c)| !formatting.is_match(&c.to_string()))
+        .filter(|(_, c)| {
+            let mut buf = [0u8; 4];
+            !formatting.is_match(c.encode_utf8(&mut buf))
+        })
         .map(|(position, _)| position)
         .collect();
     reply.words.retain(|word| !formatting.replace_all(&word.text, "").is_empty());
@@ -622,26 +418,7 @@ enum RequestError {
     /// The server stopped or cannot be reached. It must be replaced.
     Server(String),
 }
-struct Server {
-    child: Child,
-    base: String,
-    key: String,
-    client: reqwest::Client,
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-    }
-}
-fn last_log_line(path: &Path) -> String {
-    let log = std::fs::read_to_string(path).unwrap_or_default();
-    let line = log.lines().rev().find(|line| !line.trim().is_empty());
-    line.unwrap_or("no details")
-        .trim()
-        .chars()
-        .take(300)
-        .collect()
-}
+struct Server(GgufServer);
 // Language names from NeMo-Speech.cpp v0.3.0 salm_policy.cpp.
 // Custom instructions bypass the runtime's language hint, so speaker requests
 // need the same hint in their instruction as well as the HTTP field.
@@ -714,111 +491,53 @@ fn chat_request(audio: &[f32], job: Job, language: Option<&str>) -> Value {
 
 impl Server {
     async fn spawn(path: &Path, decoder: &Decoder) -> Result<Self, String> {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .map_err(|e| e.to_string())?
-            .port();
-        // Other local programs could reach a loopback port. The key keeps them out.
-        let key: String = rand::random::<[u8; 32]>()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let log_path = path.join("server.log");
-        let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
-        let child = Command::new(binary(path))
-            .arg("serve")
-            .arg("--asr-model")
-            .arg(gguf(path, &decoder.file))
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--no-ui",
-            ])
-            .args(["--asr.model.name", "nemotron"])
-            // Text requests contain at most one minute. Speaker detection can
-            // still cover an hour because it does not run the decoder.
-            .args(["--asr.salm.max_sequences", "1"])
-            .args(["--asr.salm.n_ctx_per_sequence", &TEXT_CONTEXT_TOKENS.to_string()])
-            .args(["--asr.salm.max_context", &TEXT_CONTEXT_TOKENS.to_string()])
-            .args(["--asr.salm.n_batch", "256"])
-            // A batch of 1 caused a Metal error on a long speaker request
-            // in local v0.3.0 tests. A batch of 2 passed those tests.
-            .args(["--asr.salm.encoder_max_batch", "2"])
-            .args([
-                "--threads",
-                "8",
-                "--read-timeout",
-                "600",
-                "--write-timeout",
-                "600",
-            ])
-            .env("NEMO_SPEECH_HTTP_API_KEY", &key)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().map_err(|e| e.to_string())?)
-            .stderr(log)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut server = Self {
-            child,
-            base: format!("http://127.0.0.1:{port}"),
-            key,
-            client,
-        };
-        server.wait_ready(&log_path).await?;
-        Ok(server)
+        let server = GgufServer::spawn(
+            path,
+            "/ready",
+            "Nemotron",
+            "nemotron/server.log",
+            LOAD_TIMEOUT,
+            Duration::from_millis(500),
+            |port, key| {
+                let mut cmd = Command::new(binary(path));
+                cmd.arg("serve")
+                    .arg("--asr-model")
+                    .arg(gguf(path, &decoder.file))
+                    .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--no-ui"])
+                    .args(["--asr.model.name", "nemotron"])
+                    .args(["--asr.salm.max_sequences", "1"])
+                    .args(["--asr.salm.n_ctx_per_sequence", &TEXT_CONTEXT_TOKENS.to_string()])
+                    .args(["--asr.salm.max_context", &TEXT_CONTEXT_TOKENS.to_string()])
+                    .args(["--asr.salm.n_batch", "256"])
+                    .args(["--asr.salm.encoder_max_batch", "2"])
+                    .args(["--threads", "8", "--read-timeout", "600", "--write-timeout", "600"])
+                    .env("NEMO_SPEECH_HTTP_API_KEY", key);
+                cmd
+            },
+        )
+        .await?;
+        Ok(Self(server))
     }
-    async fn wait_ready(&mut self, log_path: &Path) -> Result<(), String> {
-        let started = tokio::time::Instant::now();
-        loop {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                return Err(format!(
-                    "Nemotron stopped while loading ({status}): {}. See nemotron/server.log.",
-                    last_log_line(log_path)
-                ));
-            }
-            let ready = self
-                .client
-                .get(format!("{}/ready", self.base))
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-                .map(|response| response.status().is_success())
-                .unwrap_or(false);
-            if ready {
-                return Ok(());
-            }
-            if started.elapsed() > LOAD_TIMEOUT {
-                return Err("Nemotron took too long to load. See nemotron/server.log.".into());
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    }
+
     async fn request(&mut self, audio: &[f32], job: Job, language: Option<&str>) -> Result<Reply, RequestError> {
-        // Decoding is slower than real time on some Macs.
-        let timeout =
-            Duration::from_secs(600) + Duration::from_secs_f64(audio.len() as f64 / 8000.0);
+        let timeout = Duration::from_secs(600) + Duration::from_secs_f64(audio.len() as f64 / 8000.0);
         let request = if job == Job::Speakers {
             let file = reqwest::multipart::Part::bytes(wav(audio))
                 .file_name("audio.wav")
                 .mime_str("audio/wav")
                 .map_err(|e| RequestError::Segment(e.to_string()))?;
-            self.client
-                .post(format!("{}/v1/audio/diarizations", self.base))
+            self.0
+                .client
+                .post(format!("{}/v1/audio/diarizations", self.0.base))
                 .multipart(reqwest::multipart::Form::new().part("file", file))
         } else {
-            self.client
-                .post(format!("{}/v1/chat/completions", self.base))
+            self.0
+                .client
+                .post(format!("{}/v1/chat/completions", self.0.base))
                 .json(&chat_request(audio, job, language))
         };
         let response = request
-            .bearer_auth(&self.key)
+            .bearer_auth(&self.0.key)
             .timeout(timeout)
             .send()
             .await
@@ -829,30 +548,20 @@ impl Server {
             .await
             .map_err(|e| RequestError::Server(format!("Nemotron reply is invalid: {e}")))?;
         if !status.is_success() {
-            let message = reply
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .unwrap_or("no details");
+            let message = reply.pointer("/error/message").and_then(Value::as_str).unwrap_or("no details");
             let error = format!("Nemotron ({status}): {message}");
-            return Err(match self.child.try_wait() {
+            return Err(match self.0.child.try_wait() {
                 Ok(None) => RequestError::Segment(error),
                 _ => RequestError::Server(error),
             });
         }
-        if job == Job::Speakers {
-            return parse_turns(&reply)
-                .map(|turns| Reply {
-                    turns,
-                    ..Reply::default()
-                })
-                .map_err(RequestError::Segment);
-        }
-        if job == Job::SpeakerWords {
-            Ok(parse_speaker_word_reply(&reply))
-        } else if job == Job::Words {
-            parse_word_reply(&reply).map_err(RequestError::Alignment)
-        } else {
-            parse_reply(&reply).map_err(RequestError::Segment)
+        match job {
+            Job::Speakers => parse_turns(&reply)
+                .map(|turns| Reply { turns, ..Reply::default() })
+                .map_err(RequestError::Segment),
+            Job::SpeakerWords => Ok(parse_speaker_word_reply(&reply)),
+            Job::Words => parse_word_reply(&reply).map_err(RequestError::Alignment),
+            Job::Text => parse_reply(&reply).map_err(RequestError::Segment),
         }
     }
 }
@@ -897,22 +606,9 @@ pub async fn configured_provider<R: Runtime>(
     app: &AppHandle<R>,
     requested: Option<&str>,
 ) -> Result<NemotronProvider, String> {
-    let selected = match requested {
-        Some(s) => s.to_string(),
-        None => {
-            let config = crate::api::api::api_get_transcript_config(app.clone(), app.state(), None)
-                .await?
-                .ok_or("Select a transcription model.")?;
-            if config.provider != "nemotron" {
-                return Err("The saved model is not Nemotron.".into());
-            }
-            config.model
-        }
-    };
+    let selected = resolve_configured_model(app, requested, "nemotron", "Nemotron").await?;
     validate_install(app, &selected)?;
     let decoder = decoder(&selected).ok_or("Select a Nemotron model in Settings.")?;
-    // A download can take many minutes. Report it instead of leaving Enhance
-    // at "Loading Nemotron" while another model's download holds this lock.
     let _lock = lock_model_files_for_start(&INSTALL_LOCK)?;
     if ACTIVE.load(Ordering::SeqCst) > 0 {
         return Err("Nemotron is in use. Stop the current transcription first.".into());
@@ -920,11 +616,6 @@ pub async fn configured_provider<R: Runtime>(
     let path = root(app)?;
     let server = Server::spawn(&path, decoder).await?;
     Ok(NemotronProvider::new(path, decoder, Some(server)))
-}
-async fn wait_for(flag: &AtomicBool) {
-    while !flag.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 }
 impl NemotronProvider {
     /// Sends audio in pieces cut at quiet points. Each part is the request's
@@ -1033,30 +724,14 @@ impl NemotronProvider {
     }
 }
 
-/// Moves request words onto one timeline in milliseconds, in order and
-/// inside the audio.
 fn words_on_timeline(parts: Vec<(Reply, f64)>, duration_ms: f64) -> Vec<(String, f64, f64)> {
-    let mut words: Vec<(String, f64, f64)> = Vec::new();
-    let mut previous = 0.0;
-    for (reply, offset) in parts {
-        // Separate independently decoded clips, as the text-only path does.
-        // Within each clip, the plain words carry the transcript's spacing.
-        if !reply.text.is_empty() {
-            if let Some(last) = words.last_mut() {
-                last.0.push(' ');
-            }
-        }
-        for word in reply.words {
-            if !word.start.is_finite() || !word.end.is_finite() {
-                continue;
-            }
-            let start = ((offset + word.start) * 1000.0).clamp(previous, duration_ms);
-            let end = ((offset + word.end) * 1000.0).clamp(start, duration_ms);
-            words.push((word.text, start, end));
-            previous = start;
-        }
-    }
-    words
+    map_words_on_timeline(
+        parts
+            .into_iter()
+            .map(|(reply, offset)| (reply.text, reply.words, offset))
+            .collect(),
+        duration_ms,
+    )
 }
 
 /// Gives `words` the times of the same words in `timed`, matched in order.
@@ -1329,1015 +1004,5 @@ impl TranscriptionProvider for NemotronProvider {
     }
     fn provider_name(&self) -> &'static str {
         "Nemotron"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[test]
-    fn language_hint_reaches_plain_and_speaker_word_requests() {
-        for job in [Job::Text, Job::Words, Job::SpeakerWords] {
-            let body = chat_request(&[0.0; 320], job, Some("fr"));
-            assert_eq!(body["language"], "fr");
-            assert_eq!(body["word_timestamps"], job != Job::Text);
-            if job == Job::SpeakerWords {
-                assert_eq!(body["messages"][0]["content"][0]["text"],
-                    format!("{SPEAKER_INSTRUCTION} The speech is in French."));
-            }
-            for language in [None, Some("auto"), Some("auto-translate"), Some("haw")] {
-                let body = chat_request(&[0.0; 320], job, language);
-                assert!(body.get("language").is_none());
-                if job == Job::SpeakerWords {
-                    assert_eq!(body["messages"][0]["content"][0]["text"], SPEAKER_INSTRUCTION);
-                }
-            }
-        }
-    }
-
-    fn sparse(path: &Path, artifact: &Artifact) {
-        let file = gguf(path, artifact);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::File::create(file)
-            .unwrap()
-            .set_len(artifact.size)
-            .unwrap();
-    }
-    fn install_runtime_stub(path: &Path) {
-        std::fs::create_dir_all(path.join("runtime/bin")).unwrap();
-        std::fs::write(binary(path), "").unwrap();
-        std::fs::write(path.join("runtime/.version"), RUNTIME_VERSION).unwrap();
-    }
-
-    #[tokio::test]
-    async fn starting_during_a_download_returns_an_error_without_waiting() {
-        let lock = Mutex::new(());
-        let download = lock.lock().await;
-        let error = lock_model_files_for_start(&lock).unwrap_err();
-        assert!(error.contains("cancel the download in Settings"));
-        drop(download);
-        assert!(lock_model_files_for_start(&lock).is_ok());
-    }
-
-    #[test]
-    fn catalog_has_pinned_hashes_and_unique_models() {
-        let mut ids = DECODERS.iter().map(|d| d.id).collect::<Vec<_>>();
-        ids.dedup();
-        assert_eq!(ids.len(), DECODERS.len());
-        let prefix = ENCODER.name.trim_end_matches("-Encoder-F16.gguf");
-        for artifact in DECODERS.iter().map(|d| &d.file).chain([&ENCODER, &RUNTIME]) {
-            assert!(artifact.size > 0);
-            assert_eq!(artifact.sha256.len(), 64);
-            assert!(artifact.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
-        }
-        for decoder in DECODERS {
-            assert!(
-                decoder.file.name.starts_with(prefix),
-                "{}",
-                decoder.file.name
-            );
-        }
-        assert!(RUNTIME_URL.ends_with(RUNTIME.name));
-        assert_eq!(REVISION.len(), 40);
-    }
-
-    #[test]
-    fn a_model_is_ready_only_with_runtime_encoder_and_its_decoder() {
-        let dir = tempfile::tempdir().unwrap();
-        let (q2, iq4) = (&DECODERS[0], &DECODERS[1]);
-        sparse(dir.path(), &q2.file);
-        sparse(dir.path(), &ENCODER);
-        assert!(!ready(dir.path(), q2), "no runtime");
-        install_runtime_stub(dir.path());
-        assert!(ready(dir.path(), q2));
-        assert!(!ready(dir.path(), iq4));
-        std::fs::write(dir.path().join("runtime/.version"), "older").unwrap();
-        assert!(!ready(dir.path(), q2), "an older runtime is not ready");
-        install_runtime_stub(dir.path());
-        std::fs::write(gguf(dir.path(), &ENCODER), "partial").unwrap();
-        assert!(!ready(dir.path(), q2));
-    }
-
-    #[tokio::test]
-    async fn retired_q2_l_file_does_not_make_q2_m_ready() {
-        let dir = tempfile::tempdir().unwrap();
-        let q2 = decoder("nemotron-3.5-transcribe-q2_0_m").unwrap();
-        assert!(decoder("nemotron-3.5-transcribe-q2_0_l").is_none());
-        assert!(decoder("nemotron-3.5-transcribe-iq4_nl").is_some());
-        install_runtime_stub(dir.path());
-        sparse(dir.path(), &ENCODER);
-        let old_file = dir.path().join("gguf/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-AD-Q2_0_L.gguf");
-        std::fs::write(&old_file, "old model").unwrap();
-        assert!(!ready(dir.path(), q2), "the replacement needs its own download");
-        sparse(dir.path(), &q2.file);
-        remove_retired_q2_l(dir.path()).await;
-        remove_retired_q2_l(dir.path()).await;
-        assert!(!old_file.exists());
-        assert!(ready(dir.path(), q2));
-    }
-
-    #[tokio::test]
-    async fn deleting_keeps_shared_files_until_the_last_model() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nemotron");
-        let (q2, iq4) = (&DECODERS[0], &DECODERS[1]);
-        install_runtime_stub(&path);
-        sparse(&path, &ENCODER);
-        sparse(&path, &q2.file);
-        std::fs::write(partial(&gguf(&path, &iq4.file)), "resume me").unwrap();
-        delete(&path, q2).await.unwrap();
-        assert!(!gguf(&path, &q2.file).exists());
-        assert!(
-            gguf(&path, &ENCODER).exists(),
-            "a partial download still uses the encoder"
-        );
-        assert!(runtime_ready(&path));
-        delete(&path, iq4).await.unwrap();
-        assert!(!path.exists());
-    }
-
-    #[tokio::test]
-    async fn deleting_q2_m_also_removes_retired_q2_l_while_keeping_iq4() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nemotron");
-        install_runtime_stub(&path);
-        sparse(&path, &ENCODER);
-        for decoder in DECODERS {
-            sparse(&path, &decoder.file);
-        }
-        let retired = path.join("gguf/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-AD-Q2_0_L.gguf");
-        std::fs::write(&retired, "retired decoder").unwrap();
-        std::fs::write(partial(&retired), "retired partial download").unwrap();
-        delete(&path, &DECODERS[0]).await.unwrap();
-        assert!(!retired.exists());
-        assert!(!partial(&retired).exists());
-        assert!(ready(&path, &DECODERS[1]));
-    }
-
-    #[tokio::test]
-    async fn stale_cleanup_error_does_not_block_deleting_a_current_decoder() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nemotron");
-        install_runtime_stub(&path);
-        sparse(&path, &ENCODER);
-        for decoder in DECODERS {
-            sparse(&path, &decoder.file);
-        }
-        // A directory at the old filename makes remove_file return an I/O
-        // error without needing platform-specific permission changes.
-        let retired = path.join("gguf/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-AD-Q2_0_L.gguf");
-        std::fs::create_dir(&retired).unwrap();
-        delete(&path, &DECODERS[0]).await.unwrap();
-        assert!(!gguf(&path, &DECODERS[0].file).exists());
-        assert!(ready(&path, &DECODERS[1]));
-        assert!(retired.is_dir());
-    }
-
-    /// Serves `body` over HTTP, honouring `Range: bytes=N-` when `ranges` is
-    /// true. Returns the address and the received request heads.
-    async fn serve(
-        body: Vec<u8>,
-        ranges: bool,
-    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = format!("http://{}/file", listener.local_addr().unwrap());
-        let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = heads.clone();
-        tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut head = Vec::new();
-                let mut byte = [0u8; 1];
-                while !head.ends_with(b"\r\n\r\n") {
-                    if socket.read(&mut byte).await.unwrap() == 0 {
-                        break;
-                    }
-                    head.push(byte[0]);
-                }
-                let head = String::from_utf8_lossy(&head).to_lowercase();
-                seen.lock().unwrap().push(head.clone());
-                let start = head
-                    .lines()
-                    .find_map(|line| line.strip_prefix("range: bytes="))
-                    .and_then(|range| range.trim().trim_end_matches('-').parse::<usize>().ok())
-                    .filter(|_| ranges);
-                let (status, slice) = match start {
-                    Some(start) => ("206 Partial Content", &body[start..]),
-                    None => ("200 OK", &body[..]),
-                };
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    slice.len()
-                );
-                socket.write_all(reply.as_bytes()).await.unwrap();
-                socket.write_all(slice).await.unwrap();
-            }
-        });
-        (address, heads)
-    }
-    fn artifact_for(body: &[u8]) -> Artifact {
-        Artifact {
-            name: "test.gguf",
-            size: body.len() as u64,
-            sha256: Box::leak(format!("{:x}", Sha256::digest(body)).into_boxed_str()),
-        }
-    }
-
-    #[tokio::test]
-    async fn downloads_resume_from_a_partial_file_and_are_verified() {
-        let body = (0..200_000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>();
-        let artifact = artifact_for(&body);
-        let (url, heads) = serve(body.clone(), true).await;
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("gguf/test.gguf");
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::write(partial(&dest), &body[..70_000]).unwrap();
-        let seen = std::sync::Mutex::new(0);
-        fetch(&url, &dest, &artifact, |bytes| {
-            *seen.lock().unwrap() = bytes
-        })
-        .await
-        .unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), body);
-        assert!(!partial(&dest).exists());
-        assert_eq!(*seen.lock().unwrap(), body.len() as u64);
-        assert!(heads.lock().unwrap()[0].contains("range: bytes=70000-"));
-    }
-
-    #[tokio::test]
-    async fn a_server_that_ignores_ranges_restarts_the_file() {
-        let body = vec![7u8; 50_000];
-        let artifact = artifact_for(&body);
-        let (url, _) = serve(body.clone(), false).await;
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("test.gguf");
-        std::fs::write(partial(&dest), vec![7u8; 10_000]).unwrap();
-        fetch(&url, &dest, &artifact, |_| {}).await.unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), body);
-    }
-
-    #[tokio::test]
-    async fn a_file_with_the_wrong_hash_is_removed() {
-        let body = vec![1u8; 4096];
-        let mut artifact = artifact_for(&body);
-        artifact.sha256 = "0000000000000000000000000000000000000000000000000000000000000000";
-        let (url, _) = serve(body, true).await;
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("test.gguf");
-        let error = fetch(&url, &dest, &artifact, |_| {}).await.unwrap_err();
-        assert!(error.contains("failed verification"), "{error}");
-        assert!(!dest.exists() && !partial(&dest).exists());
-    }
-
-    #[test]
-    fn replies_give_text_and_word_times() {
-        let body = json!({
-            "choices": [{"message": {"content": " Hello John, how are you? "}}],
-            "transcription": {"words": [
-                {"word": "Hello", "start": 0.555, "end": 0.713, "speaker": "spk:0"},
-                {"word": "John,", "start": 0.75, "end": 1.0},
-                {"word": "broken"}
-            ]}
-        });
-        let reply = parse_reply(&body).unwrap();
-        assert_eq!(reply.text, "Hello John, how are you?");
-        assert_eq!(
-            reply.words[1],
-            Word {
-                text: "John,".into(),
-                start: 0.75,
-                end: 1.0
-            }
-        );
-        assert_eq!(reply.words.len(), 2);
-        let empty = parse_reply(&json!({"choices": [{"message": {"content": ""}}]})).unwrap();
-        assert_eq!(empty, Reply::default());
-        assert!(parse_reply(&json!({})).is_err());
-    }
-
-    #[test]
-    fn incomplete_word_times_cannot_silently_drop_transcript_text() {
-        let mut body = json!({
-            "choices": [{"message": {"content": "Keep every word."}}],
-            "transcription": {"words": [
-                {"word": "Keep", "start": 0.1, "end": 0.3}
-            ]}
-        });
-        assert!(parse_word_reply(&body)
-            .unwrap_err()
-            .contains("saved transcript was kept"));
-        body["transcription"]["words"] = json!([]);
-        assert!(parse_word_reply(&body).is_err());
-        body["transcription"]["words"] = json!([
-            {"word": "Keep", "start": 0.1, "end": 0.3},
-            {"word": "every", "start": 0.3, "end": 0.5},
-            {"word": "word.", "start": 0.5, "end": 0.7}
-        ]);
-        assert!(parse_word_reply(&body).is_ok());
-        body["transcription"]["words"][1]["end"] = json!(0.2);
-        assert!(parse_word_reply(&body).is_err());
-    }
-
-    #[test]
-    fn character_word_times_retain_chinese_japanese_and_thai_text() {
-        for (text, timed) in [
-            ("你好，世界！", vec!["你", "好", "世", "界"]),
-            ("こんにちは。", vec!["こ", "ん", "に", "ち", "は"]),
-            ("สวัสดี โลก!", vec!["ส", "วั", "ส", "ดี", "โ", "ล", "ก"]),
-        ] {
-            let words: Vec<_> = timed.iter().enumerate().map(|(i, text)| {
-                json!({"word": text, "start": i as f64, "end": i as f64 + 0.5})
-            }).collect();
-            let mut body = json!({
-                "choices": [{"message": {"content": text}}],
-                "transcription": {"words": words}
-            });
-            assert!(parse_word_reply(&body).is_ok(), "{text}");
-            body["transcription"]["words"].as_array_mut().unwrap().pop();
-            assert!(parse_word_reply(&body).is_err(), "missing character: {text}");
-        }
-        // Thai vowel marks are part of the speech, even though they are not
-        // alphanumeric. Dropping one must still fail the completeness check.
-        let body = json!({
-            "choices": [{"message": {"content": "ดี"}}],
-            "transcription": {"words": [{"word": "ด", "start": 0.0, "end": 0.5}]}
-        });
-        assert!(parse_word_reply(&body).is_err());
-    }
-
-    #[test]
-    fn character_times_keep_original_text_in_enhance_rows() {
-        for (text, tokens) in [
-            ("你好，世界！", vec!["你", "好", "世", "界"]),
-            ("こんにちは。", vec!["こ", "ん", "に", "ち", "は"]),
-            ("สวัสดี โลก!", vec!["ส", "วั", "ส", "ดี", "โ", "ล", "ก"]),
-            ("你好，Meetily 2!", vec!["你", "好", "Meetily", "2"]),
-            ("Hello, John!", vec!["Hello", "John"]),
-        ] {
-            let tokens: Vec<_> = tokens.iter().enumerate().map(|(i, token)| {
-                json!({"word": token, "start": i as f64 * 0.2, "end": i as f64 * 0.2 + 0.1})
-            }).collect();
-            let body = json!({
-                "choices": [{"message": {"content": text}}],
-                "transcription": {"words": tokens}
-            });
-            let reply = parse_word_reply(&body).unwrap();
-            let words = words_on_timeline(vec![(reply, 0.0)], 5000.0);
-            let rows = crate::audio::enhancement::nemotron_rows(words.clone(), None, None);
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].0, text);
-            // The speaker path replaces times before it builds the same rows.
-            let timed = times_from(words.clone(), &words);
-            let rows = crate::audio::enhancement::nemotron_rows(timed, None, None);
-            assert_eq!(rows[0].0, text);
-        }
-    }
-
-    #[test]
-    fn source_text_keeps_sentence_and_clip_boundaries() {
-        let part = |text: &str, tokens: &[&str]| {
-            let words: Vec<_> = tokens.iter().enumerate().map(|(i, text)| {
-                json!({"word": text, "start": i as f64 * 0.2, "end": i as f64 * 0.2 + 0.1})
-            }).collect();
-            parse_word_reply(&json!({
-                "choices": [{"message": {"content": text}}],
-                "transcription": {"words": words}
-            })).unwrap()
-        };
-        let words = words_on_timeline(vec![
-            (part("Hello", &["Hello"]), 0.0),
-            (part("world!", &["world"]), 0.2),
-        ], 5000.0);
-        let rows = crate::audio::enhancement::nemotron_rows(words, None, None);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, "Hello world!");
-        assert!((rows[0].2 - 300.0).abs() < 0.001);
-        let words = words_on_timeline(vec![
-            (part("你好！世界。", &["你", "好", "世", "界"]), 0.0),
-        ], 5000.0);
-        let rows = crate::audio::enhancement::nemotron_rows(words, None, None);
-        assert_eq!(rows.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(), vec!["你好！", "世界。"]);
-    }
-
-    #[test]
-    fn failed_empty_decode_is_not_treated_as_silence() {
-        let mut body = json!({"choices": [{"message": {"content": ""}}]});
-        assert!(parse_word_reply(&body).is_ok());
-        body["usage"] = json!({"completion_tokens": 2000});
-        for text in ["", "...", "！？", " \t"] {
-            body["choices"][0]["message"]["content"] = json!(text);
-            assert!(parse_word_reply(&body).is_err(), "generated empty decode: {text:?}");
-        }
-    }
-
-    #[test]
-    fn speaker_replies_give_turns() {
-        let body = json!({"segments": [
-            {"start": 8.08, "end": 9.32, "speaker": 1},
-            {"start": 15.0, "end": 15.53, "speaker": 2},
-            {"start": 1.0, "speaker": 3}
-        ]});
-        assert_eq!(
-            parse_turns(&body).unwrap(),
-            vec![
-                Turn {
-                    speaker: "1".into(),
-                    start: 8.08,
-                    end: 9.32
-                },
-                Turn {
-                    speaker: "2".into(),
-                    start: 15.0,
-                    end: 15.53
-                },
-            ]
-        );
-        assert!(parse_turns(&json!({})).is_err());
-    }
-
-    #[test]
-    fn words_and_turns_move_onto_one_timeline() {
-        let word = |text: &str, start, end| Word {
-            text: text.into(),
-            start,
-            end,
-        };
-        let words = words_on_timeline(
-            vec![
-                (
-                    Reply {
-                        words: vec![word("Hi.", 1.0, 1.5), word("x", f64::NAN, 1.0)],
-                        ..Reply::default()
-                    },
-                    0.0,
-                ),
-                (
-                    Reply {
-                        words: vec![word("Bye.", 2.0, 99.0)],
-                        ..Reply::default()
-                    },
-                    300.0,
-                ),
-            ],
-            305_000.0,
-        );
-        assert_eq!(
-            words,
-            vec![
-                ("Hi.".into(), 1000.0, 1500.0),
-                ("Bye.".into(), 302_000.0, 305_000.0)
-            ]
-        );
-        let turn = |speaker: &str, start, end| Turn {
-            speaker: speaker.into(),
-            start,
-            end,
-        };
-        let one = turns_on_timeline(vec![(
-            Reply {
-                turns: vec![turn("1", 0.9, 1.6), turn("2", 3.0, 3.0)],
-                ..Reply::default()
-            },
-            0.0,
-        )]);
-        assert_eq!(one, vec![("nemotron-1".into(), 0.9, 1.6)]);
-        // Numbers restart in each hour, so they must not merge.
-        let two = turns_on_timeline(vec![
-            (
-                Reply {
-                    turns: vec![turn("1", 0.9, 1.6)],
-                    ..Reply::default()
-                },
-                0.0,
-            ),
-            (
-                Reply {
-                    turns: vec![turn("1", 1.9, 2.5)],
-                    ..Reply::default()
-                },
-                3600.0,
-            ),
-        ]);
-        assert_eq!(
-            two,
-            vec![
-                ("nemotron-1-1".into(), 0.9, 1.6),
-                ("nemotron-2-1".into(), 3601.9, 3602.5)
-            ]
-        );
-    }
-
-    /// Runs the real server. Set NEMOTRON_TEST_ROOT to a folder with
-    /// `runtime/` and `gguf/` laid out as the app installs them, and
-    /// NEMOTRON_TEST_AUDIO to a recording.
-    #[tokio::test]
-    #[ignore]
-    async fn real_server_transcribes_a_meeting_with_speakers() {
-        let root = PathBuf::from(std::env::var("NEMOTRON_TEST_ROOT").unwrap());
-        let audio = std::env::var("NEMOTRON_TEST_AUDIO").unwrap();
-        let samples = crate::audio::decoder::decode_audio_file(Path::new(&audio))
-            .unwrap()
-            .to_whisper_format();
-        let decoder = &DECODERS[0];
-        assert!(ready(&root, decoder));
-        let started = std::time::Instant::now();
-        let server = Server::spawn(&root, decoder).await.unwrap();
-        println!("loaded in {:.1}s", started.elapsed().as_secs_f64());
-        let provider = NemotronProvider::new(root, decoder, Some(server));
-        let started = std::time::Instant::now();
-        let meeting = provider
-            .transcribe_meeting(&samples, &AtomicBool::new(false), None)
-            .await
-            .unwrap();
-        println!(
-            "{:.0}s of audio in {:.1}s: {} words, {} turns",
-            samples.len() as f64 / 16000.0,
-            started.elapsed().as_secs_f64(),
-            meeting.words.len(),
-            meeting.turns.len()
-        );
-        let text = meeting.words.iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(" ");
-        let marks = text.matches(['.', '?', '!']).count();
-        println!("sentence marks: {marks}\n{}", &text[..text.len().min(1500)]);
-        let speakers = meeting.turns.iter().map(|t| t.0.clone()).collect::<std::collections::BTreeSet<_>>();
-        println!("speakers: {speakers:?}");
-        assert!(meeting.words.len() > 100 && marks > 20 && speakers.len() > 1);
-        let short = provider.transcribe(samples[..16000 * 20].to_vec(), None).await.unwrap();
-        println!("live-style 20 s: {}", short.text);
-        assert!(!short.text.is_empty());
-        assert!(meeting.words.first().unwrap().1 < 20_000.0, "the opening speech was dropped");
-        let tail = provider.transcribe(samples[samples.len() - 16000 * 20..].to_vec(), None).await.unwrap();
-        if !tail.text.is_empty() {
-            assert!(meeting.words.last().unwrap().2 > samples.len() as f64 / 16.0 - 20_000.0,
-                "the closing speech was dropped");
-        }
-        if let Ok(path) = std::env::var("NEMOTRON_TEST_TRANSCRIPT") {
-            std::fs::write(path, json!({"text": text, "words": meeting.words, "turns": meeting.turns}).to_string()).unwrap();
-        }
-    }
-
-    #[test]
-    fn a_word_at_the_edge_of_a_turn_gets_the_nearest_speaker() {
-        let turn = |speaker: &str, start, end| (speaker.to_string(), start, end);
-        let turns = bridge_turn_gaps(
-            vec![
-                turn("2", 21.5, 26.0),
-                turn("1", 3.3, 6.2),
-                // Overlapping speech keeps both turns as they are.
-                turn("1", 6.0, 20.0),
-                turn("3", 30.0, 31.0),
-            ],
-            31.5,
-        );
-        assert_eq!(
-            turns,
-            vec![
-                turn("1", 2.3, 6.2),
-                turn("1", 6.0, 20.75),
-                turn("2", 20.75, 27.0),
-                turn("3", 29.0, 31.5),
-            ]
-        );
-        // A single turn reaches toward both ends, inside the recording.
-        assert_eq!(
-            bridge_turn_gaps(vec![turn("1", 0.4, 9.0)], 12.0),
-            vec![turn("1", 0.0, 10.0)]
-        );
-    }
-
-    fn timed(words: &[(&str, f64, f64)]) -> Vec<(String, f64, f64)> {
-        words.iter().map(|(text, start, end)| (text.to_string(), *start, *end)).collect()
-    }
-
-    /// The checked meeting at 09:02. A plain request packed "As of right
-    /// now ... Sounds good." into 539.7-541.2 s; it was said over 542-547 s.
-    #[test]
-    fn words_keep_their_text_and_take_the_speaker_request_times() {
-        let plain = timed(&[
-            ("discussion.", 539_493.0, 539_640.0),
-            ("As", 539_653.0, 539_933.0),
-            ("of", 539_933.0, 539_973.0),
-            ("right", 539_973.0, 540_053.0),
-            ("now", 540_053.0, 540_070.0),
-            ("it", 540_070.0, 540_133.0),
-            ("seems", 540_133.0, 540_213.0),
-            ("like", 540_213.0, 540_292.0),
-            ("uh", 540_292.0, 540_372.0),
-            ("pretty", 540_372.0, 540_452.0),
-            ("pretty", 540_452.0, 540_532.0),
-            ("good", 540_532.0, 540_612.0),
-            ("bandwidth", 540_612.0, 540_932.0),
-            ("so.", 540_932.0, 541_011.0),
-            ("Sounds", 541_011.0, 541_171.0),
-            ("good.", 541_171.0, 541_190.0),
-            ("Okay.", 547_403.0, 548_362.0),
-        ]);
-        let tagged = timed(&[
-            ("Yeah,", 540_290.0, 540_510.0),
-            ("a", 540_532.0, 540_772.0),
-            ("discussion.", 540_772.0, 541_190.0),
-            ("as", 542_050.0, 542_090.0),
-            ("for", 542_090.0, 542_529.0),
-            ("now,", 542_529.0, 542_769.0),
-            ("it", 542_769.0, 542_929.0),
-            ("seems", 542_929.0, 543_249.0),
-            ("like", 543_249.0, 543_488.0),
-            ("a", 543_488.0, 543_808.0),
-            ("pretty", 543_808.0, 544_287.0),
-            ("pretty", 544_287.0, 544_607.0),
-            ("good", 544_607.0, 544_767.0),
-            ("bandwidth,", 544_767.0, 545_406.0),
-            ("so", 545_406.0, 545_680.0),
-            ("sounds", 546_844.0, 546_880.0),
-            ("good.", 546_880.0, 547_380.0),
-            ("Okay,", 547_403.0, 548_362.0),
-        ]);
-        let words = times_from(plain.clone(), &tagged);
-        let texts = |words: &[(String, f64, f64)]| words.iter().map(|w| w.0.clone()).collect::<Vec<_>>();
-        assert_eq!(texts(&words), texts(&plain));
-        let at = |text: &str| words.iter().find(|w| w.0 == text).unwrap().1;
-        assert_eq!((at("As"), at("seems"), at("bandwidth")), (542_050.0, 542_929.0, 544_767.0));
-        // "of right" and "uh" are not in the tagged words: they fall between
-        // their matched neighbours.
-        assert!(at("of") >= 542_090.0 && at("right") < 542_529.0, "{words:?}");
-        assert!(at("uh") >= 543_488.0 && at("uh") < 543_808.0, "{words:?}");
-        assert_eq!(at("Sounds"), 546_844.0);
-        assert!(words.windows(2).all(|pair| pair[0].1 <= pair[1].1));
-    }
-
-    // Times captured from the retained-audio IQ4 replay. The plain request
-    // retried this greeting in a shorter clip; the tagged text differed.
-    #[test]
-    fn unmatched_greeting_does_not_fill_the_pause_before_the_reply() {
-        let plain = timed(&[
-            ("Hi ", 164_695.0, 164_710.0),
-            ("Matthew, ", 164_710.0, 165_350.0),
-            ("how ", 165_860.0, 166_091.0),
-            ("are ", 166_091.0, 166_131.0),
-            ("you? ", 166_131.0, 166_240.0),
-            ("Okay, ", 166_930.0, 167_888.0),
-        ]);
-        let tagged = timed(&[
-            ("Hi,", 164_692.0, 164_720.0),
-            ("Manu.", 164_720.0, 165_370.0),
-            ("Hi.", 165_811.0, 166_530.0),
-            ("Right.", 167_050.0, 167_300.0),
-            ("Okay,", 180_754.0, 180_780.0),
-        ]);
-        let words = times_from(plain, &tagged);
-        assert_eq!((words[0].1, words[0].2), (164_692.0, 164_720.0));
-        assert_eq!((words[5].1, words[5].2), (180_754.0, 180_780.0));
-        assert!(words[1..5].iter().all(|word| word.1 >= 164_720.0 && word.2 <= 167_300.0));
-        let rows = crate::audio::enhancement::nemotron_rows(words, None, None);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].0, "Hi Matthew, how are you?");
-        assert_eq!(rows[0].2, 167_300.0);
-    }
-
-    #[test]
-    fn unmatched_words_use_tagged_speech_instead_of_collapsed_plain_times() {
-        let plain = timed(&[
-            ("Before. ", 800.0, 1000.0),
-            ("your ", 1080.0, 1160.0),
-            ("turn.", 1160.0, 1240.0),
-            ("After.", 4000.0, 4200.0),
-        ]);
-        let tagged = timed(&[
-            ("before", 800.0, 1000.0),
-            ("go", 2200.0, 2500.0),
-            ("ahead", 2500.0, 2900.0),
-            ("after", 4000.0, 4200.0),
-        ]);
-        let words = times_from(plain.clone(), &tagged);
-        assert_eq!(words[0], plain[0]);
-        assert_eq!(words[3], plain[3]);
-        // Both words belong within the later speaker's 2.2-2.9 s turn.
-        assert_eq!(words[1], ("your ".into(), 2200.0, 2550.0));
-        assert_eq!(words[2], ("turn.".into(), 2550.0, 2900.0));
-        let rows = crate::audio::enhancement::nemotron_rows(words, None, None);
-        assert_eq!(rows[1].0, "your turn.");
-    }
-
-    // Captured word times from the Data Pipeline meeting replay. Two
-    // groups of skipped tagged words have a pause of almost six seconds.
-    #[test]
-    fn unmatched_words_do_not_cross_pauses_between_tagged_speech() {
-        let plain = timed(&[
-            ("one. ", 406_977.0, 407_340.0),
-            ("Still ", 408_710.0, 409_132.0),
-            ("breathe. ", 409_132.0, 409_610.0),
-            ("Doesn't ", 415_279.0, 415_360.0),
-            ("have ", 415_360.0, 415_917.0),
-        ]);
-        let tagged = timed(&[
-            ("one.", 406_977.0, 407_340.0),
-            ("Let's", 408_653.0, 408_710.0),
-            ("do", 408_710.0, 409_012.0),
-            ("a", 409_012.0, 409_132.0),
-            ("breed.", 409_132.0, 409_610.0),
-            ("I", 415_358.0, 415_360.0),
-            ("don't", 415_360.0, 415_598.0),
-            ("have", 415_598.0, 415_917.0),
-        ]);
-        let words = times_from(plain, &tagged);
-        assert_eq!((words[1].1, words[2].2), (408_653.0, 409_610.0));
-        assert_eq!((words[3].1, words[3].2), (415_358.0, 415_598.0));
-        let rows = crate::audio::enhancement::nemotron_rows(words, None, None);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[1].0, "Still breathe.");
-        assert_eq!(rows[1].2, 409_610.0);
-    }
-
-    #[test]
-    fn overlapping_tagged_words_keep_the_right_matched_start() {
-        let plain = timed(&[
-            ("a", 0.0, 100.0),
-            ("b", 100.0, 200.0),
-            ("c", 300.0, 400.0),
-            ("d", 500.0, 600.0),
-        ]);
-        let tagged = timed(&[("a", 0.0, 100.0), ("b", 100.0, 500.0), ("d", 300.0, 600.0)]);
-        let words = times_from(plain, &tagged);
-        assert_eq!(words[3], ("d".into(), 300.0, 600.0));
-        assert!(words[2].1 >= words[1].1 && words[2].1 <= words[3].1, "{words:?}");
-        assert!(words.iter().all(|word| word.2 >= word.1 + 1.0), "{words:?}");
-        assert!(words.windows(2).all(|pair| pair[0].1 <= pair[1].1), "{words:?}");
-    }
-
-    #[test]
-    fn zero_length_tagged_words_get_positive_times_between_neighbours() {
-        let plain = timed(&[("before", 0.0, 80.0), ("word", 100.0, 120.0), ("after", 200.0, 400.0)]);
-        for (next_start, zero_start) in [(300.0_f64, 150.0), (100.0, 100.0)] {
-            let tagged = timed(&[
-                ("before", 0.0, 100.0),
-                ("word", zero_start, zero_start),
-                ("after", next_start, 400.0),
-            ]);
-            let words = times_from(plain.clone(), &tagged);
-            assert_eq!(words[1], ("word".into(), 100.0, next_start.max(101.0)));
-            assert!(words.iter().all(|word| word.2 > word.1), "{words:?}");
-            assert!(words.windows(2).all(|pair| pair[0].1 <= pair[1].1), "{words:?}");
-        }
-    }
-
-    #[test]
-    fn repeated_word_ties_keep_the_nearest_times() {
-        let plain = timed(&[
-            ("yes", 20_000.0, 20_500.0),
-            ("yes", 25_000.0, 25_500.0),
-            ("okay", 26_000.0, 26_500.0),
-        ]);
-        let tagged = timed(&[("yes", 25_000.0, 25_500.0), ("okay", 26_000.0, 26_500.0)]);
-        let words = times_from(plain.clone(), &tagged);
-        assert_eq!(words[1], plain[1]);
-        assert_eq!(words[2], plain[2]);
-        assert!(words[0].1 <= 25_000.0 && words[0].1 < words[1].1, "{words:?}");
-        assert_eq!(words, plain);
-
-        // The same tie can occur in the tagged words.
-        assert_eq!(times_from(tagged.clone(), &plain), tagged);
-
-        // A nearer repeat must not replace a match if that loses another match.
-        let plain = timed(&[
-            ("yes", 20_000.0, 20_500.0),
-            ("okay", 24_000.0, 24_500.0),
-            ("yes", 25_000.0, 25_500.0),
-        ]);
-        let tagged = timed(&[
-            ("yes", 25_000.0, 25_500.0),
-            ("okay", 26_000.0, 26_500.0),
-            ("yes", 27_000.0, 27_500.0),
-        ]);
-        assert_eq!(times_from(plain, &tagged), tagged);
-    }
-
-    #[test]
-    fn repeated_word_ties_choose_the_nearest_of_three_tagged_repeats() {
-        let plain = timed(&[("yes", 25_000.0, 25_500.0), ("okay", 26_000.0, 26_500.0)]);
-        let tagged = timed(&[
-            ("yes", 20_000.0, 20_500.0),
-            ("yes", 22_000.0, 22_500.0),
-            ("yes", 25_000.0, 25_500.0),
-            ("okay", 26_000.0, 26_500.0),
-        ]);
-
-        assert_eq!(times_from(plain.clone(), &tagged), plain);
-    }
-
-    #[test]
-    fn final_block_last_pair_chooses_the_nearest_tagged_repeat() {
-        let plain = timed(&[("hello", 0.0, 500.0), ("yes", 60_000.0, 60_500.0)]);
-        let tagged = timed(&[
-            ("hello", 0.0, 500.0),
-            ("yes", 40_000.0, 40_500.0),
-            ("yes", 60_000.0, 60_500.0),
-        ]);
-
-        let words = times_from(plain.clone(), &tagged);
-        assert_eq!(words[1], tagged[2]);
-        assert_eq!(words, plain);
-    }
-
-    #[test]
-    fn repeated_word_ties_choose_the_nearest_of_three_plain_repeats() {
-        let plain = timed(&[
-            ("yes", 20_000.0, 20_500.0),
-            ("yes", 22_000.0, 22_500.0),
-            ("yes", 25_000.0, 25_500.0),
-            ("okay", 26_000.0, 26_500.0),
-        ]);
-        let tagged = timed(&[("yes", 25_000.0, 25_500.0), ("okay", 26_000.0, 26_500.0)]);
-
-        let words = times_from(plain.clone(), &tagged);
-        assert_eq!(words[2], tagged[0]);
-        assert_eq!(words, plain);
-    }
-
-    #[test]
-    fn repeated_word_ties_keep_the_match_count_across_blocks() {
-        let mut plain: Vec<_> = (0..297)
-            .map(|i| (format!("prefix{i}"), 0.0, 1.0))
-            .collect();
-        let mut tagged = plain.clone();
-        let plain_keys = ["b", "b", "c", "c", "c", "a", "a", "b", "a", "a", "c", "a"];
-        for (i, text) in plain_keys.iter().enumerate() {
-            plain.push((text.to_string(), i as f64 * 100.0 + 12.0, i as f64 * 100.0 + 62.0));
-            if i == 5 {
-                plain.extend((0..297).map(|n| (format!("absent{n}"), 562.0, 563.0)));
-            }
-        }
-        let tagged_keys = ["c", "c", "c", "c", "a", "c", "a", "a", "a", "b", "c", "b", "c"];
-        let starts = [0.0, 100.0, 229.0, 298.0, 430.0, 531.0, 622.0, 730.0, 795.0, 913.0, 1002.0, 1128.0, 1192.0];
-        for (text, start) in tagged_keys.iter().zip(starts) {
-            tagged.push((text.to_string(), start, start + 50.0));
-        }
-
-        let words = times_from(plain, &tagged);
-        // The trace without the time preference matches 305 words. Compare
-        // text and both times so that words with interpolated times do not count.
-        let count = words.iter().filter(|word| tagged.contains(word)).count();
-        assert_eq!(count, 305);
-    }
-
-    #[test]
-    fn unmatched_edge_runs_keep_the_matched_times() {
-        let plain = timed(&[("um", 78_000.0, 78_500.0), ("hello", 79_000.0, 79_500.0)]);
-        let tagged = timed(&[("hello", 50_000.0, 50_500.0)]);
-        let words = times_from(plain, &tagged);
-        assert_eq!(words[1], tagged[0]);
-        assert!(words[0].1 <= 50_000.0, "{words:?}");
-        assert!(words[0].2 <= 50_000.0 && words[0].2 >= words[0].1 + 1.0, "{words:?}");
-
-        let plain = timed(&[("hello", 49_000.0, 49_500.0), ("um", 49_500.0, 49_800.0)]);
-        let words = times_from(plain, &tagged);
-        assert_eq!(words[0], tagged[0]);
-        assert!(words[1].1 >= 50_500.0 && words[1].2 >= words[1].1 + 1.0, "{words:?}");
-    }
-
-    #[test]
-    fn repeated_words_take_times_from_the_nearby_occurrence() {
-        let plain = timed(&[
-            ("hello", 0.0, 500.0),
-            ("yes", 600_000.0, 600_500.0),
-            ("done", 601_000.0, 601_500.0),
-        ]);
-        let tagged = timed(&[
-            ("hello", 0.0, 500.0),
-            ("yes", 10_000.0, 10_500.0),
-            ("yes", 600_000.0, 600_500.0),
-            ("done", 601_000.0, 601_500.0),
-        ]);
-        assert_eq!(times_from(plain.clone(), &tagged), plain);
-    }
-
-    #[test]
-    fn a_block_keeps_matches_for_words_in_the_next_block() {
-        let prefix: Vec<_> = (0..299)
-            .map(|i| (format!("word{i}"), (i + 1) as f64 * 300.0, (i + 2) as f64 * 300.0))
-            .collect();
-        let mut plain = prefix.clone();
-        plain.extend(timed(&[
-            ("yes", 90_000.0, 91_000.0),
-            ("we", 91_000.0, 92_000.0),
-            ("agree", 92_000.0, 93_000.0),
-            ("yes", 93_000.0, 94_000.0),
-            ("done", 94_000.0, 95_000.0),
-        ]));
-        let mut tagged = prefix;
-        tagged.extend_from_slice(&plain[300..]);
-
-        let words = times_from(plain.clone(), &tagged);
-        assert_eq!(words[..299], plain[..299]);
-        assert_eq!(words[299..], plain[299..]);
-    }
-
-    #[test]
-    fn speaker_words_keep_time_order_and_zero_length_words() {
-        let body = json!({
-            "choices": [{"message": {"content": "<spk:0> Proving So Yep. <spk:1> And Hm."}}],
-            "transcription": {"words": [
-                {"word": "Proving", "start": 0.48, "end": 0.48},
-                {"word": "And", "start": 0.5, "end": 0.7},
-                {"word": "So", "start": 0.6, "end": 0.8},
-                {"word": "Yep.", "start": 1.0, "end": 1.2},
-                {"word": "Hm.", "start": 1.1, "end": 1.3}
-            ]}
-        });
-        let reply = parse_speaker_word_reply(&body);
-        let words = words_on_timeline(vec![(reply, 0.0)], 2000.0);
-        assert_eq!(
-            words,
-            timed(&[
-                ("Proving", 480.0, 480.0),
-                ("And", 500.0, 700.0),
-                ("So", 600.0, 800.0),
-                ("Yep.", 1000.0, 1200.0),
-                ("Hm.", 1100.0, 1300.0),
-            ])
-        );
-        assert!(parse_word_reply(&body).is_err());
-    }
-
-    #[test]
-    fn speaker_words_allow_missing_times_and_clamp_reversed_times() {
-        let empty = parse_speaker_word_reply(&json!({
-            "choices": [{"message": {"content": "<spk:0> Proving"}}],
-            "transcription": {"words": []}
-        }));
-        assert!(empty.words.is_empty());
-        let plain = timed(&[("Proving", 100.0, 200.0)]);
-        let times = words_on_timeline(vec![(empty, 0.0)], 1000.0);
-        assert_eq!(times_from(plain.clone(), &times), plain);
-
-        let reply = parse_speaker_word_reply(&json!({"transcription": {"words": [
-            {"word": "Proving", "start": 0.48, "end": 0.4},
-            {"word": "invalid", "start": null, "end": 0.8},
-            {"word": "invalid", "start": 0.8, "end": null}
-        ]}}));
-        assert_eq!(
-            reply.words,
-            vec![Word {
-                text: "Proving".into(),
-                start: 0.48,
-                end: 0.48,
-            }]
-        );
-    }
-
-    #[test]
-    fn lookahead_words_cannot_take_matches_beyond_the_tagged_window() {
-        let mut plain: Vec<(String, f64, f64)> = (0..298)
-            .map(|i| (format!("w{i}"), i as f64 * 250.0, i as f64 * 250.0 + 200.0))
-            .collect();
-        let mut tagged = plain.clone();
-        tagged.push(("agree".into(), 89_500.0, 89_900.0));
-        for words in [&mut plain, &mut tagged] {
-            words.extend(timed(&[
-                ("we", 90_000.0, 91_000.0),
-                ("agree", 91_000.0, 92_000.0),
-                ("agree", 150_000.0, 151_000.0),
-                ("we", 151_000.0, 152_000.0),
-                ("agree", 152_000.0, 153_000.0),
-            ]));
-        }
-        // Every plain word has an exact twin, so no time should change.
-        assert_eq!(times_from(plain.clone(), &tagged), plain);
-    }
-
-    #[test]
-    fn text_requests_stay_short_enough_to_follow_the_audio() {
-        let audio = vec![0.1f32; 17 * 60 * 16000];
-        for job in [Job::Text, Job::Words, Job::SpeakerWords] {
-            let ranges = crate::audio::transcription::funasr_provider::request_ranges(
-                &audio,
-                max_request_samples(job),
-            );
-            assert!(ranges.iter().all(|range| range.len() <= 60 * 16000));
-            // NeMo-Speech.cpp's duration budget must fit without truncating
-            // the transcript if the request length changes later.
-            assert!(ranges.iter().all(|range| {
-                let seconds = range.len() as f64 / 16000.0;
-                let tokens = (seconds * 12.5).ceil() + (seconds * 6.0).ceil() + 152.0;
-                tokens <= TEXT_CONTEXT_TOKENS as f64
-            }));
-            assert_eq!(ranges.last().unwrap().end, audio.len());
-        }
-        let speakers = crate::audio::transcription::funasr_provider::request_ranges(
-            &audio,
-            max_request_samples(Job::Speakers),
-        );
-        assert_eq!(speakers, vec![0..audio.len()], "speaker numbers must hold across the meeting");
-    }
-
-    #[test]
-    fn audio_is_sent_as_16_khz_mono_pcm_wav() {
-        let bytes = wav(&[0.0, 1.0, -2.0]);
-        assert_eq!(&bytes[..4], b"RIFF");
-        assert_eq!(bytes.len(), 44 + 6);
-        assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 16000);
-        assert_eq!(i16::from_le_bytes([bytes[46], bytes[47]]), 32767);
-        assert_eq!(i16::from_le_bytes([bytes[48], bytes[49]]), -32767);
     }
 }

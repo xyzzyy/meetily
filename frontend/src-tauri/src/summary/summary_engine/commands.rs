@@ -1,6 +1,3 @@
-// Tauri commands for built-in AI model management
-// Exposes model download, status, and management functionality to frontend
-
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
@@ -29,26 +26,36 @@ pub(crate) fn recommend_summary_model(_is_macos: bool, system_ram_gb: u64) -> &'
 }
 
 pub(crate) fn get_recommended_summary_model_for_current_system() -> Result<&'static str, String> {
-    let system_ram_gb = get_system_ram_gb()?;
-    let is_macos = cfg!(target_os = "macos");
-
-    log::info!(
-        "System RAM detected: {} GB, Platform: {}",
-        system_ram_gb,
-        if is_macos { "macOS" } else { "other" }
-    );
-
-    Ok(recommend_summary_model(is_macos, system_ram_gb))
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    let ram_gb = system.total_memory() / (1024 * 1024 * 1024);
+    Ok(recommend_summary_model(cfg!(target_os = "macos"), ram_gb))
 }
 
-// ============================================================================
-// Global State
-// ============================================================================
-
-/// Global model manager instance
 pub struct ModelManagerState(pub Arc<Mutex<Option<Arc<ModelManager>>>>);
 
-/// Initialize the model manager
+async fn ensure_manager<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &State<'_, ModelManagerState>,
+) -> Result<Arc<ModelManager>, String> {
+    if state.0.lock().await.is_none() {
+        init_model_manager(app)
+            .await
+            .map_err(|e| format!("Failed to initialize model manager: {}", e))?;
+    }
+    require_manager(state).await
+}
+
+async fn require_manager(state: &State<'_, ModelManagerState>) -> Result<Arc<ModelManager>, String> {
+    state
+        .0
+        .lock()
+        .await
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| "Model manager not initialized".to_string())
+}
+
 pub async fn init_model_manager<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<()> {
     let models_dir = crate::model_storage::owned_models_root(app)
         .map_err(anyhow::Error::msg)?
@@ -57,108 +64,39 @@ pub async fn init_model_manager<R: Runtime>(app: &AppHandle<R>) -> anyhow::Resul
         .map_err(anyhow::Error::msg)?
         .map(|dir| dir.join("summary"));
 
-    let manager = ModelManager::new_with_models_dir(Some(models_dir))?
-        .with_shared_models_dir(shared_models_dir);
+    let manager = ModelManager::new(models_dir, shared_models_dir);
     manager.init().await?;
 
     let state: State<ModelManagerState> = app.state();
-    let mut manager_lock = state.0.lock().await;
-    *manager_lock = Some(Arc::new(manager));
-
+    *state.0.lock().await = Some(Arc::new(manager));
     log::info!("Built-in AI model manager initialized");
     Ok(())
 }
 
-// ============================================================================
-// Tauri Commands
-// ============================================================================
-
-/// List all available built-in AI models with their status
 #[tauri::command]
 pub async fn builtin_ai_list_models<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, ModelManagerState>,
 ) -> Result<Vec<ModelInfo>, String> {
-    let manager = {
-        // Ensure manager is initialized
-        {
-            let manager_lock = state.0.lock().await;
-            if manager_lock.is_none() {
-                drop(manager_lock);
-                init_model_manager(&app)
-                    .await
-                    .map_err(|e| format!("Failed to initialize model manager: {}", e))?;
-            }
-        }
-
-        let manager_lock = state.0.lock().await;
-        manager_lock
-            .as_ref()
-            .ok_or_else(|| "Model manager not initialized".to_string())?
-            .clone()
-    };
-
-    let models = manager.list_models().await;
-    Ok(models)
+    Ok(ensure_manager(&app, &state).await?.list_models().await)
 }
 
-/// Get information about a specific model
 #[tauri::command]
 pub async fn builtin_ai_get_model_info<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, ModelManagerState>,
     model_name: String,
 ) -> Result<Option<ModelInfo>, String> {
-    let manager = {
-        // Ensure manager is initialized
-        {
-            let manager_lock = state.0.lock().await;
-            if manager_lock.is_none() {
-                drop(manager_lock);
-                init_model_manager(&app)
-                    .await
-                    .map_err(|e| format!("Failed to initialize model manager: {}", e))?;
-            }
-        }
-
-        let manager_lock = state.0.lock().await;
-        manager_lock
-            .as_ref()
-            .ok_or_else(|| "Model manager not initialized".to_string())?
-            .clone()
-    };
-
-    let info = manager.get_model_info(&model_name).await;
-    Ok(info)
+    Ok(ensure_manager(&app, &state).await?.get_model_info(&model_name).await)
 }
 
-/// Download a built-in AI model with progress updates
 #[tauri::command]
 pub async fn builtin_ai_download_model<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, ModelManagerState>,
     model_name: String,
 ) -> Result<(), String> {
-    let manager = {
-        // Ensure manager is initialized
-        {
-            let manager_lock = state.0.lock().await;
-            if manager_lock.is_none() {
-                drop(manager_lock);
-                init_model_manager(&app)
-                    .await
-                    .map_err(|e| format!("Failed to initialize model manager: {}", e))?;
-            }
-        }
-
-        let manager_lock = state.0.lock().await;
-        manager_lock
-            .as_ref()
-            .ok_or_else(|| "Model manager not initialized".to_string())?
-            .clone() // Clone the Arc, not the ModelManager
-    };
-    // IMPORTANT: Only emit "downloading" status here, never "completed"
-    // Completion event is emitted AFTER download task fully finishes (validation, etc.)
+    let manager = ensure_manager(&app, &state).await?;
     let app_clone = app.clone();
     let model_name_clone = model_name.clone();
     let progress_callback = Box::new(move |progress: DownloadProgress| {
@@ -170,34 +108,28 @@ pub async fn builtin_ai_download_model<R: Runtime>(
                 "downloaded_mb": progress.downloaded_mb,
                 "total_mb": progress.total_mb,
                 "speed_mbps": progress.speed_mbps,
-                "status": "downloading"  // Always "downloading", never "completed" from progress callback
+                "status": "downloading"
             }),
         );
     });
 
-    match manager
-        .download_model_detailed(&model_name, Some(progress_callback))
-        .await
-    {
+    match manager.download_model_detailed(&model_name, Some(progress_callback)).await {
         Ok(_) => {
-            // Download task completed successfully (validation passed, status set to Available)
             let _ = app.emit(
                 "builtin-ai-download-progress",
                 serde_json::json!({
                     "model": model_name,
                     "progress": 100,
-                    "downloaded_mb": 0,  // Not used by completion handler
-                    "total_mb": 0,       // Not used by completion handler
-                    "speed_mbps": 0,     // Not used by completion handler
+                    "downloaded_mb": 0,
+                    "total_mb": 0,
+                    "speed_mbps": 0,
                     "status": "completed"
                 }),
             );
             Ok(())
-        },
+        }
         Err(e) => {
             let error_msg = e.to_string();
-
-            // Only the stopped worker can publish a terminal result.
             let cancelled = error_msg.starts_with("CANCELLED:");
             let _ = app.emit(
                 "builtin-ai-download-progress",
@@ -213,186 +145,73 @@ pub async fn builtin_ai_download_model<R: Runtime>(
     }
 }
 
-/// Cancel an ongoing model download
 #[tauri::command]
 pub async fn builtin_ai_cancel_download(
     state: State<'_, ModelManagerState>,
     model_name: String,
 ) -> Result<(), String> {
-    let manager = {
-        let manager_lock = state.0.lock().await;
-        manager_lock
-            .as_ref()
-            .ok_or_else(|| "Model manager not initialized".to_string())?
-            .clone()
-    };
-
-    manager
+    require_manager(&state)
+        .await?
         .cancel_download(&model_name)
         .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(())
+        .map_err(|e| e.to_string())
 }
 
-/// Delete a corrupted or available model file
 #[tauri::command]
 pub async fn builtin_ai_delete_model(
     state: State<'_, ModelManagerState>,
     model_name: String,
 ) -> Result<(), String> {
-    let manager = {
-        let manager_lock = state.0.lock().await;
-        manager_lock
-            .as_ref()
-            .ok_or_else(|| "Model manager not initialized".to_string())?
-            .clone()
-    };
-
-    manager
+    require_manager(&state)
+        .await?
         .delete_model(&model_name)
         .await
         .map_err(|e| e.to_string())
 }
 
-/// Check if a model is ready to use
 #[tauri::command]
 pub async fn builtin_ai_is_model_ready<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, ModelManagerState>,
     model_name: String,
-    refresh: Option<bool>,  // NEW: Optional refresh parameter
+    refresh: Option<bool>,
 ) -> Result<bool, String> {
-    let manager = {
-        // Ensure manager is initialized
-        {
-            let manager_lock = state.0.lock().await;
-            if manager_lock.is_none() {
-                drop(manager_lock);
-                init_model_manager(&app)
-                    .await
-                    .map_err(|e| format!("Failed to initialize model manager: {}", e))?;
-            }
-        }
-
-        let manager_lock = state.0.lock().await;
-        manager_lock
-            .as_ref()
-            .ok_or_else(|| "Model manager not initialized".to_string())?
-            .clone()
-    };
-
-    let refresh_scan = refresh.unwrap_or(false);
-    let ready = manager.is_model_ready(&model_name, refresh_scan).await;
-
-    log::info!(
-        "Model '{}' ready check (refresh={}): {}",
-        model_name,
-        refresh_scan,
-        ready
-    );
-
-    Ok(ready)
+    let manager = ensure_manager(&app, &state).await?;
+    Ok(manager.is_model_ready(&model_name, refresh.unwrap_or(false)).await)
 }
 
-/// Check if any summary model is available (for onboarding)
-/// Returns the first available model name by priority, or None if no models exist
 #[tauri::command]
 pub async fn builtin_ai_get_available_summary_model<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, ModelManagerState>,
 ) -> Result<Option<String>, String> {
-    let manager = {
-        // Ensure manager is initialized
-        {
-            let manager_lock = state.0.lock().await;
-            if manager_lock.is_none() {
-                drop(manager_lock);
-                init_model_manager(&app)
-                    .await
-                    .map_err(|e| format!("Failed to initialize model manager: {}", e))?;
-            }
-        }
-
-        let manager_lock = state.0.lock().await;
-        manager_lock
-            .as_ref()
-            .ok_or_else(|| "Model manager not initialized".to_string())?
-            .clone()
-    };
-
-    // Force fresh scan to ensure accurate state
+    let manager = ensure_manager(&app, &state).await?;
     manager
         .scan_models()
         .await
         .map_err(|e| format!("Failed to scan models: {}", e))?;
-
-    // Get all available models
-    let all_models = manager.list_models().await;
-
-    // Find first available summary model
-    let available = all_models
-        .iter()
+    Ok(manager
+        .list_models()
+        .await
+        .into_iter()
         .filter(|m| matches!(m.status, crate::summary::summary_engine::model_manager::ModelStatus::Available))
         .max_by_key(|m| summary_model_priority(&m.name))
-        .map(|m| m.name.clone());
-
-    log::info!("Available summary model check: {:?}", available);
-    Ok(available)
+        .map(|m| m.name))
 }
 
-// ============================================================================
-// Startup Initialization & Utility Commands
-// ============================================================================
-
-pub async fn init_model_manager_at_startup<R: Runtime>(
-    app: &AppHandle<R>,
-) -> Result<(), String> {
-    let models_dir = crate::model_storage::owned_models_root(app)?.join("summary");
-    let shared_models_dir = crate::model_storage::official_models_root(app)?
-        .map(|dir| dir.join("summary"));
-
-    let manager = ModelManager::new_with_models_dir(Some(models_dir))
-        .map_err(|e| format!("Failed to create ModelManager: {}", e))?
-        .with_shared_models_dir(shared_models_dir);
-
-    manager
-        .init()
+pub async fn init_model_manager_at_startup<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    init_model_manager(app)
         .await
-        .map_err(|e| format!("Failed to initialize ModelManager: {}", e))?;
-
-    let state: State<ModelManagerState> = app.state();
-    let mut manager_lock = state.0.lock().await;
-    *manager_lock = Some(Arc::new(manager));
-
-    log::info!("ModelManager initialized at startup");
-    Ok(())
+        .map_err(|e| format!("Failed to initialize ModelManager: {}", e))
 }
 
 
-/// Get recommended summary model based on platform and system RAM.
-/// macOS → qwen3.5:4b
-/// non-macOS + <8GB RAM → qwen3.5:2b
-/// non-macOS + >=8GB RAM → qwen3.5:4b
 #[tauri::command]
 pub async fn builtin_ai_get_recommended_model() -> Result<String, String> {
     let recommended = get_recommended_summary_model_for_current_system()?;
 
     log::info!("Recommended summary model: {}", recommended);
     Ok(recommended.to_string())
-}
-
-/// Get total system RAM in gigabytes
-fn get_system_ram_gb() -> Result<u64, String> {
-    use sysinfo::System;
-
-    let mut sys = System::new_all();
-    sys.refresh_memory();
-
-    let total_memory_bytes = sys.total_memory();
-    let total_memory_gb = total_memory_bytes / (1024 * 1024 * 1024);
-
-    Ok(total_memory_gb)
 }
 
 #[cfg(test)]

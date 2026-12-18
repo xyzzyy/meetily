@@ -11,6 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -32,6 +33,12 @@ pub struct SidecarManager {
     /// Stdout reader for receiving responses
     stdout_reader: Arc<Mutex<Option<BufReader<ChildStdout>>>>,
 
+    /// Serializes stdin write + stdout read pairs so pings never interleave with requests
+    io_lock: Arc<Mutex<()>>,
+
+    /// Cancels background health/idle loops for the current spawned process
+    loop_cancel: Arc<std::sync::Mutex<CancellationToken>>,
+
     /// Last activity timestamp
     last_activity: Arc<RwLock<Instant>>,
 
@@ -52,6 +59,9 @@ pub struct SidecarManager {
 
     /// Idle timeout in seconds (configurable via env var)
     idle_timeout_secs: u64,
+
+    /// Only the owning manager cancels background loops on Drop; background task clones do not.
+    is_owner: bool,
 }
 
 /// RAII guard for tracking active requests
@@ -94,6 +104,8 @@ impl SidecarManager {
             child_process: Arc::new(Mutex::new(None)),
             stdin_writer: Arc::new(Mutex::new(None)),
             stdout_reader: Arc::new(Mutex::new(None)),
+            io_lock: Arc::new(Mutex::new(())),
+            loop_cancel: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
             last_activity: Arc::new(RwLock::new(Instant::now())),
             is_healthy: Arc::new(AtomicBool::new(false)),
             should_shutdown: Arc::new(AtomicBool::new(false)),
@@ -101,154 +113,87 @@ impl SidecarManager {
             helper_binary_path,
             current_model_path: Arc::new(RwLock::new(None)),
             idle_timeout_secs,
+            is_owner: true,
+        })
+    }
+
+    fn target_triple() -> String {
+        std::env::var("TARGET").unwrap_or_else(|_| {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            { "x86_64-unknown-linux-gnu".to_string() }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { "aarch64-unknown-linux-gnu".to_string() }
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            { "x86_64-apple-darwin".to_string() }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            { "aarch64-apple-darwin".to_string() }
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            { "x86_64-pc-windows-msvc".to_string() }
+            #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+            { "aarch64-pc-windows-msvc".to_string() }
+            #[cfg(not(any(
+                all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+                all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
+                all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64"))
+            )))]
+            { "unknown".to_string() }
+        })
+    }
+
+    fn find_helper_in_dir(dir: &std::path::Path, binary_name: &str) -> Option<PathBuf> {
+        let exact = dir.join(binary_name);
+        if exact.exists() {
+            return Some(exact);
+        }
+        std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            (name.starts_with("llama-helper") && !name.ends_with(".d")).then_some(path)
         })
     }
 
     /// Resolve the path to llama-helper binary
     fn resolve_helper_binary() -> Result<PathBuf> {
-        // 1. Check environment variable (dev mode or manual override)
         if let Ok(env_path) = std::env::var("MEETILY_LLAMA_HELPER") {
             if !env_path.is_empty() {
                 let path = PathBuf::from(env_path);
                 if path.exists() {
-                    log::info!("Using llama-helper from MEETILY_LLAMA_HELPER: {}", path.display());
                     return Ok(path);
                 }
             }
         }
 
-        // In production, Tauri bundles the binary with target triple suffix
-        // 2. Check relative to current executable (most reliable for AppImage/bundled apps)
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                log::info!("Searching for llama-helper relative to executable: {}", exe_dir.display());
-                
-                // Get the target triple (same logic as before)
-                let target_triple = std::env::var("TARGET")
-                    .unwrap_or_else(|_| {
-                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                        { "x86_64-unknown-linux-gnu".to_string() }
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        { "aarch64-unknown-linux-gnu".to_string() }
-                        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-                        { "x86_64-apple-darwin".to_string() }
-                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                        { "aarch64-apple-darwin".to_string() }
-                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                        { "x86_64-pc-windows-msvc".to_string() }
-                        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-                        { "aarch64-pc-windows-msvc".to_string() }
-                        #[cfg(not(any(
-                            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-                            all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
-                            all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64"))
-                        )))]
-                        { "unknown".to_string() }
-                    });
-
-                let binary_name = if cfg!(windows) {
-                    format!("llama-helper-{}.exe", target_triple)
-                } else {
-                    format!("llama-helper-{}", target_triple)
-                };
-
-                // Try exact match in exe dir
-                let bundled = exe_dir.join(&binary_name);
-                if bundled.exists() {
-                    log::info!("Found exact match next to executable: {}", bundled.display());
-                    return Ok(bundled);
-                }
-
-                // Fuzzy match in exe dir
-                log::info!("Attempting fuzzy match in exe dir: {}", exe_dir.display());
-                if let Ok(entries) = std::fs::read_dir(exe_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                            if name.starts_with("llama-helper") && !name.ends_with(".d") {
-                                log::info!("Found fuzzy match next to executable: {}", path.display());
-                                return Ok(path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Check bundled resources (RESOURCE_DIR) - Fallback
-        if let Ok(resource_dir) = std::env::var("RESOURCE_DIR") {
-            log::info!("Searching for llama-helper in RESOURCE_DIR: {}", resource_dir);
-            let resource_path = PathBuf::from(&resource_dir);
-             // Get the target triple again (or we could have shared it, but code duplication is safer for this tool usage)
-            let target_triple = std::env::var("TARGET")
-                .unwrap_or_else(|_| {
-                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                    { "x86_64-unknown-linux-gnu".to_string() }
-                    // ... (abbreviated for brevity in thought, but must be full in tool)
-                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    { "aarch64-unknown-linux-gnu".to_string() }
-                    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-                    { "x86_64-apple-darwin".to_string() }
-                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                    { "aarch64-apple-darwin".to_string() }
-                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                    { "x86_64-pc-windows-msvc".to_string() }
-                    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-                    { "aarch64-pc-windows-msvc".to_string() }
-                    #[cfg(not(any(
-                        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-                        all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
-                        all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64"))
-                    )))]
-                    { "unknown".to_string() }
-                });
-
-            let binary_name = if cfg!(windows) {
-                format!("llama-helper-{}.exe", target_triple)
-            } else {
-                format!("llama-helper-{}", target_triple)
-            };
-
-            let bundled = resource_path.join(&binary_name);
-            if bundled.exists() {
-                log::info!("Found exact match in RESOURCE_DIR: {}", bundled.display());
-                return Ok(bundled);
-            }
-
-            // Fuzzy match in RESOURCE_DIR
-            if let Ok(entries) = std::fs::read_dir(&resource_path) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if name.starts_with("llama-helper") && !name.ends_with(".d") {
-                            log::info!("Found fuzzy match in RESOURCE_DIR: {}", path.display());
-                            return Ok(path);
-                        }
-                    }
-                }
-            }
+        let target_triple = Self::target_triple();
+        let binary_name = if cfg!(windows) {
+            format!("llama-helper-{target_triple}.exe")
         } else {
-            log::warn!("RESOURCE_DIR environment variable not set");
-        }
+            format!("llama-helper-{target_triple}")
+        };
 
-        // 3. Fallback for dev: try relative paths from workspace (no target triple in dev builds)
+        if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
+            if let Some(found) = Self::find_helper_in_dir(&exe_dir, &binary_name) {
+                return Ok(found);
+            }
+        }
+        if let Ok(resource_dir) = std::env::var("RESOURCE_DIR") {
+            if let Some(found) = Self::find_helper_in_dir(&PathBuf::from(resource_dir), &binary_name) {
+                return Ok(found);
+            }
+        }
         if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
-            let project_root = PathBuf::from(&manifest_dir)
+            let manifest_path = PathBuf::from(&manifest_dir);
+            let project_root = manifest_path
                 .parent()
                 .and_then(|p| p.parent())
-                .ok_or_else(|| anyhow!("Failed to determine project root"))?
-                .to_path_buf();
-
-            let candidates = vec![
-                project_root.join("target/release/llama-helper"),
-                project_root.join("target/debug/llama-helper"),
-                project_root.join("target/release/llama-helper.exe"),
-                project_root.join("target/debug/llama-helper.exe"),
-            ];
-
-            for candidate in candidates {
+                .ok_or_else(|| anyhow!("Failed to determine project root"))?;
+            for rel in [
+                "target/release/llama-helper",
+                "target/debug/llama-helper",
+                "target/release/llama-helper.exe",
+                "target/debug/llama-helper.exe",
+            ] {
+                let candidate = project_root.join(rel);
                 if candidate.exists() {
-                    log::info!("Using dev llama-helper: {}", candidate.display());
                     return Ok(candidate);
                 }
             }
@@ -283,14 +228,7 @@ impl SidecarManager {
         log::info!("Spawning llama-helper sidecar");
         log::info!("Model path: {}", model_path.display());
 
-        #[cfg(unix)]
-        let mut command = tokio::process::Command::new("nice");
-        
-        #[cfg(not(unix))]
         let mut command = tokio::process::Command::new(&self.helper_binary_path);
-
-        #[cfg(unix)]
-        command.arg("-n").arg("10").arg(&self.helper_binary_path);
 
         command
             .stdin(Stdio::piped())
@@ -301,9 +239,7 @@ impl SidecarManager {
         #[cfg(target_os = "windows")]
         {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
-            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x00004000;
-
-            command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+            command.creation_flags(CREATE_NO_WINDOW);
         }
 
         let mut child = command
@@ -339,21 +275,28 @@ impl SidecarManager {
         self.should_shutdown.store(false, Ordering::SeqCst);
         self.update_activity().await;
 
+        let cancel_token = {
+            let mut guard = self.loop_cancel.lock().unwrap();
+            guard.cancel();
+            let fresh = CancellationToken::new();
+            *guard = fresh.clone();
+            fresh
+        };
+
         log::info!("Sidecar spawned successfully");
 
-        // Start background tasks
-        self.start_health_check_loop();
-        self.start_idle_check_loop();
+        // Start background tasks bound to this process's cancellation token
+        self.start_health_check_loop(cancel_token.clone());
+        self.start_idle_check_loop(cancel_token);
 
         Ok(())
     }
 
     /// Send a request to the sidecar and wait for response
     pub async fn send_request(&self, request_json: String, timeout: Duration) -> Result<String> {
-        // Track active request
         let _guard = RequestGuard::new(self.active_request_count.clone());
+        let io_guard = self.io_lock.lock().await;
 
-        // Write request to stdin
         {
             let mut stdin_lock = self.stdin_writer.lock().await;
             let stdin = stdin_lock
@@ -371,15 +314,16 @@ impl SidecarManager {
             stdin.flush().await.context("Failed to flush stdin")?;
         }
 
-        // Read response from stdout with timeout
-        match tokio::time::timeout(timeout, self.read_response()).await {
+        let result = tokio::time::timeout(timeout, self.read_response()).await;
+        drop(io_guard);
+
+        match result {
             Ok(Ok(response)) => {
                 self.update_activity().await;
                 Ok(response)
             }
             Ok(Err(e)) => Err(e),
             Err(_) => {
-                // Timeout reached - shutdown sidecar to stop generation
                 log::error!("Request timeout after {:?}, shutting down sidecar", timeout);
                 if let Err(shutdown_err) = self.shutdown().await {
                     log::error!("Failed to shutdown sidecar after timeout: {}", shutdown_err);
@@ -411,13 +355,13 @@ impl SidecarManager {
 
     /// Send ping to keep sidecar alive
     async fn send_ping(&self) -> Result<()> {
+        let _io_guard = self.io_lock.lock().await;
+        if self.active_request_count.load(Ordering::SeqCst) > 0 {
+            return Ok(());
+        }
         let request = serde_json::json!({"type": "ping"}).to_string();
         let timeout = Duration::from_secs(5);
 
-        // Note: We don't use send_request here to avoid incrementing active_request_count
-        // for internal health checks, as that would prevent graceful shutdown
-        
-        // Write request
         {
             let mut stdin_lock = self.stdin_writer.lock().await;
             if let Some(stdin) = stdin_lock.as_mut() {
@@ -429,7 +373,6 @@ impl SidecarManager {
             }
         }
 
-        // Read response
         let response = tokio::time::timeout(timeout, self.read_response()).await??;
 
         let resp: serde_json::Value = serde_json::from_str(&response)?;
@@ -474,8 +417,11 @@ impl SidecarManager {
 
     /// Force shutdown the sidecar
     pub async fn shutdown(&self) -> Result<()> {
-        // Set shutdown flag
+        // Set shutdown flag and cancel any background health/idle loops immediately
         self.should_shutdown.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.loop_cancel.lock() {
+            guard.cancel();
+        }
 
         // Send shutdown command
         if self.is_healthy() {
@@ -553,12 +499,13 @@ impl SidecarManager {
         last_activity.elapsed().as_secs()
     }
 
-    /// Start health check loop (runs in background)
-    fn start_health_check_loop(&self) {
-        let manager = Self {
+    fn clone_handle(&self) -> Self {
+        Self {
             child_process: self.child_process.clone(),
             stdin_writer: self.stdin_writer.clone(),
             stdout_reader: self.stdout_reader.clone(),
+            io_lock: self.io_lock.clone(),
+            loop_cancel: self.loop_cancel.clone(),
             last_activity: self.last_activity.clone(),
             is_healthy: self.is_healthy.clone(),
             should_shutdown: self.should_shutdown.clone(),
@@ -566,27 +513,29 @@ impl SidecarManager {
             helper_binary_path: self.helper_binary_path.clone(),
             current_model_path: self.current_model_path.clone(),
             idle_timeout_secs: self.idle_timeout_secs,
-        };
+            is_owner: false,
+        }
+    }
+
+    /// Start health check loop (runs in background)
+    fn start_health_check_loop(&self, cancel: CancellationToken) {
+        let manager = self.clone_handle();
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = interval.tick() => {}
+                }
 
                 if manager.should_shutdown.load(Ordering::SeqCst) {
-                    log::debug!("Health check loop: shutdown flag set, exiting");
                     break;
                 }
 
-                if !manager.is_healthy() {
-                    log::debug!("Health check loop: sidecar unhealthy, skipping ping");
-                    continue;
-                }
-
-                // Don't ping if we are busy with a request
-                if manager.active_request_count.load(Ordering::SeqCst) > 0 {
+                if !manager.is_healthy() || manager.active_request_count.load(Ordering::SeqCst) > 0 {
                     continue;
                 }
 
@@ -602,53 +551,38 @@ impl SidecarManager {
     }
 
     /// Start idle check loop (runs in background)
-    fn start_idle_check_loop(&self) {
-        let manager = Self {
-            child_process: self.child_process.clone(),
-            stdin_writer: self.stdin_writer.clone(),
-            stdout_reader: self.stdout_reader.clone(),
-            last_activity: self.last_activity.clone(),
-            is_healthy: self.is_healthy.clone(),
-            should_shutdown: self.should_shutdown.clone(),
-            active_request_count: self.active_request_count.clone(),
-            helper_binary_path: self.helper_binary_path.clone(),
-            current_model_path: self.current_model_path.clone(),
-            idle_timeout_secs: self.idle_timeout_secs,
-        };
+    fn start_idle_check_loop(&self, cancel: CancellationToken) {
+        let manager = self.clone_handle();
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = interval.tick() => {}
+                }
 
                 if manager.should_shutdown.load(Ordering::SeqCst) {
-                    log::debug!("Idle check loop: shutdown flag set, exiting");
                     break;
                 }
 
-                // Don't shutdown if we are busy
                 if manager.active_request_count.load(Ordering::SeqCst) > 0 {
-                    // Update activity to prevent timeout immediately after request finishes
                     manager.update_activity().await;
                     continue;
                 }
 
                 let idle_secs = manager.seconds_since_activity().await;
-                log::debug!("Idle check: {}s since last activity", idle_secs);
-
                 if idle_secs > manager.idle_timeout_secs {
                     log::info!(
                         "Sidecar idle for {}s (timeout: {}s), shutting down",
                         idle_secs,
                         manager.idle_timeout_secs
                     );
-
                     if let Err(e) = manager.shutdown().await {
                         log::error!("Failed to shutdown idle sidecar: {}", e);
                     }
-
                     break;
                 }
             }
@@ -660,8 +594,13 @@ impl SidecarManager {
 
 impl Drop for SidecarManager {
     fn drop(&mut self) {
-        // Set shutdown flag
+        if !self.is_owner {
+            return;
+        }
         self.should_shutdown.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.loop_cancel.lock() {
+            guard.cancel();
+        }
 
         // Note: Actual cleanup happens in shutdown() method
         // We can't do async work in Drop, so this is best-effort

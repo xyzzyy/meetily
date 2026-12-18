@@ -36,7 +36,11 @@ pub async fn prepare_upstream_compatible_core(core_path: &Path) -> Result<(), St
         return Ok(());
     }
     let url = core_path.to_string_lossy().to_string();
-    let pool = SqlitePool::connect(&url).await.map_err(stringify)?;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .map_err(stringify)?;
     // Close the pool on every path, including errors. A connection left to close
     // in the background could still hold the file open while the caller inspects
     // or repairs it after a failed open.
@@ -106,8 +110,7 @@ async fn separate_legacy_speaker_data(
     write_marker(marker_path, &marker)?;
 
     clean_core_schema(pool).await?;
-    sqlx::migrate!("./migrations")
-        .run(pool)
+    super::indexes::core(pool)
         .await
         .map_err(|error| format!("Official Meetily migration verification failed: {error}"))?;
     verify_pool(pool).await?;
@@ -174,22 +177,15 @@ async fn has_legacy_feature_schema(pool: &SqlitePool) -> Result<bool, String> {
 }
 
 async fn copy_legacy_feature_data(core: &SqlitePool, feature: &SqlitePool) -> Result<(), String> {
-    if table_exists(core, "diarization_settings").await? {
-        copy_rows(
-            core,
-            feature,
-            "SELECT id, enabled, mode, show_provisional_labels, post_call_refinement_enabled, overlap_handling, speaker_review_enabled, updated_at FROM diarization_settings",
-            "INSERT OR REPLACE INTO diarization_settings (id, enabled, mode, show_provisional_labels, post_call_refinement_enabled, overlap_handling, speaker_review_enabled, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        ).await?;
-    }
-    if table_exists(core, "meeting_diarization_status").await? {
-        copy_table_via_json(core, feature, "meeting_diarization_status").await?;
-    }
-    if table_exists(core, "speaker_segments").await? {
-        copy_table_via_json(core, feature, "speaker_segments").await?;
-    }
-    if table_exists(core, "speaker_profiles").await? {
-        copy_table_via_json(core, feature, "speaker_profiles").await?;
+    for table in [
+        "diarization_settings",
+        "meeting_diarization_status",
+        "speaker_segments",
+        "speaker_profiles",
+    ] {
+        if table_exists(core, table).await? {
+            copy_table_via_json(core, feature, table).await?;
+        }
     }
     if table_exists(core, "diarization_runs").await? {
         copy_legacy_runs(core, feature).await?;
@@ -209,6 +205,7 @@ async fn copy_legacy_feature_data(core: &SqlitePool, feature: &SqlitePool) -> Re
             value("diarization_method", "NULL"), value("diarization_confidence", "NULL")
         );
         let rows = sqlx::query(&query).fetch_all(core).await.map_err(stringify)?;
+        let mut tx = feature.begin().await.map_err(stringify)?;
         for row in rows {
             sqlx::query(
                 "INSERT OR REPLACE INTO transcript_speakers (
@@ -232,10 +229,11 @@ async fn copy_legacy_feature_data(core: &SqlitePool, feature: &SqlitePool) -> Re
             .bind(row.try_get::<String, _>(11).unwrap_or_else(|_| "none".to_string()))
             .bind(row.try_get::<Option<String>, _>(12).map_err(stringify)?)
             .bind(row.try_get::<Option<f64>, _>(13).map_err(stringify)?)
-            .execute(feature)
+            .execute(&mut *tx)
             .await
             .map_err(stringify)?;
         }
+        tx.commit().await.map_err(stringify)?;
     }
     // Migrations ran before the imported profiles and transcript links existed.
     // Apply the same repair used for stores converted by earlier builds.
@@ -469,18 +467,15 @@ async fn feature_counts(pool: &SqlitePool) -> Result<BTreeMap<String, i64>, Stri
 
 async fn expected_legacy_feature_counts(pool: &SqlitePool) -> Result<BTreeMap<String, i64>, String> {
     let mut counts = BTreeMap::new();
-    for (target, source) in [
-        ("speaker_segments", "speaker_segments"),
-        ("speaker_profiles", "speaker_profiles"),
-        ("diarization_runs", "diarization_runs"),
-        ("meeting_diarization_status", "meeting_diarization_status"),
-    ] {
-        let value = if table_exists(pool, source).await? { count(pool, source).await? } else { 0 };
-        counts.insert(target.to_string(), value);
+    for table in ["speaker_segments", "speaker_profiles", "diarization_runs", "meeting_diarization_status"] {
+        let value = if table_exists(pool, table).await? { count(pool, table).await? } else { 0 };
+        counts.insert(table.to_string(), value);
     }
-    let transcript_count = if table_columns(pool, "transcripts").await?.iter().any(|column| column == "speaker_id") {
+    let transcript_count = if table_columns(pool, "transcripts").await?.iter().any(|c| c == "speaker_id") {
         count(pool, "transcripts").await?
-    } else { 0 };
+    } else {
+        0
+    };
     counts.insert("transcript_speakers".to_string(), transcript_count);
     Ok(counts)
 }
@@ -497,12 +492,6 @@ async fn table_exists(pool: &SqlitePool, table: &str) -> Result<bool, String> {
 async fn table_columns(pool: &SqlitePool, table: &str) -> Result<Vec<String>, String> {
     let rows = sqlx::query(&format!("PRAGMA table_info({table})")).fetch_all(pool).await.map_err(stringify)?;
     rows.into_iter().map(|row| row.try_get::<String, _>("name").map_err(stringify)).collect()
-}
-
-async fn copy_rows(_core: &SqlitePool, _feature: &SqlitePool, _select: &str, _insert: &str) -> Result<(), String> {
-    // diarization_settings is covered by the generic copier; this signature is
-    // retained only to keep the call site explicit about the singleton row.
-    copy_table_via_json(_core, _feature, "diarization_settings").await
 }
 
 fn hash_file(path: &Path) -> Result<String, String> {

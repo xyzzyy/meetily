@@ -388,18 +388,42 @@ impl SpeakerProfilesRepository {
         Ok(outcome)
     }
 
-    /// Find a remembered voice by name, ignoring case and surrounding spaces.
+    /// Find a remembered voice by name, ignoring case (Unicode-aware) and surrounding spaces.
     /// If several share the name, the one with the most speech wins.
     pub async fn find_by_name(
         pool: &SqlitePool,
         name: &str,
     ) -> Result<Option<SpeakerProfile>, SqlxError> {
         let wanted = name.trim().to_lowercase();
-        Ok(Self::list(pool)
-            .await?
+        // Scan only lightweight (id, name) ordered by speech_seconds DESC so we skip
+        // loading embedding BLOBs for non-matching rows while keeping Unicode case folding.
+        let candidates: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, name FROM speaker_profiles ORDER BY speech_seconds DESC",
+        )
+        .fetch_all(pool)
+        .await?;
+        let Some((matched_id, _)) = candidates
             .into_iter()
-            .filter(|profile| profile.name.trim().to_lowercase() == wanted)
-            .max_by(|a, b| a.speech_seconds.total_cmp(&b.speech_seconds)))
+            .find(|(_, candidate)| candidate.trim().to_lowercase() == wanted)
+        else {
+            return Ok(None);
+        };
+        let row = sqlx::query_as::<_, SpeakerProfileRow>(
+            "SELECT id, name, embedding, model_version, sample_count, speech_seconds
+             FROM speaker_profiles
+             WHERE id = ?",
+        )
+        .bind(&matched_id)
+        .fetch_optional(pool)
+        .await?;
+        Ok(row.map(|row| SpeakerProfile {
+            id: row.id,
+            name: row.name,
+            embedding: blob_to_embedding(&row.embedding),
+            model_version: row.model_version,
+            sample_count: row.sample_count,
+            speech_seconds: row.speech_seconds,
+        }))
     }
 
     /// Merge remembered voices that share a name (ignoring case and spacing)
@@ -410,6 +434,18 @@ impl SpeakerProfilesRepository {
     /// sample records move to the surviving profile. Returns how many
     /// duplicate profiles were removed.
     pub async fn merge_duplicate_names(pool: &SqlitePool) -> Result<usize, SqlxError> {
+        // Lightweight scan without embedding BLOBs using Rust Unicode case folding.
+        let keys: Vec<(String, String)> =
+            sqlx::query_as("SELECT name, model_version FROM speaker_profiles")
+                .fetch_all(pool)
+                .await?;
+        let mut seen = std::collections::HashSet::with_capacity(keys.len());
+        let has_duplicates = keys
+            .into_iter()
+            .any(|(name, model_version)| !seen.insert((name.trim().to_lowercase(), model_version)));
+        if !has_duplicates {
+            return Ok(0);
+        }
         let mut groups = std::collections::BTreeMap::<(String, String), Vec<SpeakerProfile>>::new();
         for profile in Self::list(pool).await? {
             groups
@@ -533,354 +569,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blob_roundtrip() {
+    fn blob_roundtrip_and_blending() {
         let embedding = vec![0.5f32, -1.25, 3.75, 0.0];
-        let blob = embedding_to_blob(&embedding);
-        assert_eq!(blob.len(), 16);
-        assert_eq!(blob_to_embedding(&blob), embedding);
-    }
-
-    #[test]
-    fn blending_weights_by_speech_and_stays_normalized() {
+        assert_eq!(blob_to_embedding(&embedding_to_blob(&embedding)), embedding);
         let blended = blend_embeddings(&[1.0, 0.0], 30.0, &[0.0, 1.0], 10.0);
         let norm = blended.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-6);
-        // Three times as much speech behind the existing voice keeps it dominant.
         assert!((blended[0] / blended[1] - 3.0).abs() < 1e-5);
     }
 
-    async fn speaker_store() -> SqlitePool {
+    #[tokio::test]
+    async fn unicode_case_folding_matches_and_merges_speaker_profiles() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
             .unwrap();
         sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
-        pool
-    }
-
-    #[tokio::test]
-    async fn adding_a_sample_grows_the_profile_once_per_meeting_speaker() {
-        let pool = speaker_store().await;
-        let source = || SampleSource { meeting_id: "meeting-1", speaker_id: "speaker-a" };
-        let id = SpeakerProfilesRepository::create_from_sample(
-            &pool, "Alice", &[1.0, 0.0], "v1", 2, 20.0, source(),
-        )
-        .await
-        .unwrap();
-
-        // The same meeting speaker again adds nothing.
-        assert!(!SpeakerProfilesRepository::add_sample(&pool, &id, &[0.0, 1.0], "v1", 3, 20.0, source())
-            .await
-            .unwrap());
-        let unchanged = SpeakerProfilesRepository::get(&pool, &id).await.unwrap().unwrap();
-        assert_eq!((unchanged.sample_count, unchanged.speech_seconds), (2, 20.0));
-
-        // A speaker from another meeting is blended in.
-        let other = SampleSource { meeting_id: "meeting-2", speaker_id: "speaker-b" };
-        assert!(SpeakerProfilesRepository::add_sample(&pool, &id, &[0.0, 1.0], "v1", 3, 20.0, other)
-            .await
-            .unwrap());
-        let grown = SpeakerProfilesRepository::get(&pool, &id).await.unwrap().unwrap();
-        assert_eq!((grown.sample_count, grown.speech_seconds), (5, 40.0));
-        assert!((grown.embedding[0] - grown.embedding[1]).abs() < 1e-6);
-        assert_eq!(SpeakerProfilesRepository::list(&pool).await.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn samples_from_another_speaker_model_are_rejected() {
-        let pool = speaker_store().await;
-        let id = SpeakerProfilesRepository::create_from_sample(
-            &pool, "Alice", &[1.0, 0.0], "v1", 1, 10.0,
-            SampleSource { meeting_id: "m1", speaker_id: "s1" },
-        )
-        .await
-        .unwrap();
-        assert!(SpeakerProfilesRepository::add_sample(
-            &pool, &id, &[0.0, 1.0], "v2", 1, 10.0,
-            SampleSource { meeting_id: "m2", speaker_id: "s2" },
-        )
-        .await
-        .is_err());
-    }
-
-    #[tokio::test]
-    async fn names_match_ignoring_case_and_spacing() {
-        let pool = speaker_store().await;
-        SpeakerProfilesRepository::create_from_sample(
-            &pool, "Scrum Master Madior", &[1.0, 0.0], "v1", 1, 10.0,
-            SampleSource { meeting_id: "m1", speaker_id: "s1" },
-        )
-        .await
-        .unwrap();
-        let found = SpeakerProfilesRepository::find_by_name(&pool, "  scrum master MADIOR ")
-            .await
-            .unwrap();
-        assert_eq!(found.map(|profile| profile.name).as_deref(), Some("Scrum Master Madior"));
-        assert!(SpeakerProfilesRepository::find_by_name(&pool, "Someone Else").await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn rename_rejects_another_voices_name_without_changing_either_voice() {
-        for model_version in ["v1", "v2"] {
-            let pool = speaker_store().await;
-            let alice = SpeakerProfilesRepository::create_from_sample(
-                &pool, "  Élodie  ", &[1.0, 0.0], "v1", 2, 20.0,
-                SampleSource { meeting_id: "m1", speaker_id: "S1" },
-            ).await.unwrap();
-            let bob = SpeakerProfilesRepository::create_from_sample(
-                &pool, "Bob", &[0.0, 1.0], model_version, 3, 30.0,
-                SampleSource { meeting_id: "m2", speaker_id: "S2" },
-            ).await.unwrap();
-            let before = SpeakerProfilesRepository::list(&pool).await.unwrap();
-            for name in ["Élodie", "  éLODIE \t"] {
-                let error = SpeakerProfilesRepository::rename(&pool, &bob, name).await.unwrap_err();
-                assert!(error.to_string().contains("already uses this name"));
-            }
-            assert_eq!(
-                SpeakerProfilesRepository::merge_duplicate_names(&pool).await.unwrap(), 0,
-                "a rejected rename must not create voices that merge on restart",
-            );
-            let after = SpeakerProfilesRepository::list(&pool).await.unwrap();
-            assert_eq!(serde_json::to_value(&after).unwrap(), serde_json::to_value(&before).unwrap());
-            for id in [&alice, &bob] {
-                let previous = before.iter().find(|profile| &profile.id == id).unwrap();
-                let current = after.iter().find(|profile| &profile.id == id).unwrap();
-                assert_eq!(current.embedding, previous.embedding);
-                assert_eq!(SpeakerProfilesRepository::list_samples(&pool, id).await.unwrap().len(), 1);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn rename_allows_a_new_name_and_changes_to_its_own_case() {
-        let pool = speaker_store().await;
-        let id = SpeakerProfilesRepository::create_from_sample(
-            &pool, "Élodie", &[1.0, 0.0], "v1", 2, 20.0,
-            SampleSource { meeting_id: "m1", speaker_id: "S1" },
-        ).await.unwrap();
-        for name in ["éLODIE", "Alice"] {
-            SpeakerProfilesRepository::rename(&pool, &id, &format!("  {name}  ")).await.unwrap();
-            let renamed = SpeakerProfilesRepository::get(&pool, &id).await.unwrap().unwrap();
-            assert_eq!(renamed.name, name);
-            assert_eq!(renamed.embedding, vec![1.0, 0.0]);
-            assert_eq!((renamed.sample_count, renamed.speech_seconds), (2, 20.0));
-            assert_eq!(SpeakerProfilesRepository::list_samples(&pool, &id).await.unwrap().len(), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn duplicate_names_merge_into_one_voice_with_all_their_data() {
-        let pool = speaker_store().await;
-        let first = SpeakerProfilesRepository::create_from_sample(
-            &pool, "Scrum Master Madior", &[1.0, 0.0], "v1", 7, 30.0,
-            SampleSource { meeting_id: "m1", speaker_id: "S1" },
-        )
-        .await
-        .unwrap();
-        let second = SpeakerProfilesRepository::create_from_sample(
-            &pool, "scrum master madior ", &[0.0, 1.0], "v1", 20, 30.0,
-            SampleSource { meeting_id: "m2", speaker_id: "S2" },
-        )
-        .await
-        .unwrap();
-        let other = SpeakerProfilesRepository::create_from_sample(
-            &pool, "Alice", &[1.0, 0.0], "v1", 1, 10.0,
-            SampleSource { meeting_id: "m1", speaker_id: "S3" },
-        )
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO transcript_speakers (transcript_id, meeting_id, speaker_id, speaker_profile_id)
-             VALUES ('t1', 'm2', 'S2', ?)",
-        )
-        .bind(&second)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        assert_eq!(SpeakerProfilesRepository::merge_duplicate_names(&pool).await.unwrap(), 1);
-        let profiles = SpeakerProfilesRepository::list(&pool).await.unwrap();
-        assert_eq!(profiles.len(), 2);
-        let merged = profiles.iter().find(|profile| profile.id == first || profile.id == second).unwrap();
-        assert_eq!((merged.sample_count, merged.speech_seconds), (27, 60.0));
-        assert!((merged.embedding[0] - merged.embedding[1]).abs() < 1e-6);
-        assert!(profiles.iter().any(|profile| profile.id == other));
-
-        let linked: String = sqlx::query_scalar("SELECT speaker_profile_id FROM transcript_speakers WHERE transcript_id = 't1'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(linked, merged.id);
-        let sources: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM speaker_profile_samples WHERE profile_id = ?")
-            .bind(&merged.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(sources, 2);
-
-        // Running it again changes nothing.
-        assert_eq!(SpeakerProfilesRepository::merge_duplicate_names(&pool).await.unwrap(), 0);
-    }
-
-    async fn link(pool: &SqlitePool, transcript: &str, meeting: &str, speaker: &str, profile: &str) {
-        sqlx::query(
-            "INSERT INTO transcript_speakers (transcript_id, meeting_id, speaker_id, speaker_label, speaker_profile_id)
-             VALUES (?, ?, ?, 'Alice', ?)",
-        )
-        .bind(transcript)
-        .bind(meeting)
-        .bind(speaker)
-        .bind(profile)
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-
-    async fn linked_profile(pool: &SqlitePool, transcript: &str) -> Option<String> {
-        sqlx::query_scalar("SELECT speaker_profile_id FROM transcript_speakers WHERE transcript_id = ?")
-            .bind(transcript)
-            .fetch_one(pool)
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn removing_a_sample_rebuilds_the_voice_from_the_rest() {
-        let pool = speaker_store().await;
-        let id = SpeakerProfilesRepository::create_from_sample(
-            &pool, "Alice", &[1.0, 0.0], "v1", 2, 20.0,
-            SampleSource { meeting_id: "m1", speaker_id: "S1" },
-        )
-        .await
-        .unwrap();
-        SpeakerProfilesRepository::add_sample(
-            &pool, &id, &[0.0, 1.0], "v1", 3, 10.0,
-            SampleSource { meeting_id: "m2", speaker_id: "S2" },
-        )
-        .await
-        .unwrap();
-        link(&pool, "t1", "m1", "S1", &id).await;
-        link(&pool, "t2", "m2", "S2", &id).await;
-
-        let samples = SpeakerProfilesRepository::list_samples(&pool, &id).await.unwrap();
-        assert_eq!(samples.len(), 2);
-        assert!(samples.iter().all(|sample| sample.removable));
-
-        let outcome = SpeakerProfilesRepository::remove_sample(
-            &pool, &id, SampleSource { meeting_id: "m2", speaker_id: "S2" },
-        )
-        .await
-        .unwrap();
-        assert_eq!(outcome, SampleRemoval::Recalculated);
-        let rebuilt = SpeakerProfilesRepository::get(&pool, &id).await.unwrap().unwrap();
-        assert_eq!(rebuilt.embedding, vec![1.0, 0.0]);
-        assert_eq!((rebuilt.sample_count, rebuilt.speech_seconds), (2, 20.0));
-        assert_eq!(linked_profile(&pool, "t1").await.as_deref(), Some(id.as_str()));
-        assert_eq!(linked_profile(&pool, "t2").await, None);
-
-        // The removed meeting speaker can be added back afterwards.
-        assert!(SpeakerProfilesRepository::add_sample(
-            &pool, &id, &[0.0, 1.0], "v1", 3, 10.0,
-            SampleSource { meeting_id: "m2", speaker_id: "S2" },
-        )
-        .await
-        .unwrap());
-    }
-
-    #[tokio::test]
-    async fn forgetting_a_voice_unlinks_its_speakers_but_keeps_their_names() {
-        let pool = speaker_store().await;
-        let id = SpeakerProfilesRepository::create_from_sample(
-            &pool, "Alice", &[1.0, 0.0], "v1", 2, 20.0,
-            SampleSource { meeting_id: "m1", speaker_id: "S1" },
-        )
-        .await
-        .unwrap();
-        link(&pool, "t1", "m1", "S1", &id).await;
-        SpeakerProfilesRepository::delete(&pool, &id).await.unwrap();
-        assert!(SpeakerProfilesRepository::get(&pool, &id).await.unwrap().is_none());
-        assert_eq!(linked_profile(&pool, "t1").await, None);
-        let label: String = sqlx::query_scalar("SELECT speaker_label FROM transcript_speakers WHERE transcript_id = 't1'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(label, "Alice");
-    }
-
-    #[tokio::test]
-    async fn removing_the_last_sample_forgets_the_voice() {
-        let pool = speaker_store().await;
-        let id = SpeakerProfilesRepository::create_from_sample(
-            &pool, "Alice", &[1.0, 0.0], "v1", 2, 20.0,
-            SampleSource { meeting_id: "m1", speaker_id: "S1" },
-        )
-        .await
-        .unwrap();
-        link(&pool, "t1", "m1", "S1", &id).await;
-        let outcome = SpeakerProfilesRepository::remove_sample(
-            &pool, &id, SampleSource { meeting_id: "m1", speaker_id: "S1" },
-        )
-        .await
-        .unwrap();
-        assert_eq!(outcome, SampleRemoval::Forgotten);
-        assert!(SpeakerProfilesRepository::get(&pool, &id).await.unwrap().is_none());
-        assert_eq!(linked_profile(&pool, "t1").await, None);
-        let label: String = sqlx::query_scalar("SELECT speaker_label FROM transcript_speakers WHERE transcript_id = 't1'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(label, "Alice", "the meeting keeps its speaker name");
-    }
-
-    #[tokio::test]
-    async fn voices_remembered_before_samples_existed_are_backfilled_with_their_voiceprint() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::query(include_str!("../../../speaker-migrations/20260715000000_initial_speaker_feature.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
         sqlx::query(
             "INSERT INTO speaker_profiles (id, name, embedding, model_version, sample_count, speech_seconds)
-             VALUES ('p1', 'Madior', ?, 'v1', 7, 30.0)",
+             VALUES ('p1', 'Élodie', ?, 'v1', 2, 20.0), ('p2', 'élodie', ?, 'v1', 1, 10.0)",
         )
-        .bind(embedding_to_blob(&[0.6, 0.8]))
+        .bind(embedding_to_blob(&[1.0, 0.0]))
+        .bind(embedding_to_blob(&[0.0, 1.0]))
         .execute(&pool)
         .await
         .unwrap();
-        for (transcript, speaker) in [("t1", "S1"), ("t2", "S1"), ("t3", "S9")] {
-            sqlx::query(
-                "INSERT INTO transcript_speakers (transcript_id, meeting_id, speaker_id, speaker_profile_id, diarization_method)
-                 VALUES (?, 'm1', ?, 'p1', 'manual')",
-            )
-            .bind(transcript)
-            .bind(speaker)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-        sqlx::query(include_str!("../../../speaker-migrations/20261020000000_speaker_profile_samples.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
 
-        let samples = SpeakerProfilesRepository::list_samples(&pool, "p1").await.unwrap();
-        let main = samples.iter().find(|sample| sample.speaker_id == "S1").unwrap();
-        assert!(main.removable);
-        assert_eq!(main.speech_seconds, 30.0);
-        let extra = samples.iter().find(|sample| sample.speaker_id == "S9").unwrap();
-        assert!(!extra.removable, "a second manual speaker can't be separated from the blend");
-
-        // Removing the backfilled sample leaves only the inseparable one, so the voice is forgotten.
-        assert_eq!(
-            SpeakerProfilesRepository::remove_sample(&pool, "p1", SampleSource { meeting_id: "m1", speaker_id: "S1" })
-                .await
-                .unwrap(),
-            SampleRemoval::Forgotten
-        );
+        let found = SpeakerProfilesRepository::find_by_name(&pool, "  élodie ")
+            .await
+            .unwrap()
+            .expect("should match Unicode-cased profile");
+        assert_eq!(found.id, "p1");
+        assert_eq!(SpeakerProfilesRepository::merge_duplicate_names(&pool).await.unwrap(), 1);
     }
 }

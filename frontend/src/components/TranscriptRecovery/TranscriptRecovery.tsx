@@ -31,6 +31,17 @@ interface TranscriptRecoveryProps {
   onLoadPreview: (meetingId: string) => Promise<StoredTranscript[]>;
 }
 
+function formatPreviewTimestamp(transcript: StoredTranscript): string {
+  if (!transcript.timestamp) return '--:--';
+  const date = new Date(transcript.timestamp);
+  if (!Number.isNaN(date.getTime())) return date.toLocaleTimeString();
+  if (transcript.audio_start_time !== undefined) {
+    const totalSecs = Math.floor(transcript.audio_start_time);
+    return `${Math.floor(totalSecs / 60).toString().padStart(2, '0')}:${(totalSecs % 60).toString().padStart(2, '0')}`;
+  }
+  return '--:--';
+}
+
 export function TranscriptRecovery({
   isOpen,
   onClose,
@@ -42,32 +53,19 @@ export function TranscriptRecovery({
   const [selectedMeetingId, setSelectedMeetingId] = useState<string | null>(null);
   const [previewTranscripts, setPreviewTranscripts] = useState<StoredTranscript[]>([]);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
-  const [isRecovering, setIsRecovering] = useState(false);
-  const [isDeleting, setIsDeleting] = useState(false);
+  const [busyAction, setBusyAction] = useState<'recover' | 'delete' | null>(null);
 
-  // Reset selection when dialog opens
   useEffect(() => {
-    if (isOpen) {
-      setSelectedMeetingId(null);
-      setPreviewTranscripts([]);
-    }
+    if (!isOpen) return;
+    setSelectedMeetingId(null);
+    setPreviewTranscripts([]);
   }, [isOpen]);
-
-  // Auto-select first meeting if available
-  useEffect(() => {
-    if (isOpen && recoverableMeetings.length > 0 && !selectedMeetingId) {
-      handleMeetingSelect(recoverableMeetings[0].meetingId);
-    }
-  }, [isOpen, recoverableMeetings]);
 
   const handleMeetingSelect = async (meetingId: string) => {
     setSelectedMeetingId(meetingId);
     setIsLoadingPreview(true);
-
     try {
-      const transcripts = await onLoadPreview(meetingId);
-      // Limit to first 10 for preview
-      setPreviewTranscripts(transcripts.slice(0, 10));
+      setPreviewTranscripts((await onLoadPreview(meetingId)).slice(0, 10));
     } catch (error) {
       console.error('Failed to load preview:', error);
       setPreviewTranscripts([]);
@@ -76,30 +74,30 @@ export function TranscriptRecovery({
     }
   };
 
+  useEffect(() => {
+    if (isOpen && recoverableMeetings.length > 0 && !selectedMeetingId) {
+      void handleMeetingSelect(recoverableMeetings[0].meetingId);
+    }
+  }, [isOpen, recoverableMeetings]);
+
   const handleRecover = async () => {
     if (!selectedMeetingId) return;
-
-    setIsRecovering(true);
+    setBusyAction('recover');
     try {
-      const result = await onRecover(selectedMeetingId);
-      console.log('Recovery successful:', result);
+      await onRecover(selectedMeetingId);
       onClose();
     } catch (error) {
       console.error('Recovery failed:', error);
       alert('Failed to recover meeting. Please try again.');
     } finally {
-      setIsRecovering(false);
+      setBusyAction(null);
     }
   };
 
   const handleDelete = async () => {
     if (!selectedMeetingId) return;
-
-    if (!confirm('Are you sure you want to delete this meeting? This cannot be undone.')) {
-      return;
-    }
-
-    setIsDeleting(true);
+    if (!confirm('Are you sure you want to delete this meeting? This cannot be undone.')) return;
+    setBusyAction('delete');
     try {
       await onDelete(selectedMeetingId);
       setSelectedMeetingId(null);
@@ -108,11 +106,12 @@ export function TranscriptRecovery({
       console.error('Delete failed:', error);
       alert('Failed to delete meeting. Please try again.');
     } finally {
-      setIsDeleting(false);
+      setBusyAction(null);
     }
   };
 
   const selectedMeeting = recoverableMeetings.find(m => m.meetingId === selectedMeetingId);
+  const isBusy = busyAction !== null;
 
   return (
     <Dialog open={isOpen} onOpenChange={onClose}>
@@ -125,7 +124,6 @@ export function TranscriptRecovery({
         </DialogHeader>
 
         <div className="flex-1 flex gap-4 px-6 pb-6 overflow-hidden">
-          {/* Meeting List */}
           <div className="w-1/3 flex flex-col">
             <h3 className="text-sm font-medium mb-2">Interrupted Meetings</h3>
             <ScrollArea className="flex-1 border rounded-lg">
@@ -133,12 +131,10 @@ export function TranscriptRecovery({
                 {recoverableMeetings.map((meeting) => (
                   <button
                     key={meeting.meetingId}
-                    onClick={() => handleMeetingSelect(meeting.meetingId)}
+                    onClick={() => void handleMeetingSelect(meeting.meetingId)}
                     className={cn(
                       'w-full text-left p-3 rounded-lg border transition-colors',
-                      selectedMeetingId === meeting.meetingId
-                        ? 'bg-primary/10 border-primary'
-                        : 'hover:bg-muted border-transparent'
+                      selectedMeetingId === meeting.meetingId ? 'bg-primary/10 border-primary' : 'hover:bg-muted border-transparent'
                     )}
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -154,13 +150,9 @@ export function TranscriptRecovery({
                         </p>
                       </div>
                       {meeting.folderPath ? (
-                        <span title="Audio available">
-                          <CheckCircle2 className="w-4 h-4 text-green-500 dark:text-green-400 flex-shrink-0" />
-                        </span>
+                        <span title="Audio available"><CheckCircle2 className="w-4 h-4 text-green-500 dark:text-green-400 flex-shrink-0" /></span>
                       ) : (
-                        <span title="No audio">
-                          <AlertCircle className="w-4 h-4 text-yellow-500 dark:text-yellow-400 flex-shrink-0" />
-                        </span>
+                        <span title="No audio"><AlertCircle className="w-4 h-4 text-yellow-500 dark:text-yellow-400 flex-shrink-0" /></span>
                       )}
                     </div>
                   </button>
@@ -169,43 +161,26 @@ export function TranscriptRecovery({
             </ScrollArea>
           </div>
 
-          {/* Preview Panel */}
           <div className="flex-1 flex flex-col">
             <h3 className="text-sm font-medium mb-2">Preview</h3>
             <div className="flex-1 border rounded-lg overflow-hidden flex flex-col">
               {selectedMeeting ? (
                 <>
-                  {/* Meeting Info */}
                   <div className="p-4 border-b bg-muted/50">
                     <h4 className="font-semibold">{selectedMeeting.title}</h4>
-                    <p className="text-sm text-muted-foreground mt-1">
-                      Started {new Date(selectedMeeting.startTime).toLocaleString()}
-                    </p>
+                    <p className="text-sm text-muted-foreground mt-1">Started {new Date(selectedMeeting.startTime).toLocaleString()}</p>
                     <div className="flex items-center gap-4 mt-2 text-sm">
-                      <span className="flex items-center gap-1">
-                        <FileText className="w-4 h-4" />
-                        {selectedMeeting.transcriptCount} transcripts
+                      <span className="flex items-center gap-1"><FileText className="w-4 h-4" />{selectedMeeting.transcriptCount} transcripts</span>
+                      <span className={`flex items-center gap-1 ${selectedMeeting.folderPath ? 'text-green-600 dark:text-green-400' : 'text-yellow-600 dark:text-yellow-400'}`}>
+                        {selectedMeeting.folderPath ? <CheckCircle2 className="w-4 h-4" /> : <AlertCircle className="w-4 h-4" />}
+                        {selectedMeeting.folderPath ? 'Audio available' : 'No audio'}
                       </span>
-                      {selectedMeeting.folderPath ? (
-                        <span className="flex items-center gap-1 text-green-600 dark:text-green-400">
-                          <CheckCircle2 className="w-4 h-4" />
-                          Audio available
-                        </span>
-                      ) : (
-                        <span className="flex items-center gap-1 text-yellow-600 dark:text-yellow-400">
-                          <AlertCircle className="w-4 h-4" />
-                          No audio
-                        </span>
-                      )}
                     </div>
                   </div>
 
-                  {/* Transcript Preview */}
                   <ScrollArea className="flex-1 p-4">
                     {isLoadingPreview ? (
-                      <div className="flex items-center justify-center h-full text-muted-foreground">
-                        Loading preview...
-                      </div>
+                      <div className="flex items-center justify-center h-full text-muted-foreground">Loading preview...</div>
                     ) : previewTranscripts.length > 0 ? (
                       <div className="space-y-3">
                         <Alert>
@@ -213,35 +188,12 @@ export function TranscriptRecovery({
                             Showing first {previewTranscripts.length} transcript segments (of {selectedMeeting.transcriptCount} total)
                           </AlertDescription>
                         </Alert>
-                        {previewTranscripts.map((transcript, index) => {
-                          // Handle different timestamp formats
-                          const getTimestamp = () => {
-                            if (!transcript.timestamp) return '--:--';
-                            try {
-                              const date = new Date(transcript.timestamp);
-                              if (isNaN(date.getTime())) {
-                                // If timestamp is invalid, try audio_start_time
-                                if (transcript.audio_start_time !== undefined) {
-                                  const totalSecs = Math.floor(transcript.audio_start_time);
-                                  const mins = Math.floor(totalSecs / 60);
-                                  const secs = totalSecs % 60;
-                                  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-                                }
-                                return '--:--';
-                              }
-                              return date.toLocaleTimeString();
-                            } catch {
-                              return '--:--';
-                            }
-                          };
-
-                          return (
-                            <div key={index} className="text-sm">
-                              <span className="text-muted-foreground">[{getTimestamp()}]</span>{' '}
-                              <span>{transcript.text}</span>
-                            </div>
-                          );
-                        })}
+                        {previewTranscripts.map((transcript, index) => (
+                          <div key={index} className="text-sm">
+                            <span className="text-muted-foreground">[{formatPreviewTimestamp(transcript)}]</span>{' '}
+                            <span>{transcript.text}</span>
+                          </div>
+                        ))}
                         {selectedMeeting.transcriptCount > 10 && (
                           <p className="text-sm text-muted-foreground italic">
                             ... and {selectedMeeting.transcriptCount - 10} more transcript{selectedMeeting.transcriptCount - 10 !== 1 ? 's' : ''}
@@ -249,61 +201,25 @@ export function TranscriptRecovery({
                         )}
                       </div>
                     ) : (
-                      <div className="flex items-center justify-center h-full text-muted-foreground">
-                        No transcripts to preview
-                      </div>
+                      <div className="flex items-center justify-center h-full text-muted-foreground">No transcripts to preview</div>
                     )}
                   </ScrollArea>
                 </>
               ) : (
-                <div className="flex items-center justify-center h-full text-muted-foreground">
-                  Select a meeting to preview
-                </div>
+                <div className="flex items-center justify-center h-full text-muted-foreground">Select a meeting to preview</div>
               )}
             </div>
           </div>
         </div>
 
         <DialogFooter className="px-6 pb-6">
-          <Button
-            variant="outline"
-            onClick={onClose}
-            disabled={isRecovering || isDeleting}
-          >
-            Cancel
+          <Button variant="outline" onClick={onClose} disabled={isBusy}>Cancel</Button>
+          <Button variant="destructive" onClick={handleDelete} disabled={!selectedMeetingId || isBusy}>
+            {busyAction === 'delete' ? <><XCircle className="w-4 h-4 mr-2 animate-spin" />Deleting...</> : <><Trash2 className="w-4 h-4 mr-2" />Delete</>}
           </Button>
-          <Button
-            variant="destructive"
-            onClick={handleDelete}
-            disabled={!selectedMeetingId || isRecovering || isDeleting}
-          >
-            {isDeleting ? (
-              <>
-                <XCircle className="w-4 h-4 mr-2 animate-spin" />
-                Deleting...
-              </>
-            ) : (
-              <>
-                <Trash2 className="w-4 h-4 mr-2" />
-                Delete
-              </>
-            )}
-          </Button>
-          <Button
-            onClick={handleRecover}
-            disabled={!selectedMeetingId || isRecovering || isDeleting}
-          >
-            {isRecovering ? (
-              <>
-                <CheckCircle2 className="w-4 h-4 mr-2 animate-spin" />
-                Recovering...
-              </>
-            ) : (
-              <>
-                <CheckCircle2 className="w-4 h-4 mr-2" />
-                Recover
-              </>
-            )}
+          <Button onClick={handleRecover} disabled={!selectedMeetingId || isBusy}>
+            <CheckCircle2 className={`w-4 h-4 mr-2${busyAction === 'recover' ? ' animate-spin' : ''}`} />
+            {busyAction === 'recover' ? 'Recovering...' : 'Recover'}
           </Button>
         </DialogFooter>
       </DialogContent>

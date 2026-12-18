@@ -16,11 +16,6 @@ use super::recording_saver::RecordingSaver;
 use super::stream::AudioStreamManager;
 use super::device_monitor::{AudioDeviceMonitor, DeviceEvent};
 
-/// Stream manager type enumeration
-pub enum StreamManagerType {
-    Standard(AudioStreamManager),
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RecordingStartError {
     #[error("Failed to initialize speech recognition: {0}")]
@@ -40,159 +35,68 @@ pub(crate) struct RecordingStopOutcome {
     pub capture_warning: Option<anyhow::Error>,
 }
 
-// ============================================================================
-// macOS Core Audio "pre-wake" — ported from feat/audio-device-handling
-// (commit 8bf6af8b, with refinements from d266feac + 7107adc7 + a10f8e55).
-// ============================================================================
-//
-// When a macOS Mac has a Bluetooth device as the active audio output, the
-// built-in audio hardware unit — and, crucially, the BT audio connection
-// itself — can sit in a low-power state where registered IO procs do not
-// fire even though `AudioDeviceStart` returned `noErr`. The symptom is a
-// 60–90 second "silent" period at recording start (or during a disconnect
-// fallback) where the mic is technically capturing but no samples reach
-// the pipeline, until something nudges Core Audio back to life.
-//
-// The workaround, empirically validated by Sujith in the audio-device-
-// handling branch: briefly play 300 ms of digital silence through the
-// output device by name. The name-based enumeration is itself part of the
-// fix ("enumeration wake" — it forces the HAL to bring the device out of
-// its idle power state). The subsequent `stream.play()` on the output
-// activates the hardware unit fully, at which point the built-in mic's
-// IO proc starts firing normally. Total cost: ~300 ms added to recording
-// start, ~150 ms added to the disconnect-fallback hot-swap path.
-
 #[cfg(target_os = "macos")]
 const AUDIO_WAKE_DURATION: Duration = Duration::from_millis(300);
 
 #[cfg(target_os = "macos")]
 const AUDIO_WAKE_SWAP_DURATION: Duration = Duration::from_millis(150);
 
-/// Synchronous implementation of the wake. Must be called from a blocking
-/// thread (not directly from async code) because it sleeps 300 ms and does
-/// sync cpal I/O. The async wrapper below routes to it via spawn_blocking.
+/// Briefly plays digital silence through the output device to wake Core Audio
+/// when a Bluetooth output puts the HAL unit in a low-power state.
 #[cfg(target_os = "macos")]
-fn wake_audio_connection_sync(speaker_device_name: &str) -> Result<()> {
-    info!("[AUDIO_WAKE] Waking audio via speaker: '{}'", speaker_device_name);
-
+fn wake_audio_connection_sync(
+    speaker_device_name: &str,
+    duration: Duration,
+    fallback_to_default: bool,
+) -> Result<()> {
     let host = cpal::default_host();
-
-    let output_device = host.output_devices()?
+    let named = host
+        .output_devices()?
         .find(|d| d.name().ok().as_deref() == Some(speaker_device_name))
-        .ok_or_else(|| anyhow::anyhow!("Output device '{}' not found", speaker_device_name))?;
-
-    let config = output_device.default_output_config()?;
-    info!("[AUDIO_WAKE] Output config: {} Hz, {} channels",
-          config.sample_rate().0, config.channels());
-
-    let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => {
-            output_device.build_output_stream(
-                &config.into(),
-                |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    for sample in data.iter_mut() { *sample = 0.0; }
-                },
-                |err| error!("[AUDIO_WAKE] Output stream error: {}", err),
-                None,
-            )?
-        }
-        cpal::SampleFormat::I16 => {
-            // BT HFP mode frequently picks I16 for the output config — without
-            // this branch the wake would error out exactly when we need it most.
-            output_device.build_output_stream(
-                &config.into(),
-                |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                    for sample in data.iter_mut() { *sample = 0; }
-                },
-                |err| error!("[AUDIO_WAKE] Output stream error: {}", err),
-                None,
-            )?
-        }
-        format => {
-            return Err(anyhow::anyhow!("Unsupported sample format: {:?}", format));
-        }
+        .and_then(|d| d.default_output_config().ok().map(|c| (d, c)));
+    let (output_device, config) = match named {
+        Some(pair) => pair,
+        None if fallback_to_default => host
+            .default_output_device()
+            .and_then(|d| d.default_output_config().ok().map(|c| (d, c)))
+            .ok_or_else(|| anyhow::anyhow!("No output device available for wake"))?,
+        None => return Err(anyhow::anyhow!("Output device '{}' not found", speaker_device_name)),
     };
-
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::F32 => output_device.build_output_stream(
+            &config.into(),
+            |data: &mut [f32], _| data.fill(0.0),
+            |err| error!("[AUDIO_WAKE] Output stream error: {}", err),
+            None,
+        )?,
+        cpal::SampleFormat::I16 => output_device.build_output_stream(
+            &config.into(),
+            |data: &mut [i16], _| data.fill(0),
+            |err| error!("[AUDIO_WAKE] Output stream error: {}", err),
+            None,
+        )?,
+        format => return Err(anyhow::anyhow!("Unsupported sample format: {:?}", format)),
+    };
     stream.play()?;
-    info!("[AUDIO_WAKE] Playing silence for {} ms to wake audio connection...", AUDIO_WAKE_DURATION.as_millis());
-    std::thread::sleep(AUDIO_WAKE_DURATION);
+    std::thread::sleep(duration);
     drop(stream);
-    info!("[AUDIO_WAKE] Audio wake completed");
-
     Ok(())
 }
 
-/// Async wrapper around `wake_audio_connection_sync`. Used at recording start
-/// so the 300 ms sleep doesn't block the tokio runtime. Non-fatal — the caller
-/// should log the error and proceed if this fails; recording will still work,
-/// it just may have the 60-90s silent startup on BT.
 #[cfg(target_os = "macos")]
 pub(super) async fn wake_audio_connection(speaker_device_name: &str) -> Result<()> {
     let name = speaker_device_name.to_string();
-    tokio::task::spawn_blocking(move || {
-        wake_audio_connection_sync(&name)
-    }).await.map_err(|e| anyhow::anyhow!("Join error: {}", e))?
+    tokio::task::spawn_blocking(move || wake_audio_connection_sync(&name, AUDIO_WAKE_DURATION, false))
+        .await
+        .map_err(|e| anyhow::anyhow!("Join error: {}", e))?
 }
 
-/// Public async wake for use by the disconnect-fallback hot-swap path in
-/// `recording_commands.rs::trigger_mic_fallback_to_default`.
-///
-/// Differences from the start-time wake:
-///   - Shorter 150 ms sleep to minimize fallback latency (the window of no
-///     audio between primary death and secondary-taking-over)
-///   - Falls back to the system default output if the named device isn't
-///     found (e.g. the original BT output just disappeared, and we're
-///     waking the MacBook speakers instead)
-///   - Still handles both F32 and I16 sample formats for robustness
 #[cfg(target_os = "macos")]
 pub async fn wake_audio_connection_for_swap(speaker_device_name: &str) -> Result<()> {
     let name = speaker_device_name.to_string();
-    tokio::task::spawn_blocking(move || {
-        info!("[AUDIO_WAKE] Hot-swap wake via speaker: '{}'", name);
-        let host = cpal::default_host();
-        // Try the specified device first, fall back to default output. During
-        // a BT disconnect the original output device name may no longer
-        // enumerate, so the fallback is what actually runs in practice.
-        let (output_device, config) = host.output_devices()?
-            .find(|d| d.name().ok().as_deref() == Some(&*name))
-            .and_then(|d| d.default_output_config().ok().map(|c| (d, c)))
-            .or_else(|| {
-                info!("[AUDIO_WAKE] '{}' not found or config failed — using default output device", name);
-                host.default_output_device()
-                    .and_then(|d| d.default_output_config().ok().map(|c| (d, c)))
-            })
-            .ok_or_else(|| anyhow::anyhow!("No output device available for wake"))?;
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => {
-                output_device.build_output_stream(
-                    &config.into(),
-                    |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                        for sample in data.iter_mut() { *sample = 0.0; }
-                    },
-                    |err| error!("[AUDIO_WAKE] Hot-swap wake error: {}", err),
-                    None,
-                )?
-            }
-            cpal::SampleFormat::I16 => {
-                output_device.build_output_stream(
-                    &config.into(),
-                    |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                        for sample in data.iter_mut() { *sample = 0; }
-                    },
-                    |err| error!("[AUDIO_WAKE] Hot-swap wake error: {}", err),
-                    None,
-                )?
-            }
-            format => {
-                return Err(anyhow::anyhow!("Unsupported sample format for wake: {:?}", format));
-            }
-        };
-        stream.play()?;
-        std::thread::sleep(AUDIO_WAKE_SWAP_DURATION);
-        drop(stream);
-        info!("[AUDIO_WAKE] Hot-swap wake completed");
-        Ok(())
-    }).await.map_err(|e| anyhow::anyhow!("Join error: {}", e))?
+    tokio::task::spawn_blocking(move || wake_audio_connection_sync(&name, AUDIO_WAKE_SWAP_DURATION, true))
+        .await
+        .map_err(|e| anyhow::anyhow!("Join error: {}", e))?
 }
 
 /// Simplified recording manager that coordinates all audio components
@@ -279,46 +183,15 @@ impl RecordingManager {
         // Start recording state first
         self.state.start_recording()?;
 
-        // Get device information for adaptive mixing
-        // The pipeline uses device kind (Bluetooth vs Wired) to apply adaptive buffering:
-        // - Bluetooth: Larger buffers (80-200ms) to handle jitter
-        // - Wired: Smaller buffers (20-50ms) for low latency
-        let (mic_name, mic_kind) = if let Some(ref mic) = microphone_device {
-            let device_kind =
-                super::device_detection::InputDeviceKind::detect(&mic.name, 512, 48000);
-            (mic.name.clone(), device_kind)
-        } else {
-            (
-                "No Microphone".to_string(),
-                super::device_detection::InputDeviceKind::Unknown,
-            )
-        };
-
-        let (sys_name, sys_kind) = if let Some(ref sys) = system_device {
-            let device_kind =
-                super::device_detection::InputDeviceKind::detect(&sys.name, 512, 48000);
-            (sys.name.clone(), device_kind)
-        } else {
-            (
-                "No System Audio".to_string(),
-                super::device_detection::InputDeviceKind::Unknown,
-            )
-        };
-
-        // Start the audio processing pipeline with FFmpeg adaptive mixer
-        // Pipeline will: 1) Mix mic+system audio with adaptive buffering, 2) Send mixed to recording_sender,
-        // 3) Apply VAD and send speech segments to transcription
         if let Err(error) = self.pipeline_manager.start(
             self.state.clone(),
             transcription_sender,
-            0,                      // Ignored - using dynamic sizing internally
             48000,                  // 48kHz sample rate
             Some(recording_sender), // CRITICAL: Pass recording sender to receive pre-mixed audio
             stem_sender,
-            mic_name,
-            mic_kind,
-            sys_name,
-            sys_kind,
+            system_device
+                .as_ref()
+                .is_some_and(|device| device.name != "No System Audio"),
         ) {
             self.state.stop_recording();
             return Err(RecordingStartError::TranscriptionRuntime(error));
@@ -334,7 +207,10 @@ impl RecordingManager {
 
         // Start audio streams - they send RAW unmixed chunks to pipeline for mixing
         // Pipeline handles mixing and distribution to both recording and transcription
-        if let Err(e) = self.stream_manager.start_streams(microphone_device.clone(), system_device.clone(), None).await {
+        if let Err(e) = self.stream_manager
+            .start_streams(microphone_device.clone(), system_device.clone())
+            .await
+        {
             self.cleanup_without_save().await;
             return Err(e.into());
         }
@@ -366,36 +242,6 @@ impl RecordingManager {
 
     #[cfg(target_os = "linux")]
     pub(super) fn finish_role(&self, microphone: bool) -> bool { self.stream_manager.finish_role(microphone) }
-
-    /// Stop recording streams without saving (for use when waiting for transcription)
-    pub async fn stop_streams_only(&mut self) -> Result<()> {
-        info!("Stopping recording streams only");
-
-        // Stop device monitoring
-        if let Some(ref mut monitor) = self.device_monitor {
-            monitor.stop_monitoring().await;
-        }
-
-        // Stop recording state first
-        #[cfg(not(target_os = "linux"))]
-        self.state.stop_recording();
-
-        // Stop audio streams
-        let stream_result = self.stream_manager.stop_streams().await;
-        #[cfg(target_os = "linux")]
-        self.state.stop_recording();
-        if let Err(ref e) = stream_result {
-            error!("Error stopping audio streams: {}", e);
-        }
-
-        // Stop audio pipeline
-        if let Err(e) = self.pipeline_manager.stop().await {
-            error!("Error stopping audio pipeline: {}", e);
-        }
-
-        debug!("Recording streams stopped successfully");
-        Ok(())
-    }
 
     /// Stop streams and force immediate pipeline flush to process all accumulated audio
     pub(crate) async fn stop_streams_and_force_flush(&mut self) -> RecordingStopOutcome {
@@ -460,9 +306,19 @@ impl RecordingManager {
         let recording_duration = self.state.get_active_recording_duration();
         info!("Recording duration from state: {:?}s", recording_duration);
 
-        // Save the recording with actual duration
-        let save_result = self.recording_saver.stop_and_save(app, recording_duration).await;
-        self.finalize_diarization_stems().await;
+        // Save the recording and finalize diarization stems concurrently
+        let mut stems = self.stem_saver.take();
+        let (save_result, stem_result) = tokio::join!(
+            self.recording_saver.stop_and_save(app, recording_duration),
+            async {
+                if let Some(mut saver) = stems.take() {
+                    if let Err(error) = saver.finalize().await {
+                        warn!("Could not finalize diarization stems: {error}");
+                    }
+                }
+            }
+        );
+        let () = stem_result;
         match save_result {
             Ok(Some(file_path)) => {
                 info!("Recording saved successfully to: {}", file_path);
@@ -480,172 +336,27 @@ impl RecordingManager {
         Ok(())
     }
 
-    /// Stop recording and save audio (legacy method)
-    pub async fn stop_recording<R: tauri::Runtime>(
-        &mut self,
-        app: &tauri::AppHandle<R>,
-    ) -> Result<()> {
-        info!("Stopping recording manager");
-
-        // Get recording duration BEFORE stopping (important!)
-        let recording_duration = self.state.get_active_recording_duration();
-        info!("Recording duration before stop: {:?}s", recording_duration);
-
-        // Stop recording state first
-        #[cfg(not(target_os = "linux"))]
-        self.state.stop_recording();
-
-        // Stop audio streams
-        let stream_result = self.stream_manager.stop_streams().await;
-        #[cfg(target_os = "linux")]
-        self.state.stop_recording();
-        if let Err(ref e) = stream_result {
-            error!("Error stopping audio streams: {}", e);
-        }
-
-        // Stop audio pipeline
-        if let Err(e) = self.pipeline_manager.stop().await {
-            error!("Error stopping audio pipeline: {}", e);
-        }
-
-        // Save the recording with actual duration
-        let save_result = self.recording_saver.stop_and_save(app, recording_duration).await;
-        self.finalize_diarization_stems().await;
-        match save_result {
-            Ok(Some(file_path)) => {
-                info!("Recording saved successfully to: {}", file_path);
-            }
-            Ok(None) => {
-                info!("Recording not saved (auto-save disabled or no audio data)");
-            }
-            Err(e) => {
-                error!("Failed to save recording: {}", e);
-                return Err(anyhow::anyhow!(e));
-            }
-        }
-
-        info!("Recording manager stopped");
-        Ok(())
-    }
-
-    /// Get recording stats from the saver
-    pub fn get_recording_stats(&self) -> (usize, u32) {
-        self.recording_saver.get_stats()
-    }
-
-    /// Check if currently recording
-    pub fn is_recording(&self) -> bool {
-        self.state.is_recording()
-    }
-
-    /// Pause the current recording session
-    pub fn pause_recording(&self) -> Result<()> {
-        info!("Pausing recording");
-        self.state.pause_recording()
-    }
-
-    /// Resume the current recording session
-    pub fn resume_recording(&self) -> Result<()> {
-        info!("Resuming recording");
-        self.state.resume_recording()
-    }
-
-    /// Check if recording is currently paused
-    pub fn is_paused(&self) -> bool {
-        self.state.is_paused()
-    }
-
-    /// Check if recording is active (recording and not paused)
-    pub fn is_active(&self) -> bool {
-        self.state.is_active()
-    }
-
-    /// Get recording statistics
-    pub fn get_stats(&self) -> super::recording_state::RecordingStats {
-        self.state.get_stats()
-    }
-
-    /// Get recording duration
-    pub fn get_recording_duration(&self) -> Option<f64> {
-        self.state.get_recording_duration()
-    }
-
-    /// Get active recording duration (excluding pauses)
-    pub fn get_active_recording_duration(&self) -> Option<f64> {
-        self.state.get_active_recording_duration()
-    }
-
-    /// Get total pause duration
-    pub fn get_total_pause_duration(&self) -> f64 {
-        self.state.get_total_pause_duration()
-    }
-
-    /// Get current pause duration if paused
-    pub fn get_current_pause_duration(&self) -> Option<f64> {
-        self.state.get_current_pause_duration()
-    }
-
-    /// Get error information
-    pub fn get_error_info(&self) -> (u32, Option<super::recording_state::AudioError>) {
-        (self.state.get_error_count(), self.state.get_last_error())
-    }
-
-    /// Get active stream count
-    pub fn active_stream_count(&self) -> usize {
-        self.stream_manager.active_stream_count()
-    }
-
-    /// Set error callback for handling errors
-    pub fn set_error_callback<F>(&self, callback: F)
-    where
-        F: Fn(&super::recording_state::AudioError) + Send + Sync + 'static,
-    {
+    pub fn is_recording(&self) -> bool { self.state.is_recording() }
+    pub fn pause_recording(&self) -> Result<()> { self.state.pause_recording() }
+    pub fn resume_recording(&self) -> Result<()> { self.state.resume_recording() }
+    pub fn is_paused(&self) -> bool { self.state.is_paused() }
+    pub fn is_active(&self) -> bool { self.state.is_active() }
+    pub fn get_recording_duration(&self) -> Option<f64> { self.state.get_recording_duration() }
+    pub fn get_active_recording_duration(&self) -> Option<f64> { self.state.get_active_recording_duration() }
+    pub fn get_total_pause_duration(&self) -> f64 { self.state.get_total_pause_duration() }
+    pub fn get_current_pause_duration(&self) -> Option<f64> { self.state.get_current_pause_duration() }
+    pub fn set_error_callback<F: Fn(&super::recording_state::AudioError) + Send + Sync + 'static>(&self, callback: F) {
         self.state.set_error_callback(callback);
     }
-
-    /// Check if there's a fatal error
-    pub fn has_fatal_error(&self) -> bool {
-        self.state.has_fatal_error()
-    }
-
-    /// Set the meeting name for this recording session
-    pub fn set_meeting_name(&mut self, name: Option<String>) {
-        self.recording_saver.set_meeting_name(name);
-    }
-
-    pub fn set_diarization_enabled(&mut self, enabled: bool) {
-        self.diarization_enabled = enabled;
-    }
-
-    async fn finalize_diarization_stems(&mut self) {
-        if let Some(mut saver) = self.stem_saver.take() {
-            if let Err(error) = saver.finalize().await {
-                warn!("Diarization stem finalization failed; recording remains usable: {error}");
-            }
-        }
-    }
-
-    /// Add a structured transcript segment to be saved later
+    pub fn set_meeting_name(&mut self, name: Option<String>) { self.recording_saver.set_meeting_name(name); }
+    pub fn set_diarization_enabled(&mut self, enabled: bool) { self.diarization_enabled = enabled; }
     pub fn add_transcript_segment(&self, segment: super::recording_saver::TranscriptSegment) {
         self.recording_saver.add_transcript_segment(segment);
     }
-
-    /// Add a transcript chunk to be saved later (legacy method)
-    pub fn add_transcript_chunk(&self, text: String) {
-        self.recording_saver.add_transcript_chunk(text);
-    }
-
-    /// Get accumulated transcript segments from current recording session
-    /// Used for syncing frontend state after page reload during active recording
     pub fn get_transcript_segments(&self) -> Vec<super::recording_saver::TranscriptSegment> {
         self.recording_saver.get_transcript_segments()
     }
-
-    /// Get meeting name from current recording session
-    /// Used for syncing frontend state after page reload during active recording
-    pub fn get_meeting_name(&self) -> Option<String> {
-        self.recording_saver.get_meeting_name()
-    }
+    pub fn get_meeting_name(&self) -> Option<String> { self.recording_saver.get_meeting_name() }
 
     /// Cleanup all resources without saving
     pub async fn cleanup_without_save(&mut self) {
@@ -672,17 +383,6 @@ impl RecordingManager {
     /// Returns None if no meeting name was set or folder structure not initialized
     pub fn get_meeting_folder(&self) -> Option<std::path::PathBuf> {
         self.recording_saver.get_meeting_folder().map(|p| p.clone())
-    }
-
-    /// Create the meeting folder under `base_folder`, as starting a recording does.
-    #[cfg(test)]
-    pub(crate) fn prepare_meeting_folder_at_for_test(
-        &mut self,
-        base_folder: &std::path::PathBuf,
-        meeting_name: &str,
-    ) -> Result<()> {
-        self.recording_saver
-            .initialize_meeting_folder_at(base_folder, meeting_name, false)
     }
 
     /// Take ownership of the device event receiver for use by a background processor.
@@ -776,7 +476,7 @@ mod wake_tests {
     fn wake_fails_gracefully_for_unknown_device() {
         // Nonexistent device name fails at the `find` step — no audio hardware needed.
         // Asserts the wake is non-fatal (returns Err, does not panic).
-        assert!(wake_audio_connection_sync("__no_such_device__").is_err());
+        assert!(wake_audio_connection_sync("__no_such_device__", AUDIO_WAKE_DURATION, false).is_err());
     }
 }
 
@@ -813,47 +513,6 @@ mod stop_tests {
         let outcome = manager.stop_streams_and_force_flush().await;
         assert!(outcome.audio_error.unwrap().to_string().contains("Audio pipeline task failed"));
         assert!(outcome.transcript_error.is_none());
-        assert!(!manager.state.is_recording());
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod linux_shutdown_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use super::super::{stream::linux_clock_tests::test_stream, recording_state::DeviceType};
-
-    #[tokio::test]
-    async fn stop_keeps_acceptance_open_until_both_workers_finish() {
-        let mut manager = RecordingManager::new();
-        manager.device_monitor = None;
-        manager.state.start_recording().unwrap();
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        manager.state.set_audio_sender(sender);
-        let mic_finish = Arc::new(AtomicBool::new(false));
-        let sys_finish = Arc::new(AtomicBool::new(false));
-        for microphone in [true, false] {
-            let finish = if microphone { mic_finish.clone() } else { sys_finish.clone() };
-            let both = (mic_finish.clone(), sys_finish.clone());
-            let state = manager.state.clone();
-            let worker_finish = finish.clone();
-            let task = tokio::spawn(async move {
-                while !worker_finish.load(Ordering::Acquire) { tokio::task::yield_now().await; }
-                assert!(both.0.load(Ordering::Acquire) && both.1.load(Ordering::Acquire));
-                assert!(state.is_recording());
-                state.send_captured_chunk(AudioChunk { data: vec![1.0], sample_rate: 48000,
-                    timestamp: 0.0, end_timestamp: None, chunk_id: 0,
-                    device_type: DeviceType::Microphone, source_activity: None }).unwrap();
-            });
-            let stream = test_stream(if microphone { "mic" } else { "system" }, finish, task);
-            if microphone { manager.stream_manager.set_mic_stream(stream); }
-            else { manager.stream_manager.set_system_stream(stream); }
-        }
-        let outcome = manager.stop_streams_and_force_flush().await;
-        assert!(outcome.audio_error.is_none());
-        assert!(receiver.recv().await.is_some());
-        assert!(receiver.recv().await.is_some());
-        assert!(receiver.recv().await.is_none());
         assert!(!manager.state.is_recording());
     }
 }

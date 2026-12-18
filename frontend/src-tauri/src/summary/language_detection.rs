@@ -26,9 +26,8 @@ pub struct SummaryLanguageDetection {
 
 pub(crate) fn detect_summary_language(transcript_texts: &[String]) -> SummaryLanguageDetection {
     let mut weights: HashMap<&'static str, usize> = HashMap::new();
-    let mut saw_meaningful_text = false;
-    let mut saw_low_confidence = false;
-    let mut saw_unsupported = false;
+    use SummaryLanguageDetectionReason::*;
+    let mut reason = Empty;
 
     for text in transcript_texts {
         let cleaned = text.trim();
@@ -36,26 +35,20 @@ pub(crate) fn detect_summary_language(transcript_texts: &[String]) -> SummaryLan
         if meaningful_chars < MIN_MEANINGFUL_CHARS {
             continue;
         }
-        saw_meaningful_text = true;
-
-        let Some(info) = detect(cleaned) else {
-            saw_low_confidence = true;
+        let Some(info) = detect(cleaned)
+            .filter(|info| info.is_reliable() || info.confidence() >= MIN_RELIABLE_CONFIDENCE)
+        else {
+            reason = LowConfidence;
             continue;
         };
-
-        if !info.is_reliable() && info.confidence() < MIN_RELIABLE_CONFIDENCE {
-            saw_low_confidence = true;
-            continue;
-        }
-
-        let Some(code) = summary_code_from_whatlang(info.lang()) else {
-            saw_unsupported = true;
+        let Some(code) = summary_code_from_whatlang(info.lang())
+            .filter(|code| language_name_from_code(code).is_some())
+        else {
+            if reason == Empty {
+                reason = Unsupported;
+            }
             continue;
         };
-        if language_name_from_code(code).is_none() {
-            saw_unsupported = true;
-            continue;
-        }
 
         *weights.entry(code).or_insert(0) += meaningful_chars;
     }
@@ -63,44 +56,23 @@ pub(crate) fn detect_summary_language(transcript_texts: &[String]) -> SummaryLan
     if weights.is_empty() {
         return SummaryLanguageDetection {
             language: None,
-            reason: if !saw_meaningful_text {
-                SummaryLanguageDetectionReason::Empty
-            } else if saw_low_confidence {
-                SummaryLanguageDetectionReason::LowConfidence
-            } else if saw_unsupported {
-                SummaryLanguageDetectionReason::Unsupported
-            } else {
-                SummaryLanguageDetectionReason::LowConfidence
-            },
+            reason,
         };
     }
-
     summarize_weighted_detection(weights)
 }
 
-fn summarize_weighted_detection(
-    weights: HashMap<&'static str, usize>,
-) -> SummaryLanguageDetection {
-    let mut best: Option<(&'static str, usize)> = None;
+fn summarize_weighted_detection(weights: HashMap<&'static str, usize>) -> SummaryLanguageDetection {
+    let mut best = None;
     let mut tied = false;
-
     for (code, weight) in weights {
-        match best {
-            None => {
-                best = Some((code, weight));
-                tied = false;
-            }
-            Some((_, best_weight)) if weight > best_weight => {
-                best = Some((code, weight));
-                tied = false;
-            }
-            Some((_, best_weight)) if weight == best_weight => {
-                tied = true;
-            }
-            _ => {}
+        if best.is_none_or(|(_, max)| weight > max) {
+            best = Some((code, weight));
+            tied = false;
+        } else if best.is_some_and(|(_, max)| weight == max) {
+            tied = true;
         }
     }
-
     if tied {
         SummaryLanguageDetection {
             language: None,
@@ -108,7 +80,7 @@ fn summarize_weighted_detection(
         }
     } else {
         SummaryLanguageDetection {
-            language: best.map(|(code, _)| code.to_string()),
+            language: best.map(|(code, _)| code.to_owned()),
             reason: SummaryLanguageDetectionReason::Detected,
         }
     }
@@ -167,7 +139,10 @@ mod tests {
             "The team reviewed the roadmap, discussed release blockers, and agreed on the next engineering milestones.",
         ]);
 
-        assert_eq!(detect_summary_language(&texts).language, Some("en".to_string()));
+        assert_eq!(
+            detect_summary_language(&texts).language,
+            Some("en".to_string())
+        );
     }
 
     #[test]
@@ -176,7 +151,10 @@ mod tests {
             "团队讨论了产品路线图、发布风险以及下一阶段的工程计划，并确认了后续负责人。",
         ]);
 
-        assert_eq!(detect_summary_language(&texts).language, Some("zh".to_string()));
+        assert_eq!(
+            detect_summary_language(&texts).language,
+            Some("zh".to_string())
+        );
     }
 
     #[test]
@@ -187,7 +165,10 @@ mod tests {
             "The group also assigned owners for documentation, QA verification, support readiness, and deployment communications.",
         ]);
 
-        assert_eq!(detect_summary_language(&texts).language, Some("en".to_string()));
+        assert_eq!(
+            detect_summary_language(&texts).language,
+            Some("en".to_string())
+        );
     }
 
     #[test]

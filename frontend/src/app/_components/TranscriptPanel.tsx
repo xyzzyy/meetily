@@ -6,19 +6,14 @@ import { Copy, GlobeIcon } from 'lucide-react';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
-import { usePermissionCheck } from '@/hooks/usePermissionCheck';
+import type { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
 import { useMemo } from 'react';
-
-/**
- * TranscriptPanel Component
- *
- * Displays transcript content with controls for copying and language settings.
- * Uses TranscriptContext, ConfigContext, and RecordingStateContext internally.
- */
+import { toSegment } from '@/hooks/usePaginatedTranscripts';
 
 interface TranscriptPanelProps {
+  permissions: ReturnType<typeof usePermissionCheck>;
   // indicates stop-processing state for transcripts; derived from backend statuses.
   isProcessingStop: boolean;
   isStopping: boolean;
@@ -28,33 +23,17 @@ interface TranscriptPanelProps {
 export function TranscriptPanel({
   isProcessingStop,
   isStopping,
+  permissions,
   showModal
 }: TranscriptPanelProps) {
   // Contexts
   const { transcripts, transcriptContainerRef, copyTranscript } = useTranscripts();
   const { transcriptModelConfig } = useConfig();
   const { isRecording, isPaused } = useRecordingState();
-  const { checkPermissions, isChecking, hasSystemAudio, hasMicrophone } = usePermissionCheck();
+  const { checkPermissions, isChecking, hasSystemAudio, hasMicrophone } = permissions;
   const isLinux = useIsLinux();
 
-  // Convert transcripts to segments for virtualized view
-  const segments = useMemo(() =>
-    transcripts.map(t => ({
-      id: t.id,
-      timestamp: t.audio_start_time ?? 0,
-      endTime: t.audio_end_time,
-      text: t.text,
-      confidence: t.confidence,
-      speaker_id: t.speaker_id,
-      speaker_label: t.speaker_label,
-      speaker_color: t.speaker_color,
-      is_overlap: t.is_overlap,
-      diarization_status: t.diarization_status,
-      diarization_method: t.diarization_method,
-      diarization_confidence: t.diarization_confidence,
-    })),
-    [transcripts]
-  );
+  const segments = useMemo(() => transcripts.map(toSegment), [transcripts]);
 
   return (
     <div ref={transcriptContainerRef} className="w-full border-r border-gray-200 dark:border-ink-800 bg-white dark:bg-ink-900 flex flex-col overflow-y-auto">

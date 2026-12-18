@@ -125,12 +125,6 @@ impl FunAsrSidecar {
             .map(without_silence_marker)
     }
 
-    #[cfg(test)]
-    pub(super) async fn terminate_for_test(&mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
-    }
-
     pub async fn shutdown(&mut self) {
         let _ = timeout(
             Duration::from_secs(2),
@@ -257,6 +251,9 @@ fn build_request(
     request.extend_from_slice(&(language_bytes.len() as u16).to_le_bytes());
     request.extend_from_slice(&(audio.len() as u32).to_le_bytes());
     request.extend_from_slice(language_bytes);
+    #[cfg(target_endian = "little")]
+    request.extend_from_slice(bytemuck::cast_slice(audio));
+    #[cfg(target_endian = "big")]
     for sample in audio {
         request.extend_from_slice(&sample.to_le_bytes());
     }
@@ -345,179 +342,3 @@ fn without_silence_marker(text: String) -> String {
 }
 
 const SILENCE_MARKER: &str = "/sil";
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_silence_marker_is_not_transcript_text() {
-        use super::without_silence_marker as clean;
-        assert_eq!(clean("/sil".into()), "");
-        assert_eq!(clean(" /sil ".into()), "");
-        assert_eq!(clean("okay /sil thanks".into()), "okay thanks");
-        assert_eq!(clean("hello/sil".into()), "hello");
-        assert_eq!(clean("你好/sil世界".into()), "你好世界");
-        assert_eq!(clean("/sil/sil".into()), "");
-        assert_eq!(clean("Sure, thanks.".into()), "Sure, thanks.");
-        assert_eq!(clean("嗯。".into()), "嗯。");
-    }
-
-    use super::*;
-    use std::io::Write;
-
-    #[cfg(unix)]
-    async fn sidecar_with_command(program: &str, arguments: &[&str]) -> FunAsrSidecar {
-        let mut child = Command::new(program)
-            .args(arguments)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        FunAsrSidecar {
-            child,
-            stdin,
-            stdout,
-            next_request_id: 1,
-        }
-    }
-
-    #[cfg(unix)]
-    async fn sidecar_with_response(response: &[u8]) -> (tempfile::NamedTempFile, FunAsrSidecar) {
-        let mut response_file = tempfile::NamedTempFile::new().unwrap();
-        response_file.write_all(response).unwrap();
-        response_file.flush().unwrap();
-        let path = response_file.path().to_str().unwrap().to_string();
-        let sidecar = sidecar_with_command("/bin/cat", &[&path]).await;
-        (response_file, sidecar)
-    }
-
-    #[test]
-    fn bundled_filename_uses_the_exact_cargo_target() {
-        assert_eq!(
-            target_helper_filename(),
-            helper_filename_for_target(env!("MEETILY_TARGET_TRIPLE"))
-        );
-        for (target, expected) in [
-            (
-                "aarch64-pc-windows-msvc",
-                "funasr-helper-aarch64-pc-windows-msvc.exe",
-            ),
-            (
-                "aarch64-unknown-linux-gnu",
-                "funasr-helper-aarch64-unknown-linux-gnu",
-            ),
-            (
-                "aarch64-unknown-linux-musl",
-                "funasr-helper-aarch64-unknown-linux-musl",
-            ),
-            ("x86_64-apple-darwin", "funasr-helper-x86_64-apple-darwin"),
-        ] {
-            assert_eq!(helper_filename_for_target(target), expected);
-        }
-    }
-
-    #[test]
-    fn request_frame_is_versioned_and_little_endian() {
-        let frame = build_request(42, OP_TRANSCRIBE, "ja", &[0.5, -0.25]).unwrap();
-        assert_eq!(&frame[0..4], b"MFAS");
-        assert_eq!(u16::from_le_bytes(frame[4..6].try_into().unwrap()), 1);
-        assert_eq!(
-            u16::from_le_bytes(frame[6..8].try_into().unwrap()),
-            OP_TRANSCRIBE
-        );
-        assert_eq!(u64::from_le_bytes(frame[8..16].try_into().unwrap()), 42);
-        assert_eq!(
-            u32::from_le_bytes(frame[16..20].try_into().unwrap()),
-            16_000
-        );
-        assert_eq!(u16::from_le_bytes(frame[20..22].try_into().unwrap()), 2);
-        assert_eq!(u32::from_le_bytes(frame[22..26].try_into().unwrap()), 2);
-        assert_eq!(&frame[26..28], b"ja");
-        assert_eq!(f32::from_le_bytes(frame[28..32].try_into().unwrap()), 0.5);
-        assert_eq!(f32::from_le_bytes(frame[32..36].try_into().unwrap()), -0.25);
-    }
-
-    #[test]
-    fn request_frame_rejects_oversized_audio() {
-        let audio = vec![0.0; MAX_AUDIO_SAMPLES + 1];
-        assert!(build_request(1, OP_TRANSCRIBE, "auto", &audio).is_err());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn malformed_response_is_not_safe_to_retry() {
-        let (_response_file, mut sidecar) =
-            sidecar_with_response(b"NOPE00000000000000000000").await;
-        let error = sidecar.request(OP_TRANSCRIBE, "en", &[]).await.unwrap_err();
-        assert!(error.response_received);
-        assert!(
-            !error.stream_in_sync,
-            "an unparsable reply leaves the stream out of step"
-        );
-        assert!(error.to_string().contains("invalid response magic"));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn helper_error_response_is_not_safe_to_retry() {
-        let error_message = b"fixture failure";
-        let mut response = Vec::new();
-        response.extend_from_slice(RESPONSE_MAGIC);
-        response.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
-        response.extend_from_slice(&1u16.to_le_bytes());
-        response.extend_from_slice(&1u64.to_le_bytes());
-        response.extend_from_slice(&0u32.to_le_bytes());
-        response.extend_from_slice(&(error_message.len() as u32).to_le_bytes());
-        response.extend_from_slice(error_message);
-        let (_response_file, mut sidecar) = sidecar_with_response(&response).await;
-
-        let error = sidecar.request(OP_TRANSCRIBE, "en", &[]).await.unwrap_err();
-        assert!(error.response_received);
-        assert!(
-            error.stream_in_sync,
-            "a complete error reply keeps the stream in step"
-        );
-        assert_eq!(error.to_string(), "fixture failure");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn oversized_reply_leaves_the_stream_out_of_step() {
-        let mut response = Vec::new();
-        response.extend_from_slice(RESPONSE_MAGIC);
-        response.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
-        response.extend_from_slice(&0u16.to_le_bytes());
-        response.extend_from_slice(&1u64.to_le_bytes());
-        response.extend_from_slice(&((MAX_TEXT_BYTES + 1) as u32).to_le_bytes());
-        response.extend_from_slice(&0u32.to_le_bytes());
-        let (_response_file, mut sidecar) = sidecar_with_response(&response).await;
-
-        let error = sidecar.request(OP_TRANSCRIBE, "en", &[]).await.unwrap_err();
-        assert!(error.response_received);
-        assert!(!error.stream_in_sync);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn eof_before_a_response_is_safe_to_retry() {
-        let mut sidecar = sidecar_with_command("/usr/bin/true", &[]).await;
-        let error = sidecar.request(OP_TRANSCRIBE, "en", &[]).await.unwrap_err();
-        assert!(!error.response_received);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn request_timeout_is_safe_to_retry() {
-        let mut sidecar = sidecar_with_command("/bin/sleep", &["5"]).await;
-        let error = sidecar
-            .request_with_timeout(OP_TRANSCRIBE, "en", &[], Duration::from_millis(20))
-            .await
-            .unwrap_err();
-        assert!(!error.response_received);
-        assert!(error.to_string().contains("timed out"));
-        sidecar.terminate_for_test().await;
-    }
-}

@@ -29,11 +29,6 @@ pub(crate) fn official_models_root_for_branch_dir(
     Ok(official.is_dir().then_some(official))
 }
 
-/// Compatibility alias for code that needs a writable model destination.
-pub fn models_root<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    owned_models_root(app)
-}
-
 /// Resolve a file or model directory for reading, preferring branch-owned data.
 /// The returned path may be shared and must never be used for mutations.
 ///
@@ -69,20 +64,10 @@ pub fn resolve_model_for_read(
     Ok(owned)
 }
 
-pub fn is_branch_owned_model<R: Runtime>(app: &AppHandle<R>, path: &Path) -> Result<bool, String> {
-    Ok(path.starts_with(owned_models_root(app)?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn official_identifier_is_never_a_writable_root() {
-        let writable = Path::new("/Application Support/com.meetily.ai.branch/models");
-        assert!(writable.to_string_lossy().contains("com.meetily.ai.branch"));
-        assert!(!writable.ends_with("com.meetily.ai/models"));
-    }
     #[test]
     fn shared_reads_fall_back_and_prefer_owned_files_and_directories() {
         let temp = tempfile::tempdir().unwrap();

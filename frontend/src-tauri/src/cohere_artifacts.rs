@@ -1,12 +1,7 @@
 //! Pinned Cohere Transcribe 2 models and CrispASR runtime archives.
 //! Sizes are bytes; digests are SHA-256.
 
-/// One downloaded file.
-pub struct Artifact {
-    pub name: &'static str,
-    pub size: u64,
-    pub sha256: &'static str,
-}
+use crate::http::Artifact;
 
 /// A Cohere Transcribe 2 GGUF model the user can choose.
 pub struct ModelSpec {

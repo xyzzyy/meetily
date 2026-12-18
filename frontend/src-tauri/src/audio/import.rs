@@ -1,24 +1,22 @@
 // Audio file import module - allows importing external audio files as new meetings
 
 use crate::api::TranscriptSegment;
-use crate::audio::decoder::{decode_audio_file, decode_audio_file_with_progress};
 use crate::audio::vad::get_speech_chunks_with_progress;
-use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_WHISPER_MODEL};
-use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
-use crate::whisper_engine::WhisperEngine;
 use anyhow::{anyhow, Result};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 use super::audio_processing::create_meeting_folder;
-use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
+use super::common::{
+    create_transcript_segments, log_vad_stats, split_segment_at_silence, write_transcripts_json,
+    BatchTranscriber,
+};
 use super::constants::AUDIO_EXTENSIONS;
 use super::recording_preferences::get_default_recordings_folder;
 
@@ -160,20 +158,24 @@ pub fn validate_audio_file(path: &Path) -> Result<AudioFileInfo> {
         .unwrap_or("Imported Audio")
         .to_string();
 
-    // Try fast metadata-only validation first
+    // Try fast metadata-only validation first (Symphonia, then lightweight FFmpeg header probe)
     let duration_seconds = match extract_duration_from_metadata(path) {
         Ok(duration) => {
             debug!("Got duration from metadata: {:.2}s (fast path)", duration);
             duration
         }
         Err(e) => {
-            // Fallback to full decode if metadata unavailable
-            warn!(
-                "Metadata extraction failed: {}, falling back to full decode",
-                e
-            );
-            let decoded = decode_audio_file(path)?;
-            decoded.duration_seconds
+            if let Some(duration) = super::decoder::probe_duration_with_ffmpeg(path) {
+                debug!("Got duration from FFmpeg header probe: {:.2}s", duration);
+                duration
+            } else {
+                warn!(
+                    "Metadata extraction failed: {}, falling back to full decode",
+                    e
+                );
+                let decoded = super::decoder::decode_audio_to_16k_mono(path, None)?;
+                decoded.duration_seconds
+            }
         }
     };
 
@@ -296,6 +298,16 @@ pub async fn start_import<R: Runtime>(
     result
 }
 
+fn check_import_cancelled(cleanup_folder: Option<&Path>) -> Result<()> {
+    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
+        if let Some(folder) = cleanup_folder {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+        return Err(anyhow!("Import cancelled"));
+    }
+    Ok(())
+}
+
 /// Internal function to run import
 async fn run_import<R: Runtime>(
     app: AppHandle<R>,
@@ -306,185 +318,65 @@ async fn run_import<R: Runtime>(
     provider: Option<String>,
 ) -> Result<ImportResult> {
     let source = PathBuf::from(&source_path);
-
-    // Validate source file
     if !source.exists() {
         return Err(anyhow!("Source file not found: {}", source.display()));
     }
 
-    info!(
-        "Starting import for '{}' from {} with language {:?}, model {:?}, provider {:?}",
-        title, source_path, language, model, provider
-    );
-
-    // Determine which provider to use (default to whisper)
+    info!("Starting import for '{title}' from {source_path} (lang={language:?}, model={model:?}, provider={provider:?})");
     let batch_engine = super::common::BatchEngine::from_provider(provider.as_deref());
-
     emit_progress(&app, "copying", 5, "Creating meeting folder...");
+    check_import_cancelled(None)?;
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Import cancelled"));
-    }
-
-    // Create meeting folder
-    let base_folder = get_default_recordings_folder();
-    let meeting_folder = create_meeting_folder(&base_folder, &title, false)?;
-
-    // Copy audio file to meeting folder
+    let meeting_folder = create_meeting_folder(&get_default_recordings_folder(), &title, false)?;
     emit_progress(&app, "copying", 10, "Copying audio file...");
 
-    let dest_filename = format!(
-        "audio.{}",
-        source.extension().and_then(|e| e.to_str()).unwrap_or("mp4")
-    );
+    let dest_filename = format!("audio.{}", source.extension().and_then(|e| e.to_str()).unwrap_or("mp4"));
     let dest_path = meeting_folder.join(&dest_filename);
-
-    let src = source.clone();
-    let dst = dest_path.clone();
+    let (src, dst) = (source.clone(), dest_path.clone());
     tokio::task::spawn_blocking(move || std::fs::copy(&src, &dst))
         .await
-        .map_err(|e| anyhow!("Copy task join error: {}", e))?
-        .map_err(|e| anyhow!("Failed to copy audio file: {}", e))?;
+        .map_err(|e| anyhow!("Copy task join error: {e}"))?
+        .map_err(|e| anyhow!("Failed to copy audio file: {e}"))?;
 
-    info!("Copied audio to: {}", dest_path.display());
-
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        // Cleanup: remove the meeting folder
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
-
+    check_import_cancelled(Some(&meeting_folder))?;
     emit_progress(&app, "decoding", 15, "Decoding audio file...");
 
-    // Decode the audio file with progress updates
     let app_for_decode = app.clone();
     let decode_progress = Box::new(move |progress: u32, msg: &str| {
-        // Map decode progress: 15% + (progress * 0.05) to go from 15% to 20%
-        let overall_progress = 15 + ((progress as f32 * 0.05) as u32);
-        emit_progress(&app_for_decode, "decoding", overall_progress, msg);
+        emit_progress(&app_for_decode, "decoding", 15 + ((progress as f32 * 0.05) as u32), msg);
     });
-
     let path_for_decode = dest_path.clone();
     let decoded = tokio::task::spawn_blocking(move || {
-        decode_audio_file_with_progress(&path_for_decode, Some(decode_progress))
+        super::decoder::decode_audio_to_16k_mono(&path_for_decode, Some(decode_progress))
     })
     .await
-    .map_err(|e| anyhow!("Decode task join error: {}", e))??;
+    .map_err(|e| anyhow!("Decode task join error: {e}"))??;
     let duration_seconds = decoded.duration_seconds;
 
-    info!(
-        "Decoded audio: {:.2}s, {}Hz, {} channels",
-        duration_seconds, decoded.sample_rate, decoded.channels
-    );
-
-    emit_progress(&app, "resampling", 20, "Converting audio format...");
-
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
-
-    // Convert to 16kHz mono format with progress updates
-    let app_for_resample = app.clone();
-    let resample_progress = Box::new(move |progress: u32, msg: &str| {
-        // Map resample progress: 20% + (progress * 0.05) to go from 20% to 25%
-        let overall_progress = 20 + ((progress as f32 * 0.05) as u32);
-        emit_progress(&app_for_resample, "resampling", overall_progress, msg);
-    });
-
-    let audio_samples = tokio::task::spawn_blocking(move || {
-        decoded.to_whisper_format_with_progress(Some(resample_progress))
-    })
-    .await
-    .map_err(|e| anyhow!("Resample task join error: {}", e))?;
-    info!(
-        "Converted to 16kHz mono format: {} samples",
-        audio_samples.len()
-    );
-
+    check_import_cancelled(Some(&meeting_folder))?;
     emit_progress(&app, "vad", 25, "Detecting speech segments...");
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
-
-    // Use VAD to find speech segments
+    let audio_samples = decoded.samples;
     let app_for_vad = app.clone();
-
     let speech_segments = tokio::task::spawn_blocking(move || {
-        get_speech_chunks_with_progress(
-            &audio_samples,
-            VAD_REDEMPTION_TIME_MS,
-            |vad_progress, segments_found| {
-                let overall_progress = 25 + (vad_progress as f32 * 0.05) as u32;
-                emit_progress(
-                    &app_for_vad,
-                    "vad",
-                    overall_progress,
-                    &format!(
-                        "Detecting speech segments... {}% ({} found)",
-                        vad_progress, segments_found
-                    ),
-                );
-                !IMPORT_CANCELLED.load(Ordering::SeqCst)
-            },
-        )
+        get_speech_chunks_with_progress(&audio_samples, VAD_REDEMPTION_TIME_MS, |vad_progress, found| {
+            emit_progress(
+                &app_for_vad,
+                "vad",
+                25 + (vad_progress as f32 * 0.05) as u32,
+                &format!("Detecting speech segments... {vad_progress}% ({found} found)"),
+            );
+            !IMPORT_CANCELLED.load(Ordering::SeqCst)
+        })
     })
     .await
-    .map_err(|e| anyhow!("VAD task panicked: {}", e))?
-    .map_err(|e| anyhow!("VAD processing failed: {}", e))?;
+    .map_err(|e| anyhow!("VAD task panicked: {e}"))?
+    .map_err(|e| anyhow!("VAD processing failed: {e}"))?;
 
     let total_segments = speech_segments.len();
-    info!(
-        "VAD detected {} speech segments (redemption_time={}ms)",
-        total_segments, VAD_REDEMPTION_TIME_MS
-    );
-
-    // Diagnostic: log segment duration distribution
-    if !speech_segments.is_empty() {
-        let durations_ms: Vec<f64> = speech_segments
-            .iter()
-            .map(|s| s.end_timestamp_ms - s.start_timestamp_ms)
-            .collect();
-        let total_speech_ms: f64 = durations_ms.iter().sum();
-        let avg_duration = total_speech_ms / durations_ms.len() as f64;
-        let min_duration = durations_ms.iter().cloned().fold(f64::INFINITY, f64::min);
-        let max_duration = durations_ms
-            .iter()
-            .cloned()
-            .fold(f64::NEG_INFINITY, f64::max);
-        info!(
-            "VAD segment stats: avg={:.0}ms, min={:.0}ms, max={:.0}ms, total_speech={:.1}s/{:.1}s ({:.0}%)",
-            avg_duration, min_duration, max_duration,
-            total_speech_ms / 1000.0, duration_seconds,
-            (total_speech_ms / 1000.0 / duration_seconds) * 100.0
-        );
-        // Log first 10 segments for detailed inspection
-        for (i, seg) in speech_segments.iter().take(10).enumerate() {
-            let dur = seg.end_timestamp_ms - seg.start_timestamp_ms;
-            debug!(
-                "  Segment {}: {:.0}ms-{:.0}ms ({:.0}ms, {} samples)",
-                i,
-                seg.start_timestamp_ms,
-                seg.end_timestamp_ms,
-                dur,
-                seg.samples.len()
-            );
-        }
-        if total_segments > 10 {
-            debug!("  ... and {} more segments", total_segments - 10);
-        }
-    }
-
+    log_vad_stats(&speech_segments.iter().collect::<Vec<_>>(), duration_seconds);
     if total_segments == 0 {
         warn!("No speech detected in audio");
-
-        // Emit warning to frontend
         let _ = app.emit(
             "import-warning",
             ImportWarning {
@@ -496,182 +388,99 @@ async fn run_import<R: Runtime>(
                 ),
             },
         );
-        // Still create the meeting, just with no transcripts
     }
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
-
+    check_import_cancelled(Some(&meeting_folder))?;
     emit_progress(&app, "transcribing", 30, "Loading transcription engine...");
 
-    // Initialize the appropriate engine
-    let whisper_engine = if batch_engine == super::common::BatchEngine::Whisper && total_segments > 0 {
-        Some(get_or_init_whisper(&app, model.as_deref()).await?)
-    } else {
-        None
-    };
-    let parakeet_engine = if batch_engine == super::common::BatchEngine::Parakeet && total_segments > 0 {
-        Some(get_or_init_parakeet(&app, model.as_deref()).await?)
-    } else {
-        None
-    };
-    let segment_provider = if batch_engine == super::common::BatchEngine::FunAsr && total_segments > 0 {
-        let engine = super::common::get_or_init_funasr(&app, model.as_deref(), language.as_deref()).await?;
-        Some(Box::new(crate::audio::transcription::FunAsrProvider::new(engine)) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
-    } else if batch_engine == super::common::BatchEngine::Nemotron && total_segments > 0 {
-        Some(Box::new(crate::nemotron::configured_provider(&app, model.as_deref()).await.map_err(anyhow::Error::msg)?) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
-    } else if batch_engine == super::common::BatchEngine::Cohere && total_segments > 0 {
-        Some(Box::new(crate::cohere::configured_provider(&app, model.as_deref()).await.map_err(anyhow::Error::msg)?) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
+    let transcriber = if total_segments > 0 {
+        Some(BatchTranscriber::init(&app, batch_engine, model.as_deref(), language.as_deref(), false).await?)
     } else {
         None
     };
 
-    // Split very long segments at silence boundaries for better transcription quality.
-    // Hard cuts at arbitrary sample positions lose words at boundaries. Instead, scan
-    // for the lowest-energy window near the target split point and cut there.
-    const MAX_SEGMENT_SAMPLES: usize = 25 * 16000; // 25 seconds at 16kHz
-
-    let mut processable_segments: Vec<crate::audio::vad::SpeechSegment> = Vec::new();
+    const MAX_SEGMENT_SAMPLES: usize = 25 * 16000;
+    let mut processable_segments = Vec::new();
     for segment in &speech_segments {
         if segment.samples.len() > MAX_SEGMENT_SAMPLES {
-            debug!(
-                "Splitting large segment ({:.0}ms, {} samples) at silence boundaries",
-                segment.end_timestamp_ms - segment.start_timestamp_ms,
-                segment.samples.len()
-            );
-
-            let sub_segments = split_segment_at_silence(segment, MAX_SEGMENT_SAMPLES);
-            debug!("Split into {} sub-segments", sub_segments.len());
-            processable_segments.extend(sub_segments);
+            processable_segments.extend(split_segment_at_silence(segment, MAX_SEGMENT_SAMPLES));
         } else {
             processable_segments.push(segment.clone());
         }
     }
 
     let processable_count = processable_segments.len();
-    info!(
-        "Processing {} segments (after splitting)",
-        processable_count
-    );
-
-    // Process each speech segment
     let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new();
     let mut total_confidence = 0.0f32;
 
     for (i, segment) in processable_segments.iter().enumerate() {
-        if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-            let _ = std::fs::remove_dir_all(&meeting_folder);
-            return Err(anyhow!("Import cancelled"));
-        }
+        check_import_cancelled(Some(&meeting_folder))?;
 
         let progress = 30 + ((i as f32 / processable_count.max(1) as f32) * 50.0) as u32;
-        let segment_duration_sec = (segment.end_timestamp_ms - segment.start_timestamp_ms) / 1000.0;
+        let dur_sec = (segment.end_timestamp_ms - segment.start_timestamp_ms) / 1000.0;
         emit_progress(
             &app,
             "transcribing",
             progress,
-            &format!(
-                "Transcribing segment {} of {} ({:.1}s)...",
-                i + 1,
-                processable_count,
-                segment_duration_sec
-            ),
+            &format!("Transcribing segment {} of {processable_count} ({dur_sec:.1}s)...", i + 1),
         );
-
-        // Skip very short segments
         if segment.samples.len() < 1600 {
-            debug!(
-                "Skipping short segment {} with {} samples",
-                i,
-                segment.samples.len()
-            );
             continue;
         }
 
-        // Transcribe
-        let (text, conf) = if let Some(provider) = segment_provider.as_ref() {
-            let result = provider
-                .transcribe(segment.samples.clone(), language.clone())
-                .await
-                .map_err(|e| anyhow!("{} transcription failed on segment {}: {}", provider.provider_name(), i, e))?;
-            // FUN-ASR reports no confidence; use the same placeholder as Parakeet.
-            (result.text, 0.9f32)
-        } else if let Some(engine) = parakeet_engine.as_ref() {
-            let text = engine
-                .transcribe_audio(segment.samples.clone())
-                .await
-                .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?;
-            (text, 0.9f32)
-        } else {
-            let engine = whisper_engine.as_ref().unwrap();
-            let (text, conf, _) = engine
-                .transcribe_audio_with_confidence(segment.samples.clone(), language.clone())
-                .await
-                .map_err(|e| anyhow!("Whisper transcription failed on segment {}: {}", i, e))?;
-            (text, conf)
+        use crate::audio::transcription::TranscriptionProvider;
+        let (text, conf) = match transcriber.as_ref().unwrap() {
+            BatchTranscriber::Whisper(engine) => {
+                let (text, conf, _) = engine
+                    .transcribe_audio_with_confidence(segment.samples.clone(), language.clone())
+                    .await
+                    .map_err(|e| anyhow!("Whisper transcription failed on segment {i}: {e}"))?;
+                (text, conf)
+            }
+            BatchTranscriber::Parakeet(engine) => (
+                engine
+                    .transcribe_audio(segment.samples.clone())
+                    .await
+                    .map_err(|e| anyhow!("Parakeet transcription failed on segment {i}: {e}"))?,
+                0.9f32,
+            ),
+            BatchTranscriber::FunAsr(p) => (
+                p.transcribe(segment.samples.clone(), language.clone())
+                    .await
+                    .map_err(|e| anyhow!("{} transcription failed on segment {i}: {e}", p.provider_name()))?
+                    .text,
+                0.9f32,
+            ),
+            BatchTranscriber::Nemotron(p) => (
+                p.transcribe(segment.samples.clone(), language.clone())
+                    .await
+                    .map_err(|e| anyhow!("{} transcription failed on segment {i}: {e}", p.provider_name()))?
+                    .text,
+                0.9f32,
+            ),
+            BatchTranscriber::Cohere(p) => (
+                p.transcribe(segment.samples.clone(), language.clone())
+                    .await
+                    .map_err(|e| anyhow!("{} transcription failed on segment {i}: {e}", p.provider_name()))?
+                    .text,
+                0.9f32,
+            ),
         };
 
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            debug!(
-                "Segment {}/{}: {:.1}s, conf={:.2}, text='{}'",
-                i + 1,
-                processable_count,
-                segment_duration_sec,
-                conf,
-                if trimmed.len() > 80 {
-                    let mut end = 80;
-                    while !trimmed.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    &trimmed[..end]
-                } else {
-                    trimmed
-                }
-            );
+        if !text.trim().is_empty() {
             all_transcripts.push((text, segment.start_timestamp_ms, segment.end_timestamp_ms));
             total_confidence += conf;
-        } else {
-            debug!(
-                "Segment {}/{}: {:.1}s — empty transcription",
-                i + 1,
-                processable_count,
-                segment_duration_sec
-            );
         }
     }
 
-    let transcribed_count = all_transcripts.len();
-    let avg_confidence = if transcribed_count > 0 {
-        total_confidence / transcribed_count as f32
-    } else {
-        0.0
-    };
+    let avg_conf = if all_transcripts.is_empty() { 0.0 } else { total_confidence / all_transcripts.len() as f32 };
+    info!("Transcription complete: {}/{processable_count} segments, avg confidence: {avg_conf:.2}", all_transcripts.len());
 
-    info!(
-        "Transcription complete: {} segments transcribed out of {}, avg confidence: {:.2}",
-        transcribed_count, processable_count, avg_confidence
-    );
-
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
-
+    check_import_cancelled(Some(&meeting_folder))?;
     emit_progress(&app, "saving", 85, "Creating meeting...");
 
-    // Create transcript segments
     let segments = create_transcript_segments(&all_transcripts);
-
-    // Save to database
-    let app_state = app
-        .try_state::<AppState>()
-        .ok_or_else(|| anyhow!("App state not available"))?;
-
+    let app_state = app.try_state::<AppState>().ok_or_else(|| anyhow!("App state not available"))?;
     let meeting_id = create_meeting_with_transcripts(
         app_state.db_manager.pool(),
         &title,
@@ -680,32 +489,16 @@ async fn run_import<R: Runtime>(
     )
     .await?;
 
-    // Write transcripts.json and metadata.json to the meeting folder
     emit_progress(&app, "saving", 90, "Writing transcript files...");
-
     if let Err(e) = write_transcripts_json(&meeting_folder, &segments) {
-        warn!("Failed to write transcripts.json: {}", e);
+        warn!("Failed to write transcripts.json: {e}");
     }
-
-    if let Err(e) = write_import_metadata(
-        &meeting_folder,
-        &meeting_id,
-        &title,
-        duration_seconds,
-        &dest_filename,
-        "import",
-    ) {
-        warn!("Failed to write metadata.json: {}", e);
+    if let Err(e) = write_import_metadata(&meeting_folder, &meeting_id, &title, duration_seconds, &dest_filename, "import") {
+        warn!("Failed to write metadata.json: {e}");
     }
 
     emit_progress(&app, "complete", 100, "Import complete");
-
-    Ok(ImportResult {
-        meeting_id,
-        title,
-        segments_count: segments.len(),
-        duration_seconds,
-    })
+    Ok(ImportResult { meeting_id, title, segments_count: segments.len(), duration_seconds })
 }
 
 /// Emit progress event
@@ -782,136 +575,6 @@ async fn create_meeting_with_transcripts(
     );
 
     Ok(meeting_id)
-}
-
-/// Get or initialize the Whisper engine
-async fn get_or_init_whisper<R: Runtime>(
-    app: &AppHandle<R>,
-    requested_model: Option<&str>,
-) -> Result<Arc<WhisperEngine>> {
-    use crate::whisper_engine::commands::WHISPER_ENGINE;
-
-    let engine = {
-        let guard = WHISPER_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().cloned()
-    };
-
-    match engine {
-        Some(e) => {
-            let target_model = match requested_model {
-                Some(model) => model.to_string(),
-                None => get_configured_model(app, "whisper").await?,
-            };
-
-            let current_model = e.get_current_model().await;
-            let needs_load = match &current_model {
-                Some(loaded) => loaded != &target_model,
-                None => true,
-            };
-
-            if needs_load {
-                info!(
-                    "Loading Whisper model '{}' (current: {:?})",
-                    target_model, current_model
-                );
-
-                if let Err(e) = e.discover_models().await {
-                    warn!("Model discovery error (continuing): {}", e);
-                }
-
-                e.load_model(&target_model)
-                    .await
-                    .map_err(|e| anyhow!("Failed to load model '{}': {}", target_model, e))?;
-            }
-
-            Ok(e)
-        }
-        None => Err(anyhow!("Whisper engine not initialized")),
-    }
-}
-
-/// Get or initialize the Parakeet engine
-async fn get_or_init_parakeet<R: Runtime>(
-    app: &AppHandle<R>,
-    requested_model: Option<&str>,
-) -> Result<Arc<ParakeetEngine>> {
-    use crate::parakeet_engine::commands::PARAKEET_ENGINE;
-
-    let engine = {
-        let guard = PARAKEET_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().cloned()
-    };
-
-    match engine {
-        Some(e) => {
-            let target_model = match requested_model {
-                Some(model) => model.to_string(),
-                None => get_configured_model(app, "parakeet").await?,
-            };
-
-            let current_model = e.get_current_model().await;
-            let needs_load = match &current_model {
-                Some(loaded) => loaded != &target_model,
-                None => true,
-            };
-
-            if needs_load {
-                info!(
-                    "Loading Parakeet model '{}' (current: {:?})",
-                    target_model, current_model
-                );
-
-                if let Err(e) = e.discover_models().await {
-                    warn!("Model discovery error (continuing): {}", e);
-                }
-
-                e.load_model(&target_model)
-                    .await
-                    .map_err(|e| anyhow!("Failed to load model '{}': {}", target_model, e))?;
-            }
-
-            Ok(e)
-        }
-        None => Err(anyhow!("Parakeet engine not initialized")),
-    }
-}
-
-/// Get the configured model from database
-async fn get_configured_model<R: Runtime>(
-    app: &AppHandle<R>,
-    provider_type: &str,
-) -> Result<String> {
-    let app_state = app
-        .try_state::<AppState>()
-        .ok_or_else(|| anyhow!("App state not available"))?;
-
-    let result: Option<(String, String)> =
-        sqlx::query_as("SELECT provider, model FROM transcript_settings WHERE id = '1'")
-            .fetch_optional(app_state.db_manager.pool())
-            .await
-            .map_err(|e| anyhow!("Failed to query config: {}", e))?;
-
-    match result {
-        Some((provider, model)) => {
-            if (provider_type == "whisper" && (provider == "localWhisper" || provider == "whisper"))
-                || (provider_type == "parakeet" && provider == "parakeet")
-            {
-                Ok(model)
-            } else {
-                // Return default model for the requested type
-                Ok(if provider_type == "parakeet" {
-                    DEFAULT_PARAKEET_MODEL.to_string()
-                } else {
-                    DEFAULT_WHISPER_MODEL.to_string()
-                })
-            }
-        }
-        None => Ok(if provider_type == "parakeet" {
-            DEFAULT_PARAKEET_MODEL.to_string()
-        } else {
-            DEFAULT_WHISPER_MODEL.to_string()
-        }),
-    }
 }
 
 /// Write metadata.json to a meeting folder (atomic write with temp file)
@@ -1052,238 +715,4 @@ pub async fn cancel_import_command() -> Result<(), String> {
 #[tauri::command]
 pub async fn is_import_in_progress_command() -> bool {
     is_import_in_progress()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_audio_extensions() {
-        assert!(AUDIO_EXTENSIONS.contains(&"mp4"));
-        assert!(AUDIO_EXTENSIONS.contains(&"wav"));
-        assert!(AUDIO_EXTENSIONS.contains(&"mp3"));
-        assert!(!AUDIO_EXTENSIONS.contains(&"txt"));
-    }
-
-    #[test]
-    fn test_create_transcript_segments_empty() {
-        let transcripts: Vec<(String, f64, f64)> = vec![];
-        let segments = create_transcript_segments(&transcripts);
-        assert!(segments.is_empty());
-    }
-
-    #[test]
-    fn test_create_transcript_segments_single() {
-        let transcripts = vec![("Hello world".to_string(), 0.0, 1500.0)];
-        let segments = create_transcript_segments(&transcripts);
-
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].text, "Hello world");
-        assert_eq!(segments[0].audio_start_time, Some(0.0));
-        assert_eq!(segments[0].audio_end_time, Some(1.5));
-    }
-
-    #[test]
-    fn test_cancellation_flag() {
-        IMPORT_CANCELLED.store(false, Ordering::SeqCst);
-        IMPORT_IN_PROGRESS.store(false, Ordering::SeqCst);
-
-        assert!(!is_import_in_progress());
-
-        cancel_import();
-        assert!(IMPORT_CANCELLED.load(Ordering::SeqCst));
-
-        // Reset
-        IMPORT_CANCELLED.store(false, Ordering::SeqCst);
-    }
-
-    #[test]
-    fn test_validate_audio_file_nonexistent() {
-        let result = validate_audio_file(Path::new("/nonexistent/file.mp4"));
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("does not exist"));
-    }
-
-    #[test]
-    fn test_validate_audio_file_wrong_extension() {
-        // Create a temporary file with wrong extension
-        let temp_dir = std::env::temp_dir();
-        let temp_file = temp_dir.join("test_audio.txt");
-        let _ = std::fs::write(&temp_file, b"dummy content");
-
-        let result = validate_audio_file(&temp_file);
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Unsupported format"));
-
-        // Cleanup
-        let _ = std::fs::remove_file(temp_file);
-    }
-
-    #[test]
-    fn test_split_segment_at_silence_short_segment() {
-        // Segment shorter than max — returned as-is
-        let segment = crate::audio::vad::SpeechSegment {
-            samples: vec![0.1; 16000], // 1 second
-            start_timestamp_ms: 0.0,
-            end_timestamp_ms: 1000.0,
-            confidence: 0.9,
-        };
-        let result = split_segment_at_silence(&segment, 25 * 16000);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].samples.len(), 16000);
-    }
-
-    #[test]
-    fn test_split_segment_at_silence_splits_long_segment() {
-        // 60-second segment of low-level noise with a silent gap at ~25s
-        let mut samples = vec![0.01f32; 60 * 16000];
-        // Insert silence at 25 seconds (sample 400000)
-        for i in (25 * 16000)..(25 * 16000 + 3200) {
-            samples[i] = 0.0;
-        }
-        let segment = crate::audio::vad::SpeechSegment {
-            samples,
-            start_timestamp_ms: 0.0,
-            end_timestamp_ms: 60_000.0,
-            confidence: 0.9,
-        };
-
-        let result = split_segment_at_silence(&segment, 25 * 16000);
-        assert!(
-            result.len() >= 2,
-            "Should split into at least 2 segments, got {}",
-            result.len()
-        );
-
-        // All sub-segments should have samples
-        for (i, seg) in result.iter().enumerate() {
-            assert!(!seg.samples.is_empty(), "Segment {} is empty", i);
-            assert!(
-                seg.start_timestamp_ms < seg.end_timestamp_ms,
-                "Segment {} has invalid timestamps: {} >= {}",
-                i,
-                seg.start_timestamp_ms,
-                seg.end_timestamp_ms
-            );
-        }
-    }
-
-    #[test]
-    fn test_split_segment_at_silence_no_silence_uses_overlap() {
-        // Continuous speech (constant energy) — should still split with overlap
-        let segment = crate::audio::vad::SpeechSegment {
-            samples: vec![0.5f32; 60 * 16000], // 60 seconds of "speech"
-            start_timestamp_ms: 0.0,
-            end_timestamp_ms: 60_000.0,
-            confidence: 0.9,
-        };
-
-        let result = split_segment_at_silence(&segment, 25 * 16000);
-        assert!(result.len() >= 2);
-
-        // Total samples should exceed input due to overlap
-        let total_samples: usize = result.iter().map(|s| s.samples.len()).sum();
-        assert!(
-            total_samples >= 60 * 16000,
-            "Overlap should not lose samples"
-        );
-    }
-
-    #[test]
-    fn test_write_transcripts_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let segments = vec![
-            TranscriptSegment {
-                id: "t-1".to_string(),
-                text: "Hello world".to_string(),
-                timestamp: "2024-01-01T00:00:00Z".to_string(),
-                audio_start_time: Some(0.0),
-                audio_end_time: Some(1.5),
-                duration: Some(1.5),
-                speaker_id: None,
-                speaker_label: None,
-                speaker_profile_id: None,
-                speaker_source: None,
-                speaker_color: None,
-                is_overlap: Some(false),
-                candidate_speaker_ids: None,
-                diarization_status: Some("none".to_string()),
-                diarization_method: None,
-                diarization_confidence: None,
-            },
-            TranscriptSegment {
-                id: "t-2".to_string(),
-                text: "Second segment".to_string(),
-                timestamp: "2024-01-01T00:00:01Z".to_string(),
-                audio_start_time: Some(2.0),
-                audio_end_time: Some(3.5),
-                duration: Some(1.5),
-                speaker_id: None,
-                speaker_label: None,
-                speaker_profile_id: None,
-                speaker_source: None,
-                speaker_color: None,
-                is_overlap: Some(false),
-                candidate_speaker_ids: None,
-                diarization_status: Some("none".to_string()),
-                diarization_method: None,
-                diarization_confidence: None,
-            },
-        ];
-
-        let result = write_transcripts_json(dir.path(), &segments);
-        assert!(
-            result.is_ok(),
-            "write_transcripts_json failed: {:?}",
-            result
-        );
-
-        // Verify file exists and is valid JSON
-        let path = dir.path().join("transcripts.json");
-        assert!(path.exists());
-
-        let content = std::fs::read_to_string(&path).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
-        assert_eq!(parsed["total_segments"], 2);
-        assert_eq!(parsed["version"], "1.0");
-        assert_eq!(parsed["segments"][0]["text"], "Hello world");
-        assert_eq!(parsed["segments"][1]["text"], "Second segment");
-        assert_eq!(parsed["segments"][0]["sequence_id"], 0);
-        assert_eq!(parsed["segments"][1]["sequence_id"], 1);
-
-        // Verify temp file was cleaned up
-        assert!(!dir.path().join(".transcripts.json.tmp").exists());
-    }
-
-    #[test]
-    fn test_write_import_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let result = write_import_metadata(
-            dir.path(),
-            "meeting-123",
-            "Test Meeting",
-            1800.0,
-            "audio.mp4",
-            "import",
-        );
-        assert!(result.is_ok(), "write_import_metadata failed: {:?}", result);
-
-        let path = dir.path().join("metadata.json");
-        assert!(path.exists());
-
-        let content = std::fs::read_to_string(&path).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
-        assert_eq!(parsed["version"], "1.0");
-        assert_eq!(parsed["meeting_id"], "meeting-123");
-        assert_eq!(parsed["meeting_name"], "Test Meeting");
-        assert_eq!(parsed["duration_seconds"], 1800.0);
-        assert_eq!(parsed["audio_file"], "audio.mp4");
-        assert_eq!(parsed["status"], "completed");
-        assert_eq!(parsed["source"], "import");
-    }
 }

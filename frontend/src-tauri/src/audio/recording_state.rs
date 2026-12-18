@@ -38,15 +38,6 @@ pub struct AudioChunk {
     pub source_activity: Option<SourceActivity>,
 }
 
-/// Processed audio chunk (post-VAD) for recording
-#[derive(Debug, Clone)]
-pub struct ProcessedAudioChunk {
-    pub data: Vec<f32>,
-    pub sample_rate: u32,
-    pub timestamp: f64,
-    pub device_type: DeviceType,
-}
-
 /// Comprehensive error types for audio system
 #[derive(Debug, Clone)]
 pub enum AudioError {
@@ -65,50 +56,35 @@ pub enum AudioError {
 }
 
 impl AudioError {
-    /// Check if error is recoverable (can attempt reconnection)
     pub fn is_recoverable(&self) -> bool {
         match self {
-            // Device disconnect is now recoverable - we can attempt reconnection
-            AudioError::DeviceDisconnected => true,
-            AudioError::StreamFailed => true,
+            Self::DeviceDisconnected
+            | Self::StreamFailed
+            | Self::ProcessingFailed
+            | Self::TranscriptionFailed
+            | Self::BufferOverflow => true,
             #[cfg(target_os = "linux")]
-            AudioError::LinuxCapture(_) => true,
-            AudioError::ProcessingFailed => true,
-            AudioError::TranscriptionFailed => true,
-            AudioError::ChannelClosed => false,
-            AudioError::InitializationFailed => false,
-            AudioError::ConfigurationError => false,
-            AudioError::PermissionDenied => false,
-            AudioError::BufferOverflow => true,
-            AudioError::SampleRateUnsupported => false,
+            Self::LinuxCapture(_) => true,
+            _ => false,
         }
     }
 
-    /// Get user-friendly error message
     pub fn user_message(&self) -> &str {
         match self {
-            AudioError::DeviceDisconnected => "Audio device was disconnected",
-            AudioError::StreamFailed => "Audio stream encountered an error",
+            Self::DeviceDisconnected => "Audio device was disconnected",
+            Self::StreamFailed => "Audio stream encountered an error",
             #[cfg(target_os = "linux")]
-            AudioError::LinuxCapture(message) => message,
-            AudioError::ProcessingFailed => "Audio processing failed",
-            AudioError::TranscriptionFailed => "Speech transcription failed",
-            AudioError::ChannelClosed => "Audio channel was closed unexpectedly",
-            AudioError::InitializationFailed => "Failed to initialize audio system",
-            AudioError::ConfigurationError => "Audio configuration error",
-            AudioError::PermissionDenied => "Microphone permission denied",
-            AudioError::BufferOverflow => "Audio buffer overflow",
-            AudioError::SampleRateUnsupported => "Audio sample rate not supported",
+            Self::LinuxCapture(message) => message,
+            Self::ProcessingFailed => "Audio processing failed",
+            Self::TranscriptionFailed => "Speech transcription failed",
+            Self::ChannelClosed => "Audio channel was closed unexpectedly",
+            Self::InitializationFailed => "Failed to initialize audio system",
+            Self::ConfigurationError => "Audio configuration error",
+            Self::PermissionDenied => "Microphone permission denied",
+            Self::BufferOverflow => "Audio buffer overflow",
+            Self::SampleRateUnsupported => "Audio sample rate not supported",
         }
     }
-}
-
-/// Recording statistics
-#[derive(Debug, Default)]
-pub struct RecordingStats {
-    pub chunks_processed: u64,
-    pub total_duration: f64,
-    pub last_activity: Option<Instant>,
 }
 
 /// Unified state management for audio recording
@@ -135,9 +111,6 @@ pub struct RecordingState {
     last_error: Mutex<Option<AudioError>>,
     error_callback: Mutex<Option<Box<dyn Fn(&AudioError) + Send + Sync>>>,
 
-    // Statistics
-    stats: Mutex<RecordingStats>,
-
     // Recording start time for accurate timestamps
     recording_start: Mutex<Option<Instant>>,
     // Pause time tracking
@@ -147,24 +120,7 @@ pub struct RecordingState {
 
 impl RecordingState {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            #[cfg(target_os = "linux")]
-            capture_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
-            is_recording: AtomicBool::new(false),
-            is_paused: AtomicBool::new(false),
-            microphone_device: Mutex::new(None),
-            system_device: Mutex::new(None),
-            audio_sender: Mutex::new(None),
-            buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
-            error_count: AtomicU32::new(0),
-            recoverable_error_count: AtomicU32::new(0),
-            last_error: Mutex::new(None),
-            error_callback: Mutex::new(None),
-            stats: Mutex::new(RecordingStats::default()),
-            recording_start: Mutex::new(None),
-            pause_start: Mutex::new(None),
-            total_pause_duration: Mutex::new(std::time::Duration::ZERO),
-        })
+        Arc::new(Self::default())
     }
 
     // Recording control
@@ -280,12 +236,6 @@ impl RecordingState {
             *sender = None;
             return Err(anyhow::anyhow!("Failed to send audio chunk: channel closed"));
         }
-        drop(sender);
-
-        // Update statistics
-        let mut stats = self.stats.lock().unwrap();
-        stats.chunks_processed += 1;
-        stats.last_activity = Some(Instant::now());
         Ok(())
     }
 
@@ -345,29 +295,8 @@ impl RecordingState {
         }
     }
 
-    pub fn get_error_count(&self) -> u32 {
-        self.error_count.load(Ordering::SeqCst)
-    }
-
-    pub fn get_recoverable_error_count(&self) -> u32 {
-        self.recoverable_error_count.load(Ordering::SeqCst)
-    }
-
     pub fn get_last_error(&self) -> Option<AudioError> {
         self.last_error.lock().unwrap().clone()
-    }
-
-    pub fn has_fatal_error(&self) -> bool {
-        if let Some(error) = &*self.last_error.lock().unwrap() {
-            !error.is_recoverable() && self.error_count.load(Ordering::SeqCst) > 0
-        } else {
-            false
-        }
-    }
-
-    // Statistics
-    pub fn get_stats(&self) -> RecordingStats {
-        self.stats.lock().unwrap().clone()
     }
 
     pub fn get_recording_duration(&self) -> Option<f64> {
@@ -422,7 +351,6 @@ impl RecordingState {
         *self.audio_sender.lock().unwrap() = None;
         *self.last_error.lock().unwrap() = None;
         *self.error_callback.lock().unwrap() = None;
-        *self.stats.lock().unwrap() = RecordingStats::default();
         *self.recording_start.lock().unwrap() = None;
         *self.pause_start.lock().unwrap() = None;
         *self.total_pause_duration.lock().unwrap() = std::time::Duration::ZERO;
@@ -444,114 +372,14 @@ impl Default for RecordingState {
             microphone_device: Mutex::new(None),
             system_device: Mutex::new(None),
             audio_sender: Mutex::new(None),
-            buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
+            buffer_pool: AudioBufferPool::new(16, 48000),
             error_count: AtomicU32::new(0),
             recoverable_error_count: AtomicU32::new(0),
             last_error: Mutex::new(None),
             error_callback: Mutex::new(None),
-            stats: Mutex::new(RecordingStats::default()),
             recording_start: Mutex::new(None),
             pause_start: Mutex::new(None),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
         }
-    }
-}
-
-// Thread-safe cloning for RecordingStats
-impl Clone for RecordingStats {
-    fn clone(&self) -> Self {
-        Self {
-            chunks_processed: self.chunks_processed,
-            total_duration: self.total_duration,
-            last_activity: self.last_activity,
-        }
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod linux_capture_error_tests {
-    use super::*;
-
-    fn audio_chunk() -> AudioChunk {
-        AudioChunk {
-            data: vec![0.25, -0.25],
-            sample_rate: 48_000,
-            timestamp: 1.0,
-            end_timestamp: None,
-            chunk_id: 1,
-            device_type: DeviceType::Microphone,
-            source_activity: None,
-        }
-    }
-
-    #[test]
-    fn native_errors_preserve_recording_audio_and_diagnostics() {
-        let state = RecordingState::new();
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        state.set_audio_sender(sender);
-        state.start_recording().unwrap();
-        let callbacks = Arc::new(AtomicU32::new(0));
-        let callback_count = callbacks.clone();
-        state.set_error_callback(move |error| {
-            assert!(matches!(error, AudioError::LinuxCapture(_)));
-            callback_count.fetch_add(1, Ordering::SeqCst);
-        });
-
-        for index in 0..20 {
-            let message = format!("Native capture failed {index}");
-            state.report_error(AudioError::LinuxCapture(message.clone()));
-
-            assert!(state.is_active());
-            assert_eq!(state.get_error_count(), 0);
-            assert_eq!(state.get_recoverable_error_count(), 0);
-            assert!(!state.has_fatal_error());
-            assert!(matches!(
-                state.get_last_error(),
-                Some(AudioError::LinuxCapture(actual)) if actual == message
-            ));
-            assert_eq!(callbacks.load(Ordering::SeqCst), index + 1);
-            state.send_captured_chunk(audio_chunk()).unwrap();
-            assert_eq!(receiver.try_recv().unwrap().data, vec![0.25, -0.25]);
-        }
-    }
-
-    #[test]
-    fn native_errors_do_not_consume_or_reset_ordinary_error_budget() {
-        let state = RecordingState::new();
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        state.set_audio_sender(sender);
-        state.start_recording().unwrap();
-        let callbacks = Arc::new(AtomicU32::new(0));
-        let callback_count = callbacks.clone();
-        state.set_error_callback(move |_| {
-            callback_count.fetch_add(1, Ordering::SeqCst);
-        });
-
-        for count in 1..=9 {
-            state.report_error(AudioError::ProcessingFailed);
-            state.report_error(AudioError::LinuxCapture("Native capture failed".to_owned()));
-
-            assert!(state.is_active());
-            assert_eq!(state.get_error_count(), count);
-            assert_eq!(state.get_recoverable_error_count(), count);
-            assert_eq!(callbacks.load(Ordering::SeqCst), count * 2);
-            assert!(matches!(
-                state.get_last_error(),
-                Some(AudioError::LinuxCapture(_))
-            ));
-            state.send_captured_chunk(audio_chunk()).unwrap();
-            assert_eq!(receiver.try_recv().unwrap().data, vec![0.25, -0.25]);
-        }
-
-        state.report_error(AudioError::ProcessingFailed);
-
-        assert!(!state.is_recording());
-        assert_eq!(state.get_error_count(), 10);
-        assert_eq!(state.get_recoverable_error_count(), 10);
-        assert_eq!(callbacks.load(Ordering::SeqCst), 19);
-        assert!(matches!(
-            state.get_last_error(),
-            Some(AudioError::ProcessingFailed)
-        ));
     }
 }

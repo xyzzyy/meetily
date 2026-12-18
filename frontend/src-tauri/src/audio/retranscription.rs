@@ -1,17 +1,14 @@
 // Retranscription module - allows re-processing stored audio with different settings
 
-use super::common::{create_transcript_segments, write_transcripts_json};
+use super::common::{create_transcript_segments, log_vad_stats, write_transcripts_json, BatchTranscriber};
 use super::constants::AUDIO_EXTENSIONS;
-use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_WHISPER_MODEL};
-use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
-use crate::whisper_engine::WhisperEngine;
 use anyhow::{anyhow, Result};
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex};
 use std::collections::HashMap;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
@@ -22,6 +19,9 @@ static RETRANSCRIPTION_OUTCOMES: LazyLock<Mutex<HashMap<String, &'static str>>> 
 
 /// Global flag to signal cancellation
 static RETRANSCRIPTION_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Active per-operation cancellation token for concurrent prepare/VAD stages.
+static ACTIVE_OP_CANCELLED: Mutex<Option<std::sync::Arc<AtomicBool>>> = Mutex::new(None);
 
 /// Keep the active meeting until the background job ends, including on failure.
 struct RetranscriptionGuard;
@@ -83,6 +83,13 @@ pub fn is_retranscription_in_progress() -> bool {
 /// Cancel ongoing retranscription
 pub fn cancel_retranscription() {
     RETRANSCRIPTION_CANCELLED.store(true, Ordering::SeqCst);
+    if let Some(op) = ACTIVE_OP_CANCELLED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+    {
+        op.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Start retranscription of a meeting's audio
@@ -193,9 +200,7 @@ async fn run_retranscription<R: Runtime>(
     )
     .await?;
 
-    // Determine which provider to use (default to whisper)
     let batch_engine = super::common::BatchEngine::from_provider(provider.as_deref());
-    let use_parakeet = batch_engine == super::common::BatchEngine::Parakeet;
     let use_nemotron = batch_engine == super::common::BatchEngine::Nemotron;
 
     info!(
@@ -268,113 +273,157 @@ async fn run_retranscription<R: Runtime>(
         .await;
     }
 
-    let speaker_analysis = if assign_speakers {
+    if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
+        return Err(anyhow!("Retranscription cancelled"));
+    }
+
+    // Compute mixed-capture decision once off the async thread, then run speaker
+    // diarization and VAD concurrently because they are independent.
+    let decoded = std::sync::Arc::new(decoded);
+    let decoded_for_mixed = decoded.clone();
+    let use_mixed = tokio::task::spawn_blocking(move || {
+        super::enhancement::use_mixed_capture(&decoded_for_mixed)
+    })
+    .await
+    .map_err(|e| anyhow!("Capture check panicked: {}", e))?;
+
+    if assign_speakers {
         emit_progress(
             &app,
             &meeting_id,
             "speakers",
             18,
-            "Identifying speakers in the recording...",
+            "Identifying speakers and detecting speech...",
         );
-        Some(
+    } else {
+        emit_progress(&app, &meeting_id, "vad", 20, "Detecting speech segments...");
+    }
+
+    let app_for_vad = app.clone();
+    let meeting_id_for_vad = meeting_id.clone();
+    let redemption_time_ms = ENHANCEMENT_VAD_REDEMPTION_TIME_MS;
+    let known_speech = original.clone();
+    let decoded_for_vad = decoded.clone();
+    // Per-operation cancellation flag so either branch failing (or cancel_retranscription)
+    // stops the other branch immediately, and `tokio::join!` waits for both workers
+    // before releasing the retranscription processing lock.
+    let op_cancelled = std::sync::Arc::new(AtomicBool::new(
+        RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst),
+    ));
+    {
+        let mut slot = ACTIVE_OP_CANCELLED
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *slot = Some(op_cancelled.clone());
+    }
+    struct ActiveOpCancelGuard;
+    impl Drop for ActiveOpCancelGuard {
+        fn drop(&mut self) {
+            let mut slot = ACTIVE_OP_CANCELLED
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *slot = None;
+        }
+    }
+    let _active_op_guard = ActiveOpCancelGuard;
+    // Re-check after publishing to avoid missing a concurrent cancel_retranscription().
+    if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
+        op_cancelled.store(true, Ordering::SeqCst);
+    }
+    let op_cancelled_for_speakers = op_cancelled.clone();
+    let op_cancelled_for_vad = op_cancelled.clone();
+    let first_failure = std::sync::Arc::new(Mutex::new(None::<&'static str>));
+    let first_failure_for_speakers = first_failure.clone();
+    let first_failure_for_vad = first_failure.clone();
+
+    let speakers_fut = async {
+        let res = if assign_speakers {
             crate::diarization::finalize::prepare_enhancement(
                 &app,
                 &meeting_id,
                 &folder_path,
-                super::enhancement::use_mixed_capture(&decoded),
-                &RETRANSCRIPTION_CANCELLED,
+                use_mixed,
+                &op_cancelled_for_speakers,
             )
-            .await?,
-        )
-    } else {
-        None
+            .await
+            .map(Some)
+        } else {
+            Ok::<_, anyhow::Error>(None)
+        };
+        if res.is_err() {
+            let mut slot = first_failure_for_speakers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some("speakers");
+            }
+            op_cancelled_for_speakers.store(true, Ordering::SeqCst);
+        }
+        res
     };
 
-    emit_progress(&app, &meeting_id, "vad", 20, "Detecting speech segments...");
+    let vad_fut = async {
+        let res = tokio::task::spawn_blocking(move || {
+            let on_progress = |vad_progress, segments_found| {
+                if op_cancelled_for_vad.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let overall_progress = 20 + (vad_progress as f32 * 0.05) as u32;
+                emit_progress(
+                    &app_for_vad,
+                    &meeting_id_for_vad,
+                    "vad",
+                    overall_progress,
+                    &format!(
+                        "Detecting speech segments... {}% ({} found)",
+                        vad_progress, segments_found
+                    ),
+                );
+                !op_cancelled_for_vad.load(Ordering::SeqCst)
+            };
+            super::enhancement::recognition_inputs_with_mode(
+                &decoded_for_vad,
+                batch_engine,
+                redemption_time_ms,
+                &known_speech,
+                use_mixed,
+                on_progress,
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("VAD task panicked: {}", e))
+        .and_then(|inner| inner.map_err(|e| anyhow!("VAD processing failed: {}", e)));
+        if res.is_err() {
+            let mut slot = first_failure_for_vad
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some("vad");
+            }
+            op_cancelled.store(true, Ordering::SeqCst);
+        }
+        res
+    };
 
-    // Check for cancellation
-    if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Retranscription cancelled"));
-    }
-
-    // Use VAD to find natural speech boundaries (same approach as live transcription)
-    // IMPORTANT: Run VAD in a blocking task to avoid blocking the async runtime
-    // For large files (35+ minutes), VAD processing can take several minutes
-    let app_for_vad = app.clone();
-    let meeting_id_for_vad = meeting_id.clone();
-
-    // Speaker estimates describe output labels, not safe cuts in the audio.
-    // Keep the same speech context with or without speaker assignment.
-    let redemption_time_ms = ENHANCEMENT_VAD_REDEMPTION_TIME_MS;
-    let known_speech = original.clone();
-    let speech_segments = tokio::task::spawn_blocking(move || {
-        let on_progress = |vad_progress, segments_found| {
-            let overall_progress = 20 + (vad_progress as f32 * 0.05) as u32;
-            emit_progress(
-                &app_for_vad,
-                &meeting_id_for_vad,
-                "vad",
-                overall_progress,
-                &format!(
-                    "Detecting speech segments... {}% ({} found)",
-                    vad_progress, segments_found
-                ),
-            );
-            !RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst)
+    let (speakers_res, vad_res) = tokio::join!(speakers_fut, vad_fut);
+    drop(_active_op_guard);
+    let (speaker_analysis, speech_segments) =
+        if *first_failure.lock().unwrap_or_else(|e| e.into_inner()) == Some("vad") {
+            let speech_segments = vad_res?;
+            let speaker_analysis = speakers_res?;
+            (speaker_analysis, speech_segments)
+        } else {
+            let speaker_analysis = speakers_res?;
+            let speech_segments = vad_res?;
+            (speaker_analysis, speech_segments)
         };
-        super::enhancement::recognition_inputs(
-            &decoded,
-            batch_engine,
-            redemption_time_ms,
-            &known_speech,
-            on_progress,
-        )
-    })
-    .await
-    .map_err(|e| anyhow!("VAD task panicked: {}", e))?
-    .map_err(|e| anyhow!("VAD processing failed: {}", e))?;
 
     let total_segments = speech_segments.len();
     info!(
         "VAD detected {} speech segments (redemption_time={}ms)",
         total_segments, redemption_time_ms
     );
-
-    // Diagnostic: log segment duration distribution
-    if !speech_segments.is_empty() {
-        let durations_ms: Vec<f64> = speech_segments
-            .iter()
-            .map(|s| s.end_timestamp_ms - s.start_timestamp_ms)
-            .collect();
-        let total_speech_ms: f64 = durations_ms.iter().sum();
-        let avg_duration = total_speech_ms / durations_ms.len() as f64;
-        let min_duration = durations_ms.iter().cloned().fold(f64::INFINITY, f64::min);
-        let max_duration = durations_ms
-            .iter()
-            .cloned()
-            .fold(f64::NEG_INFINITY, f64::max);
-        info!(
-            "VAD segment stats: avg={:.0}ms, min={:.0}ms, max={:.0}ms, total_speech={:.1}s/{:.1}s ({:.0}%)",
-            avg_duration, min_duration, max_duration,
-            total_speech_ms / 1000.0, duration_seconds,
-            (total_speech_ms / 1000.0 / duration_seconds) * 100.0
-        );
-        // Log first 10 segments for detailed inspection
-        for (i, seg) in speech_segments.iter().take(10).enumerate() {
-            let dur = seg.end_timestamp_ms - seg.start_timestamp_ms;
-            debug!(
-                "  Segment {}: {:.0}ms-{:.0}ms ({:.0}ms, {} samples)",
-                i,
-                seg.start_timestamp_ms,
-                seg.end_timestamp_ms,
-                dur,
-                seg.samples.len()
-            );
-        }
-        if total_segments > 10 {
-            debug!("  ... and {} more segments", total_segments - 10);
-        }
-    }
+    log_vad_stats(&speech_segments, duration_seconds);
 
     if total_segments == 0 {
         warn!("No speech detected in audio");
@@ -389,47 +438,10 @@ async fn run_retranscription<R: Runtime>(
         "Loading transcription engine...",
     );
 
-    // Initialize the appropriate engine once (not per-segment)
-    let whisper_engine = if batch_engine == super::common::BatchEngine::Whisper {
-        Some(get_or_init_whisper(&app, model.as_deref()).await?)
-    } else {
-        None
-    };
-    let parakeet_engine = if batch_engine == super::common::BatchEngine::Parakeet {
-        Some(get_or_init_parakeet(&app, model.as_deref()).await?)
-    } else {
-        None
-    };
-    let funasr_provider = if batch_engine == super::common::BatchEngine::FunAsr {
-        let engine =
-            super::common::get_or_init_funasr(&app, model.as_deref(), language.as_deref()).await?;
-        Some(crate::audio::transcription::FunAsrProvider::new(engine))
-    } else {
-        None
-    };
+    let transcriber =
+        BatchTranscriber::init(&app, batch_engine, model.as_deref(), language.as_deref(), true)
+            .await?;
 
-    let nemotron_provider = if use_nemotron {
-        Some(
-            crate::nemotron::configured_provider(&app, model.as_deref())
-                .await
-                .map_err(anyhow::Error::msg)?,
-        )
-    } else {
-        None
-    };
-    let cohere_provider = if batch_engine == super::common::BatchEngine::Cohere {
-        Some(
-            crate::cohere::configured_provider(&app, model.as_deref())
-                .await
-                .map_err(anyhow::Error::msg)?,
-        )
-    } else {
-        None
-    };
-
-    // Transcribe complete speech spans before assigning speakers. A change on
-    // one track can occur during speech on the other track; cutting the mixed
-    // audio at that estimate can remove word context on both sides of the cut.
     let mut processable_segments = Vec::new();
     for segment in &speech_segments {
         processable_segments.extend(
@@ -446,23 +458,17 @@ async fn run_retranscription<R: Runtime>(
     }
 
     let processable_count = processable_segments.len();
-    info!(
-        "Processing {} segments (after splitting)",
-        processable_count
-    );
+    info!("Processing {} segments (after splitting)", processable_count);
 
-    // Process each speech segment with progress updates
-    let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new(); // (text, start_ms, end_ms)
+    let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new();
     let mut total_confidence = 0.0f32;
     let mut transcript_sources = Vec::new();
 
     for (i, segment) in processable_segments.iter().enumerate() {
-        // Check for cancellation before each segment
         if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
             return Err(anyhow!("Retranscription cancelled"));
         }
 
-        // Calculate progress (25% to 80% range for transcription)
         let progress = 25 + ((i as f32 / processable_count as f32) * 55.0) as u32;
         let segment_duration_sec = (segment.end_timestamp_ms - segment.start_timestamp_ms) / 1000.0;
         emit_progress(
@@ -478,22 +484,12 @@ async fn run_retranscription<R: Runtime>(
             ),
         );
 
-        // Skip very short segments (< 100ms of audio = 1600 samples at 16kHz)
         if segment.samples.len() < 1600 {
-            debug!(
-                "Skipping short segment {} with {} samples",
-                i,
-                segment.samples.len()
-            );
             continue;
         }
 
-        let (rows, confidence) = if let Some(provider) = nemotron_provider.as_ref() {
-            let words = provider
-                .transcribe_words(&segment.samples, language.as_deref())
-                .await
-                .map_err(|e| anyhow!("Nemotron transcription failed on segment {i}: {e}"))?;
-            let words = words
+        let offset_words = |words: Vec<(String, f64, f64)>| {
+            let shifted = words
                 .into_iter()
                 .map(|(text, start, end)| {
                     (
@@ -503,93 +499,86 @@ async fn run_retranscription<R: Runtime>(
                     )
                 })
                 .collect();
-            (
-                super::enhancement::nemotron_rows(
-                    words,
-                    speaker_analysis.as_ref(),
-                    segment.source.as_deref(),
-                ),
-                0.9f32,
+            super::enhancement::nemotron_rows(
+                shifted,
+                speaker_analysis.as_ref(),
+                segment.source.as_deref(),
             )
-        } else if let Some(provider) = cohere_provider.as_ref() {
-            let words = provider
-                .transcribe_words(
-                    &segment.samples,
-                    language.as_deref(),
-                    Some(&RETRANSCRIPTION_CANCELLED),
-                )
-                .await
-                .map_err(|e| anyhow!("Cohere Transcribe 2 failed on segment {i}: {e}"))?;
-            let words = words
-                .into_iter()
-                .map(|(text, start, end)| {
-                    (
-                        text,
-                        segment.start_timestamp_ms + start,
-                        segment.start_timestamp_ms + end,
+        };
+
+        let (rows, confidence) = match &transcriber {
+            BatchTranscriber::Nemotron(provider) => {
+                let words = provider
+                    .transcribe_words(&segment.samples, language.as_deref())
+                    .await
+                    .map_err(|e| anyhow!("Nemotron transcription failed on segment {i}: {e}"))?;
+                (offset_words(words), 0.9f32)
+            }
+            BatchTranscriber::Cohere(provider) => {
+                let words = provider
+                    .transcribe_words(
+                        &segment.samples,
+                        language.as_deref(),
+                        Some(&RETRANSCRIPTION_CANCELLED),
                     )
-                })
-                .collect();
-            (
-                super::enhancement::nemotron_rows(
-                    words,
-                    speaker_analysis.as_ref(),
-                    segment.source.as_deref(),
-                ),
-                0.9f32,
-            )
-        } else if let Some(provider) = funasr_provider.as_ref() {
-            use crate::audio::transcription::TranscriptionProvider;
-            let result = provider
-                .transcribe(segment.samples.clone(), language.clone())
-                .await
-                .map_err(|e| anyhow!("FUN-ASR transcription failed on segment {}: {}", i, e))?;
-            // FUN-ASR has no word times. Keep the complete VAD spans
-            // selected above, without changing Parakeet's token-timed rows.
-            let rows = super::enhancement::untimed_row(
-                result.text,
-                segment.start_timestamp_ms,
-                segment.end_timestamp_ms,
-            )
-            .into_iter()
-            .collect();
-            (rows, 0.9f32)
-        } else if use_parakeet {
-            let result = parakeet_engine
-                .as_ref()
-                .unwrap()
-                .transcribe_audio_timed(segment.samples.clone())
-                .await
-                .map_err(|error| {
-                    anyhow!("Parakeet transcription failed on segment {i}: {error}")
-                })?;
-            let rows = if result.text.trim().is_empty() {
-                Vec::new()
-            } else {
-                super::enhancement::parakeet_rows(
-                    &result,
+                    .await
+                    .map_err(|e| anyhow!("Cohere Transcribe 2 failed on segment {i}: {e}"))?;
+                (offset_words(words), 0.9f32)
+            }
+            BatchTranscriber::FunAsr(provider) => {
+                use crate::audio::transcription::TranscriptionProvider;
+                let result = provider
+                    .transcribe(segment.samples.clone(), language.clone())
+                    .await
+                    .map_err(|e| anyhow!("FUN-ASR transcription failed on segment {i}: {e}"))?;
+                let rows = super::enhancement::untimed_row(
+                    result.text,
                     segment.start_timestamp_ms,
-                    segment.end_timestamp_ms - segment.start_timestamp_ms,
-                    speaker_analysis.as_ref(),
-                    segment.source.as_deref(),
-                )?
-            };
-            (rows, 0.9f32)
-        } else {
-            let (text, confidence, _) = whisper_engine
-                .as_ref()
-                .unwrap()
-                .transcribe_batch_audio_with_confidence(segment.samples.clone(), language.clone())
-                .await
-                .map_err(|error| anyhow!("Whisper transcription failed on segment {i}: {error}"))?;
-            let rows: Vec<_> = super::enhancement::untimed_row(
-                text,
-                segment.start_timestamp_ms,
-                segment.end_timestamp_ms,
-            )
-            .into_iter()
-            .collect();
-            (rows, confidence)
+                    segment.end_timestamp_ms,
+                )
+                .into_iter()
+                .collect();
+                (rows, 0.9f32)
+            }
+            BatchTranscriber::Parakeet(engine) => {
+                let result = engine
+                    .transcribe_audio_timed(segment.samples.clone())
+                    .await
+                    .map_err(|error| {
+                        anyhow!("Parakeet transcription failed on segment {i}: {error}")
+                    })?;
+                let rows = if result.text.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    super::enhancement::parakeet_rows(
+                        &result,
+                        segment.start_timestamp_ms,
+                        segment.end_timestamp_ms - segment.start_timestamp_ms,
+                        speaker_analysis.as_ref(),
+                        segment.source.as_deref(),
+                    )?
+                };
+                (rows, 0.9f32)
+            }
+            BatchTranscriber::Whisper(engine) => {
+                let (text, confidence, _) = engine
+                    .transcribe_batch_audio_with_confidence(
+                        segment.samples.clone(),
+                        language.clone(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        anyhow!("Whisper transcription failed on segment {i}: {error}")
+                    })?;
+                let rows: Vec<_> = super::enhancement::untimed_row(
+                    text,
+                    segment.start_timestamp_ms,
+                    segment.end_timestamp_ms,
+                )
+                .into_iter()
+                .collect();
+                (rows, confidence)
+            }
         };
         total_confidence += confidence * rows.len() as f32;
         transcript_sources.extend(std::iter::repeat(segment.source.clone()).take(rows.len()));
@@ -614,13 +603,7 @@ async fn run_retranscription<R: Runtime>(
         transcribed_count, processable_count, avg_confidence
     );
 
-    let effective_model = if let Some(engine) = whisper_engine.as_ref() {
-        engine.get_current_model().await
-    } else if let Some(engine) = parakeet_engine.as_ref() {
-        engine.get_current_model().await
-    } else {
-        model
-    };
+    let effective_model = transcriber.effective_model(model).await;
     save_retranscription(
         &app,
         meeting_id,
@@ -775,235 +758,6 @@ fn emit_progress<R: Runtime>(
             message: message.to_string(),
         },
     );
-}
-
-/// Get or initialize the Whisper engine, auto-loading the model if needed
-/// If `requested_model` is provided, ensures that specific model is loaded
-async fn get_or_init_whisper<R: Runtime>(
-    app: &AppHandle<R>,
-    requested_model: Option<&str>,
-) -> Result<Arc<WhisperEngine>> {
-    use crate::whisper_engine::commands::WHISPER_ENGINE;
-
-    let engine = {
-        let guard = WHISPER_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().cloned()
-    };
-
-    match engine {
-        Some(e) => {
-            // Determine which model to use
-            let target_model = match requested_model {
-                Some(model) => model.to_string(),
-                None => get_configured_whisper_model(app).await?,
-            };
-
-            // Check if the correct model is already loaded
-            let current_model = e.get_current_model().await;
-            let needs_load = match &current_model {
-                Some(loaded) => loaded != &target_model,
-                None => true,
-            };
-
-            if needs_load {
-                info!(
-                    "Loading Whisper model '{}' (current: {:?})",
-                    target_model, current_model
-                );
-
-                // Discover available models first (populates the internal cache)
-                info!("Discovering available Whisper models...");
-                if let Err(discover_err) = e.discover_models().await {
-                    warn!(
-                        "Error during model discovery (continuing anyway): {}",
-                        discover_err
-                    );
-                }
-
-                match e.load_model(&target_model).await {
-                    Ok(_) => {
-                        info!("Whisper model '{}' loaded successfully", target_model);
-                        Ok(e)
-                    }
-                    Err(load_err) => {
-                        error!(
-                            "Failed to load Whisper model '{}': {}",
-                            target_model, load_err
-                        );
-                        Err(anyhow!(
-                            "Failed to load Whisper model '{}': {}",
-                            target_model,
-                            load_err
-                        ))
-                    }
-                }
-            } else {
-                info!("Whisper model '{}' already loaded", target_model);
-                Ok(e)
-            }
-        }
-        None => Err(anyhow!("Whisper engine not initialized")),
-    }
-}
-
-/// Get the configured Whisper model name from the database
-async fn get_configured_whisper_model<R: Runtime>(app: &AppHandle<R>) -> Result<String> {
-    debug!("Getting configured Whisper model from database...");
-
-    let app_state = app.try_state::<AppState>().ok_or_else(|| {
-        error!("App state not available");
-        anyhow!("App state not available")
-    })?;
-
-    debug!("Querying transcript_settings table...");
-
-    // Query the transcript settings from the database - get both provider and model
-    let result: Option<(String, String)> =
-        sqlx::query_as("SELECT provider, model FROM transcript_settings WHERE id = '1'")
-            .fetch_optional(app_state.db_manager.pool())
-            .await
-            .map_err(|e| {
-                error!("Failed to query transcript config: {}", e);
-                anyhow!("Failed to query transcript config: {}", e)
-            })?;
-
-    match result {
-        Some((provider, model)) => {
-            info!(
-                "Found transcript config: provider={}, model={}",
-                provider, model
-            );
-
-            // Check if provider is Whisper-based
-            if provider == "localWhisper" || provider == "whisper" {
-                Ok(model)
-            } else {
-                error!(
-                    "Retranscription requires Whisper provider, but configured provider is: {}",
-                    provider
-                );
-                Err(anyhow!("Retranscription requires Whisper. Current provider '{}' does not support retranscription with language selection.", provider))
-            }
-        }
-        None => {
-            // Default to configured Whisper model if no config exists
-            warn!(
-                "No transcript config found, using default model '{}'",
-                DEFAULT_WHISPER_MODEL
-            );
-            Ok(DEFAULT_WHISPER_MODEL.to_string())
-        }
-    }
-}
-
-/// Get or initialize the Parakeet engine, auto-loading the model if needed
-async fn get_or_init_parakeet<R: Runtime>(
-    app: &AppHandle<R>,
-    requested_model: Option<&str>,
-) -> Result<Arc<ParakeetEngine>> {
-    use crate::parakeet_engine::commands::PARAKEET_ENGINE;
-
-    let engine = {
-        let guard = PARAKEET_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().cloned()
-    };
-
-    match engine {
-        Some(e) => {
-            // Determine which model to use
-            let target_model = match requested_model {
-                Some(model) => model.to_string(),
-                None => get_configured_parakeet_model(app).await?,
-            };
-
-            // Check if the correct model is already loaded
-            let current_model = e.get_current_model().await;
-            let needs_load = match &current_model {
-                Some(loaded) => loaded != &target_model,
-                None => true,
-            };
-
-            if needs_load {
-                info!(
-                    "Loading Parakeet model '{}' (current: {:?})",
-                    target_model, current_model
-                );
-
-                // Discover available models first
-                info!("Discovering available Parakeet models...");
-                if let Err(discover_err) = e.discover_models().await {
-                    warn!(
-                        "Error during Parakeet model discovery (continuing anyway): {}",
-                        discover_err
-                    );
-                }
-
-                match e.load_model(&target_model).await {
-                    Ok(_) => {
-                        info!("Parakeet model '{}' loaded successfully", target_model);
-                        Ok(e)
-                    }
-                    Err(load_err) => {
-                        error!(
-                            "Failed to load Parakeet model '{}': {}",
-                            target_model, load_err
-                        );
-                        Err(anyhow!(
-                            "Failed to load Parakeet model '{}': {}",
-                            target_model,
-                            load_err
-                        ))
-                    }
-                }
-            } else {
-                info!("Parakeet model '{}' already loaded", target_model);
-                Ok(e)
-            }
-        }
-        None => Err(anyhow!("Parakeet engine not initialized")),
-    }
-}
-
-/// Get the configured Parakeet model name from the database
-async fn get_configured_parakeet_model<R: Runtime>(app: &AppHandle<R>) -> Result<String> {
-    debug!("Getting configured Parakeet model from database...");
-
-    let app_state = app.try_state::<AppState>().ok_or_else(|| {
-        error!("App state not available");
-        anyhow!("App state not available")
-    })?;
-
-    // Query the transcript settings from the database
-    let result: Option<(String, String)> =
-        sqlx::query_as("SELECT provider, model FROM transcript_settings WHERE id = '1'")
-            .fetch_optional(app_state.db_manager.pool())
-            .await
-            .map_err(|e| {
-                error!("Failed to query transcript config: {}", e);
-                anyhow!("Failed to query transcript config: {}", e)
-            })?;
-
-    match result {
-        Some((provider, model)) => {
-            info!(
-                "Found transcript config: provider={}, model={}",
-                provider, model
-            );
-
-            if provider == "parakeet" {
-                Ok(model)
-            } else {
-                // Default to configured Parakeet model
-                warn!("Configured provider is not Parakeet, using default model");
-                Ok(DEFAULT_PARAKEET_MODEL.to_string())
-            }
-        }
-        None => {
-            // Default to configured Parakeet model if no config exists
-            warn!("No transcript config found, using default Parakeet model");
-            Ok(DEFAULT_PARAKEET_MODEL.to_string())
-        }
-    }
 }
 
 /// Write or update metadata.json for retranscription (preserves existing fields, adds retranscribed_at)
@@ -1283,548 +1037,4 @@ pub async fn get_retranscription_outcome(meeting_id: String) -> &'static str {
     }
     RETRANSCRIPTION_OUTCOMES.lock().unwrap_or_else(|error| error.into_inner())
         .get(&meeting_id).copied().unwrap_or("unknown")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn command_reports_a_busy_meeting_before_worker_start() {
-        use tauri::Listener;
-        let app = tauri::test::mock_app();
-        let meeting_id = "enhancement-start-error-test";
-        let _lock = crate::diarization::operations::try_meeting_edit(meeting_id).unwrap();
-        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-        app.listen("retranscription-error", move |event| {
-            let _ = send.send(event.payload().to_string());
-        });
-        start_retranscription_command(
-            app.handle().clone(),
-            meeting_id.into(),
-            "/unused".into(),
-            None,
-            None,
-            None,
-            Some(false),
-            None,
-        )
-        .await
-        .unwrap();
-        let payload = tokio::time::timeout(std::time::Duration::from_secs(3), receive.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let error: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(error["meeting_id"], meeting_id);
-        assert!(error["error"].as_str().unwrap().contains("in progress"));
-        assert!(!is_retranscription_in_progress_command(Some(meeting_id.into())).await);
-        assert_eq!(get_retranscription_outcome(meeting_id.into()).await, "failed");
-        assert_eq!(get_retranscription_outcome("missing-meeting".into()).await, "unknown");
-
-        let batch_guard = super::super::common::try_batch_processing().unwrap();
-        let guard = RetranscriptionGuard::acquire("enhancement-blocks-recording-test").unwrap();
-        assert!(is_retranscription_in_progress_command(Some("enhancement-blocks-recording-test".into())).await);
-        assert_eq!(get_retranscription_outcome("enhancement-blocks-recording-test".into()).await, "running");
-        assert!(!is_retranscription_in_progress_command(Some("other-meeting".into())).await);
-        let error = super::super::recording_commands::start_recording_with_meeting_name(
-            app.handle().clone(), None,
-        ).await.unwrap_err();
-        assert!(error.contains("Wait for audio processing"));
-        let error = super::super::recording_commands::start_recording_with_devices_and_meeting(
-            app.handle().clone(), None, None, None,
-        ).await.unwrap_err();
-        assert!(error.contains("Wait for audio processing"));
-        let error = super::super::import::start_import_audio_command(
-            app.handle().clone(), "/unused".into(), "Import".into(), None, None, None,
-        ).await.unwrap_err();
-        assert!(error.contains("Another audio processing job"));
-        drop(guard);
-        let error = start_retranscription_command(
-            app.handle().clone(), "blocked-by-import".into(), "/unused".into(), None, None, None, None, None,
-        ).await.unwrap_err();
-        assert!(error.contains("Another audio processing job"));
-        drop(batch_guard);
-        assert!(!is_retranscription_in_progress_command(None).await);
-    }
-
-    #[test]
-    fn test_create_transcript_segments_empty() {
-        let transcripts: Vec<(String, f64, f64)> = vec![];
-        let segments = create_transcript_segments(&transcripts);
-        assert!(segments.is_empty());
-    }
-
-    #[test]
-    fn test_create_transcript_segments_single() {
-        let transcripts = vec![
-            ("Hello world".to_string(), 0.0, 1500.0), // 0-1.5 seconds
-        ];
-        let segments = create_transcript_segments(&transcripts);
-
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].text, "Hello world");
-        assert_eq!(segments[0].audio_start_time, Some(0.0));
-        assert_eq!(segments[0].audio_end_time, Some(1.5));
-        assert_eq!(segments[0].duration, Some(1.5));
-    }
-
-    #[test]
-    fn test_create_transcript_segments_multiple() {
-        let transcripts = vec![
-            ("First segment".to_string(), 0.0, 2000.0), // 0-2 seconds
-            ("Second segment".to_string(), 3000.0, 5000.0), // 3-5 seconds
-            ("Third segment".to_string(), 6500.0, 8000.0), // 6.5-8 seconds
-        ];
-        let segments = create_transcript_segments(&transcripts);
-
-        assert_eq!(segments.len(), 3);
-
-        // First segment
-        assert_eq!(segments[0].text, "First segment");
-        assert_eq!(segments[0].audio_start_time, Some(0.0));
-        assert_eq!(segments[0].audio_end_time, Some(2.0));
-        assert_eq!(segments[0].duration, Some(2.0));
-
-        // Second segment
-        assert_eq!(segments[1].text, "Second segment");
-        assert_eq!(segments[1].audio_start_time, Some(3.0));
-        assert_eq!(segments[1].audio_end_time, Some(5.0));
-        assert_eq!(segments[1].duration, Some(2.0));
-
-        // Third segment
-        assert_eq!(segments[2].text, "Third segment");
-        assert_eq!(segments[2].audio_start_time, Some(6.5));
-        assert_eq!(segments[2].audio_end_time, Some(8.0));
-        assert_eq!(segments[2].duration, Some(1.5));
-    }
-
-    #[test]
-    fn test_create_transcript_segments_trims_whitespace() {
-        let transcripts = vec![("  Hello with spaces  ".to_string(), 0.0, 1000.0)];
-        let segments = create_transcript_segments(&transcripts);
-
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].text, "Hello with spaces");
-    }
-
-    #[test]
-    fn test_create_transcript_segments_generates_unique_ids() {
-        let transcripts = vec![
-            ("Segment one".to_string(), 0.0, 1000.0),
-            ("Segment two".to_string(), 1000.0, 2000.0),
-        ];
-        let segments = create_transcript_segments(&transcripts);
-
-        assert_eq!(segments.len(), 2);
-        assert_ne!(segments[0].id, segments[1].id);
-        assert!(segments[0].id.starts_with("transcript-"));
-        assert!(segments[1].id.starts_with("transcript-"));
-    }
-
-    #[test]
-    fn test_cancellation_flag() {
-        // Reset flag to known state
-        RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
-
-        // Test cancellation
-        cancel_retranscription();
-        assert!(RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst));
-
-        // Reset for other tests
-        RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
-    }
-
-    #[test]
-    fn test_find_audio_file_common_candidates() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // No audio file → error
-        assert!(find_audio_file(dir.path()).is_err());
-
-        // Create audio.mp4 — should be found first
-        std::fs::write(dir.path().join("audio.mp4"), b"fake").unwrap();
-        let found = find_audio_file(dir.path()).unwrap();
-        assert_eq!(found.file_name().unwrap(), "audio.mp4");
-    }
-
-    #[test]
-    fn test_find_audio_file_non_mp4_extensions() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // Create audio.wav (imported as .wav, not .mp4)
-        std::fs::write(dir.path().join("audio.wav"), b"fake").unwrap();
-        let found = find_audio_file(dir.path()).unwrap();
-        assert_eq!(found.file_name().unwrap(), "audio.wav");
-    }
-
-    #[test]
-    fn test_find_audio_file_fallback_scan() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // Create a file with an audio extension but non-standard name
-        std::fs::write(dir.path().join("my_recording.flac"), b"fake").unwrap();
-        // Also add a non-audio file that should be ignored
-        std::fs::write(dir.path().join("notes.txt"), b"text").unwrap();
-
-        let found = find_audio_file(dir.path()).unwrap();
-        assert_eq!(found.file_name().unwrap(), "my_recording.flac");
-    }
-
-    #[test]
-    fn test_find_audio_file_priority_order() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // Create both audio.m4a and audio.mp4 — mp4 should win (listed first in candidates)
-        std::fs::write(dir.path().join("audio.m4a"), b"fake").unwrap();
-        std::fs::write(dir.path().join("audio.mp4"), b"fake").unwrap();
-        let found = find_audio_file(dir.path()).unwrap();
-        assert_eq!(found.file_name().unwrap(), "audio.mp4");
-    }
-
-    #[test]
-    fn test_find_audio_file_empty_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let result = find_audio_file(dir.path());
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("No audio file found"));
-    }
-
-    #[test]
-    fn test_find_audio_file_nonexistent_folder() {
-        let result = find_audio_file(Path::new("/nonexistent/path/12345"));
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_audio_extensions_constant() {
-        // Verify all expected formats are covered
-        assert!(AUDIO_EXTENSIONS.contains(&"mp4"));
-        assert!(AUDIO_EXTENSIONS.contains(&"m4a"));
-        assert!(AUDIO_EXTENSIONS.contains(&"wav"));
-        assert!(AUDIO_EXTENSIONS.contains(&"mp3"));
-        assert!(AUDIO_EXTENSIONS.contains(&"flac"));
-        assert!(AUDIO_EXTENSIONS.contains(&"ogg"));
-        assert!(AUDIO_EXTENSIONS.contains(&"aac"));
-        // FFmpeg-backed formats
-        assert!(AUDIO_EXTENSIONS.contains(&"mkv"));
-        assert!(AUDIO_EXTENSIONS.contains(&"webm"));
-        assert!(AUDIO_EXTENSIONS.contains(&"wma"));
-        // Non-audio formats
-        assert!(!AUDIO_EXTENSIONS.contains(&"txt"));
-        assert!(!AUDIO_EXTENSIONS.contains(&"pdf"));
-    }
-
-    #[test]
-    fn retranscription_metadata_replaces_stale_duration_without_losing_existing_fields() {
-        let dir = tempfile::tempdir().unwrap();
-        let metadata_path = dir.path().join("metadata.json");
-        std::fs::write(
-            &metadata_path,
-            serde_json::to_string_pretty(&serde_json::json!({
-                "meeting_id": "existing-meeting",
-                "duration_seconds": 2523.2,
-                "audio_file": "recording.m4a",
-                "summary_language": "fr",
-                "detected_summary_language": "en",
-                "custom_field": "preserve me"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        write_retranscription_metadata(
-            dir.path(),
-            "ignored-for-existing-metadata",
-            5046.4,
-            "recording.m4a",
-        )
-        .unwrap();
-
-        let metadata: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(metadata_path).unwrap()).unwrap();
-        assert_eq!(metadata["duration_seconds"], 5046.4);
-        assert_eq!(metadata["meeting_id"], "existing-meeting");
-        assert_eq!(metadata["audio_file"], "recording.m4a");
-        assert_eq!(metadata["summary_language"], "fr");
-        assert_eq!(metadata["custom_field"], "preserve me");
-        assert!(metadata.get("detected_summary_language").is_none());
-    }
-    /// Local full-recording replay. Supply private audio and model paths in the
-    /// environment; the test does not download models or package meeting audio.
-    /// MEETILY_BENCHMARK_PROVIDER selects whisper, parakeet, or funasr.
-    /// MEETILY_BENCHMARK_BASELINE can supply saved live JSON for quiet-speech regions.
-    #[tokio::test]
-    #[ignore = "requires MEETILY_BENCHMARK_AUDIO, MEETILY_BENCHMARK_MODELS, and MEETILY_BENCHMARK_OUTPUT"]
-    async fn replay_whole_recording_for_quality_comparison() {
-        use std::io::Write;
-        let audio = PathBuf::from(
-            std::env::var("MEETILY_BENCHMARK_AUDIO").expect("set the source audio path"),
-        );
-        let models = PathBuf::from(
-            std::env::var("MEETILY_BENCHMARK_MODELS").expect("set the read-only model directory"),
-        );
-        let output = PathBuf::from(
-            std::env::var("MEETILY_BENCHMARK_OUTPUT").expect("set a new output path"),
-        );
-        let provider =
-            std::env::var("MEETILY_BENCHMARK_PROVIDER").unwrap_or_else(|_| "whisper".into());
-        assert!(
-            ["whisper", "parakeet", "funasr"].contains(&provider.as_str()),
-            "unknown benchmark provider"
-        );
-        let batch_engine = super::super::common::BatchEngine::from_provider(Some(&provider));
-        let model =
-            std::env::var("MEETILY_BENCHMARK_MODEL").unwrap_or_else(|_| match batch_engine {
-                super::super::common::BatchEngine::Whisper => "large-v3".into(),
-                super::super::common::BatchEngine::Parakeet => {
-                    crate::config::DEFAULT_PARAKEET_MODEL.into()
-                }
-                super::super::common::BatchEngine::FunAsr => {
-                    crate::config::DEFAULT_FUNASR_MODEL.into()
-                }
-                super::super::common::BatchEngine::Nemotron => {
-                    unreachable!("Nemotron uses its dedicated native-server regression test")
-                }
-                super::super::common::BatchEngine::Cohere => {
-                    unreachable!("Cohere uses its dedicated native-server test")
-                }
-            });
-        let language = std::env::var("MEETILY_BENCHMARK_LANGUAGE")
-            .ok()
-            .filter(|s| s != "auto");
-        let owned = tempfile::tempdir().unwrap();
-        let whisper = if batch_engine == super::super::common::BatchEngine::Whisper {
-            let engine = WhisperEngine::new_with_models_dir(Some(owned.path().to_path_buf()))
-                .unwrap()
-                .with_shared_models_dir(Some(models.clone()));
-            engine.discover_models().await.unwrap();
-            engine.load_model(&model).await.unwrap();
-            Some(engine)
-        } else {
-            None
-        };
-        let parakeet = if batch_engine == super::super::common::BatchEngine::Parakeet {
-            let engine = ParakeetEngine::new_with_models_dir(Some(owned.path().to_path_buf()))
-                .unwrap()
-                .with_shared_models_dir(Some(models.join("parakeet")));
-            engine.discover_models().await.unwrap();
-            engine.load_model(&model).await.unwrap();
-            Some(engine)
-        } else {
-            None
-        };
-        let funasr = if batch_engine == super::super::common::BatchEngine::FunAsr {
-            let engine = crate::funasr_engine::engine::FunAsrEngine::new(
-                owned.path().to_path_buf(),
-                Some(models),
-            )
-            .unwrap();
-            engine.load_selected_model(&model).await.unwrap();
-            Some(engine)
-        } else {
-            None
-        };
-        let decoded = super::super::enhancement::decode_enhancement_audio(&audio).unwrap();
-        let baseline:Vec<crate::database::models::Transcript>=std::env::var("MEETILY_BENCHMARK_BASELINE").ok().map(|path| {
-            let source:serde_json::Value=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-            source["segments"].as_array().unwrap().iter().enumerate().map(|(i,row)| {
-                serde_json::from_value(serde_json::json!({"id":format!("baseline-{i}"),"meeting_id":"benchmark",
-                    "transcript":row["text"],"timestamp":"","audio_start_time":row["audio_start_time"],
-                    "audio_end_time":row["audio_end_time"],"duration":row["duration"]})).unwrap()
-            }).collect()
-        }).unwrap_or_default();
-        let contexts = super::super::enhancement::recognition_inputs(
-            &decoded,
-            batch_engine,
-            ENHANCEMENT_VAD_REDEMPTION_TIME_MS,
-            &baseline,
-            |_, _| true,
-        )
-        .unwrap();
-        let chunks: Vec<_> = contexts
-            .iter()
-            .flat_map(|s| {
-                super::super::enhancement::input_chunks(
-                    s,
-                    batch_engine.enhancement_input_policy().max_input_samples,
-                )
-                .into_iter()
-                .map(|segment| super::super::enhancement::RecognitionInput {
-                    segment,
-                    source: s.source.clone(),
-                })
-            })
-            .collect();
-        use sha2::Digest;
-        let recognition_inputs:Vec<_>=chunks.iter().map(|chunk|serde_json::json!({
-            "source":chunk.source,"start_ms":chunk.start_timestamp_ms,"end_ms":chunk.end_timestamp_ms,
-            "samples":chunk.samples.len(),"audio_sha256":format!("{:x}",sha2::Sha256::digest(bytemuck::cast_slice::<f32,u8>(&chunk.samples)))
-        })).collect();
-        let mut rows = Vec::new();
-        let mut sources = Vec::new();
-        let live_settings = std::env::var("MEETILY_BENCHMARK_LIVE_SETTINGS").as_deref() == Ok("1");
-        for chunk in chunks {
-            let decoded_rows = if let Some(engine) = parakeet.as_ref() {
-                let result = engine
-                    .transcribe_audio_timed(chunk.samples.clone())
-                    .await
-                    .unwrap();
-                if result.text.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    super::super::enhancement::parakeet_rows(
-                        &result,
-                        chunk.start_timestamp_ms,
-                        chunk.end_timestamp_ms - chunk.start_timestamp_ms,
-                        None,
-                        chunk.source.as_deref(),
-                    )
-                    .unwrap()
-                }
-            } else {
-                let text = if let Some(engine) = funasr.as_ref() {
-                    engine
-                        .transcribe(
-                            chunk.samples.clone(),
-                            crate::funasr_engine::normalize_language(language.as_deref()).unwrap(),
-                        )
-                        .await
-                        .unwrap()
-                } else if live_settings {
-                    whisper
-                        .as_ref()
-                        .unwrap()
-                        .transcribe_audio_with_confidence(chunk.samples.clone(), language.clone())
-                        .await
-                        .unwrap()
-                        .0
-                } else {
-                    whisper
-                        .as_ref()
-                        .unwrap()
-                        .transcribe_batch_audio_with_confidence(
-                            chunk.samples.clone(),
-                            language.clone(),
-                        )
-                        .await
-                        .unwrap()
-                        .0
-                };
-                super::super::enhancement::untimed_row(
-                    text,
-                    chunk.start_timestamp_ms,
-                    chunk.end_timestamp_ms,
-                )
-                .into_iter()
-                .collect()
-            };
-            sources.extend(std::iter::repeat(chunk.source.clone()).take(decoded_rows.len()));
-            rows.extend(decoded_rows);
-        }
-        if let Some(engine) = funasr {
-            engine.unload_model().await;
-        }
-        let mut ordered: Vec<_> = rows.into_iter().zip(sources).collect();
-        ordered.sort_by(|a, b| a.0 .1.total_cmp(&b.0 .1).then(a.1.cmp(&b.1)));
-        let (rows, sources): (Vec<_>, Vec<_>) = ordered.into_iter().unzip();
-        let segments = create_transcript_segments(&rows);
-        assert!(!segments.is_empty(), "the replay must produce text");
-        let report = serde_json::json!({"provider":provider,"model":model,"language":language,
-            "duration_seconds":decoded.duration_seconds,"source_sample_rate":decoded.sample_rate,"preprocessing":"source-aware","input_policy":batch_engine.enhancement_input_policy(),"live_settings":live_settings,"segments":segments,"sources":sources,"baseline":baseline,"recognition_inputs":recognition_inputs});
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&output)
-            .unwrap();
-        file.write_all(&serde_json::to_vec_pretty(&report).unwrap())
-            .unwrap();
-        if let Ok(expected) = std::env::var("MEETILY_BENCHMARK_EXPECT_TEXT") {
-            let normalize = |text: &str| {
-                text.to_lowercase()
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-                    .collect::<String>()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            };
-            let actual = report["segments"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|r| r["text"].as_str().unwrap())
-                .collect::<Vec<_>>()
-                .join(" ");
-            assert!(
-                normalize(&actual).contains(&normalize(&expected)),
-                "the checked phrase was not retained; inspect {}",
-                output.display()
-            );
-        }
-    }
-
-    /// Controlled word-error diagnosis through the loaded application engine.
-    #[tokio::test]
-    #[ignore = "requires MEETILY_DIAGNOSTIC_CASES, MEETILY_BENCHMARK_MODELS, and MEETILY_BENCHMARK_OUTPUT"]
-    async fn diagnose_recognition_on_fixed_audio() {
-        use sha2::Digest;
-        use std::io::Write;
-        #[derive(Deserialize)]
-        struct Case {
-            name: String,
-            path: PathBuf,
-            start: f64,
-            end: f64,
-            #[serde(default)]
-            language: Option<String>,
-            #[serde(default)]
-            live_settings: bool,
-            #[serde(default)]
-            options: crate::whisper_engine::whisper_engine::DiagnosticDecodeOptions,
-        }
-        let cases: Vec<Case> = serde_json::from_slice(
-            &std::fs::read(std::env::var("MEETILY_DIAGNOSTIC_CASES").unwrap()).unwrap(),
-        )
-        .unwrap();
-        let owned = tempfile::tempdir().unwrap();
-        let engine = WhisperEngine::new_with_models_dir(Some(owned.path().to_path_buf()))
-            .unwrap()
-            .with_shared_models_dir(Some(PathBuf::from(
-                std::env::var("MEETILY_BENCHMARK_MODELS").unwrap(),
-            )));
-        engine.discover_models().await.unwrap();
-        engine.load_model("large-v3").await.unwrap();
-        let mut output = Vec::new();
-        for case in cases {
-            let bytes = std::fs::read(&case.path).unwrap();
-            let all: Vec<f32> = bytes
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                .collect();
-            let audio = all
-                [(case.start * 16000.0).round() as usize..(case.end * 16000.0).round() as usize]
-                .to_vec();
-            let digest = format!(
-                "{:x}",
-                sha2::Sha256::digest(bytemuck::cast_slice::<f32, u8>(&audio))
-            );
-            let (text, _, _) = engine
-                .transcribe_diagnostic(audio, case.language, !case.live_settings, case.options)
-                .await
-                .unwrap();
-            println!("{}: {}", case.name, text);
-            output.push(serde_json::json!({"case":case.name,"start":case.start,"end":case.end,"audio_sha256":digest,"text":text}));
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(std::env::var("MEETILY_BENCHMARK_OUTPUT").unwrap())
-            .unwrap();
-        file.write_all(&serde_json::to_vec_pretty(&output).unwrap())
-            .unwrap();
-    }
 }

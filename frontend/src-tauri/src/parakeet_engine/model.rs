@@ -62,11 +62,28 @@ impl Drop for ParakeetModel {
 
 impl ParakeetModel {
     pub fn new<P: AsRef<Path>>(model_dir: P, quantized: bool) -> Result<Self, ParakeetError> {
-        let encoder = Self::init_session(&model_dir, "encoder-model", None, quantized)?;
-        let decoder_joint = Self::init_session(&model_dir, "decoder_joint-model", None, quantized)?;
-        let preprocessor = Self::init_session(&model_dir, "nemo128", None, false)?;
+        let dir = model_dir.as_ref();
+        let encoder_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
 
-        let (vocab, blank_idx) = Self::load_vocab(&model_dir)?;
+        // Load all three ONNX sessions concurrently; decoder_joint and preprocessor
+        // run tiny sequential ops so 1 intra-op thread avoids thread-pool barrier overhead.
+        let (encoder, decoder_joint, preprocessor) = std::thread::scope(|scope| {
+            let enc = scope.spawn(|| Self::init_session(dir, "encoder-model", Some(encoder_threads), quantized));
+            let dec = scope.spawn(|| Self::init_session(dir, "decoder_joint-model", Some(1), quantized));
+            let pre = scope.spawn(|| Self::init_session(dir, "nemo128", Some(1), false));
+            (
+                enc.join().unwrap_or_else(|_| Err(ParakeetError::OutputNotFound("encoder thread panicked".into()))),
+                dec.join().unwrap_or_else(|_| Err(ParakeetError::OutputNotFound("decoder thread panicked".into()))),
+                pre.join().unwrap_or_else(|_| Err(ParakeetError::OutputNotFound("preprocessor thread panicked".into()))),
+            )
+        });
+        let encoder = encoder?;
+        let decoder_joint = decoder_joint?;
+        let preprocessor = preprocessor?;
+
+        let (vocab, blank_idx) = Self::load_vocab(dir)?;
         let vocab_size = vocab.len();
 
         log::info!(
@@ -96,36 +113,23 @@ impl ParakeetModel {
 
         let providers = vec![CPUExecutionProvider::default().build()];
 
-        // Try quantized version first if requested, fallback to regular version
         let model_filename = if try_quantized {
-            let quantized_name = format!("{}.int8.onnx", model_name);
-            let quantized_path = model_dir.as_ref().join(&quantized_name);
-            if quantized_path.exists() {
-                log::info!("Loading quantized Parakeet model from {}...", quantized_name);
-                quantized_name
-            } else {
-                let regular_name = format!("{}.onnx", model_name);
-                log::info!(
-                    "Quantized model not found, loading regular Parakeet model from {}...",
-                    regular_name
-                );
-                regular_name
-            }
+            let q = format!("{model_name}.int8.onnx");
+            if model_dir.as_ref().join(&q).exists() { q } else { format!("{model_name}.onnx") }
         } else {
-            let regular_name = format!("{}.onnx", model_name);
-            log::info!("Loading Parakeet model from {}...", regular_name);
-            regular_name
+            format!("{model_name}.onnx")
         };
+        log::info!("Loading Parakeet model from {model_filename}...");
 
         let mut builder = Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_execution_providers(providers)?
-            .with_parallel_execution(true)?;
+            .with_parallel_execution(false)?;
 
         if let Some(threads) = intra_threads {
             builder = builder
                 .with_intra_threads(threads)?
-                .with_inter_threads(threads)?;
+                .with_inter_threads(1)?;
         }
 
         let session = builder.commit_from_file(model_dir.as_ref().join(&model_filename))?;
@@ -229,91 +233,19 @@ impl ParakeetModel {
     }
 
     pub fn create_decoder_state(&self) -> Result<DecoderState, ParakeetError> {
-        // Get input shapes from decoder model
-        let inputs = &self.decoder_joint.inputs;
-
-        let state1_shape = inputs
-            .iter()
-            .find(|input| input.name == "input_states_1")
-            .ok_or_else(|| ParakeetError::InputNotFound("input_states_1".to_string()))?
-            .input_type
-            .tensor_shape()
-            .ok_or_else(|| ParakeetError::TensorShape("input_states_1".to_string()))?;
-
-        let state2_shape = inputs
-            .iter()
-            .find(|input| input.name == "input_states_2")
-            .ok_or_else(|| ParakeetError::InputNotFound("input_states_2".to_string()))?
-            .input_type
-            .tensor_shape()
-            .ok_or_else(|| ParakeetError::TensorShape("input_states_2".to_string()))?;
-
-        // Create zero states with batch_size=1
-        // Shape is [2, -1, 640] so we use [2, 1, 640] for batch_size=1
-        let state1 = Array::zeros((
-            state1_shape[0] as usize,
-            1, // batch_size = 1
-            state1_shape[2] as usize,
-        ));
-
-        let state2 = Array::zeros((
-            state2_shape[0] as usize,
-            1, // batch_size = 1
-            state2_shape[2] as usize,
-        ));
-
-        Ok((state1, state2))
-    }
-
-    pub fn decode_step(
-        &mut self,
-        prev_tokens: &[i32],
-        prev_state: &DecoderState,
-        encoder_out: &ArrayViewD<f32>, // [time_steps, 1024]
-    ) -> Result<(ArrayD<f32>, DecoderState), ParakeetError> {
-
-        // Get last token or blank_idx if empty
-        let target_token = prev_tokens.last().copied().unwrap_or(self.blank_idx);
-
-        // Prepare inputs matching Python: encoder_out[None, :, None] -> [1, time_steps, 1]
-        let encoder_outputs = encoder_out
-            .to_owned()
-            .insert_axis(ndarray::Axis(0))
-            .insert_axis(ndarray::Axis(2));
-        let targets = Array2::from_shape_vec((1, 1), vec![target_token])?;
-        let target_length = Array1::from_vec(vec![1]);
-
-        let inputs = inputs![
-            "encoder_outputs" => TensorRef::from_array_view(encoder_outputs.view())?,
-            "targets" => TensorRef::from_array_view(targets.view())?,
-            "target_length" => TensorRef::from_array_view(target_length.view())?,
-            "input_states_1" => TensorRef::from_array_view(prev_state.0.view())?,
-            "input_states_2" => TensorRef::from_array_view(prev_state.1.view())?,
-        ];
-
-        let outputs = self.decoder_joint.run(inputs)?;
-
-        let logits = outputs
-            .get("outputs")
-            .ok_or_else(|| ParakeetError::OutputNotFound("outputs".to_string()))?
-            .try_extract_array()?;
-        let state1 = outputs
-            .get("output_states_1")
-            .ok_or_else(|| ParakeetError::OutputNotFound("output_states_1".to_string()))?
-            .try_extract_array()?;
-        let state2 = outputs
-            .get("output_states_2")
-            .ok_or_else(|| ParakeetError::OutputNotFound("output_states_2".to_string()))?
-            .try_extract_array()?;
-
-        // Squeeze outputs like Python (remove batch dimension)
-        let logits = logits.remove_axis(ndarray::Axis(0));
-
-        // Convert ArrayD back to Array3 to match expected return type
-        let state1_3d = state1.to_owned().into_dimensionality::<ndarray::Ix3>()?;
-        let state2_3d = state2.to_owned().into_dimensionality::<ndarray::Ix3>()?;
-
-        Ok((logits.to_owned(), (state1_3d, state2_3d)))
+        let zero_state = |name: &str| -> Result<Array3<f32>, ParakeetError> {
+            let shape = self
+                .decoder_joint
+                .inputs
+                .iter()
+                .find(|input| input.name == name)
+                .ok_or_else(|| ParakeetError::InputNotFound(name.to_string()))?
+                .input_type
+                .tensor_shape()
+                .ok_or_else(|| ParakeetError::TensorShape(name.to_string()))?;
+            Ok(Array::zeros((shape[0] as usize, 1, shape[2] as usize)))
+        };
+        Ok((zero_state("input_states_1")?, zero_state("input_states_2")?))
     }
 
     pub fn recognize_batch(
@@ -346,27 +278,47 @@ impl ParakeetModel {
         let mut prev_state = self.create_decoder_state()?;
         let mut tokens = Vec::new();
         let mut timestamps = Vec::new();
-
         let mut t = 0;
         let mut emitted_tokens = 0;
+        let enc_dim = encodings.shape().get(1).copied().unwrap_or(0);
+        let target_len_arr = ndarray::ArrayView1::from(&[1i32][..]);
+        let mut scratch_enc = Vec::with_capacity(enc_dim);
 
         while t < encodings_len {
             let encoder_step = encodings.slice(ndarray::s![t, ..]);
-            // Convert to dynamic dimension to match decode_step parameter type
-            let encoder_step_dyn = encoder_step.to_owned().into_dyn();
-            let (probs, new_state) =
-                self.decode_step(&tokens, &prev_state, &encoder_step_dyn.view())?;
+            let enc_slice: &[f32] = if let Some(s) = encoder_step.as_slice() {
+                s
+            } else {
+                scratch_enc.clear();
+                scratch_enc.extend(encoder_step.iter().copied());
+                &scratch_enc
+            };
+            let encoder_view =
+                ndarray::ArrayView3::from_shape((1, enc_dim, 1), enc_slice)?;
+            let target_token = tokens.last().copied().unwrap_or(self.blank_idx);
+            let target_buf = [target_token];
+            let targets_view = ndarray::ArrayView2::from_shape((1, 1), &target_buf)?;
 
-            // For TDT models, split output into vocab logits and duration logits
-            // output[:vocab_size] = vocabulary logits
-            // output[vocab_size:] = duration logits
-            let vocab_logits_slice = probs.as_slice().ok_or_else(|| {
+            let inputs = inputs![
+                "encoder_outputs" => TensorRef::from_array_view(encoder_view)?,
+                "targets" => TensorRef::from_array_view(targets_view)?,
+                "target_length" => TensorRef::from_array_view(target_len_arr)?,
+                "input_states_1" => TensorRef::from_array_view(prev_state.0.view())?,
+                "input_states_2" => TensorRef::from_array_view(prev_state.1.view())?,
+            ];
+
+            let outputs = self.decoder_joint.run(inputs)?;
+            let logits = outputs
+                .get("outputs")
+                .ok_or_else(|| ParakeetError::OutputNotFound("outputs".to_string()))?
+                .try_extract_array::<f32>()?;
+            let vocab_logits_slice = logits.as_slice().ok_or_else(|| {
                 ParakeetError::Shape(ndarray::ShapeError::from_kind(
                     ndarray::ErrorKind::IncompatibleShape,
                 ))
             })?;
 
-            let is_tdt = probs.len() > self.vocab_size;
+            let is_tdt = vocab_logits_slice.len() > self.vocab_size;
             let (vocab_logits, duration_logits) = if is_tdt {
                 let (v, d) = vocab_logits_slice.split_at(self.vocab_size);
                 (v, Some(d))
@@ -374,7 +326,6 @@ impl ParakeetModel {
                 (vocab_logits_slice, None)
             };
 
-            // Get argmax token from vocabulary logits only
             let token = vocab_logits
                 .iter()
                 .enumerate()
@@ -382,15 +333,27 @@ impl ParakeetModel {
                 .map(|(idx, _)| idx as i32)
                 .unwrap_or(self.blank_idx);
 
+            // Only extract & copy LSTM states on non-blank emissions (skips 60-80% of copies).
             if token != self.blank_idx {
-                prev_state = new_state;
+                let state1 = outputs
+                    .get("output_states_1")
+                    .ok_or_else(|| ParakeetError::OutputNotFound("output_states_1".to_string()))?
+                    .try_extract_array::<f32>()?
+                    .to_owned()
+                    .into_dimensionality::<ndarray::Ix3>()?;
+                let state2 = outputs
+                    .get("output_states_2")
+                    .ok_or_else(|| ParakeetError::OutputNotFound("output_states_2".to_string()))?
+                    .try_extract_array::<f32>()?
+                    .to_owned()
+                    .into_dimensionality::<ndarray::Ix3>()?;
+                prev_state = (state1, state2);
                 tokens.push(token);
                 timestamps.push(t);
                 emitted_tokens += 1;
             }
 
             if let Some(duration_logits) = duration_logits {
-                // TDT: advance by the model's predicted duration (frames to skip).
                 let dur_idx = duration_logits
                     .iter()
                     .enumerate()
@@ -398,9 +361,6 @@ impl ParakeetModel {
                     .map(|(idx, _)| idx)
                     .unwrap_or(0);
                 let mut skip = TDT_DURATIONS.get(dur_idx).copied().unwrap_or(1);
-
-                // Ensure forward progress on blank-with-zero-duration, and cap
-                // same-frame emissions to avoid runaway repetition.
                 if skip == 0 && (token == self.blank_idx || emitted_tokens >= MAX_TOKENS_PER_STEP) {
                     skip = 1;
                 }
