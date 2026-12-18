@@ -1,8 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { RefreshCw, Mic, Speaker, CircleHelp } from 'lucide-react';
-import { AudioLevelMeter, CompactAudioLevelMeter } from './AudioLevelMeter';
 import { AudioBackendSelector } from './AudioBackendSelector';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Label } from '@/components/ui/label';
@@ -20,19 +17,6 @@ import {
 
 export type { AudioDevice, SelectedDevices };
 
-export interface AudioLevelData {
-  device_name: string;
-  device_type: string;
-  rms_level: number;
-  peak_level: number;
-  is_active: boolean;
-}
-
-export interface AudioLevelUpdate {
-  timestamp: number;
-  levels: AudioLevelData[];
-}
-
 interface DeviceSelectionProps {
   selectedDevices: SelectedDevices;
   onDeviceChange: (devices: SelectedDevices) => void;
@@ -44,9 +28,6 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [audioLevels, setAudioLevels] = useState<Map<string, AudioLevelData>>(new Map());
-  const [isMonitoring, setIsMonitoring] = useState(false);
-  const [showLevels, setShowLevels] = useState(false);
 
   const inputDevices = devices.filter(d => d.device_type === 'Input');
   const outputDevices = devices.filter(d => d.device_type === 'Output');
@@ -67,41 +48,6 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
 
   useEffect(() => { void fetchDevices(); }, []);
 
-  // Set up audio level event listener
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-
-    const setupAudioLevelListener = async () => {
-      try {
-        unlisten = await listen<AudioLevelUpdate>('audio-levels', (event) => {
-          const levelUpdate = event.payload;
-          const newLevels = new Map<string, AudioLevelData>();
-
-          levelUpdate.levels.forEach(level => {
-            newLevels.set(level.device_name, level);
-          });
-
-          setAudioLevels(newLevels);
-        });
-      } catch (err) {
-        console.error('Failed to setup audio level listener:', err);
-      }
-    };
-
-    setupAudioLevelListener();
-
-    // Cleanup function
-    return () => {
-      if (unlisten) {
-        unlisten();
-      }
-      // Stop monitoring when component unmounts
-      if (isMonitoring) {
-        stopAudioLevelMonitoring();
-      }
-    };
-  }, [isMonitoring]);
-
   // Handle device refresh
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -113,46 +59,6 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
     const deviceName = decodeDeviceOption(optionValue);
     if (deviceName === undefined) return;
     onDeviceChange({ ...selectedDevices, [field]: deviceName });
-  };
-
-  const startAudioLevelMonitoring = async () => {
-    try {
-      // Only monitor input devices for now (microphones)
-      const deviceNames = inputDevices.map(device => device.name);
-      if (deviceNames.length === 0) {
-        setError('No microphone devices found to monitor');
-        return;
-      }
-
-      await invoke('start_audio_level_monitoring', { deviceNames });
-      setIsMonitoring(true);
-      setShowLevels(true);
-      console.log('Started audio level monitoring for input devices:', deviceNames);
-    } catch (err) {
-      console.error('Failed to start audio level monitoring:', err);
-      setError('Failed to start audio level monitoring');
-    }
-  };
-
-  // Stop audio level monitoring
-  const stopAudioLevelMonitoring = async () => {
-    try {
-      await invoke('stop_audio_level_monitoring');
-      setIsMonitoring(false);
-      setAudioLevels(new Map());
-      console.log('Stopped audio level monitoring');
-    } catch (err) {
-      console.error('Failed to stop audio level monitoring:', err);
-    }
-  };
-
-  // Toggle audio level monitoring
-  const toggleAudioLevelMonitoring = async () => {
-    if (isMonitoring) {
-      await stopAudioLevelMonitoring();
-    } else {
-      await startAudioLevelMonitoring();
-    }
   };
 
   if (loading) {
@@ -258,40 +164,6 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
           selected: selectedDevices.micDevice,
           field: 'micDevice',
         })}
-          {/* Audio Level Meters for Input Devices */}
-          {showLevels && inputDevices.length > 0 && (
-            <div className="space-y-2 pt-2 border-t border-gray-100 dark:border-ink-800">
-              <p className="text-xs text-gray-600 dark:text-ink-300 font-medium">Microphone Levels:</p>
-              {inputDevices.map((device) => {
-                const levelData = audioLevels.get(device.name);
-                return (
-                  <div key={`level-${device.name}`} className="space-y-1">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs text-gray-600 dark:text-ink-300 truncate max-w-[200px]">
-                        {deviceLabel(device)}
-                      </span>
-                      {levelData && (
-                        <CompactAudioLevelMeter
-                          rmsLevel={levelData.rms_level}
-                          peakLevel={levelData.peak_level}
-                          isActive={levelData.is_active}
-                        />
-                      )}
-                    </div>
-                    {levelData && (
-                      <AudioLevelMeter
-                        rmsLevel={levelData.rms_level}
-                        peakLevel={levelData.peak_level}
-                        isActive={levelData.is_active}
-                        deviceName={deviceLabel(device)}
-                        size="small"
-                      />
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
         {renderSelect({
           id: 'system-selection',
           label: 'System Audio',
