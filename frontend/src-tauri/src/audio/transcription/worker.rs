@@ -88,77 +88,34 @@ fn emit_worker_log_snapshot(stats: WorkerLogStats, final_summary: bool) {
     } else {
         stats.confidence_total / stats.confidence_count as f64
     };
+    let label = if final_summary {
+        "transcription worker final summary"
+    } else {
+        "transcription worker summary"
+    };
+    let line = format!(
+        "{label} queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
+        stats.queued, stats.completed, stats.emitted, stats.empty, stats.too_short,
+        stats.failed, stats.model_not_loaded_failures, stats.engine_failures,
+        stats.unsupported_language_failures, stats.speech_detected_emit_failures,
+        stats.transcript_update_emit_failures, stats.max_queue_depth,
+        stats.total_processing_duration.as_millis(), confidence_average, stats.confidence_count
+    );
 
     if final_summary {
-        info!(
-            "transcription worker final summary queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
-            stats.queued,
-            stats.completed,
-            stats.emitted,
-            stats.empty,
-            stats.too_short,
-            stats.failed,
-            stats.model_not_loaded_failures,
-            stats.engine_failures,
-            stats.unsupported_language_failures,
-            stats.speech_detected_emit_failures,
-            stats.transcript_update_emit_failures,
-            stats.max_queue_depth,
-            stats.total_processing_duration.as_millis(),
-            confidence_average,
-            stats.confidence_count
-        );
+        info!("{line}");
         if stats.failed > 0 {
             warn!(
                 "transcription worker final failures={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} queued={} completed={}",
-                stats.failed,
-                stats.model_not_loaded_failures,
-                stats.engine_failures,
-                stats.unsupported_language_failures,
-                stats.speech_detected_emit_failures,
-                stats.transcript_update_emit_failures,
-                stats.queued,
-                stats.completed
+                stats.failed, stats.model_not_loaded_failures, stats.engine_failures,
+                stats.unsupported_language_failures, stats.speech_detected_emit_failures,
+                stats.transcript_update_emit_failures, stats.queued, stats.completed
             );
         }
     } else if stats.failed > 0 {
-        warn!(
-            "transcription worker summary queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
-            stats.queued,
-            stats.completed,
-            stats.emitted,
-            stats.empty,
-            stats.too_short,
-            stats.failed,
-            stats.model_not_loaded_failures,
-            stats.engine_failures,
-            stats.unsupported_language_failures,
-            stats.speech_detected_emit_failures,
-            stats.transcript_update_emit_failures,
-            stats.max_queue_depth,
-            stats.total_processing_duration.as_millis(),
-            confidence_average,
-            stats.confidence_count
-        );
+        warn!("{line}");
     } else {
-        debug!(
-            "transcription worker summary queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
-            stats.queued,
-            stats.completed,
-            stats.emitted,
-            stats.empty,
-            stats.too_short,
-            stats.failed,
-            stats.model_not_loaded_failures,
-            stats.engine_failures,
-            stats.unsupported_language_failures,
-            stats.speech_detected_emit_failures,
-            stats.transcript_update_emit_failures,
-            stats.max_queue_depth,
-            stats.total_processing_duration.as_millis(),
-            confidence_average,
-            stats.confidence_count
-        );
+        debug!("{line}");
     }
 }
 
@@ -667,99 +624,53 @@ pub(crate) async fn transcribe_chunk_with_provider<R: Runtime>(
         });
     }
 
-    match engine {
+    let result = match engine {
         TranscriptionEngine::Whisper(whisper_engine) => {
             let language = crate::get_language_preference_internal();
-            match whisper_engine
+            whisper_engine
                 .transcribe_audio_with_confidence(speech_samples, language)
                 .await
-            {
-                Ok((text, confidence, is_partial)) => {
-                    Ok((text.trim().to_string(), Some(confidence), is_partial))
-                }
-                Err(error) => {
-                    let transcription_error = TranscriptionError::EngineFailed(error.to_string());
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": transcription_error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", transcription_error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
-                    Err(transcription_error)
-                }
-            }
+                .map(|(text, confidence, is_partial)| (text.trim().to_string(), Some(confidence), is_partial))
+                .map_err(|e| TranscriptionError::EngineFailed(e.to_string()))
         }
-        TranscriptionEngine::Parakeet(parakeet_engine) => {
-            match parakeet_engine.transcribe_audio(speech_samples).await {
-                Ok(text) => Ok((text.trim().to_string(), None, false)),
-                Err(error) => {
-                    let transcription_error = TranscriptionError::EngineFailed(error.to_string());
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": transcription_error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", transcription_error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
-                    Err(transcription_error)
-                }
-            }
-        }
+        TranscriptionEngine::Parakeet(parakeet_engine) => parakeet_engine
+            .transcribe_audio(speech_samples)
+            .await
+            .map(|text| (text.trim().to_string(), None, false))
+            .map_err(|e| TranscriptionError::EngineFailed(e.to_string())),
         TranscriptionEngine::Provider(provider) => {
             let language = crate::get_language_preference_internal();
-            match provider.transcribe(speech_samples, language).await {
-                Ok(result) => Ok((
-                    result.text.trim().to_string(),
-                    result.confidence,
-                    result.is_partial,
-                )),
-                Err(error) => {
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
-                    Err(error)
-                }
-            }
+            provider
+                .transcribe(speech_samples, language)
+                .await
+                .map(|r| (r.text.trim().to_string(), r.confidence, r.is_partial))
         }
+    };
+
+    if let Err(ref error) = result {
+        let _ = app.emit(
+            "transcription-error",
+            &serde_json::json!({
+                "error": error.to_string(),
+                "userMessage": format!("Transcription failed: {error}"),
+                "actionable": false,
+                "phase": "active"
+            }),
+        );
     }
+    result
 }
 
-/// Format current timestamp (wall-clock time)
 fn format_current_timestamp() -> String {
-    let now = std::time::SystemTime::now()
+    let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-
-    let hours = (now.as_secs() / 3600) % 24;
-    let minutes = (now.as_secs() / 60) % 60;
-    let seconds = now.as_secs() % 60;
-
-    format!("{:02}:{:02}:{:02}", hours, minutes, seconds)
+        .unwrap_or_default()
+        .as_secs();
+    format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
 }
 
-/// Format recording-relative time as [MM:SS]
-#[allow(dead_code)]
-fn format_recording_time(seconds: f64) -> String {
-    let total_seconds = seconds.floor() as u64;
-    let minutes = total_seconds / 60;
-    let secs = total_seconds % 60;
-
-    format!("[{:02}:{:02}]", minutes, secs)
-    }
-
-    #[cfg(test)]
-    mod tests {
+#[cfg(test)]
+mod tests {
         use super::*;
         use crate::audio::recording_state::{AudioChunk, DeviceType, SourceActivity};
 

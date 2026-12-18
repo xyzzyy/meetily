@@ -531,35 +531,68 @@ pub async fn list_speaker_profile_samples(
     let samples = SpeakerProfilesRepository::list_samples(state.speaker_store.pool(), &profile_id)
         .await
         .map_err(|error| error.to_string())?;
-    let mut result = Vec::with_capacity(samples.len());
-    for sample in samples {
-        let meeting: Option<(String, String)> =
-            sqlx::query_as("SELECT title, created_at FROM meetings WHERE id = ?")
-                .bind(&sample.meeting_id)
-                .fetch_optional(state.db_manager.pool())
-                .await
-                .map_err(|error| error.to_string())?;
-        let speaker_label: Option<String> = sqlx::query_scalar(
-            "SELECT speaker_label FROM transcript_speakers
-             WHERE meeting_id = ? AND speaker_id = ? AND speaker_label IS NOT NULL LIMIT 1",
-        )
-        .bind(&sample.meeting_id)
-        .bind(&sample.speaker_id)
-        .fetch_optional(state.speaker_store.pool())
-        .await
-        .map_err(|error| error.to_string())?;
-        let (meeting_title, meeting_created_at) = meeting.unzip();
-        result.push(SpeakerProfileSampleDto {
-            meeting_id: sample.meeting_id,
-            speaker_id: sample.speaker_id,
-            meeting_title,
-            meeting_created_at,
-            speaker_label,
-            speech_seconds: sample.speech_seconds,
-            removable: sample.removable,
-        });
+    if samples.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(result)
+
+    // Batch-load meeting titles and speaker labels instead of running 2N queries.
+    let meeting_ids: Vec<&str> = samples
+        .iter()
+        .map(|s| s.meeting_id.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut meetings = std::collections::HashMap::<String, (String, String)>::new();
+    let mut labels = std::collections::HashMap::<(String, String), String>::new();
+    for chunk in meeting_ids.chunks(500) {
+        let mut mq = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT id, title, created_at FROM meetings WHERE id IN (",
+        );
+        let mut sep = mq.separated(", ");
+        for id in chunk { sep.push_bind(*id); }
+        sep.push_unseparated(")");
+        for (id, title, created_at) in mq
+            .build_query_as::<(String, String, String)>()
+            .fetch_all(state.db_manager.pool())
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            meetings.insert(id, (title, created_at));
+        }
+
+        let mut lq = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT meeting_id, speaker_id, MAX(speaker_label) FROM transcript_speakers \
+             WHERE speaker_label IS NOT NULL AND speaker_id IS NOT NULL AND meeting_id IN (",
+        );
+        let mut sep = lq.separated(", ");
+        for id in chunk { sep.push_bind(*id); }
+        sep.push_unseparated(") GROUP BY meeting_id, speaker_id");
+        for (mid, sid, label) in lq
+            .build_query_as::<(String, String, String)>()
+            .fetch_all(state.speaker_store.pool())
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            labels.insert((mid, sid), label);
+        }
+    }
+
+    Ok(samples
+        .into_iter()
+        .map(|sample| {
+            let (meeting_title, meeting_created_at) = meetings.get(&sample.meeting_id).cloned().unzip();
+            let speaker_label = labels.get(&(sample.meeting_id.clone(), sample.speaker_id.clone())).cloned();
+            SpeakerProfileSampleDto {
+                meeting_id: sample.meeting_id,
+                speaker_id: sample.speaker_id,
+                meeting_title,
+                meeting_created_at,
+                speaker_label,
+                speech_seconds: sample.speech_seconds,
+                removable: sample.removable,
+            }
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -714,8 +747,8 @@ async fn collect_speaker_voice<R: Runtime>(
         let mut sample_count = 0i64;
         let max_samples = 30 * 16_000;
         for (path, mut intervals) in ranges {
-            let audio = crate::audio::decoder::decode_audio_file(&path)
-                .map_err(|error| error.to_string())?.to_whisper_format();
+            let audio = crate::audio::decoder::speaker_samples(&path)
+                .map_err(|error| error.to_string())?;
             intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut previous_end = 0usize;
             for (start, end) in intervals {
@@ -1125,52 +1158,28 @@ fn meeting_status_from_segments(segments: &[SpeakerSegment]) -> &'static str {
     if segments.is_empty() {
         return "needs_review";
     }
-
-    if segments
-        .iter()
-        .any(|segment| segment.diarization_status == DiarizationStatus::Failed)
-    {
-        return "failed";
+    for (status, label) in [
+        (DiarizationStatus::Failed, "failed"),
+        (DiarizationStatus::NeedsReview, "needs_review"),
+        (DiarizationStatus::FallbackToLive, "fallback_to_live"),
+        (DiarizationStatus::Provisional, "provisional"),
+    ] {
+        if segments.iter().any(|s| s.diarization_status == status) {
+            return label;
+        }
     }
-
-    if segments
-        .iter()
-        .any(|segment| segment.diarization_status == DiarizationStatus::NeedsReview)
-    {
-        return "needs_review";
+    if segments.iter().all(|s| s.diarization_status == DiarizationStatus::Final) {
+        "final"
+    } else {
+        "none"
     }
-
-    if segments
-        .iter()
-        .any(|segment| segment.diarization_status == DiarizationStatus::FallbackToLive)
-    {
-        return "fallback_to_live";
-    }
-
-    if segments
-        .iter()
-        .any(|segment| segment.diarization_status == DiarizationStatus::Provisional)
-    {
-        return "provisional";
-    }
-
-    if segments
-        .iter()
-        .all(|segment| segment.diarization_status == DiarizationStatus::Final)
-    {
-        return "final";
-    }
-
-    "none"
 }
 
 fn normalize_speaker_label(label: &str) -> Result<String, String> {
     let label = label.trim();
-
     if label.is_empty() {
         return Err("Speaker label cannot be empty".to_string());
     }
-
     Ok(label.to_string())
 }
 
