@@ -82,8 +82,8 @@ for (const outcome of ['complete', 'error', 'navigate', 'reload', 'reload-retry'
           await original('plugin:event|emit', { event: 'recording-stopped', payload: { folder_path: '/recordings/call', meeting_name: 'Call' } });
           return result;
         }
-        if (outcome === 'error' && command === 'get_diarization_settings') return { enabled: true, postCallRefinementEnabled: true, mode: 'post_call_only', showProvisionalLabels: false };
-        if (outcome === 'error' && command === 'get_diarization_model_status') return { installed: true, refinementSupported: true };
+        if (outcome === 'error' && command === 'get_diarization_settings') return { model: 'wespeaker', enabled: true, postCallRefinementEnabled: true, mode: 'post_call_only', showProvisionalLabels: false };
+        if (outcome === 'error' && command === 'get_diarization_model_status') return { installed: true, embeddingInstalled: true, installedModels: ['wespeaker', 'pyannote'], refinementSupported: true };
         if (command === 'start_final_diarization') { refined = true; return {}; }
         if (command === 'nemotron_init') return null;
         if (command === 'nemotron_get_available_models') return [{ name: 'nemotron-3.5-transcribe-q2_0_m', status: 'Available' }];

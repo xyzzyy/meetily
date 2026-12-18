@@ -72,16 +72,18 @@ impl DiarizationRepository {
         post_call_refinement_enabled: bool,
         overlap_handling: &str,
         speaker_review_enabled: bool,
+        model: crate::database::models::SpeakerModel,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO diarization_settings (
                 id, enabled, mode, show_provisional_labels,
                 post_call_refinement_enabled, overlap_handling,
-                speaker_review_enabled, updated_at
+                speaker_review_enabled, model, updated_at
              )
-             VALUES ('1', ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             VALUES ('1', ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
              ON CONFLICT(id) DO UPDATE SET
                 enabled = excluded.enabled,
+                model = excluded.model,
                 mode = excluded.mode,
                 show_provisional_labels = excluded.show_provisional_labels,
                 post_call_refinement_enabled = excluded.post_call_refinement_enabled,
@@ -95,6 +97,7 @@ impl DiarizationRepository {
         .bind(post_call_refinement_enabled as i64)
         .bind(overlap_handling)
         .bind(speaker_review_enabled as i64)
+        .bind(model)
         .execute(pool)
         .await?;
 
@@ -476,4 +479,26 @@ pub(crate) fn diarization_status_to_database_value(
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(|| "none".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn speaker_model_defaults_and_round_trips() {
+        use crate::database::models::SpeakerModel;
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
+        assert_eq!(DiarizationRepository::get_settings(&pool).await.unwrap().model, SpeakerModel::Wespeaker);
+        for model in [SpeakerModel::NemotronInt8, SpeakerModel::NemotronFp16, SpeakerModel::Pyannote, SpeakerModel::Wespeaker] {
+            DiarizationRepository::save_settings(&pool, true, "live_plus_post_call", true, true,
+                "multiple_speakers", true, model).await.unwrap();
+            let saved = DiarizationRepository::get_settings(&pool).await.unwrap();
+            assert_eq!(saved.model, model);
+            let raw: String = sqlx::query_scalar("SELECT model FROM diarization_settings").fetch_one(&pool).await.unwrap();
+            assert_eq!(serde_json::to_value(model).unwrap(), raw);
+        }
+    }
 }

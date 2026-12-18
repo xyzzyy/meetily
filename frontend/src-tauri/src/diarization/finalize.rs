@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::Command};
 use uuid::Uuid;
 
-use crate::{audio::ffmpeg::find_ffmpeg_path, database::models::Transcript, state::AppState};
+use crate::{audio::ffmpeg::find_ffmpeg_path, database::models::{SpeakerModel, Transcript}, state::AppState};
 
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -39,6 +39,7 @@ pub struct FinalDiarizationResult {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SidecarRequest {
+    model: SpeakerModel,
     action: String,
     meeting_id: String,
     model_cache_path: String,
@@ -171,36 +172,60 @@ fn parse_macos_version(text: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-pub fn offline_models_present<R: Runtime>(app: &AppHandle<R>) -> bool {
-    fn contains_nonempty_model(path: &Path) -> bool {
-        let Ok(entries) = std::fs::read_dir(path) else {
-            return false;
-        };
-        entries.filter_map(Result::ok).any(|entry| {
-            let path = entry.path();
-            if path.is_dir() {
-                contains_nonempty_model(&path)
-            } else {
-                path.metadata()
-                    .map(|metadata| metadata.len() > 0)
-                    .unwrap_or(false)
-                    && path
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .is_some_and(|extension| {
-                            matches!(extension, "mlmodelc" | "mlmodel" | "bin" | "npy")
-                        })
-            }
-        })
-    }
-    fluid_model_cache(app)
-        .map(|path| contains_nonempty_model(&path))
-        .unwrap_or(false)
+pub(super) async fn selected_model<R: Runtime>(app: &AppHandle<R>) -> Result<SpeakerModel> {
+    // Model status is queried during onboarding, before the databases exist.
+    let Some(state) = app.try_state::<AppState>() else {
+        return Ok(SpeakerModel::default());
+    };
+    Ok(crate::database::repositories::diarization::DiarizationRepository::get_settings(
+        state.speaker_store.pool(),
+    ).await?.model)
 }
 
-pub async fn prepare_offline_models<R: Runtime>(app: &AppHandle<R>) -> Result<()> {
-    let cache = fluid_model_cache(app)?;
+fn model_cache<R: Runtime>(app: &AppHandle<R>, model: SpeakerModel) -> Result<PathBuf> {
+    let root = fluid_model_cache(app)?;
+    // The two clustering presets share the same Core ML weights. Keep each
+    // Nemotron bundle isolated so an interrupted install cannot evict another.
+    Ok(match model {
+        SpeakerModel::Wespeaker | SpeakerModel::Pyannote => root,
+        SpeakerModel::NemotronInt8 => root.join("int8"),
+        SpeakerModel::NemotronFp16 => root.join("fp16"),
+    })
+}
+
+pub fn offline_models_present<R: Runtime>(app: &AppHandle<R>, model: SpeakerModel) -> bool {
+    let Ok(cache) = model_cache(app, model) else { return false };
+    let bundle_present = |path: &Path| {
+        path.join("coremldata.bin").is_file()
+            && path.join("weights/weight.bin").metadata().is_ok_and(|m| m.len() > 0)
+    };
+    match model {
+        SpeakerModel::Wespeaker | SpeakerModel::Pyannote => {
+            let dir = cache.join("speaker-diarization");
+            dir.join("plda-parameters.json").is_file()
+                && ["Embedding", "FBank", "PldaRho", "Segmentation"].iter()
+                    .all(|name| bundle_present(&dir.join(format!("{name}.mlmodelc"))))
+        }
+        SpeakerModel::NemotronInt8 | SpeakerModel::NemotronFp16 => {
+            let dir = cache.join("nemotron-3-diarization");
+            let int8 = model == SpeakerModel::NemotronInt8;
+            let bundle = if int8 {
+                "split/Nemotron3Diarizer_c128_split_w8a8.mlmodelc"
+            } else {
+                "monolithic/v2/Nemotron3Diarizer_fast128.mlmodelc"
+            };
+            dir.join(".fluidaudio-nemotron3-weights").is_file()
+                && dir.join("learnable_sil_emb.bin").is_file()
+                && (!int8 || dir.join("pre_encode_proj_t.bin").is_file())
+                && bundle_present(&dir.join(bundle))
+        }
+    }
+}
+
+pub async fn prepare_offline_models<R: Runtime>(app: &AppHandle<R>, model: SpeakerModel) -> Result<()> {
+    let cache = model_cache(app, model)?;
     let request = SidecarRequest {
+        model,
         action: "prepare".to_string(),
         meeting_id: "model-preparation".to_string(),
         model_cache_path: cache.to_string_lossy().into_owned(),
@@ -277,7 +302,7 @@ pub async fn run<R: Runtime>(
         "INSERT INTO diarization_runs (
             id, meeting_id, status, method, progress, quality_flags, transcript_backup,
             live_rows_hash
-         ) VALUES (?, ?, 'prepared', 'fluid_audio_offline_0.12.4', 1, ?, ?, ?)",
+         ) VALUES (?, ?, 'prepared', 'fluid_audio_offline_0.18.7', 1, ?, ?, ?)",
     )
     .bind(&run_id)
     .bind(&request.meeting_id)
@@ -305,6 +330,7 @@ pub async fn run<R: Runtime>(
         &request.meeting_id,
         &run_id,
         &folder,
+        settings.model,
         sources,
         &live_transcripts,
         &live_speakers,
@@ -359,12 +385,14 @@ fn process_request<R: Runtime>(
     app: &AppHandle<R>,
     meeting_id: &str,
     folder: &Path,
+    model: SpeakerModel,
     sources: Vec<SidecarSource>,
 ) -> Result<SidecarRequest> {
-    let cache = fluid_model_cache(app)?;
+    let cache = model_cache(app, model)?;
     let directory = folder.join(".diarization");
     std::fs::create_dir_all(&directory)?;
     Ok(SidecarRequest {
+        model,
         action: "process".into(),
         meeting_id: meeting_id.into(),
         model_cache_path: cache.to_string_lossy().into_owned(),
@@ -378,13 +406,14 @@ async fn run_inner<R: Runtime>(
     meeting_id: &str,
     run_id: &str,
     folder: &Path,
+    model: SpeakerModel,
     sources: Vec<SidecarSource>,
     live_transcripts: &[Transcript],
     live_speakers: &[TranscriptSpeakerMetadata],
     mut quality_flags: Vec<String>,
 ) -> Result<FinalDiarizationResult> {
     check_cancelled()?;
-    let sidecar_request = process_request(app, meeting_id, folder, sources)?;
+    let sidecar_request = process_request(app, meeting_id, folder, model, sources)?;
     let response = invoke_sidecar(&sidecar_request).await?;
     if !response.ok {
         return Err(anyhow!(
@@ -488,7 +517,8 @@ pub(crate) async fn prepare_enhancement<R: Runtime>(
     let state = app.state::<AppState>();
     let (_, old_speakers) = load_live_speakers(&state, meeting_id).await?;
     let (sources, quality_flags) = discover_sources(folder)?;
-    let request = process_request(app, meeting_id, folder, sources)?;
+    let model = selected_model(app).await?;
+    let request = process_request(app, meeting_id, folder, model, sources)?;
     check_cancelled_flag(cancelled)?;
     let response = invoke_sidecar_with_cancellation(&request, cancelled).await?;
     if !response.ok || response.intervals.is_empty() {
@@ -714,7 +744,7 @@ impl EnhancementSpeakerLabels {
         let run_id = format!("diarization-run-{}", Uuid::new_v4());
         sqlx::query(
             "INSERT INTO main.diarization_runs (id, meeting_id, status, method, progress)
-            VALUES (?, ?, 'prepared', 'fluid_audio_offline_0.12.4', 95)",
+            VALUES (?, ?, 'prepared', 'fluid_audio_offline_0.18.7', 95)",
         )
         .bind(&run_id)
         .bind(meeting_id)
@@ -1674,7 +1704,7 @@ async fn write_speaker_rows(
                 speaker_profile_id, confidence, is_overlap, diarization_status,
                 diarization_method, candidate_speaker_ids
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'final',
-                       'fluid_audio_offline_0.12.4', ?)"
+                       'fluid_audio_offline_0.18.7', ?)"
         )
         .bind(format!("speaker-segment-{}", Uuid::new_v4()))
         .bind(meeting_id)
@@ -1705,7 +1735,7 @@ async fn write_speaker_rows(
                 diarization_status, diarization_method, diarization_confidence,
                 run_id, published
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'final',
-                       'fluid_audio_offline_0.12.4', ?, ?, 1)"
+                       'fluid_audio_offline_0.18.7', ?, ?, 1)"
         )
         .bind(&transcript.id)
         .bind(meeting_id)
@@ -1751,7 +1781,7 @@ async fn finish_speaker_run(
             meeting_id, enabled, live_enabled, post_call_enabled, current_status,
             quality_flags, run_id, progress, method, assigned_coverage,
             transcription_success_rate, processed_at, updated_at
-         ) VALUES (?, 1, 1, 1, 'completed', ?, ?, 100, 'fluid_audio_offline_0.12.4',
+         ) VALUES (?, 1, 1, 1, 'completed', ?, ?, 100, 'fluid_audio_offline_0.18.7',
                    ?, 1.0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
          ON CONFLICT(meeting_id) DO UPDATE SET
             current_status = 'completed', quality_flags = excluded.quality_flags,
@@ -1785,7 +1815,7 @@ async fn set_status(
             meeting_id, enabled, live_enabled, post_call_enabled, current_status,
             quality_flags, run_id, progress, method, failure_reason,
             assigned_coverage, transcription_success_rate, updated_at
-         ) VALUES (?, 1, 1, 1, ?, ?, ?, ?, 'fluid_audio_offline_0.12.4', ?, ?, ?, CURRENT_TIMESTAMP)
+         ) VALUES (?, 1, 1, 1, ?, ?, ?, ?, 'fluid_audio_offline_0.18.7', ?, ?, ?, CURRENT_TIMESTAMP)
          ON CONFLICT(meeting_id) DO UPDATE SET
             current_status = excluded.current_status, quality_flags = excluded.quality_flags,
             run_id = excluded.run_id, progress = excluded.progress, method = excluded.method,
