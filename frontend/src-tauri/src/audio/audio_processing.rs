@@ -1,15 +1,12 @@
 use anyhow::Result;
 use chrono::Utc;
 use log::{debug, info, warn};
-use realfft::num_complex::{Complex32, ComplexFloat};
-use realfft::RealFftPlanner;
 use rubato::{
-    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+    FftFixedIn, Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType,
+    WindowFunction,
 };
 use std::path::PathBuf;
 use nnnoiseless::DenoiseState;
-
-use super::encode::encode_single_audio; // Correct path to encode module
 
 /// Sanitize a filename to be safe for filesystem use
 pub fn sanitize_filename(name: &str) -> String {
@@ -56,46 +53,6 @@ pub fn create_meeting_folder(
 
     Ok(meeting_folder)
 }
-
-pub fn normalize_v2(audio: &[f32]) -> Vec<f32> {
-    let rms = (audio.iter().map(|&x| x * x).sum::<f32>() / audio.len() as f32).sqrt();
-    let peak = audio
-        .iter()
-        .fold(0.0f32, |max, &sample| max.max(sample.abs()));
-
-    // Return the original audio if it's completely silent
-    if rms == 0.0 || peak == 0.0 {
-        return audio.to_vec();
-    }
-
-    // Increase target RMS for better voice volume while keeping peak in check
-    let target_rms = 0.9;  // Increased from 0.6
-    let target_peak = 0.95; // Slightly reduced to prevent clipping
-
-    let rms_scaling = target_rms / rms;
-    let peak_scaling = target_peak / peak;
-
-    // Apply a minimum scaling factor to boost very quiet audio
-    let min_scaling = 1.5; // Minimum boost for quiet audio
-    let scaling_factor = (rms_scaling.min(peak_scaling)).max(min_scaling);
-
-    // Apply scaling with soft clipping to prevent harsh distortion
-    audio
-        .iter()
-        .map(|&sample| {
-            let scaled = sample * scaling_factor;
-            // Soft clip at ±0.95 to prevent harsh distortion
-            if scaled > 0.95 {
-                0.95 + (scaled - 0.95) * 0.05
-            } else if scaled < -0.95 {
-                -0.95 + (scaled + 0.95) * 0.05
-            } else {
-                scaled
-            }
-        })
-        .collect()
-}
-
 /// Scale a sample down so it does not exceed the true peak limit.
 /// Each output sample depends only on its own input, so the limiter has no latency or tail.
 fn limit_true_peak(sample: f32, true_peak_limit: f32) -> f32 {
@@ -145,49 +102,40 @@ impl LoudnessNormalizer {
         })
     }
 
-    /// Normalize loudness using EBU R128 standard with true peak limiting
-    ///
-    /// This maintains cumulative loudness measurements across all processed audio,
-    /// resulting in consistent normalization that sounds natural.
-    ///
-    /// Target: -23 LUFS (professional broadcast standard for speech/dialog)
-    /// Applies sample-by-sample with a true peak limiter to prevent clipping
-    pub fn normalize_loudness(&mut self, samples: &[f32]) -> Vec<f32> {
+    /// Normalize loudness in-place using EBU R128 standard with true peak limiting.
+    /// Queries cumulative loudness every ~100ms (4800 samples) instead of every 10ms.
+    pub fn normalize_loudness_in_place(&mut self, samples: &mut [f32]) {
         if samples.is_empty() {
-            return Vec::new();
+            return;
         }
 
         const TARGET_LUFS: f64 = -23.0;
-        const ANALYZE_CHUNK_SIZE: usize = 512;
+        const ANALYZE_CHUNK_SIZE: usize = 4800;
 
-        let mut normalized_samples = Vec::with_capacity(samples.len());
+        for sample in samples.iter_mut() {
+            let s = *sample;
+            self.loudness_buffer.push(s);
 
-        for &sample in samples {
-            // Accumulate samples for loudness analysis
-            self.loudness_buffer.push(sample);
-
-            // Analyze loudness every 512 samples
             if self.loudness_buffer.len() >= ANALYZE_CHUNK_SIZE {
                 if let Err(e) = self.ebur128.add_frames_f32(&self.loudness_buffer) {
                     warn!("Failed to add frames to EBU R128: {}", e);
-                } else {
-                    // Update gain based on cumulative loudness
-                    if let Ok(current_lufs) = self.ebur128.loudness_global() {
-                        if current_lufs.is_finite() && current_lufs < 0.0 {
-                            let gain_db = TARGET_LUFS - current_lufs;
-                            self.gain_linear = 10_f32.powf(gain_db as f32 / 20.0);
-                        }
+                } else if let Ok(current_lufs) = self.ebur128.loudness_global() {
+                    if current_lufs.is_finite() && current_lufs < 0.0 {
+                        let gain_db = TARGET_LUFS - current_lufs;
+                        self.gain_linear = 10_f32.powf(gain_db as f32 / 20.0);
                     }
                 }
                 self.loudness_buffer.clear();
             }
 
-            // Apply gain and true peak limiting
-            let amplified = sample * self.gain_linear;
-            normalized_samples.push(limit_true_peak(amplified, self.true_peak_limit));
+            *sample = limit_true_peak(s * self.gain_linear, self.true_peak_limit);
         }
+    }
 
-        normalized_samples
+    pub fn normalize_loudness(&mut self, samples: &[f32]) -> Vec<f32> {
+        let mut out = samples.to_vec();
+        self.normalize_loudness_in_place(&mut out);
+        out
     }
 }
 
@@ -310,10 +258,6 @@ impl NoiseSuppressionProcessor {
 /// High-pass filter to remove low-frequency rumble and noise
 /// Removes frequencies below cutoff_hz (typically 80-100 Hz for speech)
 pub struct HighPassFilter {
-    #[allow(dead_code)]
-    sample_rate: f32,
-    #[allow(dead_code)]
-    cutoff_hz: f32,
     // First-order IIR filter coefficients
     alpha: f32,
     prev_input: f32,
@@ -335,111 +279,22 @@ impl HighPassFilter {
         info!("Initializing high-pass filter: cutoff={}Hz @ {}Hz", cutoff_hz, sample_rate);
 
         Self {
-            sample_rate: sample_rate_f,
-            cutoff_hz,
             alpha,
             prev_input: 0.0,
             prev_output: 0.0,
         }
     }
 
-    /// Apply high-pass filter to audio samples
-    /// Uses first-order IIR (Infinite Impulse Response) filter
-    pub fn process(&mut self, samples: &[f32]) -> Vec<f32> {
-        let mut output = Vec::with_capacity(samples.len());
-
-        for &sample in samples {
-            // First-order high-pass IIR filter formula:
-            // y[n] = alpha * (y[n-1] + x[n] - x[n-1])
-            let filtered = self.alpha * (self.prev_output + sample - self.prev_input);
-
-            self.prev_input = sample;
+    /// Apply high-pass filter in-place (zero allocation).
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        for sample in samples.iter_mut() {
+            let x = *sample;
+            let filtered = self.alpha * (self.prev_output + x - self.prev_input);
+            self.prev_input = x;
             self.prev_output = filtered;
-
-            output.push(filtered);
+            *sample = filtered;
         }
-
-        output
     }
-
-    /// Reset filter state (call when starting new recording)
-    pub fn reset(&mut self) {
-        self.prev_input = 0.0;
-        self.prev_output = 0.0;
-    }
-}
-
-pub fn spectral_subtraction(audio: &[f32], d: f32) -> Result<Vec<f32>> {
-    let mut real_planner = RealFftPlanner::<f32>::new();
-    let window_size = 1600; // 16k sample rate - 100ms
-
-    // CRITICAL FIX: Handle cases where audio is longer than window size
-    if audio.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // If audio is longer than window size, truncate to prevent overflow
-    let processed_audio = if audio.len() > window_size {
-        warn!("Audio length {} exceeds window size {}, truncating", audio.len(), window_size);
-        &audio[..window_size]
-    } else {
-        audio
-    };
-
-    let r2c = real_planner.plan_fft_forward(window_size);
-    let mut y = r2c.make_output_vec();
-
-    // Safe padding: only pad if audio is shorter than window size
-    let mut padded_audio = processed_audio.to_vec();
-    if processed_audio.len() < window_size {
-        let padding_needed = window_size - processed_audio.len();
-        padded_audio.extend(vec![0.0f32; padding_needed]);
-    }
-
-    let mut indata = padded_audio;
-    r2c.process(&mut indata, &mut y)?;
-
-    let mut processed_audio = y
-        .iter()
-        .map(|&x| {
-            let magnitude_y = x.abs().powf(2.0);
-
-            let div = 1.0 - (d / magnitude_y);
-
-            let gain = {
-                if div > 0.0 {
-                    f32::sqrt(div)
-                } else {
-                    0.0f32
-                }
-            };
-
-            x * gain
-        })
-        .collect::<Vec<Complex32>>();
-
-    let c2r = real_planner.plan_fft_inverse(window_size);
-
-    let mut outdata = c2r.make_output_vec();
-
-    c2r.process(&mut processed_audio, &mut outdata)?;
-
-    Ok(outdata)
-}
-
-// not an average of non-speech segments, but I don't know how much pause time we
-// get. for now, we will just assume the noise is constant (kinda defeats the purpose)
-// but oh well
-pub fn average_noise_spectrum(audio: &[f32]) -> f32 {
-    let mut total_sum = 0.0f32;
-
-    for sample in audio {
-        let magnitude = sample.abs();
-
-        total_sum += magnitude.powf(2.0);
-    }
-
-    total_sum / audio.len() as f32
 }
 
 pub fn audio_to_mono(audio: &[f32], channels: u16) -> Vec<f32> {
@@ -486,61 +341,78 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
 
     let ratio = to_sample_rate as f64 / from_sample_rate as f64;
 
-    // Adaptive parameters based on sample rate ratio
-    let (sinc_len, interpolation_type, oversampling) = if ratio >= 2.0 {
-        // Large upsampling (e.g., 8kHz → 16kHz, 16kHz → 48kHz, 24kHz → 48kHz)
-        // Needs high quality to avoid artifacts
-        debug!("High-quality upsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            512,                              // Longer sinc for smoother interpolation
-            SincInterpolationType::Cubic,     // Cubic for best quality
-            512,                              // Higher oversampling
-        )
-    } else if ratio >= 1.5 {
-        // Moderate upsampling (e.g., 32kHz → 48kHz)
-        debug!("Moderate upsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            384,
-            SincInterpolationType::Cubic,
-            384,
-        )
-    } else if ratio > 1.0 {
-        // Small upsampling (e.g., 44.1kHz → 48kHz)
-        debug!("Small upsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            256,
-            SincInterpolationType::Linear,
-            256,
-        )
-    } else if ratio <= 0.5 {
-        // Large downsampling (e.g., 48kHz → 16kHz, 48kHz → 8kHz)
-        // Needs strong anti-aliasing
-        debug!("Anti-aliased downsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            512,                              // Longer sinc for anti-aliasing
-            SincInterpolationType::Cubic,     // Cubic for quality
-            512,
-        )
-    } else {
-        // Moderate downsampling (e.g., 48kHz → 24kHz, 48kHz → 32kHz)
-        debug!("Moderate downsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            384,
-            SincInterpolationType::Linear,
-            384,
-        )
-    };
+    // Fast FFT-based anti-aliased resampling for standard fixed ratios (5x-10x faster than SincFixedIn).
+    if input.len() >= 4096 {
+        if let Ok(mut fft_resampler) = FftFixedIn::<f32>::new(
+            from_sample_rate as usize,
+            to_sample_rate as usize,
+            1024,
+            2,
+            1,
+        ) {
+            let chunk_size = fft_resampler.input_frames_max();
+            let delay = fft_resampler.output_delay();
+            let target_len = ((input.len() as f64) * ratio).round() as usize;
+            let needed_len = delay + target_len;
+            let mut output = Vec::with_capacity(needed_len + chunk_size);
+            let mut pos = 0;
+            let mut failed = false;
+            while pos + chunk_size <= input.len() {
+                match fft_resampler.process(&[&input[pos..pos + chunk_size]], None) {
+                    Ok(out) => output.extend_from_slice(&out[0]),
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+                pos += chunk_size;
+            }
+            if !failed && pos < input.len() {
+                match fft_resampler.process_partial(Some(&[&input[pos..]]), None) {
+                    Ok(out) => output.extend_from_slice(&out[0]),
+                    Err(_) => failed = true,
+                }
+            }
+            // Flush buffered FFT filter state with zero-padded frames until all target samples emerge.
+            let mut flush_rounds = 0;
+            while !failed && output.len() < needed_len && flush_rounds < 8 {
+                match fft_resampler.process_partial(None::<&[&[f32]]>, None) {
+                    Ok(out) => output.extend_from_slice(&out[0]),
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+                flush_rounds += 1;
+            }
+            if !failed && output.len() >= needed_len {
+                if delay > 0 {
+                    output.drain(..delay);
+                }
+                output.truncate(target_len);
+                return Ok(output);
+            }
+        }
+    }
 
+    // Sinc fallback for ratios the FFT resampler cannot take. Large up- or
+    // downsampling (8 kHz -> 16 kHz, 48 kHz -> 16 kHz) needs the longest
+    // filter to avoid artifacts and aliasing; small steps such as
+    // 44.1 kHz -> 48 kHz can use a shorter linear one.
+    let (sinc_len, interpolation) = if ratio >= 2.0 || ratio <= 0.5 {
+        (512, SincInterpolationType::Cubic)
+    } else if ratio >= 1.5 {
+        (384, SincInterpolationType::Cubic)
+    } else if ratio > 1.0 {
+        (256, SincInterpolationType::Linear)
+    } else {
+        (384, SincInterpolationType::Linear)
+    };
     let params = SincInterpolationParameters {
         sinc_len,
         f_cutoff: 0.95,                      // Preserve most of the frequency content
-        interpolation: interpolation_type,
-        oversampling_factor: oversampling,
+        interpolation,
+        oversampling_factor: sinc_len,
         window: WindowFunction::BlackmanHarris2,  // Best window for audio
     };
 
@@ -552,8 +424,7 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
         1,    // Mono
     )?;
 
-    let waves_in = vec![input.to_vec()];
-    let waves_out = resampler.process(&waves_in, None)?;
+    let waves_out = resampler.process(&[input], None)?;
 
     debug!("Resampling complete: {} samples → {} samples",
            input.len(), waves_out[0].len());
@@ -572,142 +443,15 @@ pub fn resample_audio(input: &[f32], from_sample_rate: u32, to_sample_rate: u32)
     }
 }
 
-/// Fast resampling optimized for transcription preprocessing
-///
-pub fn write_audio_to_file(
-    audio: &[f32],
-    sample_rate: u32,
-    output_path: &PathBuf,
-    device: &str,
-    skip_encoding: bool,
-) -> Result<String> {
-    write_audio_to_file_with_meeting_name(audio, sample_rate, output_path, device, skip_encoding, None)
-}
-
-pub fn write_audio_to_file_with_meeting_name(
-    audio: &[f32],
-    sample_rate: u32,
-    output_path: &PathBuf,
-    device: &str,
-    skip_encoding: bool,
-    meeting_name: Option<&str>,
-) -> Result<String> {
-    let timestamp = Utc::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-    let sanitized_device_name = device.replace(['/', '\\'], "_");
-
-    // Create meeting folder if meeting name is provided
-    let final_output_path = if let Some(name) = meeting_name {
-        let sanitized_meeting_name = sanitize_filename(name);
-        let meeting_folder = output_path.join(&sanitized_meeting_name);
-
-        // Create the meeting folder if it doesn't exist
-        if !meeting_folder.exists() {
-            std::fs::create_dir_all(&meeting_folder)?;
-        }
-
-        meeting_folder
-    } else {
-        output_path.clone()
-    };
-
-    let file_path = final_output_path
-        .join(format!("{}_{}.mp4", sanitized_device_name, timestamp))
-        .to_str()
-        .expect("Failed to create valid path")
-        .to_string();
-    let file_path_clone = file_path.clone();
-    // Run FFmpeg in a separate task
-    if !skip_encoding {
-        encode_single_audio(
-            bytemuck::cast_slice(audio),
-            sample_rate,
-            1,
-            &file_path.into(),
-        )?;
-    }
-    Ok(file_path_clone)
-}
-
-/// Write transcript text to a file alongside the recording (legacy plain text format)
-pub fn write_transcript_to_file(
-    transcript_text: &str,
-    output_path: &PathBuf,
-    meeting_name: Option<&str>,
-) -> Result<String> {
-    let timestamp = Utc::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-
-    // Create meeting folder if meeting name is provided (same logic as audio)
-    let final_output_path = if let Some(name) = meeting_name {
-        let sanitized_meeting_name = sanitize_filename(name);
-        let meeting_folder = output_path.join(&sanitized_meeting_name);
-
-        // Create the meeting folder if it doesn't exist
-        if !meeting_folder.exists() {
-            std::fs::create_dir_all(&meeting_folder)?;
-        }
-
-        meeting_folder
-    } else {
-        output_path.clone()
-    };
-
-    let file_path = final_output_path.join(format!("transcript_{}.txt", timestamp));
-
-    // Write transcript to file
-    std::fs::write(&file_path, transcript_text)?;
-
-    Ok(file_path.to_string_lossy().to_string())
-}
-
-/// Write structured transcript with timestamps to JSON file
-pub fn write_transcript_json_to_file(
-    segments: &[super::recording_saver::TranscriptSegment],
-    output_path: &PathBuf,
-    meeting_name: Option<&str>,
-    audio_filename: &str,
-    recording_duration: f64,
-) -> Result<String> {
-    use serde_json::json;
-
-    let timestamp = Utc::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-
-    // Create meeting folder if meeting name is provided
-    let final_output_path = if let Some(name) = meeting_name {
-        let sanitized_meeting_name = sanitize_filename(name);
-        let meeting_folder = output_path.join(&sanitized_meeting_name);
-
-        if !meeting_folder.exists() {
-            std::fs::create_dir_all(&meeting_folder)?;
-        }
-
-        meeting_folder
-    } else {
-        output_path.clone()
-    };
-
-    let file_path = final_output_path.join(format!("transcript_{}.json", timestamp));
-
-    // Create structured JSON transcript
-    let transcript_json = json!({
-        "version": "1.0",
-        "recording_duration": recording_duration,
-        "audio_file": audio_filename,
-        "sample_rate": 48000,
-        "created_at": Utc::now().to_rfc3339(),
-        "meeting_name": meeting_name,
-        "segments": segments,
-    });
-
-    // Write JSON to file with pretty formatting
-    let json_string = serde_json::to_string_pretty(&transcript_json)?;
-    std::fs::write(&file_path, json_string)?;
-
-    Ok(file_path.to_string_lossy().to_string())
-}
-
 #[cfg(test)]
 mod terminal_drain_tests {
     use super::*;
+
+    #[test]
+    fn mono_conversion_ignores_auxiliary_channels() {
+        let frames = [0.75, 0.25, -1.0, -0.5, 0.0, 1.0];
+        assert_eq!(audio_to_mono(&frames, 3), vec![0.5, -0.25]);
+    }
 
     #[test]
     fn limiter_keeps_every_sample_without_delay() {
@@ -723,6 +467,22 @@ mod terminal_drain_tests {
         for length in [1, 127, 480, 1457] {
             let input = vec![0.25; length];
             assert_eq!(normalizer.normalize_loudness(&input).len(), length);
+        }
+    }
+
+    #[test]
+    fn fft_resample_preserves_full_length_and_tail_for_exact_and_partial_blocks() {
+        for len in [4096usize, 5000, 9600, 48000] {
+            let input: Vec<f32> = (0..len)
+                .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48000.0).sin() * 0.5)
+                .collect();
+            let output = resample(&input, 48000, 16000).unwrap();
+            let expected = ((len as f64) * (16000.0 / 48000.0)).round() as usize;
+            assert_eq!(output.len(), expected, "length mismatch for input len={len}");
+            // Verify tail energy is preserved (not truncated/zeroed by un-flushed FFT delay).
+            let tail = &output[output.len() - 64..];
+            let tail_rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
+            assert!(tail_rms > 0.2, "tail was dropped for input len={len}, rms={tail_rms}");
         }
     }
 }

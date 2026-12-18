@@ -46,38 +46,15 @@ struct MonitoredDevice {
 
 impl MonitoredDevice {
     fn new(name: String, device_type: DeviceMonitorType) -> Self {
-        // Heuristic: check if device name contains bluetooth-related keywords
-        let is_bluetooth = name.to_lowercase().contains("airpods")
-            || name.to_lowercase().contains("bluetooth")
-            || name.to_lowercase().contains("bluez")
-            || name.to_lowercase().contains("wireless");
-
-        Self {
-            name,
-            device_type,
-            consecutive_missing: 0,
-            is_bluetooth,
-        }
+        let lower = name.to_lowercase();
+        let is_bluetooth = ["airpods", "bluetooth", "bluez", "wireless"]
+            .iter()
+            .any(|kw| lower.contains(kw));
+        Self { name, device_type, consecutive_missing: 0, is_bluetooth }
     }
 
-    /// Get appropriate disconnect threshold based on device type
     fn disconnect_threshold(&self) -> u32 {
-        // Bluetooth devices get more grace period (they can briefly disconnect)
-        if self.is_bluetooth {
-            3 // 3 polling cycles (6-15 seconds)
-        } else {
-            2 // 2 polling cycles (4-10 seconds)
-        }
-    }
-
-    /// Get appropriate reconnect check interval
-    #[allow(dead_code)]
-    fn reconnect_interval(&self) -> Duration {
-        if self.is_bluetooth {
-            Duration::from_secs(5) // Check every 5s for Bluetooth
-        } else {
-            Duration::from_secs(3) // Check every 3s for wired devices
-        }
+        if self.is_bluetooth { 3 } else { 2 }
     }
 }
 
@@ -284,14 +261,13 @@ impl AudioDeviceMonitor {
         device_change_notify: Arc<tokio::sync::Notify>,
         device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
     ) {
-        let mut last_device_list = Vec::new();
-        let check_interval = Duration::from_secs(2); // Poll every 2 seconds
+        let mut last_device_count: Option<usize> = None;
+        let mut check_interval = Duration::from_secs(2);
 
         #[cfg(target_os = "macos")]
         let _listener_guard = register_device_change_listeners(device_change_notify.clone());
 
         loop {
-            // Check for stop signal with timeout
             tokio::select! {
                 _ = stop_signal.notified() => {
                     info!("Device monitor received stop signal");
@@ -299,28 +275,18 @@ impl AudioDeviceMonitor {
                 }
                 _ = device_change_notify.notified() => {
                     debug!("Device monitor woken by Core Audio callback — checking devices immediately");
-                    // Fall through to poll/diff below
                 }
-                _ = tokio::time::sleep(check_interval) => {
-                    // Continue with monitoring check
-                }
+                _ = tokio::time::sleep(check_interval) => {}
             }
 
-            // Get current device list
             let current_devices = match list_audio_devices().await {
                 Ok(devices) => devices,
                 Err(e) => {
-                    error!("Failed to list audio devices: {}", e);
+                    error!("Failed to list audio devices: {e}");
                     continue;
                 }
             };
 
-            // Check for hot-swap device update from the mailbox.
-            // If a hot-swap completed since our last cycle, update our tracked
-            // devices so we stop polling for the dead ones and start watching
-            // the fallback devices instead. Rebuilding via MonitoredDevice::new
-            // re-derives is_bluetooth from the new name and resets
-            // consecutive_missing.
             if let Ok(mut mailbox) = device_update_mailbox.lock() {
                 if let Some((new_mic_name, new_system_name)) = mailbox.take() {
                     #[cfg(target_os = "linux")]
@@ -353,56 +319,46 @@ impl AudioDeviceMonitor {
                 }
             }
 
-            // Check if device list changed
-            if current_devices.len() != last_device_list.len() {
-                debug!("Device list changed: {} -> {} devices",
-                       last_device_list.len(), current_devices.len());
-                let _ = event_sender.send(DeviceEvent::DeviceListChanged);
+            if last_device_count != Some(current_devices.len()) {
+                if let Some(prev) = last_device_count {
+                    debug!("Device list changed: {prev} -> {} devices", current_devices.len());
+                }
+                if last_device_count.is_some() || !current_devices.is_empty() {
+                    let _ = event_sender.send(DeviceEvent::DeviceListChanged);
+                }
+                last_device_count = Some(current_devices.len());
             }
-            last_device_list = current_devices.clone();
 
-            // Check each monitored device
             for monitored in &mut monitored_devices {
                 let device_found = current_devices.iter().any(|d| {
                     #[cfg(target_os = "linux")]
-                    { d.name == monitored.name && d.device_type == match monitored.device_type {
-                        DeviceMonitorType::Microphone => super::devices::DeviceType::Input,
-                        DeviceMonitorType::SystemAudio => super::devices::DeviceType::Output,
-                    } }
+                    {
+                        d.name == monitored.name && d.device_type == match monitored.device_type {
+                            DeviceMonitorType::Microphone => super::devices::DeviceType::Input,
+                            DeviceMonitorType::SystemAudio => super::devices::DeviceType::Output,
+                        }
+                    }
                     #[cfg(not(target_os = "linux"))]
                     { d.name == monitored.name }
                 });
 
                 if device_found {
-                    // Device is present
                     if monitored.consecutive_missing > 0 {
-                        // Device has reconnected!
-                        info!("✅ Device '{}' reconnected after {} missing checks",
-                              monitored.name, monitored.consecutive_missing);
-
+                        info!("Device '{}' reconnected after {} missing checks", monitored.name, monitored.consecutive_missing);
                         let _ = event_sender.send(DeviceEvent::DeviceReconnected {
                             device_name: monitored.name.clone(),
                             device_type: monitored.device_type.clone(),
                         });
-
                         monitored.consecutive_missing = 0;
                     }
                 } else {
-                    // Device is missing
                     monitored.consecutive_missing += 1;
-
-                    debug!("⚠️ Device '{}' missing for {} checks (threshold: {})",
-                          monitored.name, monitored.consecutive_missing,
-                          monitored.disconnect_threshold());
-
-                    // Re-fire every `threshold` cycles while the device is still missing. A
-                    // successful hot-swap retargets us via the mailbox (resets the counter); a
-                    // FAILED swap leaves the dead device tracked, so this re-fire is what retries
-                    // it. Total attempts are bounded in trigger_mic_fallback_to_default. (P1 #2)
+                    debug!(
+                        "Device '{}' missing for {} checks (threshold: {})",
+                        monitored.name, monitored.consecutive_missing, monitored.disconnect_threshold()
+                    );
                     if monitored.consecutive_missing % monitored.disconnect_threshold() == 0 {
-                        warn!("❌ Device '{}' ({:?}) disconnected!",
-                              monitored.name, monitored.device_type);
-
+                        warn!("Device '{}' ({:?}) disconnected!", monitored.name, monitored.device_type);
                         let _ = event_sender.send(DeviceEvent::DeviceDisconnected {
                             device_name: monitored.name.clone(),
                             device_type: monitored.device_type.clone(),
@@ -411,17 +367,14 @@ impl AudioDeviceMonitor {
                 }
             }
 
-            // Adjust check interval based on device states
-            // If any device is missing, check more frequently
-            let has_missing = monitored_devices.iter().any(|d| d.consecutive_missing > 0);
-            let next_interval = if has_missing {
-                Duration::from_secs(2) // Fast polling when device missing
+            let next_interval = if monitored_devices.iter().any(|d| d.consecutive_missing > 0) {
+                Duration::from_secs(2)
             } else {
-                Duration::from_secs(5) // Slower polling when all devices present
+                Duration::from_secs(5)
             };
-
             if next_interval != check_interval {
                 debug!("Adjusting monitor interval to {:?}", next_interval);
+                check_interval = next_interval;
             }
         }
     }
