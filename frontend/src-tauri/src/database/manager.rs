@@ -2,7 +2,24 @@ use sqlx::{migrate::MigrateDatabase, Result, Sqlite, SqlitePool, Transaction};
 use std::fs;
 use std::path::Path;
 
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use std::time::Duration;
+
 use super::recovery;
+
+/// Connection options for the core database. The app sets WAL mode itself
+/// because sqlx keeps the journal mode stored in the file, and a new database
+/// would otherwise use the rollback journal, where a write blocks every read.
+/// `synchronous = FULL` syncs the WAL at each commit, so a saved meeting
+/// survives a power loss. `NORMAL` was measured and gave no gain, because the
+/// app commits only a few times per meeting.
+pub(crate) fn tuned_sqlite_options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Full)
+        .busy_timeout(Duration::from_secs(5))
+}
 
 #[derive(Clone)]
 pub struct DatabaseManager {
@@ -45,7 +62,9 @@ impl DatabaseManager {
             .await
             .map_err(sqlx::Error::Protocol)?;
 
-        let pool = SqlitePool::connect(tauri_db_path).await?;
+        let pool = SqlitePoolOptions::new()
+            .connect_with(tuned_sqlite_options(Path::new(tauri_db_path)))
+            .await?;
 
         if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
             // Close before returning so no connection still has the file open if
@@ -205,7 +224,7 @@ impl DatabaseManager {
 mod tests {
     use super::*;
     use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-    use sqlx::{ConnectOptions, Connection};
+    use sqlx::{ConnectOptions, Connection, Row};
     use std::path::PathBuf;
 
     async fn connect(path: &Path) -> SqliteConnection {
@@ -237,6 +256,38 @@ mod tests {
         let mut connection = connect(path).await;
         run(&mut connection, "PRAGMA journal_mode=WAL").await;
         connection.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn every_core_connection_uses_the_tuned_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("meeting_minutes.sqlite");
+        let missing_legacy = dir.path().join("meeting_minutes.db");
+        let manager = DatabaseManager::new(&database.to_string_lossy(), &missing_legacy.to_string_lossy())
+            .await
+            .unwrap();
+        // Two connections held at once prove the options apply to the whole pool.
+        let mut first = manager.pool().acquire().await.unwrap();
+        let mut second = manager.pool().acquire().await.unwrap();
+        for connection in [&mut *first, &mut *second] {
+            for (pragma, expected) in [
+                ("journal_mode", "wal"),
+                ("synchronous", "2"),
+                ("busy_timeout", "5000"),
+                ("foreign_keys", "1"),
+            ] {
+                let row = sqlx::query(&format!("PRAGMA {pragma}"))
+                    .fetch_one(&mut *connection)
+                    .await
+                    .unwrap();
+                let value = row
+                    .try_get::<i64, _>(0)
+                    .map(|number| number.to_string())
+                    .or_else(|_| row.try_get::<String, _>(0))
+                    .unwrap();
+                assert_eq!(value, expected, "PRAGMA {pragma}");
+            }
+        }
     }
 
     async fn meeting_count(manager: &DatabaseManager) -> i64 {
