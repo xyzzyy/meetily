@@ -341,56 +341,6 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
 
     let ratio = to_sample_rate as f64 / from_sample_rate as f64;
 
-    // Adaptive parameters based on sample rate ratio
-    let (sinc_len, interpolation_type, oversampling) = if ratio >= 2.0 {
-        // Large upsampling (e.g., 8kHz → 16kHz, 16kHz → 48kHz, 24kHz → 48kHz)
-        // Needs high quality to avoid artifacts
-        debug!("High-quality upsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            512,                              // Longer sinc for smoother interpolation
-            SincInterpolationType::Cubic,     // Cubic for best quality
-            512,                              // Higher oversampling
-        )
-    } else if ratio >= 1.5 {
-        // Moderate upsampling (e.g., 32kHz → 48kHz)
-        debug!("Moderate upsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            384,
-            SincInterpolationType::Cubic,
-            384,
-        )
-    } else if ratio > 1.0 {
-        // Small upsampling (e.g., 44.1kHz → 48kHz)
-        debug!("Small upsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            256,
-            SincInterpolationType::Linear,
-            256,
-        )
-    } else if ratio <= 0.5 {
-        // Large downsampling (e.g., 48kHz → 16kHz, 48kHz → 8kHz)
-        // Needs strong anti-aliasing
-        debug!("Anti-aliased downsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            512,                              // Longer sinc for anti-aliasing
-            SincInterpolationType::Cubic,     // Cubic for quality
-            512,
-        )
-    } else {
-        // Moderate downsampling (e.g., 48kHz → 24kHz, 48kHz → 32kHz)
-        debug!("Moderate downsampling: {}Hz → {}Hz (ratio: {:.2}x)",
-               from_sample_rate, to_sample_rate, ratio);
-        (
-            384,
-            SincInterpolationType::Linear,
-            384,
-        )
-    };
-
     // Fast FFT-based anti-aliased resampling for standard fixed ratios (5x-10x faster than SincFixedIn).
     if input.len() >= 4096 {
         if let Ok(mut fft_resampler) = FftFixedIn::<f32>::new(
@@ -445,11 +395,24 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
         }
     }
 
+    // Sinc fallback for ratios the FFT resampler cannot take. Large up- or
+    // downsampling (8 kHz -> 16 kHz, 48 kHz -> 16 kHz) needs the longest
+    // filter to avoid artifacts and aliasing; small steps such as
+    // 44.1 kHz -> 48 kHz can use a shorter linear one.
+    let (sinc_len, interpolation) = if ratio >= 2.0 || ratio <= 0.5 {
+        (512, SincInterpolationType::Cubic)
+    } else if ratio >= 1.5 {
+        (384, SincInterpolationType::Cubic)
+    } else if ratio > 1.0 {
+        (256, SincInterpolationType::Linear)
+    } else {
+        (384, SincInterpolationType::Linear)
+    };
     let params = SincInterpolationParameters {
         sinc_len,
         f_cutoff: 0.95,                      // Preserve most of the frequency content
-        interpolation: interpolation_type,
-        oversampling_factor: oversampling,
+        interpolation,
+        oversampling_factor: sinc_len,
         window: WindowFunction::BlackmanHarris2,  // Best window for audio
     };
 
