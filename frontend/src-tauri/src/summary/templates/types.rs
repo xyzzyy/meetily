@@ -114,6 +114,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validation_rejects_empty_names_and_unknown_formats() {
+        let mut template: Template =
+            serde_json::from_str(super::super::defaults::STANDARD_MEETING).unwrap();
+        template.sections[0].format = "invalid".into();
+        assert!(template.validate().unwrap_err().contains("invalid format"));
+        template.name.clear();
+        assert_eq!(
+            template.validate().unwrap_err(),
+            "Template name cannot be empty"
+        );
+    }
+
+    #[test]
     fn test_validate_valid_template() {
         let template = Template {
             name: "Test Template".to_string(),

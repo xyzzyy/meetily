@@ -34,11 +34,6 @@ pub struct Meeting {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct SearchRequest {
-    pub query: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
 pub struct TranscriptSearchResult {
     pub id: String,
     pub title: String,
@@ -80,41 +75,11 @@ pub struct ModelConfig {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct SaveModelConfigRequest {
-    pub provider: String,
-    pub model: String,
-    #[serde(rename = "whisperModel")]
-    pub whisper_model: String,
-    #[serde(rename = "apiKey")]
-    pub api_key: Option<String>,
-    #[serde(rename = "ollamaEndpoint")]
-    pub ollama_endpoint: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct GetApiKeyRequest {
-    pub provider: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
 pub struct TranscriptConfig {
     pub provider: String,
     pub model: String,
     #[serde(rename = "apiKey")]
     pub api_key: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveTranscriptConfigRequest {
-    pub provider: String,
-    pub model: String,
-    #[serde(rename = "apiKey")]
-    pub api_key: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DeleteMeetingRequest {
-    pub meeting_id: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -126,12 +91,11 @@ pub struct MeetingDetails {
     pub transcripts: Vec<MeetingTranscript>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct MeetingTranscript {
     pub id: String,
     pub text: String,
     pub timestamp: String,
-    // Recording-relative timestamps for audio-transcript synchronization
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_start_time: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -150,10 +114,31 @@ pub struct MeetingTranscript {
     pub diarization_confidence: Option<f64>,
 }
 
-fn apply_speaker_metadata(
+impl From<crate::database::models::Transcript> for MeetingTranscript {
+    fn from(row: crate::database::models::Transcript) -> Self {
+        Self {
+            id: row.id,
+            text: row.transcript,
+            timestamp: row.timestamp,
+            audio_start_time: row.audio_start_time,
+            audio_end_time: row.audio_end_time,
+            duration: row.duration,
+            ..Self::default()
+        }
+    }
+}
+
+async fn enrich_with_speaker_metadata(
+    speaker_pool: &sqlx::SqlitePool,
     transcripts: &mut [MeetingTranscript],
-    metadata: Vec<crate::database::repositories::diarization::TranscriptSpeakerMetadata>,
-) {
+) -> Result<(), String> {
+    let ids: Vec<_> = transcripts.iter().map(|t| t.id.clone()).collect();
+    let metadata = crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
+        speaker_pool,
+        &ids,
+    )
+    .await
+    .map_err(|error| format!("Failed to retrieve speaker metadata: {error}"))?;
     let by_id: HashMap<_, _> = metadata
         .into_iter()
         .map(|item| (item.transcript_id.clone(), item))
@@ -176,6 +161,7 @@ fn apply_speaker_metadata(
         transcript.diarization_method = item.diarization_method.clone();
         transcript.diarization_confidence = item.diarization_confidence;
     }
+    Ok(())
 }
 
 /// Meeting metadata without transcripts (for pagination)
@@ -197,47 +183,7 @@ pub struct PaginatedTranscriptsResponse {
     pub has_more: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveMeetingTitleRequest {
-    pub meeting_id: String,
-    pub title: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveMeetingSummaryRequest {
-    pub meeting_id: String,
-    pub summary: serde_json::Value,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveTranscriptRequest {
-    pub meeting_title: String,
-    pub transcripts: Vec<TranscriptSegment>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TranscriptSegment {
-    pub id: String,
-    pub text: String,
-    pub timestamp: String,
-    // NEW: Recording-relative timestamps for playback synchronization
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_start_time: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_end_time: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration: Option<f64>,
-    pub speaker_id: Option<String>,
-    pub speaker_label: Option<String>,
-    pub speaker_profile_id: Option<String>,
-    pub speaker_source: Option<String>,
-    pub speaker_color: Option<String>,
-    pub is_overlap: Option<bool>,
-    pub candidate_speaker_ids: Option<Vec<String>>,
-    pub diarization_status: Option<String>,
-    pub diarization_method: Option<String>,
-    pub diarization_confidence: Option<f64>,
-}
+pub type TranscriptSegment = MeetingTranscript;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Profile {
@@ -883,42 +829,17 @@ pub async fn api_get_meeting<R: Runtime>(
     _app: AppHandle<R>,
     meeting_id: String,
     state: tauri::State<'_, AppState>,
-    auth_token: Option<String>,
+    _auth_token: Option<String>,
 ) -> Result<MeetingDetails, String> {
-    log_info!(
-        "api_get_meeting called(native) for meeting_id: {}, auth_token: {}",
-        meeting_id,
-        auth_token.is_some()
-    );
-
-    let pool = state.db_manager.pool();
-
-    match MeetingsRepository::get_meeting(pool, &meeting_id).await {
-        Ok(Some(mut meeting)) => {
-            let ids = meeting
-                .transcripts
-                .iter()
-                .map(|transcript| transcript.id.clone())
-                .collect::<Vec<_>>();
-            let metadata = crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-                state.speaker_store.pool(),
-                &ids,
-            )
-            .await
-            .map_err(|error| format!("Failed to retrieve speaker metadata: {error}"))?;
-            apply_speaker_metadata(&mut meeting.transcripts, metadata);
-            log_info!("Successfully retrieved meeting {}", meeting_id);
-            Ok(meeting)
-        }
-        Ok(None) => {
-            log_warn!("Meeting not found: {}", meeting_id);
-            Err(format!("Meeting not found: {}", meeting_id))
-        }
-        Err(e) => {
+    let mut meeting = MeetingsRepository::get_meeting(state.db_manager.pool(), &meeting_id)
+        .await
+        .map_err(|e| {
             log_error!("Error retrieving meeting {}: {}", meeting_id, e);
-            Err(format!("Failed to retrieve meeting: {}", e))
-        }
-    }
+            format!("Failed to retrieve meeting: {}", e)
+        })?
+        .ok_or_else(|| format!("Meeting not found: {}", meeting_id))?;
+    enrich_with_speaker_metadata(state.speaker_store.pool(), &mut meeting.transcripts).await?;
+    Ok(meeting)
 }
 
 /// Get meeting metadata without transcripts (for pagination)
@@ -966,78 +887,15 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
     offset: i64,
     state: tauri::State<'_, AppState>,
 ) -> Result<PaginatedTranscriptsResponse, String> {
-    log_info!(
-        "api_get_meeting_transcripts called for meeting_id: {}, limit: {}, offset: {}",
-        meeting_id,
-        limit,
-        offset
-    );
-
-    let pool = state.db_manager.pool();
-
-    match MeetingsRepository::get_meeting_transcripts_paginated(pool, &meeting_id, limit, offset)
-        .await
-    {
-        Ok((transcripts, total_count)) => {
-            log_info!(
-                "Successfully retrieved {} transcripts for meeting {} (total: {})",
-                transcripts.len(),
-                meeting_id,
-                total_count
-            );
-
-            // Convert Transcript to MeetingTranscript
-            let mut meeting_transcripts = transcripts
-                .into_iter()
-                .map(|t| MeetingTranscript {
-                    id: t.id,
-                    text: t.transcript,
-                    timestamp: t.timestamp,
-                    audio_start_time: t.audio_start_time,
-                    audio_end_time: t.audio_end_time,
-                    duration: t.duration,
-                    speaker_id: None,
-                    speaker_label: None,
-                    speaker_profile_id: None,
-                    speaker_source: None,
-                    speaker_color: None,
-                    is_overlap: None,
-                    candidate_speaker_ids: None,
-                    diarization_status: None,
-                    diarization_method: None,
-                    diarization_confidence: None,
-                })
-                .collect::<Vec<_>>();
-
-            let ids = meeting_transcripts
-                .iter()
-                .map(|transcript| transcript.id.clone())
-                .collect::<Vec<_>>();
-            let metadata = crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-                state.speaker_store.pool(),
-                &ids,
-            )
+    let (transcripts, total_count) =
+        MeetingsRepository::get_meeting_transcripts_paginated(state.db_manager.pool(), &meeting_id, limit, offset)
             .await
-            .map_err(|error| format!("Failed to retrieve speaker metadata: {error}"))?;
-            apply_speaker_metadata(&mut meeting_transcripts, metadata);
+            .map_err(|e| format!("Failed to retrieve transcripts: {}", e))?;
 
-            let has_more = (offset + meeting_transcripts.len() as i64) < total_count;
-
-            Ok(PaginatedTranscriptsResponse {
-                transcripts: meeting_transcripts,
-                total_count,
-                has_more,
-            })
-        }
-        Err(e) => {
-            log_error!(
-                "Error retrieving transcripts for meeting {}: {}",
-                meeting_id,
-                e
-            );
-            Err(format!("Failed to retrieve transcripts: {}", e))
-        }
-    }
+    let mut meeting_transcripts: Vec<_> = transcripts.into_iter().map(MeetingTranscript::from).collect();
+    enrich_with_speaker_metadata(state.speaker_store.pool(), &mut meeting_transcripts).await?;
+    let has_more = (offset + meeting_transcripts.len() as i64) < total_count;
+    Ok(PaginatedTranscriptsResponse { transcripts: meeting_transcripts, total_count, has_more })
 }
 
 #[tauri::command]

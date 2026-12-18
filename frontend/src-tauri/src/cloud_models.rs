@@ -1,0 +1,414 @@
+use once_cell::sync::{Lazy, OnceCell};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::RwLock;
+use std::time::{Duration, Instant};
+use tauri::command;
+
+const CACHE_TTL: Duration = Duration::from_secs(300);
+
+// Keep at most one list per provider. Never return a previous account's models.
+struct CachedList<T> {
+    key_hash: [u8; 32],
+    items: Vec<T>,
+    fetched_at: Instant,
+}
+
+type ModelCache<T> = RwLock<Option<CachedList<T>>>;
+
+fn cached<T: Clone>(cache: &ModelCache<T>, key_hash: &[u8; 32]) -> Option<Vec<T>> {
+    let guard = cache.read().ok()?;
+    let entry = guard.as_ref()?;
+    (entry.key_hash == *key_hash && entry.fetched_at.elapsed() < CACHE_TTL)
+        .then(|| entry.items.clone())
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct OpenAIModel {
+    pub id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AnthropicModel {
+    pub id: String,
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct GroqModel {
+    pub id: String,
+    pub owned_by: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiListResponse<T> {
+    data: Vec<T>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BasicApiModel {
+    id: String,
+    display_name: Option<String>,
+    owned_by: Option<String>,
+}
+
+static OPENAI_CACHE: Lazy<ModelCache<OpenAIModel>> = Lazy::new(Default::default);
+static ANTHROPIC_CACHE: Lazy<ModelCache<AnthropicModel>> = Lazy::new(Default::default);
+static GROQ_CACHE: Lazy<ModelCache<GroqModel>> = Lazy::new(Default::default);
+
+const OPENAI_FALLBACK: &[&str] = &[
+    "gpt-5",
+    "gpt-5-mini",
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-4-turbo",
+    "gpt-3.5-turbo",
+    "gpt-4o-2024-11-20",
+    "gpt-4o-2024-08-06",
+    "gpt-4o-mini-2024-07-18",
+    "gpt-4.1-2025-04-14",
+    "gpt-4.1-nano-2025-04-14",
+    "gpt-4.1-mini-2025-04-14",
+    "o4-mini-2025-04-16",
+    "o3-2025-04-16",
+    "o3-mini-2025-01-31",
+    "o1-2024-12-17",
+    "o1-mini-2024-09-12",
+    "gpt-4-turbo-2024-04-09",
+    "gpt-4-0125-Preview",
+    "gpt-4-vision-preview",
+    "gpt-4-1106-Preview",
+    "gpt-3.5-turbo-0125",
+    "gpt-3.5-turbo-1106",
+];
+
+const ANTHROPIC_FALLBACK: &[(&str, &str)] = &[
+    ("claude-sonnet-4-5-20250929", "Claude 4.5 Sonnet"),
+    ("claude-haiku-4-5-20251001", "Claude 4.5 Haiku"),
+    ("claude-opus-4-1-20250805", "Claude 4.1 Opus"),
+    ("claude-sonnet-4-20250514", "Claude 4 Sonnet"),
+];
+
+const GROQ_FALLBACK: &[&str] = &["llama-3.3-70b-versatile"];
+
+async fn fetch_cached_models<T, F>(
+    provider: &str,
+    url: &str,
+    api_key: Option<String>,
+    authorize: impl FnOnce(reqwest::RequestBuilder, &str) -> reqwest::RequestBuilder,
+    cache: &ModelCache<T>,
+    fallback: impl Fn() -> Vec<T>,
+    map_item: F,
+) -> Result<Vec<T>, String>
+where
+    T: Clone,
+    F: Fn(BasicApiModel) -> Option<T>,
+{
+    let Some(key) = api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+    else {
+        return Ok(fallback());
+    };
+    let key_hash = Sha256::digest(key.as_bytes()).into();
+    if let Some(cached) = cached(cache, &key_hash) {
+        return Ok(cached);
+    }
+
+    let Ok(client) = model_client() else {
+        return Ok(fallback());
+    };
+    let req = client
+        .get(url)
+        .timeout(Duration::from_secs(5));
+    let req = authorize(req, &key);
+    let resp = match req.send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            log::warn!(
+                "{provider} API returned status {}. Using fallback models.",
+                r.status()
+            );
+            return Ok(fallback());
+        }
+        Err(e) => {
+            log::warn!("Failed to fetch {provider} models: {e}. Using fallback.");
+            return Ok(fallback());
+        }
+    };
+
+    let parsed: ApiListResponse<BasicApiModel> = match resp.json().await {
+        Ok(data) => data,
+        Err(e) => {
+            log::warn!("Failed to parse {provider} response: {e}. Using fallback.");
+            return Ok(fallback());
+        }
+    };
+
+    let models: Vec<T> = parsed.data.into_iter().filter_map(map_item).collect();
+    if models.is_empty() {
+        return Ok(fallback());
+    }
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some(CachedList {
+            key_hash,
+            items: models.clone(),
+            fetched_at: Instant::now(),
+        });
+    }
+    Ok(models)
+}
+
+#[command]
+pub async fn get_openai_models(api_key: Option<String>) -> Result<Vec<OpenAIModel>, String> {
+    fetch_cached_models(
+        "openai",
+        "https://api.openai.com/v1/models",
+        api_key,
+        |req, key| req.bearer_auth(key),
+        &OPENAI_CACHE,
+        || {
+            OPENAI_FALLBACK
+                .iter()
+                .map(|id| OpenAIModel {
+                    id: (*id).to_string(),
+                })
+                .collect()
+        },
+        |m| {
+            let id = m.id.to_lowercase();
+            let ok = (id.starts_with("gpt-")
+                || id.starts_with("o1-")
+                || id.starts_with("o3-")
+                || id.starts_with("o4-")
+                || id.starts_with("chatgpt-"))
+                && ![
+                    "embedding",
+                    "tts",
+                    "whisper",
+                    "dall-e",
+                    "babbage",
+                    "davinci",
+                    "instruct",
+                    "realtime",
+                    "audio",
+                ]
+                .iter()
+                .any(|excl| id.contains(excl));
+            ok.then_some(OpenAIModel { id: m.id })
+        },
+    )
+    .await
+}
+
+#[command]
+pub async fn get_anthropic_models(api_key: Option<String>) -> Result<Vec<AnthropicModel>, String> {
+    fetch_cached_models(
+        "anthropic",
+        "https://api.anthropic.com/v1/models",
+        api_key,
+        |req, key| {
+            req.header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01")
+        },
+        &ANTHROPIC_CACHE,
+        || {
+            ANTHROPIC_FALLBACK
+                .iter()
+                .map(|(id, name)| AnthropicModel {
+                    id: (*id).to_string(),
+                    display_name: Some((*name).to_string()),
+                })
+                .collect()
+        },
+        |m| {
+            m.id.to_lowercase()
+                .starts_with("claude-")
+                .then_some(AnthropicModel {
+                    id: m.id,
+                    display_name: m.display_name,
+                })
+        },
+    )
+    .await
+}
+
+#[command]
+pub async fn get_groq_models(api_key: Option<String>) -> Result<Vec<GroqModel>, String> {
+    fetch_cached_models(
+        "groq",
+        "https://api.groq.com/openai/v1/models",
+        api_key,
+        |req, key| req.bearer_auth(key),
+        &GROQ_CACHE,
+        || {
+            GROQ_FALLBACK
+                .iter()
+                .map(|id| GroqModel {
+                    id: (*id).to_string(),
+                    owned_by: None,
+                })
+                .collect()
+        },
+        |m| {
+            let id = m.id.to_lowercase();
+            let ok = !["whisper", "embed", "guard", "tool-use"]
+                .iter()
+                .any(|excl| id.contains(excl));
+            ok.then_some(GroqModel {
+                id: m.id,
+                owned_by: m.owned_by,
+            })
+        },
+    )
+    .await
+}
+
+/// One client for model discovery, so repeated list requests reuse connections.
+pub(crate) fn model_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceCell<reqwest::Client> = OnceCell::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("Cannot create HTTP client: {e}"))
+    })
+}
+
+// OpenRouter publishes one catalogue for every account, so it needs no key.
+type Catalog = Option<(Instant, Vec<OpenRouterModel>)>;
+
+fn fresh_models(cache: &Catalog) -> Option<Vec<OpenRouterModel>> {
+    let (time, models) = cache.as_ref()?;
+    (time.elapsed() < CACHE_TTL && !models.is_empty()).then(|| models.clone())
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct OpenRouterModel {
+    pub id: String,
+    pub name: String,
+    pub context_length: Option<u32>,
+    pub prompt_price: Option<String>,
+    pub completion_price: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterApiModel {
+    id: String,
+    name: Option<String>,
+    context_length: Option<u32>,
+    #[serde(default)]
+    top_provider: Option<TopProvider>,
+    #[serde(default)]
+    pricing: Option<Pricing>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TopProvider {
+    context_length: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct Pricing {
+    prompt: Option<String>,
+    completion: Option<String>,
+}
+
+#[command]
+pub async fn get_openrouter_models() -> Result<Vec<OpenRouterModel>, String> {
+    // Only this public catalogue is shared. Local model lists can depend on credentials.
+    static CACHE: tokio::sync::Mutex<Catalog> = tokio::sync::Mutex::const_new(None);
+    let mut cache = CACHE.lock().await;
+    if let Some(models) = fresh_models(&cache) {
+        return Ok(models);
+    }
+    let response = model_client()?
+        .get("https://openrouter.ai/api/v1/models")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to make HTTP request: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "HTTP request failed with status: {}",
+            response.status()
+        ));
+    }
+
+    let api_response: ApiListResponse<OpenRouterApiModel> = response
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse JSON response: {}", e))?;
+
+    let models: Vec<_> = api_response
+        .data
+        .into_iter()
+        .map(|m| OpenRouterModel {
+            id: m.id,
+            name: m.name.unwrap_or_else(|| "Unknown".to_string()),
+            context_length: m
+                .top_provider
+                .as_ref()
+                .and_then(|tp| tp.context_length)
+                .or(m.context_length),
+            prompt_price: m.pricing.as_ref().and_then(|p| p.prompt.clone()),
+            completion_price: m.pricing.as_ref().and_then(|p| p.completion.clone()),
+        })
+        .collect();
+
+    *cache = Some((Instant::now(), models.clone()));
+    Ok(models)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_rejects_other_accounts_and_expired_entries() {
+        let cache = RwLock::new(Some(CachedList {
+            key_hash: [1; 32],
+            items: vec!["model"],
+            fetched_at: Instant::now(),
+        }));
+        assert_eq!(cached(&cache, &[1; 32]), Some(vec!["model"]));
+        assert!(cached(&cache, &[2; 32]).is_none());
+        cache.write().unwrap().as_mut().unwrap().fetched_at -= CACHE_TTL;
+        assert!(cached(&cache, &[1; 32]).is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_credentials_use_provider_fallbacks() {
+        assert_eq!(
+            get_openai_models(None).await.unwrap()[0].id,
+            OPENAI_FALLBACK[0]
+        );
+        assert_eq!(
+            get_groq_models(Some(" ".into())).await.unwrap()[0].id,
+            GROQ_FALLBACK[0]
+        );
+        assert_eq!(
+            get_anthropic_models(None).await.unwrap()[0]
+                .display_name
+                .as_deref(),
+            Some(ANTHROPIC_FALLBACK[0].1)
+        );
+    }
+
+    #[test]
+    fn public_catalog_expires_and_empty_lists_are_retried() {
+        let model = OpenRouterModel {
+            id: "test".into(),
+            name: "Test".into(),
+            context_length: None,
+            prompt_price: None,
+            completion_price: None,
+        };
+        assert!(fresh_models(&Some((Instant::now(), vec![]))).is_none());
+        let mut cache = Some((Instant::now(), vec![model]));
+        assert_eq!(fresh_models(&cache).unwrap()[0].id, "test");
+        cache.as_mut().unwrap().0 -= CACHE_TTL;
+        assert!(fresh_models(&cache).is_none());
+    }
+}

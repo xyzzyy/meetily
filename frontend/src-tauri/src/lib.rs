@@ -36,7 +36,7 @@ pub(crate) use perf_trace;
 // Re-export async logging macros for external use (removed due to macro conflicts)
 
 // Declare audio module
-pub mod anthropic;
+mod cloud_models;
 pub mod api;
 pub mod audio;
 pub mod config;
@@ -44,14 +44,11 @@ pub mod custom_openai;
 pub mod console_utils;
 pub mod database;
 pub mod diarization;
-pub mod groq;
 pub mod model_storage;
 pub mod doodle;
 pub mod notifications;
 pub mod ollama;
 pub mod onboarding;
-pub mod openai;
-pub mod openrouter;
 pub mod parakeet_engine;
 pub mod funasr_engine;
 pub mod nemotron;
@@ -911,9 +908,9 @@ pub fn run() {
             ollama::pull_ollama_model,
             ollama::delete_ollama_model,
             ollama::get_ollama_model_context,
-            openai::openai::get_openai_models,
-            anthropic::anthropic::get_anthropic_models,
-            groq::groq::get_groq_models,
+            cloud_models::get_openai_models,
+            cloud_models::get_anthropic_models,
+            cloud_models::get_groq_models,
             api::api_get_meetings,
             api::api_search_transcripts,
             api::api_get_profile,
@@ -989,7 +986,7 @@ pub fn run() {
             summary::summary_engine::commands::builtin_ai_is_model_ready,
             summary::summary_engine::commands::builtin_ai_get_available_summary_model,
             summary::summary_engine::commands::builtin_ai_get_recommended_model,
-            openrouter::get_openrouter_models,
+            cloud_models::get_openrouter_models,
             audio::recording_preferences::get_recording_preferences,
             audio::recording_preferences::set_recording_preferences,
             audio::recording_preferences::get_default_recordings_folder_path,

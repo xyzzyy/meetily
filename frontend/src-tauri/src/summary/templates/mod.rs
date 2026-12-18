@@ -53,6 +53,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedded_templates_are_valid_and_discoverable() {
+        let ids = list_template_ids();
+        let builtins = defaults::get_builtin_templates();
+        assert!(!builtins.is_empty());
+        for (id, json) in builtins {
+            let template = validate_and_parse_template(json).unwrap();
+            assert!(!template.name.is_empty() && !template.description.is_empty());
+            assert!(ids.iter().any(|key| key == id));
+            assert_eq!(defaults::get_builtin_template(id), Some(json));
+            get_template(id).unwrap();
+        }
+    }
+
+    #[test]
     fn test_module_integration() {
         // Test that we can load all built-in templates
         let ids = list_template_ids();
