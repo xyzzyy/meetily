@@ -17,6 +17,7 @@ const DOC_AND_META_FILES = new Set([
 const FRONTEND_NATIVE_PATHS = new Set([
   'frontend/scripts/build-diarization-sidecar.js',
   'frontend/scripts/build-funasr-sidecar.js',
+  'frontend/scripts/build-llama-sidecar.js',
   'frontend/src/lib/speaker-colors.json',
 ]);
 

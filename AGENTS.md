@@ -16,7 +16,7 @@ See [architecture and audio pipeline](docs/architecture.md), including [frontend
 
 Use pnpm 9.15.9. Run these commands from `frontend/`:
 
-Before running desktop dev/build commands, complete the [first-run sidecar setup](docs/BUILDING.md#first-run-sidecar-setup). Installing frontend dependencies alone does not stage `llama-helper`.
+`pnpm run tauri:dev` and `pnpm run tauri:build` build the [native helpers](docs/BUILDING.md#native-helpers), including `llama-helper`, before Tauri starts.
 
 | Command | Purpose |
 | --- | --- |
@@ -26,7 +26,7 @@ Before running desktop dev/build commands, complete the [first-run sidecar setup
 
 Use the Tauri app for development and validation; a standalone Next.js server does not exercise native commands, audio, or permissions.
 
-See [build and platform setup](docs/BUILDING.md), [development commands and debugging](docs/BUILDING.md#development-commands-and-debugging), and [GPU acceleration](docs/GPU_ACCELERATION.md) for prerequisites and platform-specific options. After sidecar preparation, prefer the package scripts over clean-run wrappers, which can remove dependencies and generated output.
+See [build and platform setup](docs/BUILDING.md), [development commands and debugging](docs/BUILDING.md#development-commands-and-debugging), and [GPU acceleration](docs/GPU_ACCELERATION.md) for prerequisites and platform-specific options. Prefer the package scripts over clean-run wrappers, which can remove dependencies and generated output.
 
 ## Working in This Repository
 
