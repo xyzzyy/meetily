@@ -26,7 +26,9 @@ on pinned Apple Silicon runners (`macos-15`):
   tests on a Llama binary cache miss before bundling; the Llama helper is built
   with `frontend/scripts/build-llama-sidecar.js`, as in local builds), bundles
   and verifies the
-  ad hoc signed release arm64 `.app` with the standalone `cargo-tauri` CLI,
+  ad hoc signed release arm64 `.app` with the standalone `cargo-tauri` CLI
+  (the `meetily` crate itself is compiled at opt-level 0 to save time;
+  dependencies keep release settings),
   uploads `meetily-macos-arm64-app`, and runs the unpacked `.app` launch and
   setup UI test (`test-macos-app.sh`). Xcode and the Apple SDKs are already
   installed on the runner.

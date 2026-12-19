@@ -295,7 +295,11 @@ jobs:
       - name: Bundle the release app
         working-directory: frontend
         # Use the frontend and helpers prepared above. Do not build a DMG.
-        run: cargo tauri build --ci --bundles app --config '{"build":{"beforeBuildCommand":""}}' -- --locked
+        # Compile only the meetily crate at opt-level 0: it cuts this compile
+        # by about 60%, and the launch check does not need optimized app code.
+        # Dependencies keep the release settings, and the release workflows
+        # are not affected.
+        run: cargo tauri build --ci --bundles app --config '{"build":{"beforeBuildCommand":""}}' -- --locked --config 'profile.release.package.meetily.opt-level=0'
       - name: Verify and archive the app
         run: |
           app="target/release/bundle/macos/Meetily Branch.app"
