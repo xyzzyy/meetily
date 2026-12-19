@@ -65,11 +65,11 @@ pub fn validate_model_file(path: &std::path::Path) -> Result<(), String> {
         return Err("Diarization model path is not a file".to_string());
     }
     let len = metadata.len();
-    if len != EMBEDDING_MODEL_SIZE {
-        return Err(format!(
-            "Diarization model size mismatch: expected {EMBEDDING_MODEL_SIZE}, got {len}"
-        ));
-    }
+    let expected_hash = match len {
+        EMBEDDING_MODEL_SIZE => EMBEDDING_MODEL_SHA256,
+        ORIGINAL_MODEL_SIZE => ORIGINAL_MODEL_SHA256,
+        size => return Err(format!("Unexpected speaker model size ({size} bytes)")),
+    };
     let modified = metadata.modified().ok();
     if let Ok(guard) = verified_model_cache().lock() {
         if let Some((cached_path, cached_len, cached_modified)) = guard.as_ref() {
@@ -80,11 +80,9 @@ pub fn validate_model_file(path: &std::path::Path) -> Result<(), String> {
     }
     let bytes = std::fs::read(path)
         .map_err(|error| format!("Failed to read diarization model: {error}"))?;
-    let expected_hash = match bytes.len() as u64 {
-        EMBEDDING_MODEL_SIZE => EMBEDDING_MODEL_SHA256,
-        ORIGINAL_MODEL_SIZE => ORIGINAL_MODEL_SHA256,
-        size => return Err(format!("Unexpected speaker model size ({size} bytes)")),
-    };
+    if bytes.len() as u64 != len {
+        return Err("Diarization model changed while it was being checked".to_string());
+    }
     let digest = format!("{:x}", Sha256::digest(&bytes));
     if digest != expected_hash {
         return Err("Diarization model checksum mismatch".to_string());
