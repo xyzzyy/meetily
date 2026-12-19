@@ -64,15 +64,17 @@ async function load(meetingId: string, hasMore = false) {
 }
 
 describe('paginated transcript request ownership', () => {
-  test('ignores late A metadata after B finishes and does not start A transcripts', async () => {
+  test('starts both reads together and ignores late A results after B finishes', async () => {
     await show('A');
     const stale = request('metadata', 'A');
+    const stalePage = request('transcripts', 'A');
     await load('B');
+    await resolve(stalePage, page('A'));
     await resolve(stale, metadata('A'));
     expect(state.metadata?.id).toBe('B');
     expect(state.transcripts[0].text).toBe('B');
     expect(state.isLoading).toBe(false);
-    expect(requests.filter(r => r.command === 'api_get_meeting_transcripts' && r.args.meetingId === 'A')).toHaveLength(0);
+    expect(requests.filter(r => r.command === 'api_get_meeting_transcripts' && r.args.meetingId === 'A')).toHaveLength(1);
   });
 
   test('late A transcripts cannot replace B or finish its loading state', async () => {
@@ -95,12 +97,13 @@ describe('paginated transcript request ownership', () => {
     await show('B');
     await show('A');
     await resolve(request('metadata', 'A', 1), { ...metadata('A'), title: 'Current A' });
-    await resolve(request('transcripts', 'A'), page('Current A'));
+    await resolve(request('transcripts', 'A', 1), page('Current A'));
     await resolve(stale, { ...metadata('A'), title: 'Old A' });
+    await resolve(request('transcripts', 'A'), page('Old A'));
     expect(state.metadata?.title).toBe('Current A');
     expect(state.transcripts[0].text).toBe('Current A');
     expect(state.isLoading).toBe(false);
-    expect(requests.filter(r => r.command === 'api_get_meeting_transcripts' && r.args.meetingId === 'A')).toHaveLength(1);
+    expect(requests.filter(r => r.command === 'api_get_meeting_transcripts' && r.args.meetingId === 'A')).toHaveLength(2);
   });
 
   test('a stale failure cannot add an error or clear current loading', async () => {
@@ -149,17 +152,18 @@ describe('paginated transcript request ownership', () => {
     await show(null);
     await show('A');
     await resolve(request('metadata', 'A', 1), metadata('A'));
-    await resolve(request('transcripts', 'A'), page('fresh'));
+    await resolve(request('transcripts', 'A', 1), page('fresh'));
     expect(state.transcripts[0].text).toBe('fresh');
   });
 
-  test('unmount prevents a pending metadata read from starting transcript IPC', async () => {
+  test('unmount ignores both pending reads without starting more IPC', async () => {
     await show('A');
     const stale = request('metadata', 'A');
     await act(async () => { renderer!.unmount(); });
     renderer = undefined;
     await resolve(stale, metadata('A'));
-    expect(requests).toHaveLength(1);
+    await resolve(request('transcripts', 'A'), page('stale'));
+    expect(requests).toHaveLength(2);
   });
 });
 
