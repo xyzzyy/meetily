@@ -44,7 +44,9 @@ runs:
         workspaces: '. -> target'
         shared-key: ${{ inputs.cache-key }}-${{ steps.xcode.outputs.version }}
         cache-workspace-crates: false
-        save-if: true
+        # Save only from pushes to main and staging. Pull requests restore
+        # those caches; a cache saved from a pull request serves only that PR.
+        save-if: ${{ github.event_name == 'push' }}
     - uses: actions/cache@v4
       if: inputs.cache-key != ''
       with:

@@ -19,7 +19,9 @@ on pinned Apple Silicon runners (`macos-15`):
   the normal-usage walkthrough.
 - **Rust unit tests (`macos-15`):** run `--lib` in their own job alongside the
   app build, using lightweight `frontend/out` and sidecar stubs for
-  `tauri_build` and a dedicated Cargo cache.
+  `tauri_build` and a dedicated Cargo cache. The `meetily` crate is compiled
+  at opt-level 0; dependencies keep release settings. Rust caches are saved
+  only from pushes to `main` and `staging`.
 - **macOS app build, helpers, and launch (`macos-15`):** runs only for pull
   requests into `main` (such as `staging` into `main`), pushes to `main` and
   manual runs; pull requests into `staging` and pushes to `staging` skip it. It restores

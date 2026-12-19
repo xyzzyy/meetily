@@ -217,7 +217,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ffmpeg"
           ln -sf "$PWD/frontend/src-tauri/binaries/ffmpeg-aarch64-apple-darwin" "$RUNNER_TEMP/ffmpeg/ffmpeg"
           echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
-      - run: cargo test --locked --release -p meetily --lib
+      # Compile only the meetily crate at opt-level 0, as in the app build.
+      # Dependencies keep the release settings and stay in the cache.
+      - run: cargo test --locked --release -p meetily --lib --config 'profile.release.package.meetily.opt-level=0'
 
   macos-app:
     name: macOS app build, helpers, and launch
