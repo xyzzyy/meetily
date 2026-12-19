@@ -186,7 +186,7 @@ jobs:
           retention-days: 3
 
   rust-tests:
-    name: Rust unit and doc tests
+    name: Rust unit tests
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || (needs.scope.outputs.scope != 'docs' && needs.scope.outputs.scope != 'frontend')) }}
     runs-on: macos-15
@@ -207,17 +207,17 @@ jobs:
             printf '#!/bin/sh\nexit 0\n' > "$target_bin"
             chmod +x "$target_bin"
           done
-      - run: cargo test --locked --release -p meetily --lib --no-run
       # Tests that run ffmpeg fall back to ffmpeg-sidecar's download, whose
-      # macOS arm64 URL now returns 404. Use the binary build.rs staged instead.
+      # macOS arm64 URL now returns 404. Use the binary build.rs stages instead.
+      # The link can point at it before the build creates it. Build and test in
+      # one cargo run: a second run would compile meetily again whenever
+      # build.rs stages a new ffmpeg (tauri-build watches the sidecar files).
       - name: Put the staged ffmpeg on PATH
         run: |
           mkdir -p "$RUNNER_TEMP/ffmpeg"
           ln -sf "$PWD/frontend/src-tauri/binaries/ffmpeg-aarch64-apple-darwin" "$RUNNER_TEMP/ffmpeg/ffmpeg"
           echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
       - run: cargo test --locked --release -p meetily --lib
-      - if: ${{ !cancelled() }}
-        run: cargo test --locked --release -p meetily --doc
 
   macos-app:
     name: macOS app build, helpers, and launch

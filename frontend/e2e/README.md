@@ -7,7 +7,7 @@ The short Node, Python, C++, and Swift checks start at once on `ubuntu-24.04`,
 alongside `scope` (which classifies PR diffs fail-open as `docs`, `frontend`, or
 `all`). On non-docs PRs, frontend unit tests, the production frontend build
 (with `.next/cache`), and—when native/Rust inputs change—stub-decoupled Rust
-unit and doc tests start right away. The macOS app job needs only the frontend
+unit tests start right away. The macOS app job needs only the frontend
 artifact: it restores cached helper binaries (building any missed helper and
 running `llama-helper` tests on a Llama cache miss), bundles and uploads the
 `.app`, and runs the native launch check. A `[chromium, webkit]` browser matrix
