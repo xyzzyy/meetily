@@ -1,11 +1,3 @@
-pub fn format_timestamp(seconds: f64) -> String {
-    let total_seconds = seconds as u64;
-    let hours = total_seconds / 3600;
-    let minutes = (total_seconds % 3600) / 60;
-    let secs = total_seconds % 60;
-    format!("{:02}:{:02}:{:02}", hours, minutes, secs)
-}
-
 pub(crate) const MAX_LOG_RECORD_CHARS: usize = 4_096;
 
 struct CappedLogLine {
@@ -115,6 +107,29 @@ mod tests {
     }
 }
 
+/// Open a folder in the OS file manager, optionally creating it first.
+pub fn open_folder_in_file_manager(
+    path: &std::path::Path,
+    create_if_missing: bool,
+) -> Result<(), String> {
+    if create_if_missing && !path.exists() {
+        std::fs::create_dir_all(path)
+            .map_err(|e| format!("Failed to create directory: {}", e))?;
+    }
+    #[cfg(target_os = "windows")]
+    let cmd = "explorer";
+    #[cfg(target_os = "macos")]
+    let cmd = "open";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let cmd = "xdg-open";
+
+    std::process::Command::new(cmd)
+        .arg(path)
+        .spawn()
+        .map_err(|e| format!("Failed to open folder: {}", e))?;
+    Ok(())
+}
+
 /// Opens macOS System Settings to a specific privacy preference pane
 #[cfg(target_os = "macos")]
 #[tauri::command]
@@ -131,4 +146,4 @@ pub async fn open_system_settings(preference_pane: String) -> Result<(), String>
         .map_err(|e| format!("Failed to open system settings: {}", e))?;
 
     Ok(())
-} 
+}

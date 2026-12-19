@@ -1,10 +1,17 @@
 use crate::api::{MeetingDetails, MeetingTranscript};
 use crate::database::models::{MeetingModel, Transcript};
 use chrono::Utc;
-use sqlx::{Connection, Error as SqlxError, SqliteConnection, SqlitePool};
 use log::{error, info};
+use sqlx::{Error as SqlxError, SqliteConnection, SqlitePool};
 
 pub struct MeetingsRepository;
+
+fn validate_id(meeting_id: &str) -> Result<(), SqlxError> {
+    if meeting_id.trim().is_empty() {
+        return Err(SqlxError::Protocol("meeting_id cannot be empty".into()));
+    }
+    Ok(())
+}
 
 impl MeetingsRepository {
     pub async fn get_meetings(pool: &SqlitePool) -> Result<Vec<MeetingModel>, sqlx::Error> {
@@ -16,14 +23,9 @@ impl MeetingsRepository {
     }
 
     pub async fn delete_meeting(pool: &SqlitePool, meeting_id: &str) -> Result<bool, SqlxError> {
-        if meeting_id.trim().is_empty() {
-            return Err(SqlxError::Protocol(
-                "meeting_id cannot be empty".to_string(),
-            ));
-        }
+        validate_id(meeting_id)?;
 
-        let mut conn = pool.acquire().await?;
-        let mut transaction = conn.begin().await?;
+        let mut transaction = pool.begin().await?;
 
         match delete_meeting_with_transaction(&mut transaction, meeting_id).await {
             Ok(success) => {
@@ -51,14 +53,9 @@ impl MeetingsRepository {
         pool: &SqlitePool,
         meeting_id: &str,
     ) -> Result<Option<MeetingDetails>, SqlxError> {
-        if meeting_id.trim().is_empty() {
-            return Err(SqlxError::Protocol(
-                "meeting_id cannot be empty".to_string(),
-            ));
-        }
+        validate_id(meeting_id)?;
 
-        let mut conn = pool.acquire().await?;
-        let mut transaction = conn.begin().await?;
+        let mut transaction = pool.begin().await?;
 
         // Get meeting details
         let meeting: Option<MeetingModel> = sqlx::query_as(
@@ -68,55 +65,46 @@ impl MeetingsRepository {
         .fetch_optional(&mut *transaction)
         .await?;
 
-        if meeting.is_none() {
+        let Some(meeting) = meeting else {
             transaction.rollback().await?;
             return Err(SqlxError::RowNotFound);
-        }
+        };
+        let transcripts =
+            sqlx::query_as::<_, Transcript>("SELECT * FROM transcripts WHERE meeting_id = ?")
+                .bind(meeting_id)
+                .fetch_all(&mut *transaction)
+                .await?;
+        transaction.commit().await?;
 
-        if let Some(meeting) = meeting {
-            // Get all transcripts for this meeting
-            let transcripts =
-                sqlx::query_as::<_, Transcript>("SELECT * FROM transcripts WHERE meeting_id = ?")
-                    .bind(meeting_id)
-                    .fetch_all(&mut *transaction)
-                    .await?;
+        let meeting_transcripts = transcripts
+            .into_iter()
+            .map(|t| MeetingTranscript {
+                id: t.id,
+                text: t.transcript,
+                timestamp: t.timestamp,
+                audio_start_time: t.audio_start_time,
+                audio_end_time: t.audio_end_time,
+                duration: t.duration,
+                speaker_id: None,
+                speaker_label: None,
+                speaker_profile_id: None,
+                speaker_source: None,
+                speaker_color: None,
+                is_overlap: None,
+                candidate_speaker_ids: None,
+                diarization_status: None,
+                diarization_method: None,
+                diarization_confidence: None,
+            })
+            .collect::<Vec<_>>();
 
-            transaction.commit().await?;
-
-            // Convert Transcript to MeetingTranscript
-            let meeting_transcripts = transcripts
-                .into_iter()
-                .map(|t| MeetingTranscript {
-                    id: t.id,
-                    text: t.transcript,
-                    timestamp: t.timestamp,
-                    audio_start_time: t.audio_start_time,
-                    audio_end_time: t.audio_end_time,
-                    duration: t.duration,
-                    speaker_id: None,
-                    speaker_label: None,
-                    speaker_profile_id: None,
-                    speaker_source: None,
-                    speaker_color: None,
-                    is_overlap: None,
-                    candidate_speaker_ids: None,
-                    diarization_status: None,
-                    diarization_method: None,
-                    diarization_confidence: None,
-                })
-                .collect::<Vec<_>>();
-
-            Ok(Some(MeetingDetails {
-                id: meeting.id,
-                title: meeting.title,
-                created_at: meeting.created_at.0.to_rfc3339(),
-                updated_at: meeting.updated_at.0.to_rfc3339(),
-                transcripts: meeting_transcripts,
-            }))
-        } else {
-            transaction.rollback().await?;
-            Ok(None)
-        }
+        Ok(Some(MeetingDetails {
+            id: meeting.id,
+            title: meeting.title,
+            created_at: meeting.created_at.0.to_rfc3339(),
+            updated_at: meeting.updated_at.0.to_rfc3339(),
+            transcripts: meeting_transcripts,
+        }))
     }
 
     /// Get meeting metadata without transcripts (for pagination)
@@ -124,11 +112,7 @@ impl MeetingsRepository {
         pool: &SqlitePool,
         meeting_id: &str,
     ) -> Result<Option<MeetingModel>, SqlxError> {
-        if meeting_id.trim().is_empty() {
-            return Err(SqlxError::Protocol(
-                "meeting_id cannot be empty".to_string(),
-            ));
-        }
+        validate_id(meeting_id)?;
 
         let meeting: Option<MeetingModel> = sqlx::query_as(
             "SELECT id, title, created_at, updated_at, folder_path FROM meetings WHERE id = ?",
@@ -147,11 +131,7 @@ impl MeetingsRepository {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<Transcript>, i64), SqlxError> {
-        if meeting_id.trim().is_empty() {
-            return Err(SqlxError::Protocol(
-                "meeting_id cannot be empty".to_string(),
-            ));
-        }
+        validate_id(meeting_id)?;
 
         // Get total count of transcripts for this meeting
         let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transcripts WHERE meeting_id = ?")
@@ -180,30 +160,15 @@ impl MeetingsRepository {
         meeting_id: &str,
         new_title: &str,
     ) -> Result<bool, SqlxError> {
-        if meeting_id.trim().is_empty() {
-            return Err(SqlxError::Protocol(
-                "meeting_id cannot be empty".to_string(),
-            ));
-        }
+        validate_id(meeting_id)?;
 
-        let mut conn = pool.acquire().await?;
-        let mut transaction = conn.begin().await?;
-
-        let now = Utc::now().naive_utc();
-
-        let rows_affected =
-            sqlx::query("UPDATE meetings SET title = ?, updated_at = ? WHERE id = ?")
-                .bind(new_title)
-                .bind(now)
-                .bind(meeting_id)
-                .execute(&mut *transaction)
-                .await?;
-        if rows_affected.rows_affected() == 0 {
-            transaction.rollback().await?;
-            return Ok(false);
-        }
-        transaction.commit().await?;
-        Ok(true)
+        let result = sqlx::query("UPDATE meetings SET title = ?, updated_at = ? WHERE id = ?")
+            .bind(new_title)
+            .bind(Utc::now().naive_utc())
+            .bind(meeting_id)
+            .execute(pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     pub(super) async fn replace_default_title(
@@ -257,26 +222,17 @@ async fn delete_meeting_with_transaction(
         return Ok(false);
     }
 
-    // Delete from related tables in proper order
-    // 1. Delete from transcript_chunks
-    sqlx::query("DELETE FROM transcript_chunks WHERE meeting_id = ?")
-        .bind(meeting_id)
-        .execute(&mut *transaction)
-        .await?;
+    for query in [
+        "DELETE FROM transcript_chunks WHERE meeting_id = ?",
+        "DELETE FROM summary_processes WHERE meeting_id = ?",
+        "DELETE FROM transcripts WHERE meeting_id = ?",
+    ] {
+        sqlx::query(query)
+            .bind(meeting_id)
+            .execute(&mut *transaction)
+            .await?;
+    }
 
-    // 2. Delete from summary_processes
-    sqlx::query("DELETE FROM summary_processes WHERE meeting_id = ?")
-        .bind(meeting_id)
-        .execute(&mut *transaction)
-        .await?;
-
-    // 3. Delete from transcripts
-    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
-        .bind(meeting_id)
-        .execute(&mut *transaction)
-        .await?;
-
-    // 4. Finally, delete the meeting
     let result = sqlx::query("DELETE FROM meetings WHERE id = ?")
         .bind(meeting_id)
         .execute(&mut *transaction)

@@ -1202,68 +1202,23 @@ pub async fn open_meeting_folder<R: Runtime>(
     state: tauri::State<'_, AppState>,
     meeting_id: String,
 ) -> Result<(), String> {
-    log_info!("open_meeting_folder called for meeting_id: {}", meeting_id);
-
-    let pool = state.db_manager.pool();
-
-    // Get meeting with folder_path
-    let meeting: Option<MeetingModel> = sqlx::query_as(
+    let meeting: MeetingModel = sqlx::query_as(
         "SELECT id, title, created_at, updated_at, folder_path FROM meetings WHERE id = ?",
     )
     .bind(&meeting_id)
-    .fetch_optional(pool)
+    .fetch_optional(state.db_manager.pool())
     .await
-    .map_err(|e| format!("Database error: {}", e))?;
+    .map_err(|e| format!("Database error: {}", e))?
+    .ok_or_else(|| "Meeting not found".to_string())?;
 
-    match meeting {
-        Some(m) => {
-            if let Some(folder_path) = m.folder_path {
-                log_info!("Opening meeting folder; meeting_id={}", meeting_id);
-
-                // Verify folder exists
-                let path = std::path::Path::new(&folder_path);
-                if !path.exists() {
-                    log_warn!("Meeting folder path does not exist; meeting_id={}", meeting_id);
-                    return Err(format!("Recording folder not found: {}", folder_path));
-                }
-
-                // Open folder based on OS
-                #[cfg(target_os = "macos")]
-                {
-                    std::process::Command::new("open")
-                        .arg(&folder_path)
-                        .spawn()
-                        .map_err(|e| format!("Failed to open folder: {}", e))?;
-                }
-
-                #[cfg(target_os = "windows")]
-                {
-                    std::process::Command::new("explorer")
-                        .arg(&folder_path)
-                        .spawn()
-                        .map_err(|e| format!("Failed to open folder: {}", e))?;
-                }
-
-                #[cfg(target_os = "linux")]
-                {
-                    std::process::Command::new("xdg-open")
-                        .arg(&folder_path)
-                        .spawn()
-                        .map_err(|e| format!("Failed to open folder: {}", e))?;
-                }
-
-                log_info!("Meeting folder opened; meeting_id={}", meeting_id);
-                Ok(())
-            } else {
-                log_warn!("Meeting {} has no folder_path set", meeting_id);
-                Err("Recording folder path not available for this meeting".to_string())
-            }
-        }
-        None => {
-            log_warn!("Meeting not found: {}", meeting_id);
-            Err("Meeting not found".to_string())
-        }
+    let folder_path = meeting
+        .folder_path
+        .ok_or_else(|| "Recording folder path not available for this meeting".to_string())?;
+    let path = std::path::Path::new(&folder_path);
+    if !path.exists() {
+        return Err(format!("Recording folder not found: {}", folder_path));
     }
+    crate::utils::open_folder_in_file_manager(path, false)
 }
 
 // Simple test command to check backend connectivity
