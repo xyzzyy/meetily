@@ -1,7 +1,7 @@
 # Pull request build checks
 
 `.github/workflows/pr-build.yml` runs for pull requests, pushes to
-`main`, and manual requests from the Actions tab. Pushes to `main` touching
+`main` and `staging`, and manual requests from the Actions tab. Pushes touching
 only ignored documentation or template paths (`docs/**`, `**.md`,
 `.github/ISSUE_TEMPLATE/**`) skip the workflow.
 
@@ -22,7 +22,7 @@ on pinned Apple Silicon runners (`macos-15`):
   `tauri_build` and a dedicated Cargo cache.
 - **macOS app build, helpers, and launch (`macos-15`):** runs only for pull
   requests into `main` (such as `staging` into `main`), pushes to `main` and
-  manual runs; pull requests into `staging` skip it. It restores
+  manual runs; pull requests into `staging` and pushes to `staging` skip it. It restores
   content-addressed binary caches for the diarization, FUN-ASR, and Llama
   helpers (building any missed helper cleanly and running `llama-helper` unit
   tests on a Llama binary cache miss before bundling; the Llama helper is built
@@ -35,7 +35,7 @@ on pinned Apple Silicon runners (`macos-15`):
   setup UI test (`test-macos-app.sh`). Xcode and the Apple SDKs are already
   installed on the runner.
 - **Claude review (`ubuntu-24.04`):** runs after all non-skipped build and
-  test jobs pass on pull requests (skipped on `push: main`, `workflow_dispatch`,
+  test jobs pass on pull requests (skipped on pushes, `workflow_dispatch`,
   when any build/test job fails or is cancelled, or when
   `CLAUDE_CODE_OAUTH_TOKEN` is unset). It runs the official `code-review`
   plugin through `anthropics/claude-code-action@v1` on Sonnet 5.5 at medium
