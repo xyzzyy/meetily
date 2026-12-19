@@ -659,8 +659,12 @@ pub fn run() {
                 let notif_state = app_for_notif.state::<NotificationManagerState<tauri::Wry>>();
                 match notifications::commands::initialize_notification_manager(app_for_notif.clone()).await {
                     Ok(manager) => {
-                        let _ = manager.set_consent(true).await;
-                        let _ = manager.request_permission().await;
+                        if let Err(e) = manager.set_consent(true).await {
+                            log::error!("Failed to set initial notification consent: {e}");
+                        }
+                        if let Err(e) = manager.request_permission().await {
+                            log::error!("Failed to request initial notification permission: {e}");
+                        }
                         *notif_state.write().await = Some(manager);
                     }
                     Err(e) => log::error!("Failed to initialize notification manager: {e}"),
