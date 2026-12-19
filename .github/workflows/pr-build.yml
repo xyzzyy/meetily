@@ -3,7 +3,7 @@ name: PR build checks
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, staging]
     paths-ignore:
       - 'docs/**'
       - '**.md'
@@ -222,7 +222,9 @@ jobs:
   macos-app:
     name: macOS app build, helpers, and launch
     needs: [scope, frontend-build]
-    if: ${{ !cancelled() && needs.frontend-build.result == 'success' && (needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs') }}
+    # Staging PRs and pushes skip the full app build. It runs for PRs into
+    # main (staging into main), pushes to main and manual runs.
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && needs.frontend-build.result == 'success' && (needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs') }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -295,7 +297,11 @@ jobs:
       - name: Bundle the release app
         working-directory: frontend
         # Use the frontend and helpers prepared above. Do not build a DMG.
-        run: cargo tauri build --ci --bundles app --config '{"build":{"beforeBuildCommand":""}}' -- --locked
+        # Compile only the meetily crate at opt-level 0: it cuts this compile
+        # by about 60%, and the launch check does not need optimized app code.
+        # Dependencies keep the release settings, and the release workflows
+        # are not affected.
+        run: cargo tauri build --ci --bundles app --config '{"build":{"beforeBuildCommand":""}}' -- --locked --config 'profile.release.package.meetily.opt-level=0'
       - name: Verify and archive the app
         run: |
           app="target/release/bundle/macos/Meetily Branch.app"
