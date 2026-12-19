@@ -266,9 +266,9 @@ impl ModelManager {
             request = request.header("Range", format!("bytes={}-", existing_size));
         }
 
-        let response = timeout(Duration::from_secs(30), request.send())
+        let response = request
+            .send()
             .await
-            .map_err(|_| anyhow!("Download timeout - No response headers received for 30 seconds"))?
             .map_err(|e| anyhow!("Failed to start download: {}", e))?;
 
         let (total_size, resuming) = if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
