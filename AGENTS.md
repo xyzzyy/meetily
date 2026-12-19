@@ -72,7 +72,7 @@ See [build and platform setup](docs/BUILDING.md), [development commands and debu
 
 ## Issues, PRs, and Authorization
 
-- This repository is the Meetily Branch fork (`xyzzyy/meetily`). Issues and PRs belong in this repository, and PRs target `main`. Where [CONTRIBUTING.md](CONTRIBUTING.md) names the upstream repository or the `devtest` branch, use this repository and `main` instead. Never write to the upstream repository.
+- This repository is the Meetily Branch fork (`xyzzyy/meetily`). Issues and PRs belong in this repository, and PRs target `staging`. A maintainer merges `staging` into `main` with a PR; that PR runs the macOS app build, which must pass before it can merge. Where [CONTRIBUTING.md](CONTRIBUTING.md) names the upstream repository, use this repository instead. Never write to the upstream repository.
 - When preparing an issue or PR, read and follow [CONTRIBUTING.md](CONTRIBUTING.md) for duplicate searches, coordination with existing work, review expectations, and submission requirements. Local-only edits and investigations do not require a GitHub duplicate search.
 - Do not commit, push, create issues or PRs, or post comments without explicit user authorization for that action. Permission to edit locally is not permission to publish.
 - Before requesting publication authorization, provide related issue/PR links, a concise change explanation, verification results, and known limitations.
