@@ -38,20 +38,6 @@ pub struct SamplingParams {
 }
 
 impl SamplingParams {
-    /// Restrained near-greedy preset for fuller but still conservative output.
-    pub fn tight_structured(stop_tokens: Vec<String>) -> Self {
-        Self {
-            temperature: 0.1,
-            top_k: 20,
-            top_p: 0.88,
-            presence_penalty: 0.0,
-            frequency_penalty: 0.0,
-            repeat_penalty: 1.0,
-            penalty_last_n: 0,
-            stop_tokens,
-        }
-    }
-
     /// Summary-tuned Qwen 3.5 preset: non-greedy with mild repetition controls.
     pub fn qwen35_summary(stop_tokens: Vec<String>) -> Self {
         Self {
@@ -82,42 +68,21 @@ impl SamplingParams {
 
     /// Normalize built-in presets to the subset supported by llama-helper.
     pub fn sanitize_for_llama_helper(&self) -> Self {
-        let temperature = if self.temperature.is_finite() {
-            self.temperature.max(0.0)
-        } else {
-            0.0
-        };
-        let top_k = self.top_k.max(0);
-        let top_p = if self.top_p.is_finite() && self.top_p > 0.0 && self.top_p <= 1.0 {
-            self.top_p
-        } else {
-            1.0
-        };
-        let presence_penalty = if self.presence_penalty.is_finite() {
-            self.presence_penalty.max(0.0)
-        } else {
-            0.0
-        };
-        let frequency_penalty = if self.frequency_penalty.is_finite() {
-            self.frequency_penalty.max(0.0)
-        } else {
-            0.0
-        };
-        let repeat_penalty = if self.repeat_penalty.is_finite() && self.repeat_penalty > 0.0 {
-            self.repeat_penalty
-        } else {
-            1.0
-        };
-        let penalty_last_n = self.penalty_last_n.max(0);
-
+        let nonnegative = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
         Self {
-            temperature,
-            top_k,
-            top_p,
-            presence_penalty,
-            frequency_penalty,
-            repeat_penalty,
-            penalty_last_n,
+            temperature: nonnegative(self.temperature),
+            top_k: self.top_k.max(0),
+            top_p: match self.top_p {
+                p if p > 0.0 && p <= 1.0 => p,
+                _ => 1.0,
+            },
+            presence_penalty: nonnegative(self.presence_penalty),
+            frequency_penalty: nonnegative(self.frequency_penalty),
+            repeat_penalty: match self.repeat_penalty {
+                p if p.is_finite() && p > 0.0 => p,
+                _ => 1.0,
+            },
+            penalty_last_n: self.penalty_last_n.max(0),
             stop_tokens: self.stop_tokens.clone(),
         }
     }
@@ -223,19 +188,8 @@ pub fn get_model_by_name(name: &str) -> Option<ModelDef> {
     get_available_models().into_iter().find(|m| m.name == name)
 }
 
-/// Get the default model (first in list)
-pub fn get_default_model() -> ModelDef {
-    get_available_models()
-        .into_iter()
-        .next()
-        .expect("At least one model must be defined")
-}
-
-/// Resolve model name to full file path in the models directory
-pub fn get_model_path(app_data_dir: &PathBuf, model_name: &str) -> Result<PathBuf> {
-    let model = get_model_by_name(model_name)
-        .ok_or_else(|| anyhow!("Unknown model: {}", model_name))?;
-
+/// Resolve a model definition to its file path in the owned or shared models directory
+pub(super) fn get_model_path(app_data_dir: &std::path::Path, model: &ModelDef) -> Result<PathBuf> {
     let models_dir = get_models_directory(app_data_dir);
     let shared_models_dir = crate::model_storage::official_models_root_for_branch_dir(app_data_dir)
         .map_err(anyhow::Error::msg)?
@@ -250,7 +204,7 @@ pub fn get_model_path(app_data_dir: &PathBuf, model_name: &str) -> Result<PathBu
 }
 
 /// Get the models directory path for built-in AI
-pub fn get_models_directory(app_data_dir: &PathBuf) -> PathBuf {
+pub fn get_models_directory(app_data_dir: &std::path::Path) -> PathBuf {
     app_data_dir.join("models").join("summary")
 }
 

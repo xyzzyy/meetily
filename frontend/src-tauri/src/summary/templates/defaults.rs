@@ -9,14 +9,16 @@ pub const DAILY_STANDUP: &str = include_str!("../../../templates/daily_standup.j
 /// Standard meeting notes template
 pub const STANDARD_MEETING: &str = include_str!("../../../templates/standard_meeting.json");
 
-/// Registry of all built-in templates
-///
-/// Maps template identifiers to their embedded JSON content
+/// Registry of all built-in templates, mapping identifiers to embedded JSON content
+pub const BUILTINS: &[(&str, &str)] = &[
+    ("daily_standup", DAILY_STANDUP),
+    ("standard_meeting", STANDARD_MEETING),
+];
+
+/// The registry as a vector, for tests that iterate over every built-in template
+#[cfg(test)]
 pub fn get_builtin_templates() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("daily_standup", DAILY_STANDUP),
-        ("standard_meeting", STANDARD_MEETING),
-    ]
+    BUILTINS.to_vec()
 }
 
 /// Get a built-in template by identifier
@@ -27,16 +29,10 @@ pub fn get_builtin_templates() -> Vec<(&'static str, &'static str)> {
 /// # Returns
 /// The template JSON content if found, None otherwise
 pub fn get_builtin_template(id: &str) -> Option<&'static str> {
-    match id {
-        "daily_standup" => Some(DAILY_STANDUP),
-        "standard_meeting" => Some(STANDARD_MEETING),
-        _ => None,
-    }
-}
-
-/// List all built-in template identifiers
-pub fn list_builtin_template_ids() -> Vec<&'static str> {
-    vec!["daily_standup", "standard_meeting"]
+    BUILTINS
+        .iter()
+        .find(|(key, _)| *key == id)
+        .map(|(_, json)| *json)
 }
 
 #[cfg(test)]

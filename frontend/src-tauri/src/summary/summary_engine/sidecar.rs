@@ -105,150 +105,83 @@ impl SidecarManager {
     }
 
     /// Resolve the path to llama-helper binary
+    fn target_triple() -> String {
+        std::env::var("TARGET").unwrap_or_else(|_| {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            { "x86_64-unknown-linux-gnu".to_string() }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { "aarch64-unknown-linux-gnu".to_string() }
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            { "x86_64-apple-darwin".to_string() }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            { "aarch64-apple-darwin".to_string() }
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            { "x86_64-pc-windows-msvc".to_string() }
+            #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+            { "aarch64-pc-windows-msvc".to_string() }
+            #[cfg(not(any(
+                all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+                all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
+                all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64"))
+            )))]
+            { "unknown".to_string() }
+        })
+    }
+
+    fn find_helper_in_dir(dir: &std::path::Path, binary_name: &str) -> Option<PathBuf> {
+        let exact = dir.join(binary_name);
+        if exact.exists() {
+            return Some(exact);
+        }
+        std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            (name.starts_with("llama-helper") && !name.ends_with(".d")).then_some(path)
+        })
+    }
+
+    /// Resolve the path to llama-helper binary
     fn resolve_helper_binary() -> Result<PathBuf> {
-        // 1. Check environment variable (dev mode or manual override)
         if let Ok(env_path) = std::env::var("MEETILY_LLAMA_HELPER") {
             if !env_path.is_empty() {
                 let path = PathBuf::from(env_path);
                 if path.exists() {
-                    log::info!("Using llama-helper from MEETILY_LLAMA_HELPER: {}", path.display());
                     return Ok(path);
                 }
             }
         }
 
-        // In production, Tauri bundles the binary with target triple suffix
-        // 2. Check relative to current executable (most reliable for AppImage/bundled apps)
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                log::info!("Searching for llama-helper relative to executable: {}", exe_dir.display());
-                
-                // Get the target triple (same logic as before)
-                let target_triple = std::env::var("TARGET")
-                    .unwrap_or_else(|_| {
-                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                        { "x86_64-unknown-linux-gnu".to_string() }
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        { "aarch64-unknown-linux-gnu".to_string() }
-                        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-                        { "x86_64-apple-darwin".to_string() }
-                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                        { "aarch64-apple-darwin".to_string() }
-                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                        { "x86_64-pc-windows-msvc".to_string() }
-                        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-                        { "aarch64-pc-windows-msvc".to_string() }
-                        #[cfg(not(any(
-                            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-                            all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
-                            all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64"))
-                        )))]
-                        { "unknown".to_string() }
-                    });
-
-                let binary_name = if cfg!(windows) {
-                    format!("llama-helper-{}.exe", target_triple)
-                } else {
-                    format!("llama-helper-{}", target_triple)
-                };
-
-                // Try exact match in exe dir
-                let bundled = exe_dir.join(&binary_name);
-                if bundled.exists() {
-                    log::info!("Found exact match next to executable: {}", bundled.display());
-                    return Ok(bundled);
-                }
-
-                // Fuzzy match in exe dir
-                log::info!("Attempting fuzzy match in exe dir: {}", exe_dir.display());
-                if let Ok(entries) = std::fs::read_dir(exe_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                            if name.starts_with("llama-helper") && !name.ends_with(".d") {
-                                log::info!("Found fuzzy match next to executable: {}", path.display());
-                                return Ok(path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Check bundled resources (RESOURCE_DIR) - Fallback
-        if let Ok(resource_dir) = std::env::var("RESOURCE_DIR") {
-            log::info!("Searching for llama-helper in RESOURCE_DIR: {}", resource_dir);
-            let resource_path = PathBuf::from(&resource_dir);
-             // Get the target triple again (or we could have shared it, but code duplication is safer for this tool usage)
-            let target_triple = std::env::var("TARGET")
-                .unwrap_or_else(|_| {
-                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                    { "x86_64-unknown-linux-gnu".to_string() }
-                    // ... (abbreviated for brevity in thought, but must be full in tool)
-                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    { "aarch64-unknown-linux-gnu".to_string() }
-                    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-                    { "x86_64-apple-darwin".to_string() }
-                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                    { "aarch64-apple-darwin".to_string() }
-                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                    { "x86_64-pc-windows-msvc".to_string() }
-                    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-                    { "aarch64-pc-windows-msvc".to_string() }
-                    #[cfg(not(any(
-                        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-                        all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
-                        all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64"))
-                    )))]
-                    { "unknown".to_string() }
-                });
-
-            let binary_name = if cfg!(windows) {
-                format!("llama-helper-{}.exe", target_triple)
-            } else {
-                format!("llama-helper-{}", target_triple)
-            };
-
-            let bundled = resource_path.join(&binary_name);
-            if bundled.exists() {
-                log::info!("Found exact match in RESOURCE_DIR: {}", bundled.display());
-                return Ok(bundled);
-            }
-
-            // Fuzzy match in RESOURCE_DIR
-            if let Ok(entries) = std::fs::read_dir(&resource_path) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if name.starts_with("llama-helper") && !name.ends_with(".d") {
-                            log::info!("Found fuzzy match in RESOURCE_DIR: {}", path.display());
-                            return Ok(path);
-                        }
-                    }
-                }
-            }
+        let target_triple = Self::target_triple();
+        let binary_name = if cfg!(windows) {
+            format!("llama-helper-{target_triple}.exe")
         } else {
-            log::warn!("RESOURCE_DIR environment variable not set");
-        }
+            format!("llama-helper-{target_triple}")
+        };
 
-        // 3. Fallback for dev: try relative paths from workspace (no target triple in dev builds)
+        if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
+            if let Some(found) = Self::find_helper_in_dir(&exe_dir, &binary_name) {
+                return Ok(found);
+            }
+        }
+        if let Ok(resource_dir) = std::env::var("RESOURCE_DIR") {
+            if let Some(found) = Self::find_helper_in_dir(&PathBuf::from(resource_dir), &binary_name) {
+                return Ok(found);
+            }
+        }
         if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
-            let project_root = PathBuf::from(&manifest_dir)
+            let manifest_path = PathBuf::from(&manifest_dir);
+            let project_root = manifest_path
                 .parent()
                 .and_then(|p| p.parent())
-                .ok_or_else(|| anyhow!("Failed to determine project root"))?
-                .to_path_buf();
-
-            let candidates = vec![
-                project_root.join("target/release/llama-helper"),
-                project_root.join("target/debug/llama-helper"),
-                project_root.join("target/release/llama-helper.exe"),
-                project_root.join("target/debug/llama-helper.exe"),
-            ];
-
-            for candidate in candidates {
+                .ok_or_else(|| anyhow!("Failed to determine project root"))?;
+            for rel in [
+                "target/release/llama-helper",
+                "target/debug/llama-helper",
+                "target/release/llama-helper.exe",
+                "target/debug/llama-helper.exe",
+            ] {
+                let candidate = project_root.join(rel);
                 if candidate.exists() {
-                    log::info!("Using dev llama-helper: {}", candidate.display());
                     return Ok(candidate);
                 }
             }
