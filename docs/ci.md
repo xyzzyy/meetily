@@ -20,7 +20,9 @@ on pinned Apple Silicon runners (`macos-15`):
 - **Rust unit tests (`macos-15`):** run `--lib` in their own job alongside the
   app build, using lightweight `frontend/out` and sidecar stubs for
   `tauri_build` and a dedicated Cargo cache.
-- **macOS app build, helpers, and launch (`macos-15`):** restores
+- **macOS app build, helpers, and launch (`macos-15`):** runs only for pull
+  requests into `main` (such as `staging` into `main`), pushes to `main` and
+  manual runs; pull requests into `staging` skip it. It restores
   content-addressed binary caches for the diarization, FUN-ASR, and Llama
   helpers (building any missed helper cleanly and running `llama-helper` unit
   tests on a Llama binary cache miss before bundling; the Llama helper is built

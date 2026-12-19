@@ -222,7 +222,9 @@ jobs:
   macos-app:
     name: macOS app build, helpers, and launch
     needs: [scope, frontend-build]
-    if: ${{ !cancelled() && needs.frontend-build.result == 'success' && (needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs') }}
+    # PRs into staging skip the full app build. It runs for PRs into main
+    # (staging into main), pushes to main and manual runs.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') && needs.frontend-build.result == 'success' && (needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs') }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
