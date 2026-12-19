@@ -14,7 +14,7 @@ import { useTauriEvent } from '@/hooks/useTauriEvent';
 
 interface RecordingControlsProps {
   isRecording: boolean;
-  barHeights?: string[];
+  barHeights: string[];
   onRecordingStop: (callApi?: boolean) => void;
   onRecordingStart: () => void;
   onStopInitiated?: () => void; // Called immediately when stop button is clicked
@@ -205,15 +205,14 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                 </>
               )}
 
-              <div className="flex items-center space-x-1 mx-4" title={isRecording && speechDetected ? "Speech detected" : undefined}>
-                {(barHeights && barHeights.length > 0 ? barHeights : ['14px', '22px', '14px']).map((height, index) => (
+              <div className="flex items-center space-x-1 mx-4">
+                {barHeights.map((height, index) => (
                   <div
                     key={index}
-                    className={`w-1 rounded-full transition-all duration-200 ${isPaused ? 'bg-orange-500' : 'bg-red-500'}${isRecording && !isPaused ? ' animate-pulse' : ''}`}
+                    className={`w-1 rounded-full transition-all duration-200 ${isPaused ? 'bg-orange-500' : 'bg-red-500'}`}
                     style={{
                       height: isRecording && !isPaused ? height : '4px',
                       opacity: isPaused ? 0.6 : 1,
-                      animationDelay: isRecording && !isPaused ? `${index * 150}ms` : undefined,
                     }}
                   />
                 ))}

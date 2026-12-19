@@ -23,6 +23,7 @@ const TranscriptRecovery = dynamic(() => import('@/components/TranscriptRecovery
 export default function Home() {
   // Local page state (not moved to contexts)
   const [isRecording, setIsRecordingState] = useState(false);
+  const [barHeights, setBarHeights] = useState(['58%', '76%', '58%']);
   const [isRecordingDisabled, setIsRecordingDisabled] = useState(false);
   const [showRecoveryDialog, setShowRecoveryDialog] = useState(false);
   const recoveryCheckStartedRef = useRef(false);
@@ -171,6 +172,22 @@ export default function Home() {
     }
   };
 
+  useEffect(() => {
+    if (recordingState.isRecording) {
+      const interval = setInterval(() => {
+        setBarHeights(prev => {
+          const newHeights = [...prev];
+          newHeights[0] = Math.random() * 20 + 10 + 'px';
+          newHeights[1] = Math.random() * 20 + 10 + 'px';
+          newHeights[2] = Math.random() * 20 + 10 + 'px';
+          return newHeights;
+        });
+      }, 300);
+
+      return () => clearInterval(interval);
+    }
+  }, [recordingState.isRecording]);
+
   // Computed values using global status
   const isProcessingStop = status === RecordingStatus.PROCESSING_TRANSCRIPTS || isProcessing;
 
@@ -221,6 +238,7 @@ export default function Home() {
                       onRecordingStart={handleRecordingStart}
                       onStopInitiated={() => setIsStopping(true)}
                       onStopRequestFinished={() => setIsStopping(false)}
+                      barHeights={barHeights}
                       isRecordingDisabled={isRecordingDisabled}
                       isParentProcessing={isProcessingStop}
                     />
