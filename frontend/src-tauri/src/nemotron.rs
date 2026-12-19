@@ -5,28 +5,26 @@
 //! key. The server returns word times and speaker labels, so Enhance can send
 //! whole recordings and still split rows where the speaker changes.
 use crate::audio::transcription::{TranscriptResult, TranscriptionError, TranscriptionProvider};
+use crate::gguf_server::{
+    emit_progress, file_ready, gguf, number, remove_model_files, resolve_configured_model,
+    unpack_runtime, wait_for, wav, words_on_timeline as map_words_on_timeline, DownloadGuard,
+    GgufServer, Word,
+};
+use crate::http::{partial, Artifact};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use futures_util::StreamExt;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager, Runtime};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::{Child, Command},
-    sync::Mutex,
-};
+use tauri::{AppHandle, Emitter, Runtime};
+use tokio::{process::Command, sync::Mutex};
 #[path = "nemotron_artifacts.rs"]
 mod artifacts;
 use artifacts::{
-    Artifact, Decoder, DECODERS, ENCODER, REPO, REVISION, RUNTIME, RUNTIME_DIR, RUNTIME_URL,
-    RUNTIME_VERSION,
+    Decoder, DECODERS, ENCODER, REPO, REVISION, RUNTIME, RUNTIME_DIR, RUNTIME_URL, RUNTIME_VERSION,
 };
 
 /// The model being downloaded, if any.
@@ -35,8 +33,6 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static INSTALL_LOCK: Mutex<()> = Mutex::const_new(());
 
-/// A connection that sends nothing for this long has failed.
-const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Nemotron writes text nobody said on long requests. On a 17 minute meeting,
 /// one 5 minute piece came back as an invented talk about database sharding,
 /// and with a language hint another became a Python tutorial. Its alignment
@@ -72,16 +68,6 @@ fn runtime_ready(path: &Path) -> bool {
         .map(|version| version == RUNTIME_VERSION)
         .unwrap_or(false)
         && binary(path).is_file()
-}
-fn gguf(path: &Path, artifact: &Artifact) -> PathBuf {
-    path.join("gguf").join(artifact.name)
-}
-/// Files are only renamed into place after their SHA-256 matched.
-fn file_ready(path: &Path, artifact: &Artifact) -> bool {
-    gguf(path, artifact)
-        .metadata()
-        .map(|m| m.len() == artifact.size)
-        .unwrap_or(false)
 }
 fn ready(path: &Path, decoder: &Decoder) -> bool {
     runtime_ready(path) && file_ready(path, &ENCODER) && file_ready(path, &decoder.file)
@@ -133,216 +119,73 @@ pub async fn nemotron_has_available_models<R: Runtime>(app: AppHandle<R>) -> Res
     let path = root(&app)?;
     Ok(supported() && DECODERS.iter().any(|decoder| ready(&path, decoder)))
 }
-fn cancelled() -> Result<(), String> {
-    if CANCEL.load(Ordering::SeqCst) {
-        Err("Download cancelled.".into())
-    } else {
-        Ok(())
-    }
-}
-fn progress<R: Runtime>(app: &AppHandle<R>, model: &str, phase: &str, percent: u64) {
-    let _ = app.emit(
-        "nemotron-download-progress",
-        json!({"model":model,"phase":phase,"percent":percent}),
-    );
-}
-fn partial(dest: &Path) -> PathBuf {
-    let mut name = dest.file_name().unwrap_or_default().to_os_string();
-    name.push(".part");
-    dest.with_file_name(name)
-}
-/// Downloads one file to `dest`. An unfinished `.part` file is resumed with an
-/// HTTP range request. The file is hashed as it arrives and is only renamed
-/// into place when its size and SHA-256 match.
 async fn fetch(
     url: &str,
     dest: &Path,
     artifact: &Artifact,
     on_progress: impl Fn(u64),
 ) -> Result<(), String> {
-    cancelled()?;
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    let part = partial(dest);
-    let mut have = tokio::fs::metadata(&part)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-    if have > artifact.size {
-        let _ = tokio::fs::remove_file(&part).await;
-        have = 0;
-    }
-    let mut hash = Sha256::new();
-    if have > 0 {
-        let mut file = tokio::fs::File::open(&part)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut buf = vec![0; 1024 * 1024];
-        loop {
-            cancelled()?;
-            let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buf[..n]);
-        }
-    }
-    if have < artifact.size {
-        let client = reqwest::Client::builder()
-            .connect_timeout(STALL_TIMEOUT)
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut request = client.get(url);
-        if have > 0 {
-            request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
-        }
-        let response = tokio::time::timeout(STALL_TIMEOUT, request.send())
-            .await
-            .map_err(|_| "The download server stopped responding.".to_string())?
-            .and_then(|response| response.error_for_status())
-            .map_err(|e| e.to_string())?;
-        if have > 0 && response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            // The server sent the whole file, so start again.
-            have = 0;
-            hash = Sha256::new();
-        }
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(have > 0)
-            .truncate(have == 0)
-            .open(&part)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut stream = response.bytes_stream();
-        loop {
-            cancelled()?;
-            let chunk = match tokio::time::timeout(STALL_TIMEOUT, stream.next()).await {
-                Err(_) => return Err("The download stalled. Try again to resume it.".into()),
-                Ok(None) => break,
-                Ok(Some(chunk)) => chunk.map_err(|e| e.to_string())?,
-            };
-            have += chunk.len() as u64;
-            if have > artifact.size {
-                drop(file);
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err(format!("{} is larger than expected.", artifact.name));
-            }
-            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-            hash.update(&chunk);
-            on_progress(have);
-        }
-        file.flush().await.map_err(|e| e.to_string())?;
-    }
-    if have != artifact.size {
-        return Err("The download ended early. Try again to resume it.".into());
-    }
-    if format!("{:x}", hash.finalize()) != artifact.sha256 {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!(
-            "{} failed verification. Try the download again.",
-            artifact.name
-        ));
-    }
-    tokio::fs::rename(&part, dest)
-        .await
-        .map_err(|e| e.to_string())
+    crate::http::fetch_verified_artifact(url, dest, artifact, &CANCEL, on_progress).await
 }
+
 fn model_url(artifact: &Artifact) -> String {
-    format!(
-        "https://huggingface.co/{REPO}/resolve/{REVISION}/{}",
-        artifact.name
-    )
+    format!("https://huggingface.co/{REPO}/resolve/{REVISION}/{}", artifact.name)
 }
-async fn run(command: &mut Command) -> Result<(), String> {
-    let status = command
-        .kill_on_drop(true)
-        .status()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("Runtime setup failed ({status})."));
-    }
-    Ok(())
-}
-/// Unpacks the runtime archive into `runtime/`.
-async fn install_runtime(path: &Path, archive: &Path) -> Result<(), String> {
-    let staging = path.join("runtime-staging");
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    tokio::fs::create_dir_all(&staging)
-        .await
-        .map_err(|e| e.to_string())?;
-    run(Command::new("/usr/bin/tar")
-        .arg("-xzf")
-        .arg(archive)
-        .arg("-C")
-        .arg(&staging))
-    .await?;
-    let unpacked = staging.join(RUNTIME_DIR);
-    if !unpacked.join("bin/nemo-speech").is_file() {
-        return Err("The runtime archive has no nemo-speech program.".into());
-    }
-    let _ = tokio::fs::remove_dir_all(path.join("runtime")).await;
-    tokio::fs::rename(&unpacked, path.join("runtime"))
-        .await
-        .map_err(|e| e.to_string())?;
-    tokio::fs::write(path.join("runtime/.version"), RUNTIME_VERSION)
-        .await
-        .map_err(|e| e.to_string())?;
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    let _ = tokio::fs::remove_file(archive).await;
-    Ok(())
-}
-async fn install<R: Runtime>(
-    app: &AppHandle<R>,
-    path: &Path,
-    decoder: &Decoder,
-) -> Result<(), String> {
-    tokio::fs::create_dir_all(path)
-        .await
-        .map_err(|e| e.to_string())?;
+
+async fn install<R: Runtime>(app: &AppHandle<R>, path: &Path, decoder: &Decoder) -> Result<(), String> {
+    tokio::fs::create_dir_all(path).await.map_err(|e| e.to_string())?;
     let total = RUNTIME.size + ENCODER.size + decoder.file.size;
     let percent = |bytes: u64| (bytes * 100 / total).min(99);
-    let mut done = 0;
-    if !runtime_ready(path) {
-        progress(app, decoder.id, "Downloading runtime", 0);
-        let archive = path.join(RUNTIME.name);
-        fetch(RUNTIME_URL, &archive, &RUNTIME, |bytes| {
-            progress(app, decoder.id, "Downloading runtime", percent(bytes))
-        })
-        .await?;
-        install_runtime(path, &archive).await?;
-    }
-    done += RUNTIME.size;
-    for artifact in [&ENCODER, &decoder.file] {
-        if !file_ready(path, artifact) {
-            fetch(
-                &model_url(artifact),
-                &gguf(path, artifact),
-                artifact,
-                |bytes| progress(app, decoder.id, "Downloading model", percent(done + bytes)),
-            )
-            .await?;
+    let last_emitted = std::sync::Mutex::new(None::<(&'static str, u64)>);
+    let emit = |phase: &'static str, pct: u64| {
+        let mut last = last_emitted.lock().unwrap();
+        if *last != Some((phase, pct)) {
+            *last = Some((phase, pct));
+            emit_progress(app, "nemotron-download-progress", decoder.id, phase, pct);
         }
-        done += artifact.size;
+    };
+    if !runtime_ready(path) {
+        emit("Downloading runtime", 0);
+        let archive = path.join(RUNTIME.name);
+        fetch(RUNTIME_URL, &archive, &RUNTIME, |b| emit("Downloading runtime", percent(b))).await?;
+        unpack_runtime(path, &archive, RUNTIME_DIR, "bin/nemo-speech", RUNTIME_VERSION, "The runtime archive has no nemo-speech program.").await?;
     }
-    progress(app, decoder.id, "Download complete", 100);
+    let enc_done = std::sync::atomic::AtomicU64::new(if file_ready(path, &ENCODER) { ENCODER.size } else { 0 });
+    let dec_done = std::sync::atomic::AtomicU64::new(if file_ready(path, &decoder.file) { decoder.file.size } else { 0 });
+    let report_models = || {
+        emit("Downloading model", percent(RUNTIME.size + enc_done.load(Ordering::Relaxed) + dec_done.load(Ordering::Relaxed)));
+    };
+    let enc_fut = async {
+        if !file_ready(path, &ENCODER) {
+            fetch(&model_url(&ENCODER), &gguf(path, &ENCODER), &ENCODER, |b| {
+                enc_done.store(b, Ordering::Relaxed);
+                report_models();
+            })
+            .await?;
+            enc_done.store(ENCODER.size, Ordering::Relaxed);
+            report_models();
+        }
+        Ok::<(), String>(())
+    };
+    let dec_fut = async {
+        if !file_ready(path, &decoder.file) {
+            fetch(&model_url(&decoder.file), &gguf(path, &decoder.file), &decoder.file, |b| {
+                dec_done.store(b, Ordering::Relaxed);
+                report_models();
+            })
+            .await?;
+            dec_done.store(decoder.file.size, Ordering::Relaxed);
+            report_models();
+        }
+        Ok::<(), String>(())
+    };
+    tokio::try_join!(enc_fut, dec_fut)?;
+    emit_progress(app, "nemotron-download-progress", decoder.id, "Download complete", 100);
     Ok(())
 }
-struct DownloadGuard;
-impl Drop for DownloadGuard {
-    fn drop(&mut self) {
-        *DOWNLOADING.lock().unwrap() = None;
-    }
-}
+
 #[tauri::command]
-pub async fn nemotron_download_model<R: Runtime>(
-    app: AppHandle<R>,
-    model: String,
-) -> Result<(), String> {
+pub async fn nemotron_download_model<R: Runtime>(app: AppHandle<R>, model: String) -> Result<(), String> {
     if !supported() {
         return Err("Nemotron Transcribe requires macOS on Apple silicon.".into());
     }
@@ -354,59 +197,41 @@ pub async fn nemotron_download_model<R: Runtime>(
         }
         *downloading = Some(decoder.id.to_string());
     }
-    let guard = DownloadGuard;
+    let guard = DownloadGuard(&DOWNLOADING);
     let _lock = INSTALL_LOCK.lock().await;
-    // Bound after the lock so the download clears before a waiting delete can take the lock.
     let _guard = guard;
     if ACTIVE.load(Ordering::SeqCst) > 0 {
         return Err("Stop transcription before downloading Nemotron.".into());
     }
     CANCEL.store(false, Ordering::SeqCst);
     let result = install(&app, &root(&app)?, decoder).await;
-    let _ = app.emit(
-        "nemotron-download-finished",
-        json!({"model":decoder.id,"error":result.as_ref().err()}),
-    );
+    let _ = app.emit("nemotron-download-finished", json!({"model":decoder.id,"error":result.as_ref().err()}));
     result
 }
+
 #[tauri::command]
 pub async fn nemotron_cancel_download() {
     CANCEL.store(true, Ordering::SeqCst);
 }
-/// The retired decoder is not usable by this version. Remove its cached files
-/// without removing either current decoder, the encoder or the runtime.
+
 async fn remove_retired_q2_l(path: &Path) {
     let file = path.join("gguf/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-AD-Q2_0_L.gguf");
     for target in [partial(&file), file] {
-        match tokio::fs::remove_file(target).await {
-            Ok(()) => {},
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => log::warn!("Could not remove the retired Q2_0_L file: {error}"),
+        if let Err(error) = tokio::fs::remove_file(target).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("Could not remove the retired Q2_0_L file: {error}");
+            }
         }
     }
 }
-/// Removes a decoder. The last decoder also removes the shared encoder, the
-/// runtime and every other file in the Nemotron folder.
+
 async fn delete(path: &Path, decoder: &Decoder) -> Result<(), String> {
     remove_retired_q2_l(path).await;
-    let file = gguf(path, &decoder.file);
-    for target in [partial(&file), file] {
-        if target.exists() {
-            tokio::fs::remove_file(&target)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-    }
     let others = DECODERS.iter().any(|other| {
         let file = gguf(path, &other.file);
         other.id != decoder.id && (file.exists() || partial(&file).exists())
     });
-    if !others && path.exists() {
-        tokio::fs::remove_dir_all(path)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    remove_model_files(path, &decoder.file, others).await
 }
 #[tauri::command]
 pub async fn nemotron_delete_model<R: Runtime>(
@@ -424,35 +249,6 @@ pub async fn nemotron_delete_model<R: Runtime>(
     delete(&root(&app)?, decoder).await
 }
 
-/// 16 kHz mono 16-bit PCM WAV.
-fn wav(audio: &[f32]) -> Vec<u8> {
-    let data = (audio.len() * 2) as u32;
-    let mut bytes = Vec::with_capacity(44 + data as usize);
-    bytes.extend_from_slice(b"RIFF");
-    bytes.extend_from_slice(&(36 + data).to_le_bytes());
-    bytes.extend_from_slice(b"WAVEfmt ");
-    bytes.extend_from_slice(&16u32.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&16000u32.to_le_bytes());
-    bytes.extend_from_slice(&32000u32.to_le_bytes());
-    bytes.extend_from_slice(&2u16.to_le_bytes());
-    bytes.extend_from_slice(&16u16.to_le_bytes());
-    bytes.extend_from_slice(b"data");
-    bytes.extend_from_slice(&data.to_le_bytes());
-    for sample in audio {
-        bytes.extend_from_slice(&((sample.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
-    }
-    bytes
-}
-
-/// A word with times in seconds from the start of the request audio.
-#[derive(Debug, Clone, PartialEq)]
-struct Word {
-    text: String,
-    start: f64,
-    end: f64,
-}
 /// One stretch of speaker activity, in seconds from the start of the request audio.
 #[derive(Debug, Clone, PartialEq)]
 struct Turn {
@@ -465,9 +261,6 @@ struct Reply {
     text: String,
     words: Vec<Word>,
     turns: Vec<Turn>,
-}
-fn number(value: &Value, key: &str) -> Option<f64> {
-    value.get(key).and_then(Value::as_f64)
 }
 fn parse_reply(body: &Value) -> Result<Reply, String> {
     let text = body
@@ -532,7 +325,10 @@ fn parse_word_reply(body: &Value) -> Result<Reply, String> {
     // Keep the transcript's spelling, spaces and punctuation. The timestamp
     // tokens can omit punctuation and use different word boundaries.
     let positions: Vec<_> = reply.text.char_indices()
-        .filter(|(_, c)| !formatting.is_match(&c.to_string()))
+        .filter(|(_, c)| {
+            let mut buf = [0u8; 4];
+            !formatting.is_match(c.encode_utf8(&mut buf))
+        })
         .map(|(position, _)| position)
         .collect();
     reply.words.retain(|word| !formatting.replace_all(&word.text, "").is_empty());
@@ -622,26 +418,7 @@ enum RequestError {
     /// The server stopped or cannot be reached. It must be replaced.
     Server(String),
 }
-struct Server {
-    child: Child,
-    base: String,
-    key: String,
-    client: reqwest::Client,
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-    }
-}
-fn last_log_line(path: &Path) -> String {
-    let log = std::fs::read_to_string(path).unwrap_or_default();
-    let line = log.lines().rev().find(|line| !line.trim().is_empty());
-    line.unwrap_or("no details")
-        .trim()
-        .chars()
-        .take(300)
-        .collect()
-}
+struct Server(GgufServer);
 // Language names from NeMo-Speech.cpp v0.3.0 salm_policy.cpp.
 // Custom instructions bypass the runtime's language hint, so speaker requests
 // need the same hint in their instruction as well as the HTTP field.
@@ -714,111 +491,53 @@ fn chat_request(audio: &[f32], job: Job, language: Option<&str>) -> Value {
 
 impl Server {
     async fn spawn(path: &Path, decoder: &Decoder) -> Result<Self, String> {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .map_err(|e| e.to_string())?
-            .port();
-        // Other local programs could reach a loopback port. The key keeps them out.
-        let key: String = rand::random::<[u8; 32]>()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let log_path = path.join("server.log");
-        let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
-        let child = Command::new(binary(path))
-            .arg("serve")
-            .arg("--asr-model")
-            .arg(gguf(path, &decoder.file))
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--no-ui",
-            ])
-            .args(["--asr.model.name", "nemotron"])
-            // Text requests contain at most one minute. Speaker detection can
-            // still cover an hour because it does not run the decoder.
-            .args(["--asr.salm.max_sequences", "1"])
-            .args(["--asr.salm.n_ctx_per_sequence", &TEXT_CONTEXT_TOKENS.to_string()])
-            .args(["--asr.salm.max_context", &TEXT_CONTEXT_TOKENS.to_string()])
-            .args(["--asr.salm.n_batch", "256"])
-            // A batch of 1 caused a Metal error on a long speaker request
-            // in local v0.3.0 tests. A batch of 2 passed those tests.
-            .args(["--asr.salm.encoder_max_batch", "2"])
-            .args([
-                "--threads",
-                "8",
-                "--read-timeout",
-                "600",
-                "--write-timeout",
-                "600",
-            ])
-            .env("NEMO_SPEECH_HTTP_API_KEY", &key)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().map_err(|e| e.to_string())?)
-            .stderr(log)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut server = Self {
-            child,
-            base: format!("http://127.0.0.1:{port}"),
-            key,
-            client,
-        };
-        server.wait_ready(&log_path).await?;
-        Ok(server)
+        let server = GgufServer::spawn(
+            path,
+            "/ready",
+            "Nemotron",
+            "nemotron/server.log",
+            LOAD_TIMEOUT,
+            Duration::from_millis(500),
+            |port, key| {
+                let mut cmd = Command::new(binary(path));
+                cmd.arg("serve")
+                    .arg("--asr-model")
+                    .arg(gguf(path, &decoder.file))
+                    .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--no-ui"])
+                    .args(["--asr.model.name", "nemotron"])
+                    .args(["--asr.salm.max_sequences", "1"])
+                    .args(["--asr.salm.n_ctx_per_sequence", &TEXT_CONTEXT_TOKENS.to_string()])
+                    .args(["--asr.salm.max_context", &TEXT_CONTEXT_TOKENS.to_string()])
+                    .args(["--asr.salm.n_batch", "256"])
+                    .args(["--asr.salm.encoder_max_batch", "2"])
+                    .args(["--threads", "8", "--read-timeout", "600", "--write-timeout", "600"])
+                    .env("NEMO_SPEECH_HTTP_API_KEY", key);
+                cmd
+            },
+        )
+        .await?;
+        Ok(Self(server))
     }
-    async fn wait_ready(&mut self, log_path: &Path) -> Result<(), String> {
-        let started = tokio::time::Instant::now();
-        loop {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                return Err(format!(
-                    "Nemotron stopped while loading ({status}): {}. See nemotron/server.log.",
-                    last_log_line(log_path)
-                ));
-            }
-            let ready = self
-                .client
-                .get(format!("{}/ready", self.base))
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-                .map(|response| response.status().is_success())
-                .unwrap_or(false);
-            if ready {
-                return Ok(());
-            }
-            if started.elapsed() > LOAD_TIMEOUT {
-                return Err("Nemotron took too long to load. See nemotron/server.log.".into());
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    }
+
     async fn request(&mut self, audio: &[f32], job: Job, language: Option<&str>) -> Result<Reply, RequestError> {
-        // Decoding is slower than real time on some Macs.
-        let timeout =
-            Duration::from_secs(600) + Duration::from_secs_f64(audio.len() as f64 / 8000.0);
+        let timeout = Duration::from_secs(600) + Duration::from_secs_f64(audio.len() as f64 / 8000.0);
         let request = if job == Job::Speakers {
             let file = reqwest::multipart::Part::bytes(wav(audio))
                 .file_name("audio.wav")
                 .mime_str("audio/wav")
                 .map_err(|e| RequestError::Segment(e.to_string()))?;
-            self.client
-                .post(format!("{}/v1/audio/diarizations", self.base))
+            self.0
+                .client
+                .post(format!("{}/v1/audio/diarizations", self.0.base))
                 .multipart(reqwest::multipart::Form::new().part("file", file))
         } else {
-            self.client
-                .post(format!("{}/v1/chat/completions", self.base))
+            self.0
+                .client
+                .post(format!("{}/v1/chat/completions", self.0.base))
                 .json(&chat_request(audio, job, language))
         };
         let response = request
-            .bearer_auth(&self.key)
+            .bearer_auth(&self.0.key)
             .timeout(timeout)
             .send()
             .await
@@ -829,30 +548,20 @@ impl Server {
             .await
             .map_err(|e| RequestError::Server(format!("Nemotron reply is invalid: {e}")))?;
         if !status.is_success() {
-            let message = reply
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .unwrap_or("no details");
+            let message = reply.pointer("/error/message").and_then(Value::as_str).unwrap_or("no details");
             let error = format!("Nemotron ({status}): {message}");
-            return Err(match self.child.try_wait() {
+            return Err(match self.0.child.try_wait() {
                 Ok(None) => RequestError::Segment(error),
                 _ => RequestError::Server(error),
             });
         }
-        if job == Job::Speakers {
-            return parse_turns(&reply)
-                .map(|turns| Reply {
-                    turns,
-                    ..Reply::default()
-                })
-                .map_err(RequestError::Segment);
-        }
-        if job == Job::SpeakerWords {
-            Ok(parse_speaker_word_reply(&reply))
-        } else if job == Job::Words {
-            parse_word_reply(&reply).map_err(RequestError::Alignment)
-        } else {
-            parse_reply(&reply).map_err(RequestError::Segment)
+        match job {
+            Job::Speakers => parse_turns(&reply)
+                .map(|turns| Reply { turns, ..Reply::default() })
+                .map_err(RequestError::Segment),
+            Job::SpeakerWords => Ok(parse_speaker_word_reply(&reply)),
+            Job::Words => parse_word_reply(&reply).map_err(RequestError::Alignment),
+            Job::Text => parse_reply(&reply).map_err(RequestError::Segment),
         }
     }
 }
@@ -897,22 +606,9 @@ pub async fn configured_provider<R: Runtime>(
     app: &AppHandle<R>,
     requested: Option<&str>,
 ) -> Result<NemotronProvider, String> {
-    let selected = match requested {
-        Some(s) => s.to_string(),
-        None => {
-            let config = crate::api::api::api_get_transcript_config(app.clone(), app.state(), None)
-                .await?
-                .ok_or("Select a transcription model.")?;
-            if config.provider != "nemotron" {
-                return Err("The saved model is not Nemotron.".into());
-            }
-            config.model
-        }
-    };
+    let selected = resolve_configured_model(app, requested, "nemotron", "Nemotron").await?;
     validate_install(app, &selected)?;
     let decoder = decoder(&selected).ok_or("Select a Nemotron model in Settings.")?;
-    // A download can take many minutes. Report it instead of leaving Enhance
-    // at "Loading Nemotron" while another model's download holds this lock.
     let _lock = lock_model_files_for_start(&INSTALL_LOCK)?;
     if ACTIVE.load(Ordering::SeqCst) > 0 {
         return Err("Nemotron is in use. Stop the current transcription first.".into());
@@ -920,11 +616,6 @@ pub async fn configured_provider<R: Runtime>(
     let path = root(app)?;
     let server = Server::spawn(&path, decoder).await?;
     Ok(NemotronProvider::new(path, decoder, Some(server)))
-}
-async fn wait_for(flag: &AtomicBool) {
-    while !flag.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 }
 impl NemotronProvider {
     /// Sends audio in pieces cut at quiet points. Each part is the request's
@@ -1033,30 +724,14 @@ impl NemotronProvider {
     }
 }
 
-/// Moves request words onto one timeline in milliseconds, in order and
-/// inside the audio.
 fn words_on_timeline(parts: Vec<(Reply, f64)>, duration_ms: f64) -> Vec<(String, f64, f64)> {
-    let mut words: Vec<(String, f64, f64)> = Vec::new();
-    let mut previous = 0.0;
-    for (reply, offset) in parts {
-        // Separate independently decoded clips, as the text-only path does.
-        // Within each clip, the plain words carry the transcript's spacing.
-        if !reply.text.is_empty() {
-            if let Some(last) = words.last_mut() {
-                last.0.push(' ');
-            }
-        }
-        for word in reply.words {
-            if !word.start.is_finite() || !word.end.is_finite() {
-                continue;
-            }
-            let start = ((offset + word.start) * 1000.0).clamp(previous, duration_ms);
-            let end = ((offset + word.end) * 1000.0).clamp(start, duration_ms);
-            words.push((word.text, start, end));
-            previous = start;
-        }
-    }
-    words
+    map_words_on_timeline(
+        parts
+            .into_iter()
+            .map(|(reply, offset)| (reply.text, reply.words, offset))
+            .collect(),
+        duration_ms,
+    )
 }
 
 /// Gives `words` the times of the same words in `timed`, matched in order.
@@ -1538,6 +1213,7 @@ mod tests {
         (address, heads)
     }
     fn artifact_for(body: &[u8]) -> Artifact {
+        use sha2::{Digest, Sha256};
         Artifact {
             name: "test.gguf",
             size: body.len() as u64,

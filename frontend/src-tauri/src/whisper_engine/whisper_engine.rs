@@ -9,7 +9,6 @@ use tokio_util::sync::CancellationToken;
 use whisper_rs::{WhisperContext, WhisperContextParameters, FullParams, SamplingStrategy};
 use serde::{Serialize, Deserialize};
 use anyhow::{Result, anyhow};
-use reqwest::Client;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use crate::config::WHISPER_MODEL_CATALOG;
@@ -79,7 +78,8 @@ const CANCEL_DOWNLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct WhisperEngine {
     models_dir: PathBuf,
     shared_models_dir: Option<PathBuf>,
-    current_context: Arc<RwLock<Option<WhisperContext>>>,
+    // One state is reused between requests. It keeps its context alive.
+    current_context: Arc<RwLock<Option<std::sync::Mutex<whisper_rs::WhisperState>>>>,
     current_model: Arc<RwLock<Option<String>>>,
     available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
     // A model remains active until its owning worker has completed cleanup.
@@ -89,106 +89,42 @@ pub struct WhisperEngine {
 }
 
 impl WhisperEngine {
-    /// Detect available GPU acceleration capabilities
-    fn detect_gpu_acceleration() -> bool {
-        match WhisperCompiledBackend::current() {
-            WhisperCompiledBackend::Metal => {
-                log::info!("macOS detected - attempting to enable Metal GPU acceleration");
-                true
-            }
-            WhisperCompiledBackend::Cuda => {
-                log::info!("CUDA feature enabled - attempting GPU acceleration");
-                true
-            }
-            WhisperCompiledBackend::Vulkan => {
-                log::info!("Vulkan feature enabled - attempting GPU acceleration");
-                true
-            }
-            WhisperCompiledBackend::HipBlas => {
-                log::info!("HIP BLAS feature enabled - attempting GPU acceleration");
-                true
-            }
-            WhisperCompiledBackend::Cpu => {
-                log::info!("No GPU acceleration features detected - using CPU processing");
-                false
-            }
-        }
-    }
 
     pub fn new() -> Result<Self> {
         Self::new_with_models_dir(None)
     }
 
-    /// Create a new WhisperEngine with optional custom models directory
-    /// If models_dir is None, uses default location (app data dir for production, local for dev)
     pub fn new_with_models_dir(models_dir: Option<PathBuf>) -> Result<Self> {
-        // PERFORMANCE: Suppress verbose whisper.cpp and Metal logs
-        // These C library logs bypass Rust logging and clutter output
-        // Set environment variables to reduce C library verbosity
-        std::env::set_var("GGML_METAL_LOG_LEVEL", "1"); // 0=off, 1=error, 2=warn, 3=info
-        std::env::set_var("WHISPER_LOG_LEVEL", "1");    // Reduce whisper.cpp verbosity
+        // These C libraries log outside the Rust logger. Keep errors only.
+        std::env::set_var("GGML_METAL_LOG_LEVEL", "1");
+        std::env::set_var("WHISPER_LOG_LEVEL", "1");
 
-        let models_dir = if let Some(dir) = models_dir {
-            // Use provided directory (for production with app_data_dir)
-            dir
-        } else {
-            // Fallback: determine based on debug/release mode
-            let current_dir = std::env::current_dir()
-                .map_err(|e| anyhow!("Failed to get current directory: {}", e))?;
-
-            // Development: Use frontend/models or backend directories
-            // Production: Use system directories (should be overridden by caller)
-            if cfg!(debug_assertions) {
-                // Development mode - try frontend and backend directories
-                if current_dir.join("models").exists() {
-                    current_dir.join("models")
-                } else if current_dir.join("../models").exists() {
-                    current_dir.join("../models")
-                } else if current_dir.join("backend/whisper-server-package/models").exists() {
-                    current_dir.join("backend/whisper-server-package/models")
-                } else if current_dir.join("../backend/whisper-server-package/models").exists() {
-                    current_dir.join("../backend/whisper-server-package/models")
+        let models_dir = match models_dir {
+            Some(dir) => dir,
+            None if cfg!(debug_assertions) => {
+                let cwd = std::env::current_dir().map_err(|e| anyhow!("Failed to get current directory: {}", e))?;
+                if cwd.join("models").exists() {
+                    cwd.join("models")
+                } else if cwd.join("../models").exists() {
+                    cwd.join("../models")
                 } else {
-                    // Create models directory in current directory for development
-                    current_dir.join("models")
+                    cwd.join("models")
                 }
-            } else {
-                // Production mode fallback (shouldn't reach here, caller should provide path)
-                log::warn!("WhisperEngine: No models directory provided, using fallback path");
-                dirs::data_dir()
-                    .or_else(|| dirs::home_dir())
-                    .ok_or_else(|| anyhow!("Could not find system data directory"))?
-                    .join("Meetily")
-                    .join("models")
             }
+            None => dirs::data_dir()
+                .or_else(dirs::home_dir)
+                .ok_or_else(|| anyhow!("Could not find system data directory"))?
+                .join("Meetily")
+                .join("models"),
         };
-        
-        log::info!("WhisperEngine using models directory: {}", models_dir.display());
-        log::info!("Debug mode: {}", cfg!(debug_assertions));
 
-        // Log acceleration capabilities
-        let gpu_support = Self::detect_gpu_acceleration();
-        log::info!("Hardware acceleration support: {}", if gpu_support { "enabled" } else { "disabled" });
+        log::info!(
+            "WhisperEngine using models directory: {} (backend={})",
+            models_dir.display(),
+            WhisperCompiledBackend::current().as_str()
+        );
 
-        #[cfg(feature = "metal")]
-        log::info!("Apple Metal GPU support: enabled");
-
-        #[cfg(feature = "openblas")]
-        log::info!("OpenBLAS CPU optimization: enabled");
-
-        #[cfg(feature = "coreml")]
-        log::info!("Apple CoreML support: enabled");
-
-        #[cfg(feature = "cuda")]
-        log::info!("NVIDIA CUDA support: enabled");
-
-        #[cfg(feature = "vulkan")]
-        log::info!("Vulkan GPU support: enabled");
-
-        #[cfg(feature = "openmp")]
-        log::info!("OpenMP parallel processing: enabled");
-        
-        let engine = Self {
+        Ok(Self {
             models_dir,
             shared_models_dir: None,
             current_context: Arc::new(RwLock::new(None)),
@@ -197,9 +133,7 @@ impl WhisperEngine {
             active_downloads: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             download_state_test_hook: std::sync::Mutex::new(None),
-        };
-        
-        Ok(engine)
+        })
     }
 
     /// Add an optional shared directory used only for model reads.
@@ -351,19 +285,21 @@ impl WhisperEngine {
                     acceleration.gpu_device,
                 );
 
-                // PERFORMANCE: Suppress verbose C library logs during model loading
-                // This hides the excessive Metal/GGML initialization logs in release builds
-                let ctx = {
-                    // let _suppressor = crate::whisper_engine::StderrSuppressor::new();
-
-                    // Load whisper context with hardware-optimized parameters
-                    WhisperContext::new_with_params(&model_info.path.to_string_lossy(), context_param)
-                        .map_err(|e| anyhow!("Failed to load model {}: {}", model_name, e))?
-                    // Suppressor dropped here, stderr restored
-                };
+                let model_path_str = model_info.path.to_string_lossy().to_string();
+                let model_name_owned = model_name.to_string();
+                let loaded = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let ctx = WhisperContext::new_with_params(&model_path_str, context_param)
+                        .map_err(|e| anyhow!("Failed to load model {}: {}", model_name_owned, e))?;
+                    let state = ctx
+                        .create_state()
+                        .map_err(|e| anyhow!("Failed to create whisper state for {}: {}", model_name_owned, e))?;
+                    Ok(std::sync::Mutex::new(state))
+                })
+                .await
+                .map_err(|e| anyhow!("Model load task failed: {}", e))??;
 
                 // Update current context and model
-                *self.current_context.write().await = Some(ctx);
+                *self.current_context.write().await = Some(loaded);
                 *self.current_model.write().await = Some(model_name.to_string());
 
                 // Enhanced acceleration status reporting
@@ -412,136 +348,56 @@ impl WhisperEngine {
     
     // Enhanced function to clean repetitive text patterns and meaningless outputs
     fn clean_repetitive_text(text: &str) -> String {
-        if text.is_empty() {
+        if text.is_empty() || Self::is_meaningless_output(text) {
             return String::new();
         }
-
-        // Check for obviously meaningless patterns first
-        if Self::is_meaningless_output(text) {
-            log::debug!(
-                "Filtered meaningless Whisper output text_length={}",
-                text.chars().count()
-            );
-            return String::new();
-        }
-
         let words: Vec<&str> = text.split_whitespace().collect();
         if words.len() < 3 {
             return text.to_string();
         }
-
-        // Enhanced repetition detection with sliding window
-        let cleaned_words = Self::remove_word_repetitions(&words);
-
-        // Remove phrase repetitions with more sophisticated detection
-        let cleaned_words = Self::remove_phrase_repetitions(&cleaned_words);
-
-        // Check for overall repetition ratio
-        let final_text = cleaned_words.join(" ");
+        let mut deduped = words;
+        deduped.dedup();
+        let final_text = Self::remove_phrase_repetitions(&deduped).join(" ");
         if Self::calculate_repetition_ratio(&final_text) > 0.7 {
-            log::debug!(
-                "Filtered repetitive Whisper output text_length={}",
-                final_text.chars().count()
-            );
-            return String::new();
+            String::new()
+        } else {
+            final_text
         }
-
-        final_text
     }
 
     // Check for obviously meaningless patterns
     fn is_meaningless_output(text: &str) -> bool {
-        let text_lower = text.to_lowercase();
-
-        // Check for common meaningless patterns
-        let meaningless_patterns = [
-            "thank you for watching",
-            "thanks for watching",
-            "like and subscribe",
-            "music playing",
-            "applause",
-            "laughter",
-            "um um um",
-            "uh uh uh",
-            "ah ah ah",
+        const PATTERNS: &[&str] = &[
+            "thank you for watching", "thanks for watching", "like and subscribe",
+            "music playing", "applause", "laughter", "um um um", "uh uh uh", "ah ah ah",
         ];
-
-        for pattern in &meaningless_patterns {
-            if text_lower.contains(pattern) {
-                return true;
-            }
-        }
-
-        // Check if text is mostly the same character or very short repetitive patterns
-        let unique_chars: HashSet<char> = text.chars().collect();
-        if unique_chars.len() <= 3 && text.len() > 10 {
+        let lower = text.to_lowercase();
+        if PATTERNS.iter().any(|p| lower.contains(p)) {
             return true;
         }
-
-        false
+        text.len() > 10 && text.chars().collect::<HashSet<_>>().len() <= 3
     }
 
     // Enhanced word repetition removal
-    fn remove_word_repetitions<'a>(words: &'a [&'a str]) -> Vec<&'a str> {
-        let mut cleaned_words = Vec::new();
-        let mut i = 0;
-
-        while i < words.len() {
-            let current_word = words[i];
-            let mut repeat_count = 1;
-
-            // Count consecutive repetitions of the same word
-            while i + repeat_count < words.len() && words[i + repeat_count] == current_word {
-                repeat_count += 1;
-            }
-
-            // Be more aggressive: if word is repeated 2+ times, only keep one instance
-            if repeat_count >= 2 {
-                cleaned_words.push(current_word);
-                i += repeat_count;
-            } else {
-                cleaned_words.push(current_word);
-                i += 1;
-            }
-        }
-
-        cleaned_words
-    }
 
     // Enhanced phrase repetition removal with variable length detection
     fn remove_phrase_repetitions<'a>(words: &'a [&'a str]) -> Vec<&'a str> {
         if words.len() < 4 {
             return words.to_vec();
         }
-
-        let mut final_words = Vec::new();
+        let mut final_words = Vec::with_capacity(words.len());
         let mut i = 0;
-
         while i < words.len() {
-            let mut phrase_found = false;
-
-            // Check for 2-word to 5-word phrase repetitions
-            for phrase_len in 2..=std::cmp::min(5, (words.len() - i) / 2) {
-                if i + phrase_len * 2 <= words.len() {
-                    let phrase1 = &words[i..i + phrase_len];
-                    let phrase2 = &words[i + phrase_len..i + phrase_len * 2];
-
-                    if phrase1 == phrase2 {
-                        // Add the phrase once and skip the repetition
-                        final_words.extend_from_slice(phrase1);
-                        i += phrase_len * 2;
-                        phrase_found = true;
-                        break;
-                    }
-                }
-            }
-
-            if !phrase_found {
+            let matched = (2..=5.min((words.len() - i) / 2))
+                .find(|&len| words[i..i + len] == words[i + len..i + len * 2]);
+            if let Some(len) = matched {
+                final_words.extend_from_slice(&words[i..i + len]);
+                i += len * 2;
+            } else {
                 final_words.push(words[i]);
                 i += 1;
             }
         }
-
         final_words
     }
 
@@ -590,124 +446,120 @@ impl WhisperEngine {
     }
 
     async fn transcribe_with_param_overrides(&self,audio_data:Vec<f32>,language:Option<String>,batch:bool,
-        beam_override:Option<i32>,configure:impl FnOnce(&mut FullParams<'_, '_>)) -> Result<(String,f32,bool)> {
-        let ctx_lock = self.current_context.read().await;
-        let ctx = ctx_lock.as_ref()
-            .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
+        beam_override:Option<i32>,configure:impl FnOnce(&mut FullParams<'_, '_>) + Send + 'static) -> Result<(String,f32,bool)> {
+        // The owned guard moves into the blocking task, so unload_model still
+        // waits for an active transcription before it frees the model.
+        let loaded = self.current_context.clone().read_owned().await;
+        if loaded.is_none() {
+            return Err(anyhow!("No model loaded. Please load a model first."));
+        }
 
-        // Get adaptive configuration based on hardware
         let hardware_profile = crate::audio::HardwareProfile::detect();
         let adaptive_config = hardware_profile.get_whisper_config();
-
-        // ADAPTIVE parameters - optimized for current hardware
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size: beam_override.unwrap_or(if batch { 5 } else { adaptive_config.beam_size as i32 }),
-            patience: 1.0
-        });
-
-        // Configure with adaptive settings
-        // If language is "auto" or None, use automatic language detection (pass None)
-        // If language is "auto-translate", enable translation to English
-        // Otherwise, use the specified language code
-        let (language_code, should_translate) = match language.as_deref() {
-            Some("auto") | None => (None, false),
-            Some("auto-translate") => (None, true),
-            Some(lang) => (Some(lang), false),
-        };
-        params.set_language(language_code);
-        params.set_translate(should_translate);
-
-        // CRITICAL: Disable timestamp tokens to prevent whisper.cpp chunking heuristics
-        // The "single timestamp ending - skip entire chunk" optimization incorrectly discards
-        // complete, valid transcriptions. Disabling timestamps forces whisper to return ALL text.
-        params.set_no_timestamps(true);     // Prevent timestamp-based segment skipping
-        params.set_token_timestamps(true);  // Keep for any timestamp-aware features
-
-        // PERFORMANCE: Disable ALL whisper.cpp internal printing
-        // This reduces C library log spam significantly
-        params.set_print_special(false);      // Don't print special tokens
-        params.set_print_progress(false);     // Don't print progress
-        params.set_print_realtime(false);     // Don't print realtime info
-        params.set_print_timestamps(false);   // Don't print timestamps
-
-        // Additional suppression to reduce C library verbosity
-        params.set_suppress_blank(true);
-        params.set_suppress_non_speech_tokens(true);
-        params.set_temperature(if batch { 0.0 } else { adaptive_config.temperature });
-        params.set_max_initial_ts(1.0);
-        params.set_entropy_thold(2.4);
-        params.set_logprob_thold(-1.0);
-        // BALANCED FIX: Lowered from 0.75 to 0.55 to allow quiet speech detection
-        // Previous value was too aggressive and rejected valid quiet speech
-        // 0.55 is balanced - prevents hallucinations while preserving quiet speech
-        params.set_no_speech_thold(0.55);
-        // Batch decoding must not inherit the live display's character limit.
-        params.set_max_len(if batch { 0 } else { 200 });
-        params.set_single_segment(false);
-
-        configure(&mut params);
-
-        // Set thread count based on hardware (if supported by whisper.cpp)
-        if let Some(_max_threads) = adaptive_config.max_threads {
-            // Note: whisper.cpp may or may not expose thread control through params
-            // Removed debug log to reduce I/O overhead in transcription hot path
-        }
-
+        let beam_size = beam_override.unwrap_or(if batch { 5 } else { adaptive_config.beam_size as i32 });
         let duration_seconds = audio_data.len() as f64 / 16000.0;
-        let is_partial = duration_seconds < 15.0; // Consider chunks under 15s as partial
+        let is_partial = duration_seconds < 15.0;
 
-        // PERFORMANCE: Suppress verbose C library logs during transcription
-        // This hides whisper_full_with_state debug logs and beam search details
-        let (num_segments, state) = {
-            // let _suppressor = crate::whisper_engine::StderrSuppressor::new();
-
-            let mut state = ctx.create_state()?;
-            state.full(params, &audio_data)?;
-            let num_segments = state.full_n_segments();
-
-            (num_segments, state)
-            // Suppressor dropped here, stderr restored
-        };
-        let mut result = String::new();
-        let mut total_confidence = 0.0;
-        let mut segment_count = 0;
-
-        let num_segments = num_segments?;
-        for i in 0..num_segments {
-            let segment_text = match state.full_get_segment_text_lossy(i) {
-                Ok(text) => text,
-                Err(_) => continue,
-            };
-
-            // Calculate confidence based on segment length and duration (simplified approach)
-            let segment_length = segment_text.len() as f32;
-            let segment_confidence = if segment_length > 0.0 {
-                (segment_length / 100.0).min(0.9) + 0.1 // 0.1 to 1.0 confidence based on text length
+        tokio::task::spawn_blocking(move || -> Result<(String, f32, bool)> {
+            let sampling = if beam_size <= 1 {
+                SamplingStrategy::Greedy { best_of: 1 }
             } else {
-                0.1
-            };
-            total_confidence += segment_confidence;
-            segment_count += 1;
-
-            let cleaned_text = segment_text.trim();
-            if !cleaned_text.is_empty() {
-                if !result.is_empty() {
-                    result.push(' ');
+                SamplingStrategy::BeamSearch {
+                    beam_size,
+                    patience: 1.0,
                 }
-                result.push_str(cleaned_text);
+            };
+            let mut params = FullParams::new(sampling);
+
+            let (language_code, should_translate) = match language.as_deref() {
+                Some("auto") | None => (None, false),
+                Some("auto-translate") => (None, true),
+                Some(lang) => (Some(lang), false),
+            };
+            params.set_language(language_code);
+            params.set_translate(should_translate);
+
+            // CRITICAL: Disable timestamp tokens to prevent whisper.cpp chunking heuristics.
+            // The "single timestamp ending - skip entire chunk" optimization incorrectly
+            // discards complete, valid transcriptions. Nothing reads token-level
+            // timestamps, so skip that alignment as well.
+            params.set_no_timestamps(true);
+            params.set_token_timestamps(false);
+
+            params.set_print_special(false);
+            params.set_print_progress(false);
+            params.set_print_realtime(false);
+            params.set_print_timestamps(false);
+
+            params.set_suppress_blank(true);
+            params.set_suppress_non_speech_tokens(true);
+            params.set_temperature(if batch { 0.0 } else { adaptive_config.temperature });
+            params.set_max_initial_ts(1.0);
+            params.set_entropy_thold(2.4);
+            params.set_logprob_thold(-1.0);
+            // 0.75 rejected valid quiet speech. 0.55 keeps it and still prevents hallucinations.
+            params.set_no_speech_thold(0.55);
+            // Batch decoding must not inherit the live display's character limit.
+            params.set_max_len(if batch { 0 } else { 200 });
+            params.set_single_segment(false);
+
+            if let Some(max_threads) = adaptive_config.max_threads {
+                // Do not go below whisper.cpp's own default of min(4, cores).
+                let default_threads = hardware_profile.cpu_cores.min(4) as usize;
+                params.set_n_threads(max_threads.max(default_threads).max(1) as i32);
             }
-        }
 
-        let final_result = result.trim().to_string();
-        let cleaned_result = Self::clean_repetitive_text(&final_result);
+            // Reuse the allocation without retaining prompts from previous recordings.
+            params.set_no_context(true);
+            configure(&mut params);
+            // whisper.cpp resets the state for each request, so a panic in an
+            // earlier request must not make the model unusable.
+            let mut state = loaded
+                .as_ref()
+                .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.full(params, &audio_data)?;
+            let num_segments = state.full_n_segments()?;
 
-        let avg_confidence = if segment_count > 0 {
-            total_confidence / segment_count as f32
-        } else {
-            0.0
-        };
+            let mut result = String::new();
+            let mut total_confidence = 0.0;
+            let mut segment_count = 0;
 
-        Ok((cleaned_result, avg_confidence, is_partial))
+            for i in 0..num_segments {
+                let segment_text = match state.full_get_segment_text_lossy(i) {
+                    Ok(text) => text,
+                    Err(_) => continue,
+                };
+                let segment_length = segment_text.len() as f32;
+                let segment_confidence = if segment_length > 0.0 {
+                    (segment_length / 100.0).min(0.9) + 0.1
+                } else {
+                    0.1
+                };
+                total_confidence += segment_confidence;
+                segment_count += 1;
+
+                let cleaned_text = segment_text.trim();
+                if !cleaned_text.is_empty() {
+                    if !result.is_empty() {
+                        result.push(' ');
+                    }
+                    result.push_str(cleaned_text);
+                }
+            }
+
+            let cleaned_result = Self::clean_repetitive_text(result.trim());
+            let avg_confidence = if segment_count > 0 {
+                total_confidence / segment_count as f32
+            } else {
+                0.0
+            };
+
+            Ok((cleaned_result, avg_confidence, is_partial))
+        })
+        .await
+        .map_err(|e| anyhow!("Whisper transcription task failed: {}", e))?
     }
 
     pub async fn transcribe_audio(
@@ -715,60 +567,9 @@ impl WhisperEngine {
         audio_data: Vec<f32>,
         language: Option<String>,
     ) -> Result<String> {
-        let ctx_lock = self.current_context.read().await;
-        let ctx = ctx_lock
-            .as_ref()
-            .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
-        let hardware_profile = crate::audio::HardwareProfile::detect();
-        let adaptive_config = hardware_profile.get_whisper_config();
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size: adaptive_config.beam_size as i32,
-            patience: 1.0,
-        });
-
-        let (language_code, should_translate) = match language.as_deref() {
-            Some("auto") | None => (None, false),
-            Some("auto-translate") => (None, true),
-            Some(lang) => (Some(lang), false),
-        };
-        params.set_language(language_code);
-        params.set_translate(should_translate);
-        params.set_no_timestamps(true);
-        params.set_token_timestamps(true);
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-        params.set_suppress_blank(true);
-        params.set_suppress_non_speech_tokens(true);
-        params.set_temperature(0.3);
-        params.set_max_initial_ts(1.0);
-        params.set_entropy_thold(2.4);
-        params.set_logprob_thold(-1.0);
-        params.set_no_speech_thold(0.55);
-        params.set_max_len(200);
-        params.set_single_segment(false);
-
-        let mut state = ctx.create_state()?;
-        state.full(params, &audio_data)?;
-        let num_segments = state.full_n_segments()?;
-        let mut result = String::new();
-
-        for i in 0..num_segments {
-            let segment_text = match state.full_get_segment_text_lossy(i) {
-                Ok(text) => text,
-                Err(_) => continue,
-            };
-            let cleaned_text = segment_text.trim();
-            if !cleaned_text.is_empty() {
-                if !result.is_empty() {
-                    result.push(' ');
-                }
-                result.push_str(cleaned_text);
-            }
-        }
-
-        Ok(Self::clean_repetitive_text(result.trim()))
+        self.transcribe_with_param_overrides(audio_data, language, false, None, |params| {
+            params.set_temperature(0.3);
+        }).await.map(|(text, _, _)| text)
     }
     
     pub async fn get_models_directory(&self) -> PathBuf {
@@ -798,72 +599,39 @@ impl WhisperEngine {
     }
 
     pub async fn delete_model(&self, model_name: &str) -> Result<String> {
-        log::info!("Attempting to delete model: {}", model_name);
-
-        // Get model info to find the file path
-        let model_info = {
-            let models = self.available_models.read().await;
-            models.get(model_name).cloned()
-        };
-
-        let model_info = model_info.ok_or_else(|| anyhow!("Model '{}' not found", model_name))?;
-
-        // Check if model is corrupted before allowing deletion
+        let model_info = self
+            .available_models
+            .read()
+            .await
+            .get(model_name)
+            .cloned()
+            .ok_or_else(|| anyhow!("Model '{}' not found", model_name))?;
         if !model_info.path.starts_with(&self.models_dir) {
             return Err(anyhow!("Shared models are read-only and cannot be deleted"));
         }
-
-        log::info!("Model '{}' has status: {:?}", model_name, model_info.status);
-        match &model_info.status {
-            ModelStatus::Corrupted { file_size, expected_min_size } => {
-                log::info!("Deleting corrupted model '{}' (file size: {} bytes, expected min: {} bytes)",
-                          model_name, file_size, expected_min_size);
-
-                // Delete the file
-                if model_info.path.exists() {
-                    fs::remove_file(&model_info.path).await
-                        .map_err(|e| anyhow!("Failed to delete file '{}': {}", model_info.path.display(), e))?;
-                    log::info!("Successfully deleted corrupted file: {}", model_info.path.display());
-                } else {
-                    log::warn!("File '{}' does not exist, nothing to delete", model_info.path.display());
-                }
-
-                // Update model status to Missing
-                {
-                    let mut models = self.available_models.write().await;
-                    if let Some(model) = models.get_mut(model_name) {
-                        model.status = ModelStatus::Missing;
-                    }
-                }
-
-                Ok(format!("Successfully deleted corrupted model '{}'", model_name))
+        let is_corrupted = match &model_info.status {
+            ModelStatus::Corrupted { .. } => true,
+            ModelStatus::Available => false,
+            other => {
+                return Err(anyhow!(
+                    "Can only delete corrupted or available models. Model '{}' has status: {:?}",
+                    model_name, other
+                ));
             }
-            ModelStatus::Available => {
-                // Allow deletion of available models for testing/cleanup
-                log::info!("Deleting available model '{}' (for cleanup)", model_name);
-
-                if model_info.path.exists() {
-                    fs::remove_file(&model_info.path).await
-                        .map_err(|e| anyhow!("Failed to delete file '{}': {}", model_info.path.display(), e))?;
-                    log::info!("Successfully deleted available model file: {}", model_info.path.display());
-                } else {
-                    log::warn!("File '{}' does not exist, nothing to delete", model_info.path.display());
-                }
-
-                // Update model status to Missing
-                {
-                    let mut models = self.available_models.write().await;
-                    if let Some(model) = models.get_mut(model_name) {
-                        model.status = ModelStatus::Missing;
-                    }
-                }
-
-                Ok(format!("Successfully deleted model '{}'", model_name))
-            }
-            _ => {
-                Err(anyhow!("Can only delete corrupted or available models. Model '{}' has status: {:?}", model_name, model_info.status))
-            }
+        };
+        if model_info.path.exists() {
+            fs::remove_file(&model_info.path)
+                .await
+                .map_err(|e| anyhow!("Failed to delete file '{}': {}", model_info.path.display(), e))?;
         }
+        if let Some(model) = self.available_models.write().await.get_mut(model_name) {
+            model.status = ModelStatus::Missing;
+        }
+        Ok(if is_corrupted {
+            format!("Successfully deleted corrupted model '{}'", model_name)
+        } else {
+            format!("Successfully deleted model '{}'", model_name)
+        })
     }
     
     async fn reserve_active_download(&self, model_name: &str) -> Result<Arc<ActiveDownload>> {
@@ -1008,25 +776,13 @@ impl WhisperEngine {
     }
 
     pub async fn download_model(&self, model_name: &str, progress_callback: Option<Box<dyn Fn(u8) + Send>>) -> Result<()> {
-        log::info!("Starting download for model: {}", model_name);
-
-        let model_url = match model_name {
-            "tiny" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
-            "base" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
-            "small" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
-            "medium" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin",
-            "large-v3-turbo" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
-            "large-v3" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin",
-            "tiny-q5_1" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin",
-            "base-q5_1" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
-            "small-q5_1" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
-            "medium-q5_0" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin",
-            "large-v3-turbo-q5_0" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-            "large-v3-q5_0" => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
-            _ => return Err(anyhow!("Unsupported model: {}", model_name)),
-        };
-
-        self.download_model_from_url(model_name, model_url, progress_callback).await
+        let filename = WHISPER_MODEL_CATALOG
+            .iter()
+            .find(|(name, ..)| *name == model_name)
+            .map(|(_, filename, ..)| *filename)
+            .ok_or_else(|| anyhow!("Unsupported model: {}", model_name))?;
+        let model_url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}", filename);
+        self.download_model_from_url(model_name, &model_url, progress_callback).await
     }
 
     async fn download_model_from_url(
@@ -1077,14 +833,12 @@ impl WhisperEngine {
             }
         }
 
-        let client = Client::builder()
-            .user_agent(concat!("Meetily/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| anyhow!("Failed to create download client: {}", e))?;
+        let client = crate::http::download_client();
         let response = tokio::select! {
             biased;
             _ = active_download.cancellation.cancelled() => return Err(DownloadCancelled.into()),
-            response = client.get(model_url).send() => response
+            response = tokio::time::timeout(Duration::from_secs(30), client.get(model_url).send()) => response
+                .map_err(|_| anyhow!("Download timed out waiting for response headers"))?
                 .map_err(|e| anyhow!("Failed to start download: {}", e))?,
         };
 
@@ -1093,9 +847,13 @@ impl WhisperEngine {
         }
 
         let total_size = response.content_length().unwrap_or(0);
-        let mut file = fs::File::create(file_path)
+        let raw_file = fs::File::create(file_path)
             .await
             .map_err(|e| anyhow!("Failed to create file: {}", e))?;
+        let mut file = tokio::io::BufWriter::with_capacity(
+            crate::http::DOWNLOAD_WRITE_BUFFER,
+            raw_file,
+        );
 
         use futures_util::StreamExt;
         let mut stream = response.bytes_stream();

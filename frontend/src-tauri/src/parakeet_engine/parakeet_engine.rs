@@ -282,7 +282,7 @@ impl From<std::io::Error> for ParakeetEngineError {
 pub struct ParakeetEngine {
     models_dir: PathBuf,
     shared_models_dir: Option<PathBuf>,
-    current_model: Arc<RwLock<Option<ParakeetModel>>>,
+    current_model: Arc<RwLock<Option<std::sync::Mutex<ParakeetModel>>>>,
     current_model_name: Arc<RwLock<Option<String>>>,
     model_lifecycle_lock: Mutex<()>,
     pub(crate) available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
@@ -524,7 +524,7 @@ impl ParakeetEngine {
                     anyhow!("Failed to load Parakeet model {}: {}", model_name, error)
                 })?;
 
-                *self.current_model.write().await = Some(model);
+                *self.current_model.write().await = Some(std::sync::Mutex::new(model));
                 *self.current_model_name.write().await = Some(model_name.to_string());
 
                 log::info!(
@@ -588,18 +588,26 @@ impl ParakeetEngine {
         &self,
         audio_data: Vec<f32>,
     ) -> Result<super::model::TimestampedResult> {
-        let mut model_guard = self.current_model.write().await;
-        let model = model_guard
-            .as_mut()
-            .ok_or_else(|| anyhow!("No Parakeet model loaded. Please load a model first."))?;
+        // The owned guard moves into the blocking task, so unload_model still
+        // waits for an active transcription before it frees the model.
+        let loaded = self.current_model.clone().read_owned().await;
+        if loaded.is_none() {
+            return Err(anyhow!("No Parakeet model loaded. Please load a model first."));
+        }
 
-
-        let result = model
-            .transcribe_samples(audio_data)
-            .map_err(|e| anyhow!("Parakeet transcription failed: {}", e))?;
-
-
-        Ok(result)
+        tokio::task::spawn_blocking(move || {
+            // Decoder state is local to each request, so a panic in an earlier
+            // request must not make the model unusable.
+            loaded
+                .as_ref()
+                .ok_or_else(|| anyhow!("No Parakeet model loaded. Please load a model first."))?
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .transcribe_samples(audio_data)
+                .map_err(|e| anyhow!("Parakeet transcription failed: {}", e))
+        })
+        .await
+        .map_err(|e| anyhow!("Parakeet transcription task failed: {}", e))?
     }
 
     /// Get the models directory path
@@ -901,14 +909,9 @@ impl ParakeetEngine {
             .await
             .map_err(|error| anyhow!("Failed to create model directory: {}", error))?;
 
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("Meetily/", env!("CARGO_PKG_VERSION")))
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(1)
-            .timeout(Duration::from_secs(3600))
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|error| anyhow!("Failed to create HTTP client: {}", error))?;
+        // The shared download client has no total timeout; the 30-second
+        // stall timeout below stops a download that receives no data.
+        let client = crate::http::download_client();
         let total_bytes: u64 = artifacts.iter().map(|artifact| artifact.exact_bytes).sum();
         let download_started = Instant::now();
         let mut confirmed_bytes = 0u64;
@@ -953,7 +956,7 @@ impl ParakeetEngine {
             let range_start = (local_bytes > 0 && local_bytes < artifact.exact_bytes)
                 .then_some(local_bytes);
             let response = self
-                .send_download_request(&client, &file_url, range_start, active_download)
+                .send_download_request(client, &file_url, range_start, active_download)
                 .await?;
 
             let (response, mut artifact_bytes, append) = match range_start {
@@ -980,7 +983,7 @@ impl ParakeetEngine {
                     reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
                         Self::validate_unsatisfied_response(&response, artifact.exact_bytes)?;
                         let retry = self
-                            .send_download_request(&client, &file_url, None, active_download)
+                            .send_download_request(client, &file_url, None, active_download)
                             .await?;
                         Self::validate_full_response(&retry, artifact.exact_bytes)?;
                         (retry, 0, false)

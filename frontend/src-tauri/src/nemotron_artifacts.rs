@@ -1,11 +1,6 @@
 //! Pinned Nemotron files. Sizes are bytes; digests are SHA-256.
 
-/// One downloaded file.
-pub struct Artifact {
-    pub name: &'static str,
-    pub size: u64,
-    pub sha256: &'static str,
-}
+use crate::http::Artifact;
 
 /// A decoder the user can choose. Every decoder uses the shared encoder.
 pub struct Decoder {
