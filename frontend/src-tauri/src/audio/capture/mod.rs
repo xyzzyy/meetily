@@ -1,7 +1,5 @@
 // Audio capture implementations module
 
-pub mod microphone;
-pub mod system;
 pub mod backend_config;
 
 #[cfg(target_os = "macos")]
@@ -12,13 +10,6 @@ pub mod pulse_linux;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod pulse_enumerator;
-
-// Re-export capture functionality
-pub use system::{
-    SystemAudioCapture, SystemAudioStream,
-    start_system_audio_capture, list_system_audio_devices,
-    check_system_audio_permissions
-};
 
 #[cfg(target_os = "macos")]
 pub use core_audio::{CoreAudioCapture, CoreAudioStream};

@@ -1,6 +1,5 @@
 // Core Audio implementation for macOS system audio capture
 
-#[cfg(target_os = "macos")]
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,7 +12,6 @@ use ringbuf::{
 };
 use log::{error, info, warn};
 
-#[cfg(target_os = "macos")]
 use cidre::{arc, av, cat, cf, core_audio as ca, os};
 
 /// Waker state for async polling
@@ -23,14 +21,12 @@ struct WakerState {
 }
 
 /// Core Audio speaker input using aggregate device + tap
-#[cfg(target_os = "macos")]
 pub struct CoreAudioCapture {
     tap: ca::TapGuard,
     agg_desc: arc::Retained<cf::DictionaryOf<cf::String, cf::Type>>,
 }
 
 /// Core Audio stream that produces audio samples
-#[cfg(target_os = "macos")]
 pub struct CoreAudioStream {
     consumer: HeapCons<f32>,
     _device: Option<ca::hardware::StartedDevice<ca::AggregateDevice>>,
@@ -43,7 +39,6 @@ pub struct CoreAudioStream {
 }
 
 /// Audio processing context
-#[cfg(target_os = "macos")]
 struct AudioContext {
     format: arc::R<av::AudioFormat>,
     producer: HeapProd<f32>,
@@ -54,7 +49,6 @@ struct AudioContext {
     recording_state: Option<Arc<crate::audio::recording_state::RecordingState>>,
 }
 
-#[cfg(target_os = "macos")]
 impl CoreAudioCapture {
     /// Create a new Core Audio capture for system audio
     pub fn new() -> Result<Self> {
@@ -309,7 +303,6 @@ impl CoreAudioCapture {
 }
 
 /// Process audio data from the IO proc callback
-#[cfg(target_os = "macos")]
 fn process_audio_data(ctx: &mut AudioContext, data: &[f32]) {
     // Admit samples at the producer. A later pause or stop must not discard queued audio.
     if ctx.should_terminate.load(Ordering::Acquire)
@@ -350,12 +343,10 @@ fn process_audio_data(ctx: &mut AudioContext, data: &[f32]) {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn drain_samples(consumer: &mut HeapCons<f32>) -> Vec<f32> {
     consumer.pop_iter().collect()
 }
 
-#[cfg(target_os = "macos")]
 impl CoreAudioStream {
     /// Stop the native producer while its callback context is still alive, then drain its queue.
     pub fn stop_and_drain(&mut self) -> Vec<f32> {
@@ -371,7 +362,6 @@ impl CoreAudioStream {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl Stream for CoreAudioStream {
     type Item = f32;
 
@@ -408,7 +398,6 @@ impl Stream for CoreAudioStream {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl Drop for CoreAudioStream {
     fn drop(&mut self) {
         info!("CoreAudioStream dropped, signaling termination");
@@ -416,44 +405,7 @@ impl Drop for CoreAudioStream {
     }
 }
 
-// Stub implementations for non-macOS platforms
-#[cfg(not(target_os = "macos"))]
-pub struct CoreAudioCapture;
-
-#[cfg(not(target_os = "macos"))]
-pub struct CoreAudioStream;
-
-#[cfg(not(target_os = "macos"))]
-impl CoreAudioCapture {
-    pub fn new() -> Result<Self> {
-        Err(anyhow::anyhow!("Core Audio is only supported on macOS"))
-    }
-
-    pub fn stream(self) -> Result<CoreAudioStream> {
-        Err(anyhow::anyhow!("Core Audio is only supported on macOS"))
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-impl CoreAudioStream {
-    pub fn sample_rate(&self) -> u32 {
-        0
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-impl Stream for CoreAudioStream {
-    type Item = f32;
-
-    fn poll_next(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        Poll::Ready(None)
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod terminal_drain_tests {
     use super::*;
     use crate::audio::recording_state::RecordingState;
