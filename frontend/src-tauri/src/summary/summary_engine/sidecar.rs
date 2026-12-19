@@ -296,7 +296,16 @@ impl SidecarManager {
         log::info!("Spawning llama-helper sidecar");
         log::info!("Model path: {}", model_path.display());
 
+        // Run the helper at low priority so a local summary does not take CPU
+        // time from recording and live transcription.
+        #[cfg(unix)]
+        let mut command = tokio::process::Command::new("nice");
+
+        #[cfg(not(unix))]
         let mut command = tokio::process::Command::new(&self.helper_binary_path);
+
+        #[cfg(unix)]
+        command.arg("-n").arg("10").arg(&self.helper_binary_path);
 
         command
             .stdin(Stdio::piped())
@@ -307,7 +316,9 @@ impl SidecarManager {
         #[cfg(target_os = "windows")]
         {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
-            command.creation_flags(CREATE_NO_WINDOW);
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x00004000;
+
+            command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         }
 
         let mut child = command
