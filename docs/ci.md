@@ -17,9 +17,9 @@ on pinned Apple Silicon runners (`macos-15`):
   `.next/cache`). After `frontend-build` succeeds, a `[chromium, webkit]` matrix
   runs all Playwright release specs (`fullyParallel`, 4 CI workers), including
   the normal-usage walkthrough.
-- **Rust unit and doc tests (`macos-15`):** run `--lib` then `--doc` in their
-  own job alongside the app build, using lightweight `frontend/out` and sidecar
-  stubs for `tauri_build` and a dedicated Cargo cache.
+- **Rust unit tests (`macos-15`):** run `--lib` in their own job alongside the
+  app build, using lightweight `frontend/out` and sidecar stubs for
+  `tauri_build` and a dedicated Cargo cache.
 - **macOS app build, helpers, and launch (`macos-15`):** restores
   content-addressed binary caches for the diarization, FUN-ASR, and Llama
   helpers (building any missed helper cleanly and running `llama-helper` unit
@@ -70,12 +70,12 @@ models, or audio devices.
 
 The Rust native tests run in their own macOS job (`rust-tests`) using temporary
 files, fixtures, and placeholder `frontend/out` and sidecar stubs for
-`tauri_build`; none require audio hardware or system permissions. The summary
-template documentation example also runs as a Rust documentation test in the
-same job. The macOS job packages and verifies an ad hoc signed `.app` bundle.
-The workflow does not test Windows or Linux native builds, DMG packaging,
-Developer ID signing, or notarization. Use the existing manual build workflows
-for those steps.
+`tauri_build`; none require audio hardware or system permissions. CI does not
+run documentation tests: building them compiles the crate a second time. Put
+checks that must run in unit tests. The macOS job packages and verifies an ad
+hoc signed `.app` bundle. The workflow does not test Windows or Linux native
+builds, DMG packaging, Developer ID signing, or notarization. Use the existing
+manual build workflows for those steps.
 
 The build and test checks use a read-only GitHub token and no repository
 secrets; `Claude review` reads `CLAUDE_CODE_OAUTH_TOKEN` when configured and
@@ -119,6 +119,5 @@ run with:
 
 ```sh
 cargo test --locked --release -p meetily --lib
-cargo test --locked --release -p meetily --doc
 CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo test --locked --release -p llama-helper --features metal
 ```

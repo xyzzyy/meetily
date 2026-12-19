@@ -23,6 +23,9 @@ fn main() {
     ffmpeg::ensure_ffmpeg_binary();
     onnxruntime::ensure_onnxruntime_runtime();
 
+    // tauri-build always watches `capabilities/`. Our capabilities are in
+    // tauri.conf.json, but the folder must exist: Cargo reruns a build script
+    // on every build while a watched path is missing.
     tauri_build::build()
 }
 
