@@ -23,7 +23,9 @@ on pinned Apple Silicon runners (`macos-15`):
 - **macOS app build, helpers, and launch (`macos-15`):** restores
   content-addressed binary caches for the diarization, FUN-ASR, and Llama
   helpers (building any missed helper cleanly and running `llama-helper` unit
-  tests on a Llama binary cache miss before bundling), bundles and verifies the
+  tests on a Llama binary cache miss before bundling; the Llama helper is built
+  with `frontend/scripts/build-llama-sidecar.js`, as in local builds), bundles
+  and verifies the
   ad hoc signed release arm64 `.app` with the standalone `cargo-tauri` CLI,
   uploads `meetily-macos-arm64-app`, and runs the unpacked `.app` launch and
   setup UI test (`test-macos-app.sh`). Xcode and the Apple SDKs are already
@@ -118,5 +120,5 @@ run with:
 ```sh
 cargo test --locked --release -p meetily --lib
 cargo test --locked --release -p meetily --doc
-cargo test --locked --release -p llama-helper --features metal
+CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo test --locked --release -p llama-helper --features metal
 ```

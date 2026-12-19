@@ -82,11 +82,11 @@ pnpm install --frozen-lockfile
 ./build-gpu.sh
 ```
 
-On Windows, use `dev-gpu.bat` / `build-gpu.bat` instead. The `.ps1` versions always use Vulkan and don't build the sidecar, so avoid them on a fresh clone.
+On Windows, use `dev-gpu.bat` / `build-gpu.bat` instead. The `.ps1` versions always use Vulkan.
 
-These scripts pick a GPU backend for your hardware. They also build the `llama-helper` sidecar that runs the built-in summary model and copy it into `src-tauri/binaries/`. Running `pnpm run tauri:build` on its own skips that step, so on a fresh clone the bundle fails because the sidecar binary is missing. Run one of the GPU scripts at least once first.
+These scripts pick a GPU backend for your hardware. `pnpm run tauri:dev` and `pnpm run tauri:build` work too. Before each run, Tauri builds the `llama-helper` sidecar that runs the built-in summary model and copies it into `src-tauri/binaries/`, so the first run takes a minute or two longer.
 
-> **AMD ROCm or OpenBLAS-only systems:** auto-detection picks `hipblas` or `openblas`, but the sidecar only supports `metal`, `cuda`, and `vulkan`, so its build fails before Tauri starts. Force a supported backend instead with `TAURI_GPU_FEATURE=vulkan ./build-gpu.sh` (needs the Vulkan SDK); `TAURI_GPU_FEATURE=metal` or `cuda` work the same way on hardware that supports them. `none` is not a sidecar feature: `build-gpu.sh` passes it straight through to `cargo build --features none`, which cargo rejects, so it can't force a CPU-only production build. `dev-gpu.sh` does handle `none` and builds the sidecar with no features, so `TAURI_GPU_FEATURE=none ./dev-gpu.sh` is a valid CPU-only dev build. The Windows `.bat` scripts always re-run detection and overwrite a pre-set value, so this workaround applies to the shell scripts.
+> **AMD ROCm or OpenBLAS-only systems:** auto-detection picks `hipblas` or `openblas`, but the sidecar only supports `metal`, `cuda`, and `vulkan`, so its build fails before Tauri starts. Force a supported backend instead with `TAURI_GPU_FEATURE=vulkan ./build-gpu.sh` (needs the Vulkan SDK); `TAURI_GPU_FEATURE=metal` or `cuda` work the same way on hardware that supports them. `none` is not a sidecar feature: `build-gpu.sh` passes it straight through to `cargo build --features none`, which cargo rejects, so it can't force a CPU-only production build. `dev-gpu.sh` does handle `none` and builds the sidecar with no features, so `TAURI_GPU_FEATURE=none ./dev-gpu.sh` is a valid CPU-only dev build. The Windows `.bat` scripts always re-run detection and overwrite a pre-set value, so this workaround applies to the shell scripts. `pnpm run tauri:dev` and `pnpm run tauri:build` do not have this problem: they build the sidecar for the CPU on these systems.
 
 The repository root is a Cargo workspace, so the finished bundle is written to `target/release/bundle/` at the **repository root**, not under `frontend/`.
 

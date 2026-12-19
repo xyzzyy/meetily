@@ -233,7 +233,6 @@ jobs:
         uses: ./.github/actions/setup-native
         with:
           cache-key: pr-macos-release
-          openssl: 'true'
       - name: Compute helper cache keys
         id: helper-keys
         # Hash tracked paths and contents so renames also invalidate binary caches.
@@ -242,7 +241,7 @@ jobs:
           {
             echo "diarization=$(tree_hash diarization-sidecar/Package.swift diarization-sidecar/Package.resolved diarization-sidecar/Sources frontend/scripts/build-diarization-sidecar.js)"
             echo "funasr=$(tree_hash funasr-helper/CMakeLists.txt funasr-helper/src frontend/scripts/build-funasr-sidecar.js)"
-            echo "llama=$(tree_hash .cargo/config.toml .github/actions/setup-native/action.yml Cargo.toml Cargo.lock llama-helper)"
+            echo "llama=$(tree_hash .cargo/config.toml .github/actions/setup-native/action.yml Cargo.toml Cargo.lock llama-helper frontend/scripts/build-llama-sidecar.js frontend/scripts/auto-detect-gpu.js)"
           } >> "$GITHUB_OUTPUT"
       - name: Download frontend build
         uses: actions/download-artifact@v4
@@ -271,16 +270,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: frontend/src-tauri/binaries/llama-helper-aarch64-apple-darwin
-          key: macos-arm64-llama-bin-${{ steps.native.outputs.xcode-version }}-${{ steps.native.outputs.rustc-version }}-ossl${{ steps.native.outputs.openssl-version }}-${{ steps.helper-keys.outputs.llama }}
+          key: macos-arm64-llama-bin-${{ steps.native.outputs.xcode-version }}-${{ steps.native.outputs.rustc-version }}-${{ steps.helper-keys.outputs.llama }}
       - name: Test and build llama helper
         if: steps.cache-llama-bin.outputs.cache-hit != 'true'
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/llama-helper
+          # The helper never uses HTTPS. Keep llama.cpp from finding OpenSSL 4,
+          # which its bundled cpp-httplib does not compile against.
+          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL: 'TRUE'
+          TAURI_GPU_FEATURE: metal
         run: |
           cargo test --locked --release -p llama-helper --features metal
-          cargo build --locked --release -p llama-helper --features metal
-          mkdir -p frontend/src-tauri/binaries
-          cp "$CARGO_TARGET_DIR/release/llama-helper" frontend/src-tauri/binaries/llama-helper-aarch64-apple-darwin
+          node frontend/scripts/build-llama-sidecar.js --release
       - name: Ensure helper binaries are executable
         run: chmod +x frontend/src-tauri/binaries/{meetily-diarization,funasr-helper,llama-helper}-aarch64-apple-darwin
       - name: Install Tauri CLI
@@ -317,7 +318,7 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: brew list --versions xcodegen >/dev/null || brew install xcodegen
       - name: Launch the app and use its setup page
-        run: env -u SDKROOT -u OPENSSL_DIR -u OPENSSL_ROOT_DIR -u CMAKE_PREFIX_PATH bash .github/scripts/test-macos-app.sh
+        run: env -u SDKROOT bash .github/scripts/test-macos-app.sh
       - name: Save native test results
         if: failure()
         uses: actions/upload-artifact@v4

@@ -129,7 +129,7 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 9.15.9
+          package_json_file: frontend/package.json
           run_install: false
 
       - name: Setup Node
@@ -209,17 +209,11 @@ jobs:
           pnpm install --frozen-lockfile
 
       - name: Build llama-helper sidecar
-        run: |
-          echo "Building llama-helper sidecar (CPU mode)..."
-          # llama.cpp's bundled cpp-httplib does not compile against OpenSSL 4 (const X509_NAME); the helper never uses HTTPS, so build it without OpenSSL.
-          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo build --release -p llama-helper
-          
-          # Copy binary to binaries directory
-          mkdir -p frontend/src-tauri/binaries
-          cp target/release/llama-helper frontend/src-tauri/binaries/llama-helper-x86_64-unknown-linux-gnu
-          
-          echo "Copied llama-helper to frontend/src-tauri/binaries/"
-          ls -la frontend/src-tauri/binaries/
+        shell: bash
+        env:
+          TAURI_ENV_TARGET_TRIPLE: x86_64-unknown-linux-gnu
+          TAURI_GPU_FEATURE: none
+        run: node frontend/scripts/build-llama-sidecar.js --release
 
       - name: Build FUN-ASR helper sidecar
         shell: bash
