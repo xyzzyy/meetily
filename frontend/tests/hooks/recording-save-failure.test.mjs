@@ -36,7 +36,7 @@ async function loadHook({
     toasts.push(args);
     activeToasts.set(args[1]?.id ?? Symbol('toast'), args);
   };
-  const calls = { saveAcks: [], save: 0, clear: 0, markSaved: 0, flush: 0, poll: 0, markedIds: [], savedMeetings: [], recoveryReads: [], refreshes: 0, navigation: [], recording: [], disabled: [], active: [] };
+  const calls = { saveAcks: [], saveAckResults: [], save: 0, clear: 0, markSaved: 0, flush: 0, poll: 0, markedIds: [], savedMeetings: [], recoveryReads: [], refreshes: 0, navigation: [], recording: [], disabled: [], active: [] };
   const storage = new Map([['indexeddb_current_meeting_id', 'old-recording']]);
   let pathname = '/';
   const window = new EventTarget();
@@ -105,7 +105,8 @@ async function loadHook({
     if (name === '@tauri-apps/api/core') return { invoke: async (command, args) => {
       if (command === 'complete_recording_save') {
         calls.saveAcks.push(args.saveToken);
-        return acknowledge(args.saveToken);
+        calls.saveAckResults.push({ saveToken: args.saveToken, saveSucceeded: args.saveSucceeded });
+        return acknowledge(args.saveToken, args.saveSucceeded);
       }
       return { enabled: false };
     } };
@@ -780,6 +781,7 @@ test('a reported save failure releases only its own exit token after keeping rec
   assert.deepEqual(state.calls.saveAcks, []);
   await state.hook.handleRecordingStop(true);
   assert.deepEqual(state.calls.saveAcks, ['failed-token']);
+  assert.deepEqual(state.calls.saveAckResults, [{ saveToken: 'failed-token', saveSucceeded: false }]);
   assert.equal(state.calls.markSaved, 0);
   assert.equal(state.calls.clear, 0);
   assert.equal(state.statuses.at(-1).status, 'ERROR');
@@ -847,5 +849,9 @@ test('tray Settings then Start preserves the save-status Retry after an acknowle
   await new Promise(setImmediate);
   assert.equal(attempts, 2);
   assert.deepEqual(state.calls.saveAcks, ['retry-token', 'retry-token']);
+  assert.deepEqual(state.calls.saveAckResults, [
+    { saveToken: 'retry-token', saveSucceeded: true },
+    { saveToken: 'retry-token', saveSucceeded: true },
+  ]);
   assert.equal(state.activeToasts.has(options.id), false);
 });

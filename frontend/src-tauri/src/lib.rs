@@ -1049,27 +1049,78 @@ pub fn run() {
         });
 }
 
-/// Block premature app exit when a recording is active, stopping, or saving.
-/// Returns `true` when exit was prevented and the user should wait.
+/// Handle app exit requests while a recording is active, stopping, or saving.
+/// Returns `true` when exit was deferred so recording or saving can finish safely.
 fn block_exit_if_recording<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) -> bool {
-    if !audio::recording_commands::recording_blocks_exit() {
-        return false;
+    use audio::recording_commands::{exit_block_state, ExitBlockState, StopOutcome};
+    match exit_block_state() {
+        ExitBlockState::Ready => false,
+        ExitBlockState::Saving => {
+            // Finish the in-progress save, then exit automatically if saving succeeds.
+            audio::recording_commands::request_quit_after_save();
+            true
+        }
+        ExitBlockState::Recording => {
+            tray::focus_main_window(app_handle);
+            static WARNING_VISIBLE: AtomicBool = AtomicBool::new(false);
+            if !WARNING_VISIBLE.swap(true, Ordering::SeqCst) {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+                const STOP_AND_QUIT_LABEL: &str = "Stop, Save & Quit";
+                let handle = app_handle.clone();
+                app_handle
+                    .dialog()
+                    .message("Stop and save this recording before quitting?")
+                    .title("Recording in progress")
+                    .kind(MessageDialogKind::Warning)
+                    .buttons(MessageDialogButtons::OkCancelCustom(
+                        STOP_AND_QUIT_LABEL.to_string(),
+                        "Cancel".to_string(),
+                    ))
+                    .show(move |should_stop_and_quit| {
+                        WARNING_VISIBLE.store(false, Ordering::SeqCst);
+                        if !should_stop_and_quit {
+                            audio::recording_commands::cancel_pending_quit();
+                            return;
+                        }
+
+                        audio::recording_commands::request_quit_after_save();
+                        tauri::async_runtime::spawn(async move {
+                            let data_dir = match handle.path().app_data_dir() {
+                                Ok(dir) => dir,
+                                Err(error) => {
+                                    log::error!("Failed to get app data dir before quit: {error}");
+                                    audio::recording_commands::cancel_pending_quit();
+                                    return;
+                                }
+                            };
+                            let timestamp =
+                                chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
+                            let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
+                            match audio::recording_commands::stop_recording_from_tray(
+                                handle.clone(),
+                                audio::recording_commands::RecordingArgs {
+                                    save_path: save_path.to_string_lossy().to_string(),
+                                },
+                            )
+                            .await
+                            {
+                                Ok(StopOutcome::Stopped | StopOutcome::AlreadyStopping) => {}
+                                Ok(StopOutcome::NotActive) => {
+                                    if audio::recording_commands::take_ready_quit() {
+                                        handle.exit(0);
+                                    }
+                                }
+                                Err(error) => {
+                                    log::error!("Failed to stop recording before quit: {error}");
+                                    audio::recording_commands::cancel_pending_quit();
+                                }
+                            }
+                        });
+                    });
+            }
+            true
+        }
     }
-    tray::focus_main_window(app_handle);
-    static WARNING_VISIBLE: AtomicBool = AtomicBool::new(false);
-    if !WARNING_VISIBLE.swap(true, Ordering::SeqCst) {
-        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-        app_handle
-            .dialog()
-            .message("A recording is active or is being saved. Stop the recording and wait for it to finish saving before you quit.")
-            .title("Recording in progress")
-            .kind(MessageDialogKind::Warning)
-            .buttons(MessageDialogButtons::Ok)
-            .show(|_| {
-                WARNING_VISIBLE.store(false, Ordering::SeqCst);
-            });
-    }
-    true
 }
 
 #[cfg(target_os = "macos")]

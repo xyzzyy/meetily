@@ -57,12 +57,44 @@ static START_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 /// and surfaces a spurious "Microphone fallback failed" toast.
 static IS_RECORDING_STOPPING: AtomicBool = AtomicBool::new(false);
 
-#[derive(Default)]
-struct PendingRecordingSaves(Mutex<Vec<String>>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExitBlockState {
+    Ready,
+    Recording,
+    Saving,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveCompletionAction {
+    KeepRunning,
+    ExitNow,
+}
+
+struct PendingSavesState {
+    tokens: Vec<String>,
+    quit_after_save: bool,
+}
+
+impl PendingSavesState {
+    const fn new() -> Self {
+        Self {
+            tokens: Vec::new(),
+            quit_after_save: false,
+        }
+    }
+}
+
+struct PendingRecordingSaves(Mutex<PendingSavesState>);
+
+impl Default for PendingRecordingSaves {
+    fn default() -> Self {
+        Self(Mutex::new(PendingSavesState::new()))
+    }
+}
 
 #[cfg(test)]
 mod pending_save_tests {
-    use super::PendingRecordingSaves;
+    use super::{PendingRecordingSaves, SaveCompletionAction};
 
     #[test]
     fn a_stop_holds_exit_until_its_frontend_save_finishes() {
@@ -71,11 +103,11 @@ mod pending_save_tests {
         let old = saves.begin();
         let current = saves.begin();
         assert_ne!(old, current);
-        saves.finish(&old);
+        assert_eq!(saves.finish(&old, true, false), SaveCompletionAction::KeepRunning);
         assert!(saves.has_pending());
-        saves.finish(&old);
+        assert_eq!(saves.finish(&old, true, false), SaveCompletionAction::KeepRunning);
         assert!(saves.has_pending(), "an old acknowledgement cannot release a later save");
-        saves.finish(&current);
+        assert_eq!(saves.finish(&current, true, false), SaveCompletionAction::KeepRunning);
         assert!(!saves.has_pending());
     }
 
@@ -84,10 +116,15 @@ mod pending_save_tests {
         let saves = PendingRecordingSaves::default();
         let failed = saves.begin();
         let current = saves.begin();
+        saves.request_quit_after_save();
         let result = saves.send_completion(&failed, || Err("Event delivery failed".into()));
         assert_eq!(result, Err("Event delivery failed".into()));
         assert!(saves.has_pending(), "a failed event must not release a different save");
-        saves.finish(&current);
+        assert_eq!(
+            saves.finish(&current, true, false),
+            SaveCompletionAction::KeepRunning,
+            "a failed event must cancel a pending quit"
+        );
         assert!(!saves.has_pending(), "the failed event must not leave its own token pending");
     }
 
@@ -102,24 +139,99 @@ mod pending_save_tests {
         }).unwrap();
         assert!(delivered.get());
         assert!(saves.has_pending());
-        saves.finish(&token);
+        assert_eq!(saves.finish(&token, true, false), SaveCompletionAction::KeepRunning);
         assert!(!saves.has_pending());
+    }
+
+    #[test]
+    fn pending_quit_exits_only_after_the_last_save_succeeds_and_nothing_blocks() {
+        let saves = PendingRecordingSaves::default();
+        let first = saves.begin();
+        let second = saves.begin();
+        saves.request_quit_after_save();
+        assert_eq!(saves.finish(&first, true, false), SaveCompletionAction::KeepRunning);
+        assert_eq!(
+            saves.finish(&second, true, true),
+            SaveCompletionAction::KeepRunning,
+            "active recording or stopping state must keep exit blocked"
+        );
+        let third = saves.begin();
+        saves.request_quit_after_save();
+        assert_eq!(saves.finish(&third, true, false), SaveCompletionAction::ExitNow);
+        assert!(!saves.take_ready_quit(false), "exit signal must be consumed once");
+    }
+
+    #[test]
+    fn failed_save_cancels_pending_quit_and_releases_token() {
+        let saves = PendingRecordingSaves::default();
+        let token = saves.begin();
+        saves.request_quit_after_save();
+        assert_eq!(saves.finish(&token, false, false), SaveCompletionAction::KeepRunning);
+        assert!(!saves.has_pending());
+        assert!(!saves.take_ready_quit(false));
+    }
+
+    #[test]
+    fn take_ready_quit_waits_until_no_saves_or_recordings_remain() {
+        let saves = PendingRecordingSaves::default();
+        saves.request_quit_after_save();
+        let token = saves.begin();
+        assert!(!saves.take_ready_quit(false));
+        assert!(!saves.take_ready_quit(true));
+        saves.finish(&token, true, true);
+        assert!(!saves.take_ready_quit(true));
+        saves.request_quit_after_save();
+        assert!(saves.take_ready_quit(false));
     }
 }
 
 impl PendingRecordingSaves {
     fn begin(&self) -> String {
         let token = uuid::Uuid::new_v4().to_string();
-        self.0.lock().unwrap().push(token.clone());
+        self.0.lock().unwrap().tokens.push(token.clone());
         token
     }
 
-    fn finish(&self, token: &str) {
-        self.0.lock().unwrap().retain(|pending| pending != token);
+    fn finish(
+        &self,
+        token: &str,
+        save_succeeded: bool,
+        still_blocking: bool,
+    ) -> SaveCompletionAction {
+        let mut state = self.0.lock().unwrap();
+        state.tokens.retain(|pending| pending != token);
+        if !save_succeeded {
+            state.quit_after_save = false;
+            return SaveCompletionAction::KeepRunning;
+        }
+        if state.quit_after_save && state.tokens.is_empty() && !still_blocking {
+            state.quit_after_save = false;
+            SaveCompletionAction::ExitNow
+        } else {
+            SaveCompletionAction::KeepRunning
+        }
     }
 
     fn has_pending(&self) -> bool {
-        !self.0.lock().unwrap().is_empty()
+        !self.0.lock().unwrap().tokens.is_empty()
+    }
+
+    fn request_quit_after_save(&self) {
+        self.0.lock().unwrap().quit_after_save = true;
+    }
+
+    fn cancel_pending_quit(&self) {
+        self.0.lock().unwrap().quit_after_save = false;
+    }
+
+    fn take_ready_quit(&self, still_blocking: bool) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.quit_after_save && state.tokens.is_empty() && !still_blocking {
+            state.quit_after_save = false;
+            true
+        } else {
+            false
+        }
     }
 
     fn send_completion(
@@ -128,23 +240,53 @@ impl PendingRecordingSaves {
         send: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         send().map_err(|error| {
-            self.finish(token);
+            self.finish(token, false, true);
             error
         })
     }
 }
 
-static PENDING_RECORDING_SAVES: PendingRecordingSaves = PendingRecordingSaves(Mutex::new(Vec::new()));
+static PENDING_RECORDING_SAVES: PendingRecordingSaves =
+    PendingRecordingSaves(Mutex::new(PendingSavesState::new()));
 
-pub(crate) fn recording_blocks_exit() -> bool {
-    IS_RECORDING.load(Ordering::SeqCst)
-        || IS_RECORDING_STOPPING.load(Ordering::SeqCst)
-        || PENDING_RECORDING_SAVES.has_pending()
+pub(crate) fn exit_block_state() -> ExitBlockState {
+    if IS_RECORDING_STOPPING.load(Ordering::SeqCst) || PENDING_RECORDING_SAVES.has_pending() {
+        ExitBlockState::Saving
+    } else if IS_RECORDING.load(Ordering::SeqCst) {
+        ExitBlockState::Recording
+    } else {
+        ExitBlockState::Ready
+    }
+}
+
+pub(crate) fn request_quit_after_save() {
+    PENDING_RECORDING_SAVES.request_quit_after_save();
+}
+
+pub(crate) fn cancel_pending_quit() {
+    PENDING_RECORDING_SAVES.cancel_pending_quit();
+}
+
+pub(crate) fn take_ready_quit() -> bool {
+    let still_blocking =
+        IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst);
+    PENDING_RECORDING_SAVES.take_ready_quit(still_blocking)
 }
 
 #[tauri::command]
-pub fn complete_recording_save(save_token: String) {
-    PENDING_RECORDING_SAVES.finish(&save_token);
+pub fn complete_recording_save<R: Runtime>(
+    app: AppHandle<R>,
+    save_token: String,
+    save_succeeded: Option<bool>,
+) {
+    let still_blocking =
+        IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst);
+    let action =
+        PENDING_RECORDING_SAVES.finish(&save_token, save_succeeded.unwrap_or(true), still_blocking);
+    if action == SaveCompletionAction::ExitNow {
+        info!("Pending recording save completed; exiting as requested");
+        app.exit(0);
+    }
 }
 
 /// Recording is live and not being torn down — the only state in which the
@@ -209,6 +351,7 @@ impl Drop for StoppingGuard<'_> {
 /// the mic-recovery budget already exhausted).
 fn finalize_recording_start() {
     info!("🔍 Setting IS_RECORDING to true and resetting SPEECH_DETECTED_EMITTED");
+    cancel_pending_quit();
     IS_RECORDING.store(true, Ordering::SeqCst);
     MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
@@ -1463,7 +1606,7 @@ async fn stop_recording_session<R: Runtime>(
     )
     .map_err(|e| {
         // No frontend can acknowledge a stop event that was not delivered.
-        PENDING_RECORDING_SAVES.finish(&save_token);
+        PENDING_RECORDING_SAVES.finish(&save_token, false, true);
         e.to_string()
     })?;
 
@@ -1472,6 +1615,7 @@ async fn stop_recording_session<R: Runtime>(
 
     if let Some(error) = save_error {
         error!("{error}");
+        cancel_pending_quit();
         // Tray and fatal-worker error paths do not call the frontend handler.
         // Finish recovery work and acknowledge the exit token there as well.
         if let Err(notification_error) = PENDING_RECORDING_SAVES.send_completion(&save_token, || {
