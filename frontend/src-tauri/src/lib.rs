@@ -814,6 +814,7 @@ pub fn run() {
             audio::recording_commands::pause_recording,
             audio::recording_commands::resume_recording,
             audio::recording_commands::is_recording_paused,
+            audio::recording_commands::complete_recording_save,
             audio::recording_commands::get_recording_state,
             audio::recording_commands::get_meeting_folder_path,
             // Reload sync commands (retrieve transcript history and meeting name)
@@ -990,8 +991,19 @@ pub fn run() {
         .run(|_app_handle, event| {
             match event {
                 #[cfg(target_os = "macos")]
+                tauri::RunEvent::Ready => {
+                    macos_quit_guard::install(_app_handle.clone());
+                }
+                #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => {
                     tray::focus_main_window(_app_handle);
+                }
+                tauri::RunEvent::ExitRequested { api, .. } => {
+                    if block_exit_if_recording(_app_handle) {
+                        // Tray Quit passes through ExitRequested; macOS Cmd+Q, menu bar Quit,
+                        // and Dock Quit are intercepted by macos_quit_guard.
+                        api.prevent_exit();
+                    }
                 }
                 tauri::RunEvent::Exit => {
                     log::info!("Application exiting, cleaning up resources...");
@@ -1035,6 +1047,156 @@ pub fn run() {
                 _ => {}
             }
         });
+}
+
+/// Handle app exit requests while a recording is active, stopping, or saving.
+/// Returns `true` when exit was deferred so recording or saving can finish safely.
+fn block_exit_if_recording<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) -> bool {
+    use audio::recording_commands::{exit_block_state, ExitBlockState, StopOutcome};
+    match exit_block_state() {
+        ExitBlockState::Ready => false,
+        ExitBlockState::Saving => {
+            // Finish the in-progress save, then exit automatically if saving succeeds.
+            audio::recording_commands::request_quit_after_save();
+            true
+        }
+        ExitBlockState::Recording => {
+            tray::focus_main_window(app_handle);
+            static WARNING_VISIBLE: AtomicBool = AtomicBool::new(false);
+            if !WARNING_VISIBLE.swap(true, Ordering::SeqCst) {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+                const STOP_AND_QUIT_LABEL: &str = "Stop, Save & Quit";
+                let handle = app_handle.clone();
+                app_handle
+                    .dialog()
+                    .message("Stop and save this recording before quitting?")
+                    .title("Recording in progress")
+                    .kind(MessageDialogKind::Warning)
+                    .buttons(MessageDialogButtons::OkCancelCustom(
+                        STOP_AND_QUIT_LABEL.to_string(),
+                        "Cancel".to_string(),
+                    ))
+                    .show(move |should_stop_and_quit| {
+                        WARNING_VISIBLE.store(false, Ordering::SeqCst);
+                        if !should_stop_and_quit {
+                            audio::recording_commands::cancel_pending_quit();
+                            return;
+                        }
+
+                        audio::recording_commands::request_quit_after_save();
+                        tauri::async_runtime::spawn(async move {
+                            let data_dir = match handle.path().app_data_dir() {
+                                Ok(dir) => dir,
+                                Err(error) => {
+                                    log::error!("Failed to get app data dir before quit: {error}");
+                                    audio::recording_commands::cancel_pending_quit();
+                                    return;
+                                }
+                            };
+                            let timestamp =
+                                chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
+                            let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
+                            match audio::recording_commands::stop_recording_from_tray(
+                                handle.clone(),
+                                audio::recording_commands::RecordingArgs {
+                                    save_path: save_path.to_string_lossy().to_string(),
+                                },
+                            )
+                            .await
+                            {
+                                Ok(StopOutcome::Stopped | StopOutcome::AlreadyStopping) => {}
+                                Ok(StopOutcome::NotActive) => {
+                                    if audio::recording_commands::take_ready_quit() {
+                                        handle.exit(0);
+                                    }
+                                }
+                                Err(error) => {
+                                    log::error!("Failed to stop recording before quit: {error}");
+                                    audio::recording_commands::cancel_pending_quit();
+                                }
+                            }
+                        });
+                    });
+            }
+            true
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_quit_guard {
+    use objc::runtime::{
+        class_addMethod, class_getInstanceMethod, object_getClass, Imp, Method, Object, Sel, NO,
+    };
+    use objc::{class, msg_send, sel, sel_impl};
+    use std::ffi::CStr;
+    use std::sync::OnceLock;
+    use tauri::AppHandle;
+
+    const NS_TERMINATE_CANCEL: usize = 0;
+    const NS_TERMINATE_NOW: usize = 1;
+
+    static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+    extern "C" fn application_should_terminate(
+        _this: &Object,
+        _sel: Sel,
+        _sender: *mut Object,
+    ) -> usize {
+        if let Some(app_handle) = APP_HANDLE.get() {
+            if super::block_exit_if_recording(app_handle) {
+                return NS_TERMINATE_CANCEL;
+            }
+        }
+        NS_TERMINATE_NOW
+    }
+
+    /// Install `applicationShouldTerminate:` on Tao's NSApplication delegate.
+    /// On macOS, Cmd+Q, menu bar Quit, and Dock Quit call `NSApplication.terminate:`
+    /// and bypass Tauri's `RunEvent::ExitRequested`.
+    #[allow(unexpected_cfgs)]
+    pub(super) fn install(app_handle: AppHandle) {
+        if APP_HANDLE.set(app_handle).is_err() {
+            return;
+        }
+        unsafe {
+            let ns_app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+            if ns_app.is_null() {
+                log::warn!("Could not install macOS quit guard: NSApplication is null");
+                return;
+            }
+            let delegate: *mut Object = msg_send![ns_app, delegate];
+            if delegate.is_null() {
+                log::warn!("Could not install macOS quit guard: NSApplication delegate is null");
+                return;
+            }
+            let cls = object_getClass(delegate);
+            if cls.is_null() {
+                log::warn!("Could not install macOS quit guard: delegate class is null");
+                return;
+            }
+            let selector = sel!(applicationShouldTerminate:);
+            let existing: *const Method = class_getInstanceMethod(cls, selector);
+            if !existing.is_null() {
+                log::warn!(
+                    "Could not install macOS quit guard: applicationShouldTerminate: already exists"
+                );
+                return;
+            }
+            let imp: extern "C" fn(&Object, Sel, *mut Object) -> usize =
+                application_should_terminate;
+            let types = CStr::from_bytes_with_nul(b"Q@:@\0").unwrap();
+            let added = class_addMethod(
+                cls as *mut _,
+                selector,
+                std::mem::transmute::<_, Imp>(imp),
+                types.as_ptr(),
+            );
+            if added == NO {
+                log::warn!("Could not install macOS quit guard: class_addMethod returned NO");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

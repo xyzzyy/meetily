@@ -1,6 +1,5 @@
 use crate::audio::recording_commands::StopOutcome;
 use tauri::{
-    Emitter,
     menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem},
     tray::TrayIconBuilder,
     AppHandle, Manager, Runtime,
@@ -45,7 +44,7 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
         "settings" => {
             focus_main_window(app);
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.eval("window.location.assign('/settings')");
+                let _ = window.eval("window.dispatchEvent(new CustomEvent('open-settings-from-tray'))");
             }
         }
         "check_updates" => check_updates_handler(app),
@@ -77,7 +76,7 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
             let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
 
             // Call Rust stop_recording command (like pause/resume pattern)
-            let stop_result = crate::audio::recording_commands::stop_recording(
+            let stop_result = crate::audio::recording_commands::stop_recording_from_tray(
                 app_clone.clone(),
                 crate::audio::recording_commands::RecordingArgs {
                     save_path: save_path.to_string_lossy().to_string(),
@@ -89,12 +88,6 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
             match stop_result {
                 Ok(StopOutcome::Stopped) => {
                     log::info!("Tray toggle: Recording stopped successfully");
-
-                    // Trigger frontend post-processing via event (works from any page)
-                    // (SQLite save, navigation)
-                    if let Err(e) = app_clone.emit("recording-stop-complete", true) {
-                        log::error!("Tray toggle: Failed to emit recording-stop-complete event: {}", e);
-                    }
                 }
                 Ok(StopOutcome::AlreadyStopping) => {},
                 Ok(StopOutcome::NotActive) => update_tray_menu_async(&app_clone).await,
@@ -110,8 +103,7 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
 
             log::info!("Emitting start recording event from tray");
             if let Some(window) = app_clone.get_webview_window("main") {
-                let _ = window.eval("sessionStorage.setItem('autoStartRecording', 'true')"); // Set the flag to start recording automatically
-                let _ = window.eval("window.location.assign('/')");
+                let _ = window.eval("window.dispatchEvent(new CustomEvent('start-recording-from-tray'))");
             }
         }
     });
@@ -175,7 +167,7 @@ fn stop_recording_handler<R: Runtime>(app: &AppHandle<R>) {
         let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
 
         // Call Rust stop_recording command (like pause/resume pattern)
-        let stop_result = crate::audio::recording_commands::stop_recording(
+        let stop_result = crate::audio::recording_commands::stop_recording_from_tray(
             app_clone.clone(),
             crate::audio::recording_commands::RecordingArgs {
                 save_path: save_path.to_string_lossy().to_string(),
@@ -187,12 +179,6 @@ fn stop_recording_handler<R: Runtime>(app: &AppHandle<R>) {
         match stop_result {
             Ok(StopOutcome::Stopped) => {
                 log::info!("Tray: Recording stopped successfully");
-
-                // Trigger frontend post-processing via event (works from any page)
-                // (SQLite save, navigation)
-                if let Err(e) = app_clone.emit("recording-stop-complete", true) {
-                    log::error!("Tray: Failed to emit recording-stop-complete event: {}", e);
-                }
             }
             Ok(StopOutcome::AlreadyStopping) => {},
             Ok(StopOutcome::NotActive) => update_tray_menu_async(&app_clone).await,
