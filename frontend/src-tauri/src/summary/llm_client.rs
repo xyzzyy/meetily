@@ -759,10 +759,11 @@ mod tests {
             None,
         )
         .await
-        .expect_err("custom provider failure should preserve its response body");
+        .expect_err("custom provider failure should return a safe error");
         server.await.unwrap();
 
-        assert!(error.contains("REMOTE_BODY_SECRET"));
+        assert!(error.contains("HTTP 500"), "{error}");
+        assert!(!error.contains("REMOTE_BODY_SECRET"), "{error}");
     }
 
     #[tokio::test]
