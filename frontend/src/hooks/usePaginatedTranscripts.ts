@@ -73,11 +73,11 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
     }
   }, [meetingId, isCurrentRequest]);
 
-  const loadTranscriptsAtOffset = useCallback(async (requestId: number, offset: number, append = true): Promise<Transcript[]> => {
+  const loadTranscriptsAtOffset = useCallback(async (requestId: number, offset: number, append = true, limit = DEFAULT_PAGE_SIZE): Promise<Transcript[]> => {
     if (!meetingId || !isCurrentRequest(requestId)) return [];
     try {
       const response = await invoke<PaginatedTranscriptsResponse>('api_get_meeting_transcripts', {
-        meetingId, limit: DEFAULT_PAGE_SIZE, offset,
+        meetingId, limit, offset,
       });
       if (!isCurrentRequest(requestId)) return [];
       const newTranscripts = response.transcripts;
@@ -125,19 +125,28 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
 
   const refetch = useCallback(async () => {
     if (!meetingId || activeMeetingIdRef.current !== meetingId) return;
-    reset();
-    const requestId = requestIdRef.current;
+    const limit = Math.max(DEFAULT_PAGE_SIZE, offsetRef.current);
+    const requestId = ++requestIdRef.current;
+    isLoadingRef.current = true;
+    setIsLoadingMore(false);
+    setError(null);
+    // Keep the loaded rows visible until the refresh succeeds.
+    setIsLoading(offsetRef.current === 0);
     try {
-      await Promise.all([loadMetadata(requestId), loadTranscriptsAtOffset(requestId, 0, false)]);
+      await Promise.all([loadMetadata(requestId), loadTranscriptsAtOffset(requestId, 0, false, limit)]);
     } finally {
-      if (isCurrentRequest(requestId)) setIsLoading(false);
+      if (isCurrentRequest(requestId)) {
+        setIsLoading(false);
+        isLoadingRef.current = false;
+      }
     }
-  }, [meetingId, reset, loadMetadata, loadTranscriptsAtOffset, isCurrentRequest]);
+  }, [meetingId, loadMetadata, loadTranscriptsAtOffset, isCurrentRequest]);
 
   useEffect(() => {
     activeMeetingIdRef.current = meetingId;
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    reset();
     if (meetingId) {
       void (async () => {
         try {
@@ -151,8 +160,6 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
         }
         if (!disposed) void refetch();
       })();
-    } else {
-      reset();
     }
     return () => {
       disposed = true;
@@ -166,6 +173,7 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
 
   return {
     metadata, segments, transcripts, isLoading, isLoadingMore, hasMore, totalCount,
-    loadedCount: transcripts.length, error, loadMore, reset, refetch,
+    loadedCount: transcripts.length, loadMore, reset, refetch,
+    error: activeMeetingIdRef.current === meetingId ? error : null,
   };
 }

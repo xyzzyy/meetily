@@ -194,7 +194,7 @@ async function openMeeting(page: Page, {
 
     await page.goto('https://meetily.test/meeting-details?id=saved-meeting');
     await expect(page.getByRole('region', { name: 'Transcript', exact: true }).getByText(transcriptText, { exact: true })).toBeVisible();
-    await expect(page.locator('main .h-screen').last()).toHaveCSS('transform', 'none');
+    await expect(page.locator('main .h-screen > .flex-1 > .h-full')).toHaveCSS('transform', 'none');
     return errors;
 }
 
