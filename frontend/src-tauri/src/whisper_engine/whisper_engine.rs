@@ -1,7 +1,7 @@
 // Commit name to recover the serial whisper engine processing for smaller meetings [Slower processing but dooes not fail] - "before parallel processing implementation"
 
 use std::path::{PathBuf};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, Mutex, RwLock};
@@ -75,11 +75,16 @@ pub enum CancelDownloadOutcome {
 
 const CANCEL_DOWNLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+struct LoadedWhisper {
+    state: std::sync::Mutex<whisper_rs::WhisperState>,
+    first_special_token: whisper_rs::WhisperToken,
+}
+
 pub struct WhisperEngine {
     models_dir: PathBuf,
     shared_models_dir: Option<PathBuf>,
     // One state is reused between requests. It keeps its context alive.
-    current_context: Arc<RwLock<Option<std::sync::Mutex<whisper_rs::WhisperState>>>>,
+    current_context: Arc<RwLock<Option<LoadedWhisper>>>,
     current_model: Arc<RwLock<Option<String>>>,
     available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
     // A model remains active until its owning worker has completed cleanup.
@@ -293,7 +298,10 @@ impl WhisperEngine {
                     let state = ctx
                         .create_state()
                         .map_err(|e| anyhow!("Failed to create whisper state for {}: {}", model_name_owned, e))?;
-                    Ok(std::sync::Mutex::new(state))
+                    Ok(LoadedWhisper {
+                        state: std::sync::Mutex::new(state),
+                        first_special_token: ctx.token_eot(),
+                    })
                 })
                 .await
                 .map_err(|e| anyhow!("Model load task failed: {}", e))??;
@@ -346,115 +354,6 @@ impl WhisperEngine {
         self.current_context.read().await.is_some()
     }
     
-    // Enhanced function to clean repetitive text patterns and meaningless outputs
-    fn clean_repetitive_text(text: &str) -> String {
-        if text.is_empty() || Self::is_meaningless_output(text) {
-            return String::new();
-        }
-        let words: Vec<&str> = text.split_whitespace().collect();
-        if words.len() < 3 {
-            return text.to_string();
-        }
-        let mut deduped = words;
-        deduped.dedup();
-        let final_text = Self::remove_phrase_repetitions(&deduped).join(" ");
-        if Self::is_meaningless_output(&final_text) || Self::calculate_repetition_ratio(&final_text) > 0.7 {
-            String::new()
-        } else {
-            final_text
-        }
-    }
-
-    /// Whether a segment is nothing but phrases Whisper produces from silence,
-    /// music or noise rather than speech. The phrases can repeat and mix in any
-    /// order ("Applause, applause!", "Thanks for watching. Like and subscribe."),
-    /// because a stuck decoder loops them. A segment with any other word is
-    /// speech and is kept, even when it also contains one of these phrases.
-    ///
-    /// The check uses lowercase words with punctuation removed. It runs before
-    /// and after repetition cleanup.
-    fn is_meaningless_output(text: &str) -> bool {
-        const HALLUCINATED_PHRASES: &[&[&str]] = &[
-            &["thank", "you", "for", "watching"],
-            &["thanks", "for", "watching"],
-            &["like", "and", "subscribe"],
-            &["music", "playing"],
-            &["laughter", "and", "applause"],
-            &["applause"],
-            &["laughter"],
-            &["um"],
-            &["uh"],
-            &["ah"],
-        ];
-
-        let mut words: Vec<String> = text
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .map(str::to_lowercase)
-            .collect();
-        // Normalize stutters only for classification. Keep sentence boundaries
-        // and the original spelling in the transcript that we return.
-        words.dedup();
-        // covered[i] is true when the first i words split into known phrases.
-        let mut covered = vec![false; words.len() + 1];
-        covered[0] = true;
-        for start in 0..words.len() {
-            if !covered[start] {
-                continue;
-            }
-            for phrase in HALLUCINATED_PHRASES {
-                let end = start + phrase.len();
-                if end <= words.len() && words[start..end].iter().zip(phrase.iter()).all(|(word, part)| word == part) {
-                    covered[end] = true;
-                }
-            }
-        }
-        if !words.is_empty() && covered[words.len()] {
-            return true;
-        }
-
-        text.len() > 10 && text.chars().collect::<HashSet<_>>().len() <= 3
-    }
-
-    // Enhanced phrase repetition removal with variable length detection
-    fn remove_phrase_repetitions<'a>(words: &'a [&'a str]) -> Vec<&'a str> {
-        if words.len() < 4 {
-            return words.to_vec();
-        }
-        let mut final_words = Vec::with_capacity(words.len());
-        let mut i = 0;
-        while i < words.len() {
-            let matched = (2..=5.min((words.len() - i) / 2))
-                .find(|&len| words[i..i + len] == words[i + len..i + len * 2]);
-            if let Some(len) = matched {
-                final_words.extend_from_slice(&words[i..i + len]);
-                i += len * 2;
-            } else {
-                final_words.push(words[i]);
-                i += 1;
-            }
-        }
-        final_words
-    }
-
-    // Calculate repetition ratio in text
-    fn calculate_repetition_ratio(text: &str) -> f32 {
-        let words: Vec<&str> = text.split_whitespace().collect();
-        if words.len() < 4 {
-            return 0.0;
-        }
-
-        let mut word_counts = HashMap::new();
-        for word in &words {
-            *word_counts.entry(word.to_lowercase()).or_insert(0) += 1;
-        }
-
-        let total_words = words.len() as f32;
-        let repeated_words: usize = word_counts.values().map(|&count| if count > 1 { count - 1 } else { 0 }).sum();
-
-        repeated_words as f32 / total_words
-    }
-    
     /// Transcribe audio with streaming support for partial results and adaptive quality
     pub async fn transcribe_audio_with_confidence(&self, audio_data: Vec<f32>, language: Option<String>) -> Result<(String, f32, bool)> {
         self.transcribe_with_options(audio_data, language, false).await
@@ -497,6 +396,11 @@ impl WhisperEngine {
         let is_partial = duration_seconds < 15.0;
 
         tokio::task::spawn_blocking(move || -> Result<(String, f32, bool)> {
+            // Digital silence has no speech. Do not set an amplitude floor
+            // that could remove quiet speakers.
+            if audio_data.iter().all(|&sample| sample == 0.0) {
+                return Ok((String::new(), 0.0, is_partial));
+            }
             let sampling = if beam_size <= 1 {
                 SamplingStrategy::Greedy { best_of: 1 }
             } else {
@@ -533,8 +437,6 @@ impl WhisperEngine {
             params.set_max_initial_ts(1.0);
             params.set_entropy_thold(2.4);
             params.set_logprob_thold(-1.0);
-            // 0.75 rejected valid quiet speech. 0.55 keeps it and still prevents hallucinations.
-            params.set_no_speech_thold(0.55);
             // Batch decoding must not inherit the live display's character limit.
             params.set_max_len(if batch { 0 } else { 200 });
             params.set_single_segment(false);
@@ -550,49 +452,24 @@ impl WhisperEngine {
             configure(&mut params);
             // whisper.cpp resets the state for each request, so a panic in an
             // earlier request must not make the model unusable.
-            let mut state = loaded
-                .as_ref()
-                .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?
-                .lock()
+            let model = loaded.as_ref()
+                .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
+            let mut state = model.state.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.full(params, &audio_data)?;
-            let num_segments = state.full_n_segments()?;
-
-            let mut result = String::new();
-            let mut total_confidence = 0.0;
-            let mut segment_count = 0;
-
-            for i in 0..num_segments {
-                let segment_text = match state.full_get_segment_text_lossy(i) {
-                    Ok(text) => text,
-                    Err(_) => continue,
+            let mut transcript = super::transcript::Transcript::default();
+            for i in 0..state.full_n_segments()? {
+                let Ok(text) = state.full_get_segment_text_lossy(i) else {
+                    continue;
                 };
-                let segment_length = segment_text.len() as f32;
-                let segment_confidence = if segment_length > 0.0 {
-                    (segment_length / 100.0).min(0.9) + 0.1
-                } else {
-                    0.1
-                };
-                total_confidence += segment_confidence;
-                segment_count += 1;
-
-                let cleaned_text = segment_text.trim();
-                if !cleaned_text.is_empty() {
-                    if !result.is_empty() {
-                        result.push(' ');
-                    }
-                    result.push_str(cleaned_text);
-                }
+                let probabilities = (0..state.full_n_tokens(i)?)
+                    .filter_map(|j| state.full_get_token_data(i, j).ok())
+                    .filter(|token| token.id < model.first_special_token)
+                    .map(|token| token.p);
+                transcript.push(&text, probabilities);
             }
-
-            let cleaned_result = Self::clean_repetitive_text(result.trim());
-            let avg_confidence = if segment_count > 0 {
-                total_confidence / segment_count as f32
-            } else {
-                0.0
-            };
-
-            Ok((cleaned_result, avg_confidence, is_partial))
+            let (text, confidence) = transcript.finish(duration_seconds);
+            Ok((text, confidence, is_partial))
         })
         .await
         .map_err(|e| anyhow!("Whisper transcription task failed: {}", e))?
@@ -1009,112 +886,6 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
     use tokio::time::{timeout, Duration};
-
-    #[test]
-    fn meaningless_output_drops_hallucinated_phrases() {
-        for text in [
-            "Thank you for watching.",
-            "Thanks for watching!",
-            "[Applause]",
-            "(laughter)",
-            "[Laughter and applause]",
-            "Applause",
-            "Um, um, um.",
-            "Um.",
-            "Like and subscribe.",
-            // A stuck decoder repeats and mixes them.
-            "applause applause applause",
-            "Applause applause applause",
-            "Applause, APPLAUSE, applause!",
-            "Thank you for watching. Thank you for watching.",
-            "Thanks for watching. Like and subscribe.",
-            "um uh um uh",
-        ] {
-            assert!(WhisperEngine::is_meaningless_output(text), "should drop: {text}");
-        }
-    }
-
-    #[test]
-    fn meaningless_output_keeps_real_sentences_that_mention_the_phrases() {
-        for text in [
-            "The whole room burst into laughter when he said that.",
-            "Let's give a round of applause to the team for shipping this.",
-            "Thank you for watching over the deployment last night.",
-            "Thank you for watching him.",
-            "Thanks for watching Alice.",
-            "Thank you for watching everyone",
-            "burst into laughter",
-            "round of applause",
-            "[The room burst into laughter]",
-            "Um, um, um, so I think the budget is fine.",
-            "We should plan the budget review for next week.",
-        ] {
-            assert!(!WhisperEngine::is_meaningless_output(text), "should keep: {text}");
-        }
-    }
-
-    #[test]
-    fn cleaning_keeps_real_sentences_that_mention_hallucinated_phrases() {
-        let text = "The whole room burst into laughter when he said that.";
-        assert_eq!(WhisperEngine::clean_repetitive_text(text), text);
-        assert_eq!(
-            WhisperEngine::clean_repetitive_text(
-                "thank thank you for watching over the deployment last night"
-            ),
-            "thank you for watching over the deployment last night"
-        );
-    }
-
-    #[test]
-    fn cleaning_a_repeated_hallucination_leaves_nothing() {
-        for text in [
-            "applause applause applause",
-            "Applause applause applause",
-            "Thanks for watching thanks for watching",
-            "thank thank you for watching",
-            "thanks thanks for watching",
-            "like like and subscribe",
-            "thank you for watching watching",
-            "thank you thank you for watching",
-        ] {
-            assert_eq!(WhisperEngine::clean_repetitive_text(text), "", "{text}");
-        }
-    }
-
-    #[test]
-    fn cleaning_case_and_punctuation_stutters_leaves_nothing() {
-        let inputs = [
-            "Thank - thank you for watching",
-            "thank … thank you for watching",
-            "thank — thank you for watching",
-            "Thank thank you for watching",
-            "Thanks thanks for watching",
-            "thank, thank you for watching",
-            "thank you for watching, watching",
-        ];
-        let outputs: Vec<_> = inputs
-            .iter()
-            .map(|text| WhisperEngine::clean_repetitive_text(text))
-            .collect();
-        assert_eq!(outputs, vec![""; inputs.len()]);
-    }
-
-    #[test]
-    fn cleaning_normalized_stutters_preserves_real_speech() {
-        for text in [
-            "I like it. It is good.",
-            "I met John. John was late.",
-            "Thank thank you for watching Alice",
-            "Thanks thanks for watching Alice",
-            "thank, thank you for watching Alice",
-            "thank you for watching, watching Alice",
-            "We're were the words he used.",
-            "The values are 1.5 15 and 150.",
-            "The pauses are , ; and :",
-        ] {
-            assert_eq!(WhisperEngine::clean_repetitive_text(text), text);
-        }
-    }
 
     fn tiny_model(models: &[ModelInfo]) -> &ModelInfo {
         models
