@@ -358,27 +358,63 @@ impl WhisperEngine {
         let mut deduped = words;
         deduped.dedup();
         let final_text = Self::remove_phrase_repetitions(&deduped).join(" ");
-        if Self::calculate_repetition_ratio(&final_text) > 0.7 {
+        if Self::is_meaningless_output(&final_text) || Self::calculate_repetition_ratio(&final_text) > 0.7 {
             String::new()
         } else {
             final_text
         }
     }
 
-    // Check for obviously meaningless patterns
+    /// Whether a segment is nothing but phrases Whisper produces from silence,
+    /// music or noise rather than speech. The phrases can repeat and mix in any
+    /// order ("Applause, applause!", "Thanks for watching. Like and subscribe."),
+    /// because a stuck decoder loops them. A segment with any other word is
+    /// speech and is kept, even when it also contains one of these phrases.
+    ///
+    /// The check uses lowercase words with punctuation removed. It runs before
+    /// and after repetition cleanup.
     fn is_meaningless_output(text: &str) -> bool {
-        const PATTERNS: &[&str] = &[
-            "thank you for watching", "thanks for watching", "like and subscribe",
-            "music playing", "applause", "laughter", "um um um", "uh uh uh", "ah ah ah",
+        const HALLUCINATED_PHRASES: &[&[&str]] = &[
+            &["thank", "you", "for", "watching"],
+            &["thanks", "for", "watching"],
+            &["like", "and", "subscribe"],
+            &["music", "playing"],
+            &["laughter", "and", "applause"],
+            &["applause"],
+            &["laughter"],
+            &["um"],
+            &["uh"],
+            &["ah"],
         ];
-        let lower = text.to_lowercase();
-        if PATTERNS.iter().any(|p| lower.contains(p)) {
+
+        let mut words: Vec<String> = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        // Normalize stutters only for classification. Keep sentence boundaries
+        // and the original spelling in the transcript that we return.
+        words.dedup();
+        // covered[i] is true when the first i words split into known phrases.
+        let mut covered = vec![false; words.len() + 1];
+        covered[0] = true;
+        for start in 0..words.len() {
+            if !covered[start] {
+                continue;
+            }
+            for phrase in HALLUCINATED_PHRASES {
+                let end = start + phrase.len();
+                if end <= words.len() && words[start..end].iter().zip(phrase.iter()).all(|(word, part)| word == part) {
+                    covered[end] = true;
+                }
+            }
+        }
+        if !words.is_empty() && covered[words.len()] {
             return true;
         }
+
         text.len() > 10 && text.chars().collect::<HashSet<_>>().len() <= 3
     }
-
-    // Enhanced word repetition removal
 
     // Enhanced phrase repetition removal with variable length detection
     fn remove_phrase_repetitions<'a>(words: &'a [&'a str]) -> Vec<&'a str> {
@@ -973,6 +1009,112 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
     use tokio::time::{timeout, Duration};
+
+    #[test]
+    fn meaningless_output_drops_hallucinated_phrases() {
+        for text in [
+            "Thank you for watching.",
+            "Thanks for watching!",
+            "[Applause]",
+            "(laughter)",
+            "[Laughter and applause]",
+            "Applause",
+            "Um, um, um.",
+            "Um.",
+            "Like and subscribe.",
+            // A stuck decoder repeats and mixes them.
+            "applause applause applause",
+            "Applause applause applause",
+            "Applause, APPLAUSE, applause!",
+            "Thank you for watching. Thank you for watching.",
+            "Thanks for watching. Like and subscribe.",
+            "um uh um uh",
+        ] {
+            assert!(WhisperEngine::is_meaningless_output(text), "should drop: {text}");
+        }
+    }
+
+    #[test]
+    fn meaningless_output_keeps_real_sentences_that_mention_the_phrases() {
+        for text in [
+            "The whole room burst into laughter when he said that.",
+            "Let's give a round of applause to the team for shipping this.",
+            "Thank you for watching over the deployment last night.",
+            "Thank you for watching him.",
+            "Thanks for watching Alice.",
+            "Thank you for watching everyone",
+            "burst into laughter",
+            "round of applause",
+            "[The room burst into laughter]",
+            "Um, um, um, so I think the budget is fine.",
+            "We should plan the budget review for next week.",
+        ] {
+            assert!(!WhisperEngine::is_meaningless_output(text), "should keep: {text}");
+        }
+    }
+
+    #[test]
+    fn cleaning_keeps_real_sentences_that_mention_hallucinated_phrases() {
+        let text = "The whole room burst into laughter when he said that.";
+        assert_eq!(WhisperEngine::clean_repetitive_text(text), text);
+        assert_eq!(
+            WhisperEngine::clean_repetitive_text(
+                "thank thank you for watching over the deployment last night"
+            ),
+            "thank you for watching over the deployment last night"
+        );
+    }
+
+    #[test]
+    fn cleaning_a_repeated_hallucination_leaves_nothing() {
+        for text in [
+            "applause applause applause",
+            "Applause applause applause",
+            "Thanks for watching thanks for watching",
+            "thank thank you for watching",
+            "thanks thanks for watching",
+            "like like and subscribe",
+            "thank you for watching watching",
+            "thank you thank you for watching",
+        ] {
+            assert_eq!(WhisperEngine::clean_repetitive_text(text), "", "{text}");
+        }
+    }
+
+    #[test]
+    fn cleaning_case_and_punctuation_stutters_leaves_nothing() {
+        let inputs = [
+            "Thank - thank you for watching",
+            "thank … thank you for watching",
+            "thank — thank you for watching",
+            "Thank thank you for watching",
+            "Thanks thanks for watching",
+            "thank, thank you for watching",
+            "thank you for watching, watching",
+        ];
+        let outputs: Vec<_> = inputs
+            .iter()
+            .map(|text| WhisperEngine::clean_repetitive_text(text))
+            .collect();
+        assert_eq!(outputs, vec![""; inputs.len()]);
+    }
+
+    #[test]
+    fn cleaning_normalized_stutters_preserves_real_speech() {
+        for text in [
+            "I like it. It is good.",
+            "I met John. John was late.",
+            "Thank thank you for watching Alice",
+            "Thanks thanks for watching Alice",
+            "thank, thank you for watching Alice",
+            "thank you for watching, watching Alice",
+            "We're were the words he used.",
+            "The values are 1.5 15 and 150.",
+            "The pauses are , ; and :",
+        ] {
+            assert_eq!(WhisperEngine::clean_repetitive_text(text), text);
+        }
+    }
 
     fn tiny_model(models: &[ModelInfo]) -> &ModelInfo {
         models
