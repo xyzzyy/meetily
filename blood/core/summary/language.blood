@@ -1,0 +1,45 @@
+/// Decides which language a summary is written in.
+/// Port of the language rules in `summary/processor.rs`.
+namespace meetily.summary
+
+/// What to do with the English report once it is written.
+@derive(Eq)
+pub enum LanguageStep { KeepEnglish, NormalizeEnglish, Translate(str) }
+
+/// English name for a language tag. Models follow "in Spanish" far better than "in es". Regional
+/// tags use their base language, except Traditional Chinese. `.None` for unknown tags.
+pub fn language_name(code: str) -> Option<str> {
+    let tag = std.text.replace_ascii_byte(std.text.ascii_lower_str(code), '_', '-')
+    if tag == "zh-tw" { return .Some("Traditional Chinese") }
+    let bytes: [u8] = tag
+    let base: view str = tag[0..std.bytes.find_byte(bytes, 0, bytes.len(), '-')]
+    for entry in LANGUAGES { if entry.0 == base { return .Some(entry.1.clone()) } }
+    .None
+}
+
+pub const LANGUAGES: [(str, str); 29] = [
+    ("en", "English"), ("zh", "Chinese"), ("de", "German"), ("es", "Spanish"), ("ru", "Russian"),
+    ("ko", "Korean"), ("fr", "French"), ("ja", "Japanese"), ("pt", "Portuguese"), ("it", "Italian"),
+    ("nl", "Dutch"), ("pl", "Polish"), ("ar", "Arabic"), ("hi", "Hindi"), ("ta", "Tamil"),
+    ("tr", "Turkish"), ("vi", "Vietnamese"), ("th", "Thai"), ("id", "Indonesian"), ("sv", "Swedish"),
+    ("cs", "Czech"), ("da", "Danish"), ("fi", "Finnish"), ("el", "Greek"), ("he", "Hebrew"),
+    ("hu", "Hungarian"), ("no", "Norwegian"), ("ro", "Romanian"), ("uk", "Ukrainian"),
+]
+
+priv fn known_language(code: Option<str>) -> Option<str> {
+    if code is .Some(c) { language_name(c) } else { .None }
+}
+
+/// Anything but a known non-English choice means English.
+pub fn language_step(wanted: Option<str>, spoken: Option<str>) -> LanguageStep {
+    if known_language(wanted) is .Some(name) && name != "English" { return .Translate(name.clone()) }
+    if known_language(spoken) is .Some(name) && name == "English" { return .KeepEnglish }
+    .NormalizeEnglish
+}
+
+/// Whether a saved English report can be translated again instead of summarizing from scratch.
+pub fn can_reuse_english(saved: Option<str>, wanted: Option<str>) -> bool {
+    let .Some(report) = saved else { return false }
+    if trimmed(report).is_empty() { return false }
+    language_step(wanted, .None) is .Translate(_)
+}

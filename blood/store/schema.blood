@@ -1,0 +1,73 @@
+/// The meetings database. It keeps the tables of the Rust app after its last migration, so an
+/// up-to-date `meeting_minutes.sqlite` opens as it is.
+namespace meetily.store
+
+priv const SCHEMA: str = r#"
+CREATE TABLE IF NOT EXISTS meetings (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    folder_path TEXT
+);
+CREATE TABLE IF NOT EXISTS transcripts (
+    id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, transcript TEXT NOT NULL, timestamp TEXT NOT NULL,
+    summary TEXT, action_items TEXT, key_points TEXT,
+    audio_start_time REAL, audio_end_time REAL, duration REAL, speaker TEXT,
+    FOREIGN KEY (meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS summary_processes (
+    meeting_id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    error TEXT, result TEXT, start_time TEXT, end_time TEXT, chunk_count INTEGER DEFAULT 0,
+    processing_time REAL DEFAULT 0.0, metadata TEXT, result_backup TEXT, result_backup_timestamp TEXT,
+    FOREIGN KEY (meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS transcript_chunks (
+    meeting_id TEXT PRIMARY KEY, meeting_name TEXT, transcript_text TEXT NOT NULL, model TEXT NOT NULL,
+    model_name TEXT NOT NULL, chunk_size INTEGER, overlap INTEGER, created_at TEXT NOT NULL,
+    FOREIGN KEY (meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS meeting_notes (
+    meeting_id TEXT PRIMARY KEY NOT NULL, notes_markdown TEXT, notes_json TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    FOREIGN KEY (meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS settings (
+    id TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, whisperModel TEXT NOT NULL,
+    groqApiKey TEXT, openaiApiKey TEXT, anthropicApiKey TEXT, ollamaApiKey TEXT, openRouterApiKey TEXT,
+    ollamaEndpoint TEXT, customOpenAIConfig TEXT, geminiApiKey TEXT
+);
+-- The transcript that a newer one replaced, to go back to it.
+CREATE TABLE IF NOT EXISTS earlier_transcripts (
+    meeting_id TEXT PRIMARY KEY, lines TEXT NOT NULL,
+    FOREIGN KEY (meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
+);
+-- Who speaks: the people in each meeting, and who says each line. The Rust app has a database of
+-- its own for this. `checked` lines are the ones that the user has confirmed or corrected.
+CREATE TABLE IF NOT EXISTS meeting_speakers (
+    meeting_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, color TEXT NOT NULL,
+    voice TEXT NOT NULL DEFAULT '', PRIMARY KEY (meeting_id, id)
+);
+CREATE TABLE IF NOT EXISTS line_speakers (
+    transcript_id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT NOT NULL,
+    sure REAL NOT NULL, checked INTEGER NOT NULL
+);
+-- Remembered voices, and what they were learned from.
+CREATE TABLE IF NOT EXISTS voices (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS voice_samples (
+    voice TEXT NOT NULL, meeting_id TEXT NOT NULL, speaker TEXT NOT NULL, print BLOB NOT NULL,
+    seconds REAL NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (voice, meeting_id, speaker)
+);
+-- Choices that the Rust app keeps elsewhere.
+CREATE TABLE IF NOT EXISTS preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_transcripts_meeting_start ON transcripts(meeting_id, audio_start_time, id);
+CREATE INDEX IF NOT EXISTS idx_line_speakers_meeting ON line_speakers(meeting_id, speaker);
+CREATE INDEX IF NOT EXISTS idx_meetings_created_at ON meetings(created_at DESC);
+"#
+
+/// Creates missing tables. Call once after opening.
+pub fn prepare() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+    // Blood's SQLite doesn't wait with the first change after opening when another program is reading
+    // the file, and fails. So that change is this one, which can be repeated and says nothing.
+    sql.tx_retry_write(FIRST_TRIES) { mut tx => try { let _ = tx.exec(sql"INSERT INTO preferences (name, value) VALUES ('opened', '1') ON CONFLICT(name) DO UPDATE SET value = 1 - value")? } }?
+}
+
+priv const FIRST_TRIES: u64 = 50

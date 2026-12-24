@@ -1,0 +1,293 @@
+/// Cuts live sound into pieces of speech to transcribe.
+/// Port of `audio/vad.rs`, `audio/source_gate.rs` and the session rules of `silero-rs`.
+namespace meetily.speech
+
+pub const RATE: u64 = 16000
+
+/// A frame at least this likely to hold speech starts it.
+priv const LIKELY: f32 = 0.5
+/// A frame less likely than this counts as a pause.
+priv const UNLIKELY: f32 = 0.35
+/// Speech shorter than this is a click or a cough.
+priv const SHORTEST: u64 = RATE / 4
+/// A pause longer than this ends the speech.
+priv const PAUSE: u64 = RATE / 2
+/// Kept before the first and after the last word, so neither is clipped.
+priv const BEFORE: u64 = RATE * 3 / 10
+priv const AFTER: u64 = RATE * 4 / 10
+
+/// Someone who never pauses is still cut at this length, in the quietest place of its second half.
+/// Cohere's models hear 35 s at a time. The old app waited for a pause, however long that took.
+pub const LONGEST: u64 = RATE * 30
+
+/// How long sound waits until it is known whether its source is speaking: speech is certain after
+/// `SHORTEST` and starts `BEFORE` earlier, which makes 600 ms with the frames it is counted in.
+priv const GATE_DELAY: u64 = RATE * 7 / 10
+
+/// From the first sample to the one after the last.
+@derive(Copy, Eq)
+pub struct Span { pub start: u64, pub end: u64 }
+
+priv fn Span.within(s: Span, other: Span) -> Span {
+    let start = std.num.max(s.start, other.start)
+    Span { start, end: std.num.max(start, std.num.min(s.end, other.end)) }
+}
+
+priv fn Span.length(s: Span) -> u64 { s.end - s.start }
+
+/// Where the speech is in one stream of sound.
+pub struct Detector {
+    priv memory: Memory
+    /// Sound that doesn't fill a frame yet.
+    priv waiting: Vec<f32> = []
+    /// Samples judged so far.
+    priv heard: u64 = 0
+    priv silent: u64 = 0
+    priv speech: Option<Talk> = .None
+}
+
+@derive(Copy)
+priv struct Talk { start: u64, length: u64 = 0 }
+
+pub fn Detector.new() -> Detector { Detector { memory: Memory.new() } }
+
+/// Where the speech that is still going on began, once it is certain to be speech.
+pub fn Detector.open(d: Detector) -> Option<u64> {
+    if d.speech is .Some(talk) && talk.length > SHORTEST { .Some(talk.start) } else { .None }
+}
+
+/// Listens to more sound and returns the speech that ended in it.
+pub fn Detector.push(mut d: Detector, n: Network, samples: [f32]) -> Vec<Span> {
+    d.waiting.append_move(samples.to_vec())
+    let ended: Vec<Span> = []
+    let at: u64 = 0
+    while at + FRAME <= d.waiting.len() {
+        let likelihood = n.probability(mut d.memory, d.waiting[at..at + FRAME])
+        if d.judge(likelihood) is .Some(span) { ended.push(span) }
+        at = at + FRAME
+    }
+    d.waiting.drop_front(at)
+    ended
+}
+
+/// Ends the sound, and any speech with it.
+pub fn Detector.finish(mut d: Detector, n: Network) -> Vec<Span> {
+    let end = d.heard + d.waiting.len()
+    let ended = if d.waiting.is_empty() { [] } else { d.push(n, Vec.filled<f32>(FRAME - d.waiting.len(), 0.0)) }
+    if d.open() is .Some(start) { ended.push(Span { start, end }) }
+    d.speech = .None
+    ended
+}
+
+/// Takes the next frame into account. Returns the speech that it ended.
+priv fn Detector.judge(mut d: Detector, likelihood: f32) -> Option<Span> {
+    let frame = d.heard
+    d.heard = frame + FRAME
+    d.silent = if likelihood < UNLIKELY { d.silent + FRAME } else { 0 }
+    let .Some(talk) = d.speech else {
+        if likelihood > LIKELY { d.speech = .Some(Talk { start: if frame > BEFORE { frame - BEFORE } else { 0 } }) }
+        return .None
+    }
+    let length = talk.length + FRAME
+    d.speech = .Some(Talk { start: talk.start, length })
+    if likelihood >= UNLIKELY { return .None }
+    if length <= SHORTEST {
+        d.speech = .None
+        return .None
+    }
+    if d.silent <= PAUSE { return .None }
+    d.speech = .None
+    .Some(Span { start: talk.start, end: d.heard - d.silent + AFTER })
+}
+
+/// Lets a source through only while someone speaks on it, so that noise on one doesn't hide
+/// speech on the other.
+priv struct Gate {
+    detector: Detector
+    waiting: Vec<f32> = []
+    /// Speech that ended and is still partly waiting.
+    spans: Vec<Span> = []
+}
+
+priv fn Gate.push(mut g: Gate, n: Network, samples: [f32]) {
+    g.waiting.append_move(samples.to_vec())
+    g.spans.append_move(g.detector.push(n, samples))
+}
+
+/// Takes the sound from `from`, the first sample still waiting, up to `to`, and adds to `spoken` where
+/// there is speech in it.
+priv fn Gate.release(mut g: Gate, from: u64, to: u64, mut spoken: Vec<Span>) -> Vec<f32> {
+    let out = Vec.filled<f32>(to - from, 0.0)
+    let spans = g.spans.clone()
+    if g.detector.open() is .Some(start) { spans.push(Span { start, end: std.u64.MAX }) }
+    for span in spans {
+        let start = std.num.max(span.start, from)
+        let end = std.num.min(span.end, to)
+        if start >= end { continue }
+        for i in start..end { out[i - from] = g.waiting[i - from] }
+        spoken.push(Span { start, end })
+    }
+    g.waiting.drop_front(to - from)
+    g.spans = g.spans.filter({ s => s.end > to })
+    out
+}
+
+/// Speech to transcribe, at 16 kHz. `start` counts samples from the beginning of the recording.
+pub struct Speech { pub start: u64, pub samples: Vec<f32>, pub from: From = .Anywhere }
+
+/// Which source a piece of speech is from: mostly one of them, both in turn or both at once.
+@derive(Copy, Eq)
+pub enum From { Anywhere, Microphone, System, Turns, Together }
+
+pub fn Speech.start_seconds(s: Speech) -> f64 { s.start.to_f64() / RATE.to_f64() }
+pub fn Speech.end_seconds(s: Speech) -> f64 { (s.start + s.samples.len()).to_f64() / RATE.to_f64() }
+
+/// Cuts one stream of sound into pieces of speech.
+priv struct Cutter {
+    detector: Detector
+    received: u64 = 0
+    /// Sound that may still be part of a piece, and the position of its first sample.
+    sound: Vec<f32> = []
+    at: u64 = 0
+    /// Speech up to here has been handed out already, because it went on for too long.
+    cut: u64 = 0
+}
+
+priv fn Cutter.push(mut c: Cutter, n: Network, move samples: Vec<f32>) -> Vec<Speech> {
+    c.received = c.received + samples.len()
+    let ended = c.detector.push(n, samples)
+    c.sound.append_move(move samples)
+    let out: Vec<Speech> = []
+    for span in ended { c.take(span, mut out) }
+
+    let keep = if c.received > BEFORE + 2 * FRAME { c.received - BEFORE - 2 * FRAME } else { 0 }
+    if c.detector.speech is .Some(talk) {
+        while c.received - std.num.max(talk.start, c.cut) >= LONGEST {
+            let start = std.num.max(talk.start, c.cut)
+            c.take(Span { start, end: c.quietest(start + LONGEST / 2, start + LONGEST) }, mut out)
+        }
+        keep = std.num.min(keep, std.num.max(talk.start, c.cut))
+    }
+    if keep > c.at {
+        c.sound.drop_front(keep - c.at)
+        c.at = keep
+    }
+    out
+}
+
+/// Ends the sound and adds the last pieces.
+priv fn Cutter.finish(mut c: Cutter, n: Network, mut out: Vec<Speech>) {
+    for span in c.detector.finish(n) { c.take(span, mut out) }
+}
+
+/// Adds the part of `span` that hasn't been handed out yet.
+priv fn Cutter.take(mut c: Cutter, span: Span, mut out: Vec<Speech>) {
+    let start = std.num.max(span.start, c.cut)
+    let end = std.num.min(span.end, c.received)
+    // Under 50 ms there is no word.
+    if start + RATE / 20 > end { return }
+    c.cut = end
+    out.push(Speech { start, samples: c.sound[start - c.at..end - c.at].to_vec() })
+}
+
+/// The middle of the quietest frame between two positions.
+priv fn Cutter.quietest(c: Cutter, from: u64, to: u64) -> u64 {
+    let best = from
+    let least = std.f32.INFINITY
+    let at = from
+    while at + FRAME <= to {
+        let energy: f32 = 0.0
+        for x in c.sound[at - c.at..at - c.at + FRAME] { energy = energy + x * x }
+        if energy < least {
+            least = energy
+            best = at + FRAME / 2
+        }
+        at = at + FRAME
+    }
+    best
+}
+
+/// Listens to a whole recording: both sources together, each through its own gate.
+pub struct Listener {
+    priv network: Network
+    priv microphone: Gate
+    priv system: Gate
+    priv cutter: Cutter
+    priv received: u64 = 0
+    /// When someone spoke on either source, as far as pieces may still need it.
+    priv on_microphone: Vec<Span> = []
+    priv on_system: Vec<Span> = []
+}
+
+pub fn Listener.new() -> Listener needs { Silero } {
+    Listener {
+        network: Network.load()
+        microphone: Gate { detector: Detector.new() }
+        system: Gate { detector: Detector.new() }
+        cutter: Cutter { detector: Detector.new() }
+    }
+}
+
+/// Hears the next stretch of both sources, equally long and at 16 kHz. Returns the pieces that are complete.
+pub fn Listener.push(mut l: Listener, microphone: [f32], system: [f32]) -> Vec<Speech> requires microphone.len() == system.len() {
+    l.microphone.push(l.network, microphone)
+    l.system.push(l.network, system)
+    l.received = l.received + microphone.len()
+    let until = if l.received > GATE_DELAY { l.received - GATE_DELAY } else { 0 }
+    l.hear(std.num.max(until, l.cutter.received))
+}
+
+/// Ends the recording and returns the last pieces.
+pub fn Listener.finish(mut l: Listener) -> Vec<Speech> {
+    for span in l.microphone.detector.finish(l.network) { l.microphone.spans.push(span) }
+    for span in l.system.detector.finish(l.network) { l.system.spans.push(span) }
+    let out = l.hear(l.received)
+    let known = out.len()
+    l.cutter.finish(l.network, mut out)
+    for i in known..out.len() { out[i].from = l.source(out[i]) }
+    out
+}
+
+priv fn Listener.hear(mut l: Listener, until: u64) -> Vec<Speech> {
+    let from = l.cutter.received
+    let microphone = l.microphone.release(from, until, mut l.on_microphone)
+    let system = l.system.release(from, until, mut l.on_system)
+    let pieces = l.cutter.push(l.network, meetily.audio.mix(microphone, system))
+    for i in 0..pieces.len() { pieces[i].from = l.source(pieces[i]) }
+    let needed = l.cutter.at
+    l.on_microphone = l.on_microphone.filter({ s => s.end > needed })
+    l.on_system = l.on_system.filter({ s => s.end > needed })
+    pieces
+}
+
+priv fn Listener.source(l: Listener, piece: Speech) -> From {
+    let whole = Span { start: piece.start, end: piece.start + piece.samples.len() }
+    let microphone: u64 = 0
+    let system: u64 = 0
+    let both: u64 = 0
+    for m in l.on_microphone {
+        let part = m.within(whole)
+        microphone = microphone + part.length()
+        for s in l.on_system { both = both + s.within(part).length() }
+    }
+    for s in l.on_system { system = system + s.within(whole).length() }
+    let less = std.num.min(microphone, system)
+    // A word from the other side doesn't change whose turn it is.
+    if 5 * less <= std.num.max(microphone, system) { return if microphone > system { .Microphone } else if system > 0 { .System } else { .Anywhere } }
+    if 2 * both >= less { .Together } else { .Turns }
+}
+
+/// Listens to finished sound, where the sources can't be told apart any more.
+pub struct FileListener { priv network: Network, priv cutter: Cutter }
+
+pub fn FileListener.new() -> FileListener needs { Silero } { FileListener { network: Network.load(), cutter: Cutter { detector: Detector.new() } } }
+
+/// Hears the next stretch, at 16 kHz. Returns the pieces that are complete.
+pub fn FileListener.push(mut l: FileListener, move samples: Vec<f32>) -> Vec<Speech> { l.cutter.push(l.network, move samples) }
+
+/// Ends the sound and returns the last pieces.
+pub fn FileListener.finish(mut l: FileListener) -> Vec<Speech> {
+    let out: Vec<Speech> = []
+    l.cutter.finish(l.network, mut out)
+    out
+}

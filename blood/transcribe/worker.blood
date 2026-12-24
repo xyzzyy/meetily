@@ -1,0 +1,253 @@
+/// Transcribes beside the recording and the window.
+namespace meetily.transcribe
+
+pub enum Order {
+    /// Use this model from the next piece on.
+    Model(str)
+    /// A code from `LANGUAGES`.
+    Language(str)
+    Install(str)
+    /// Stop the download. It goes on from there the next time.
+    Cancel
+    Remove(str)
+    /// Whether to tell speakers apart, and the voices that are remembered. From the next piece on.
+    Speakers(bool, Vec<meetily.voices.Known>)
+    /// The same for the model that does it.
+    InstallVoices
+    CancelVoices
+    RemoveVoices
+}
+
+/// What the window shows about transcription.
+pub struct Status {
+    pub shelf: meetily.local.Shelf = meetily.local.Shelf {}
+    /// The model that tells speakers apart.
+    pub voices: meetily.local.Shelf = meetily.local.Shelf {}
+    pub language: str = "auto"
+    pub loading: bool = false
+    /// Why the last download or transcript failed.
+    pub problem: str = ""
+}
+
+/// The window's line to transcription.
+pub shareable service Models {
+    fn order(o: Order)
+    /// How things are now. Each problem is handed over once.
+    fn news() -> Status
+}
+
+/// What the transcribing thread, the recording and the window share.
+pub struct Desk {
+    priv language: str
+    priv loading: bool = false
+    priv problem: str = ""
+    priv lines: Vec<meetily.speech.Line> = []
+    priv waiting: u64 = 0
+    priv speakers: bool = false
+    priv known: Vec<meetily.voices.Known> = []
+}
+
+pub enum Job {
+    Begin
+    Piece(meetily.speech.Speech)
+    End
+    /// Remember the model and the language.
+    Save
+    Remove(str)
+    RemoveVoices
+}
+
+@derive(std.Json)
+priv struct Settings { model: str = "", language: str = "auto" }
+
+priv fn settings_path(l: meetily.local.Library) -> str { std.path.join(l.root, "settings.json") }
+
+/// What is installed, and what was chosen the last time.
+pub fn open(l: meetily.local.Library) -> (std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(settings_path(l))? } catch { _ => "{}" }
+    let saved = (try std.json.decode<Settings>(text)).ok() ?? Settings {}
+    (
+        std.sync.Shared.new_mutex<meetily.local.Shelf>(meetily.local.Shelf.open(l, saved.model)),
+        std.sync.Shared.new_mutex<Desk>(Desk { language: saved.language.clone() }),
+    )
+}
+
+pub layer Live(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<Job>, installs: std.sync.Channel<str>, voices: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, voice_installs: std.sync.Channel<str>): Models, meetily.speech.Transcriber {
+    fn order(o: Order) { take_order(shelf, desk, jobs, installs, voices, voice_installs, o) }
+    fn news() -> Status { news_of(shelf, voices, desk) }
+    fn begin() {
+        desk.with_mutex { mut d =>
+            d.lines = []
+            d.waiting = 0
+        }
+        let _ = jobs.send(.Begin)
+    }
+    fn send(piece: meetily.speech.Speech) {
+        if chosen(shelf).is_empty() { return }
+        desk.with_mutex { mut d => d.waiting = d.waiting + 1 }
+        let _ = jobs.send(.Piece(piece.clone()))
+    }
+    fn collect() -> meetily.speech.Written {
+        desk.with_mutex { mut d => meetily.speech.Written { lines: std.mem.replace(mut d.lines, []), waiting: d.waiting } }
+    }
+    fn end() { let _ = jobs.send(.End) }
+}
+
+priv fn news_of(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, voices: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Status {
+    let shelf = shelf.with_mutex { mut s => s.news() }
+    let voices = voices.with_mutex { mut s => s.news() }
+    desk.with_mutex { mut d =>
+        let problem = std.mem.replace(mut d.problem, "")
+        for p in [shelf.problem.clone(), voices.problem.clone()] { if problem.is_empty() { problem = p.clone() } }
+        Status { problem, shelf: shelf.clone(), voices: voices.clone(), language: d.language.clone(), loading: d.loading }
+    }
+}
+
+priv fn take_order(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<Job>, installs: std.sync.Channel<str>, voices: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, voice_installs: std.sync.Channel<str>, o: Order) {
+    match o {
+        .Model(id) => {
+            shelf.with_mutex { mut s => s.choose(id) }
+            let _ = jobs.send(.Save)
+        }
+        .Language(code) => {
+            desk.with_mutex { mut d => d.language = code.clone() }
+            let _ = jobs.send(.Save)
+        }
+        .Install(id) => {
+            let free = shelf.with_mutex { mut s => s.want(id) }
+            if free { let _ = installs.send(id.clone()) }
+        }
+        .Cancel => shelf.with_mutex { mut s => s.cancel() }
+        .Remove(id) => {
+            shelf.with_mutex { mut s => s.forget(id) }
+            let _ = jobs.send(.Remove(id.clone()))
+        }
+        .Speakers(on, known) => desk.with_mutex { mut d =>
+            d.speakers = on
+            d.known = known.clone()
+        }
+        .InstallVoices => {
+            let free = voices.with_mutex { mut s => s.want(VOICES) }
+            if free { let _ = voice_installs.send(VOICES.clone()) }
+        }
+        .CancelVoices => voices.with_mutex { mut s => s.cancel() }
+        .RemoveVoices => {
+            voices.with_mutex { mut s => s.forget(VOICES) }
+            let _ = jobs.send(.RemoveVoices)
+        }
+    }
+}
+
+/// Transcribes until `jobs` closes. The engine only runs during a recording.
+pub fn run(l: meetily.local.Library, voices: meetily.local.Library, jobs: std.sync.Channel<Job>, shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+    let engine: Option<Engine> = .None
+    // An engine that can't start won't start for the next piece either.
+    let hopeless = false
+    // Who has spoken in this recording.
+    let ear: Option<Ear> = .None
+    loop {
+        let job = try { jobs.recv()? } catch { _ => {
+            if move engine is .Some(e) { e.stop() }
+            return
+        } }
+        match move job {
+            .Begin => {
+                ear = .None
+                hopeless = !get_ready(l, shelf, desk, mut engine)
+            }
+            .Piece(piece) => {
+                let text = ""
+                if !hopeless {
+                    if engine.is_none() || engine is .Some(e) && e.model != chosen(shelf) { hopeless = !get_ready(l, shelf, desk, mut engine) }
+                    if !hopeless { text = write(l, shelf, desk, mut engine, piece) }
+                }
+                let by = if text.is_empty() { meetily.speech.Speaker {} } else { speaker(voices, desk, mut ear, piece) }
+                desk.with_mutex { mut d =>
+                    d.waiting = if d.waiting > 0 { d.waiting - 1 } else { 0 }
+                    if !text.is_empty() { d.lines.push(meetily.speech.Line { text: text.clone(), start: piece.start_seconds(), end: piece.end_seconds(), by: by.clone() }) }
+                }
+            }
+            .End => {
+                stop(mut engine)
+                ear = .None
+            }
+            .Save => save(l, shelf, desk)
+            .Remove(id) => {
+                if engine is .Some(e) && e.model == id { stop(mut engine) }
+                l.remove(id)
+                save(l, shelf, desk)
+            }
+            .RemoveVoices => {
+                ear = .None
+                voices.remove(VOICES)
+            }
+        }
+    }
+}
+
+/// Who says this, or nobody when that isn't wanted.
+priv fn speaker(l: meetily.local.Library, desk: std.sync.Shared<std.sync.Mutex<Desk>>, mut ear: Option<Ear>, piece: meetily.speech.Speech) -> meetily.speech.Speaker needs { std.sys.Fs } {
+    let (wanted, known) = desk.with_mutex { mut d => (d.speakers, if ear.is_none() { d.known.clone() } else { [] }) }
+    if !wanted { return meetily.speech.Speaker {} }
+    if ear.is_none() { ear = Ear.open(l, known) }
+    if move ear.take() is .Some(e) {
+        let print = e.print(piece)
+        let who = e.who(piece, print)
+        ear = .Some(move e)
+        who
+    } else { meetily.speech.Speaker {} }
+}
+
+priv fn chosen(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>) -> str { shelf.with_mutex { mut s => s.model.clone() } }
+priv fn language(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> str { desk.with_mutex { mut d => d.language.clone() } }
+
+priv fn save(l: meetily.local.Library, shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(l.root)
+    let _ = try std.sys.Fs.write_atomic(settings_path(l), std.json.encode(Settings { model: chosen(shelf), language: language(desk) }))
+}
+
+priv fn stop(mut engine: Option<Engine>) needs { std.sys.Process } {
+    if move engine.take() is .Some(e) { e.stop() }
+}
+
+/// Starts the engine with the model in use. Returns false when that isn't possible.
+priv fn get_ready(l: meetily.local.Library, shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, mut engine: Option<Engine>) -> bool needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+    let model = chosen(shelf)
+    if engine is .Some(e) && e.model == model { return true }
+    stop(mut engine)
+    // Without a model there is nothing to do yet, but one may still be downloading.
+    if model.is_empty() { return true }
+    desk.with_mutex { mut d => d.loading = true }
+    // What was said waits for the engine, so there is no reason to give up on it.
+    let problem = try {
+        let started = Engine.start(l, model) { => true }?
+        if move std.mem.replace(mut engine, .Some(move started)) is .Some(old) { old.stop() }
+        ""
+    } catch {
+        meetily.local.Problem { why } => why
+        meetily.local.Cancelled {} => "Stopped."
+    }
+    desk.with_mutex { mut d =>
+        d.loading = false
+        if !problem.is_empty() { d.problem = "$problem The recording goes on without a transcript." }
+    }
+    problem.is_empty()
+}
+
+/// The text of a piece, or nothing if there is no word in it or it can't be had.
+priv fn write(l: meetily.local.Library, shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, mut engine: Option<Engine>, piece: meetily.speech.Speech) -> str needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+    if piece.samples.len() < SHORTEST { return "" }
+    let problem = ""
+    // A second engine gets the piece that the first one died on.
+    for _ in 0..2 {
+        if !get_ready(l, shelf, desk, mut engine) { return "" }
+        let answer = if engine is .Some(e) { try e.transcribe(piece.samples, language(desk)) } else { return "" }
+        match move answer {
+            .Ok(text) => return text
+            .Err(.Refused(why)) => { problem = move why; break }
+            .Err(.Broken(why)) => { problem = move why; stop(mut engine) }
+        }
+    }
+    desk.with_mutex { mut d => d.problem = "Part of the recording couldn't be transcribed: $problem" }
+    ""
+}

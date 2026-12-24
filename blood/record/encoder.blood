@@ -1,0 +1,78 @@
+/// Writes one AAC file for a whole recording through FFmpeg.
+///
+/// The Rust app encodes every 30 seconds on its own and joins the pieces. AAC pads each piece, so
+/// its sound falls 75 ms further behind every minute. One encoder for the whole recording doesn't
+/// drift. The file is fragmented while it grows, so what a crash leaves behind still plays.
+namespace meetily.record
+
+/// The growing file. It becomes `AUDIO` once the recording is complete.
+pub const PARTIAL: str = "audio.part.mp4"
+pub const AUDIO: str = "audio.mp4"
+
+/// Why something failed, in words for the user.
+@derive(Eq)
+pub struct Problem { pub why: str }
+
+pub struct Encoder {
+    priv ffmpeg: std.sys.PipeChild
+    priv bytes: std.bytes.Bytes
+    /// Samples written so far.
+    pub samples: u64 = 0
+}
+
+/// The FFmpeg that came with the app, or else the one that is installed.
+pub fn ffmpeg_path() -> str needs { std.sys.Fs, std.sys.Process } {
+    let own = try { std.path.join(std.path.parent(std.sys.Process.self_path()?.replace("\\", "/")) ?? ".", if std.os.windows() { "ffmpeg.exe" } else { "ffmpeg" }) } catch { _ => "" }
+    if !own.is_empty() && (try std.sys.Fs.exists(own)) is .Ok(true) { own } else { "ffmpeg" }
+}
+
+priv fn ffmpeg(args: [str]) -> std.sys.Command needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(ffmpeg_path())
+    for a in ["-loglevel", "error", "-nostats", "-y"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Null
+    cmd
+}
+
+/// Starts writing `folder`'s recording: 48 kHz mono.
+pub fn Encoder.start(folder: str) -> Encoder needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    // A write after FFmpeg has quit should fail, not end the app.
+    std.sys.Process.ignore_sigpipe()
+    let cmd = ffmpeg([
+        "-f", "f32le", "-ar", "48000", "-ac", "1", "-i", "pipe:0",
+        "-c:a", "aac", "-b:a", "192k", "-profile:a", "aac_low",
+        "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000", "-flush_packets", "1",
+        "-f", "mp4", std.path.join(folder, PARTIAL),
+    ])
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { e => fail Problem { why: "Couldn't start FFmpeg, which saves the recording: $e" } }
+    Encoder { ffmpeg: move child, bytes: std.bytes.Bytes.new() }
+}
+
+pub fn Encoder.write(mut e: Encoder, samples: [f32]) needs { std.sys.Process } fails { Problem } {
+    e.bytes.clear()
+    for sample in samples { e.bytes.push_u32_le(sample.to_bits()) }
+    try { e.ffmpeg.write_all(e.bytes)? } catch { e => fail Problem { why: "FFmpeg stopped saving the recording: $e" } }
+    e.samples = e.samples + samples.len()
+}
+
+/// Writes out what is left and waits for FFmpeg.
+pub fn Encoder.finish(move e: Encoder) needs { std.sys.Process } fails { Problem } {
+    let Encoder { ffmpeg, .. } = move e
+    let done = try { ffmpeg.close()? } catch { e => fail Problem { why: "FFmpeg didn't finish: $e" } }
+    check(done)?
+}
+
+/// Turns the growing file into the finished one without encoding it again.
+pub fn complete_audio(folder: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let partial = std.path.join(folder, PARTIAL)
+    // With its usual queue of 8 packets, FFmpeg takes five times as long to read them.
+    let cmd = ffmpeg(["-thread_queue_size", "1024", "-i", partial.clone(), "-c", "copy", "-movflags", "+faststart", std.path.join(folder, AUDIO)])
+    let done = try { std.sys.Process.run_status(cmd)? } catch { e => fail Problem { why: "Couldn't start FFmpeg: $e" } }
+    check(done)?
+    // The finished file has everything, so a leftover does no harm.
+    let _ = try std.sys.Fs.remove(partial)
+}
+
+priv fn check(done: std.sys.Output) fails { Problem } {
+    if !(done.status is .Code { code: 0 }) { fail Problem { why: "FFmpeg failed: ${done.stderr.trim()}" } }
+}

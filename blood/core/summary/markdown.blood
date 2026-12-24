@@ -1,0 +1,115 @@
+/// Cleans model output before it is stored or shown.
+/// Port of the Markdown handling in `summary/processor.rs`.
+namespace meetily.summary
+
+@derive(Eq)
+pub struct CleanedMarkdown { markdown: str, reasoning_stripped: bool }
+
+/// Why a cleaned reply can't be shown.
+@derive(Copy, Eq)
+pub enum Unusable { UnterminatedReasoning, Empty }
+
+/// Text for the user, naming the step that failed.
+pub fn Unusable.message(u: Unusable, stage: str) -> str {
+    match u {
+        .UnterminatedReasoning => "$stage contained an unterminated reasoning marker",
+        .Empty => "$stage returned no visible summary content after reasoning removal",
+    }
+}
+
+/// Removes closed reasoning blocks, then one code fence wrapped around the whole reply.
+pub fn clean_markdown(raw: str) -> CleanedMarkdown {
+    let visible = without_reasoning(raw)
+    CleanedMarkdown {
+        markdown: unfenced(trimmed(visible)).to_owned(),
+        reasoning_stripped: visible.len() != raw.len(),
+    }
+}
+
+/// Fails when `cleaned` has nothing to show or stops in the middle of the model's reasoning.
+pub fn CleanedMarkdown.check_visible(cleaned: CleanedMarkdown) fails { Unusable } {
+    if has_reasoning_marker(cleaned.markdown) { fail Unusable.UnterminatedReasoning }
+    if cleaned.markdown.is_empty() { fail Unusable.Empty }
+}
+
+pub fn has_reasoning_marker(markdown: str) -> bool { next_tag(markdown, 0, .Any) is .Some(_) }
+
+/// The title a report opens with. Later headings belong to the notes.
+pub fn meeting_name(markdown: str) -> Option<str> {
+    let text: view str = trimmed(markdown)
+    if !text.starts_with("# ") { return .None }
+    let bytes: [u8] = text
+    let line_end = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+    let title: view str = trimmed(text[2..line_end])
+    if title.is_empty() || title == "<Add Title here>" || title == "[AI-Generated Title]" { return .None }
+    .Some(title.to_owned())
+}
+
+priv fn unfenced(body: str) -> view str {
+    if !body.starts_with("```") || !body.ends_with("```") { return body }
+    let open = fence_len(body)
+    if open == 0 || body.len() < open + 3 { return body }
+    trimmed(body[open..body.len() - 3])
+}
+
+/// Length of a bare or `markdown` opening fence with its line break, or 0 for any other language.
+priv fn fence_len(body: str) -> u64 {
+    if body.starts_with("```markdown\n") { 12 }
+    else if body.starts_with("```\n") { 4 }
+    else if body.starts_with("```markdown\r\n") { 13 }
+    else if body.starts_with("```\r\n") { 5 }
+    else { 0 }
+}
+
+priv fn without_reasoning(raw: str) -> str {
+    let out: str = ""
+    let kept: u64 = 0
+    while next_tag(raw, kept, .Open) is .Some(open) {
+        let .Some(close) = next_tag(raw, open.end, .Close) else { break }
+        out.push(raw[kept..open.start])
+        kept = close.end
+    }
+    out.push(raw[kept..raw.len()])
+    out
+}
+
+/// `Open` starts a reasoning block, `Close` ends one, `Any` is either, with or without attributes.
+@derive(Copy, Eq)
+priv enum TagKind { Open, Close, Any }
+
+@derive(Copy)
+priv struct Tag { start: u64, end: u64 }
+
+/// The next `<think>` or `<thinking>` tag at or after `from`, in any letter case.
+priv fn next_tag(text: str, from: u64, kind: TagKind) -> Option<Tag> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let at = std.bytes.find_byte(bytes, from, n, '<')
+    while at < n {
+        if tag_end(text, at, kind) is .Some(end) { return .Some(Tag { start: at, end: end }) }
+        at = std.bytes.find_byte(bytes, at + 1, n, '<')
+    }
+    .None
+}
+
+/// Where the tag at `start` ends, if it is a reasoning tag of this kind.
+priv fn tag_end(text: str, start: u64, kind: TagKind) -> Option<u64> {
+    let bytes: [u8] = text
+    let at = start + 1
+    let closing = at < bytes.len() && bytes[at] == '/'
+    if closing && kind == .Open || !closing && kind == .Close { return .None }
+    if closing { at = at + 1 }
+    if !word_at(bytes, at, "think") { return .None }
+    at = at + 5
+    if word_at(bytes, at, "ing") { at = at + 3 }
+
+    let name_end = at
+    at = skip_spaces(text, at)
+    // Attributes need a space first, so `<thinker>` stays. A block's closing tag has none.
+    if at > name_end && kind != .Close { at = std.bytes.find_byte(bytes, at, bytes.len(), '>') }
+    if at < bytes.len() && bytes[at] == '>' { .Some(at + 1) } else { .None }
+}
+
+priv fn word_at(bytes: [u8], at: u64, word: str) -> bool {
+    at + word.len() <= bytes.len() && std.bytes.eq_ignore_ascii_case(bytes, at, at + word.len(), word)
+}

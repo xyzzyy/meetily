@@ -1,0 +1,110 @@
+/// Ported from the Rust unit tests in `summary/processor.rs`.
+namespace meetily.summary
+
+fn problem(raw: str) -> Option<Unusable> {
+    let result = try clean_markdown(raw).check_visible()
+    result.err()
+}
+
+test "chunks keep content after an early sentence end" {
+    let chunks = chunk_text("Intro. LOST_MARKER trailing content ensures chunking", 10, 1)
+    assert chunks.any { c => c.contains("LOST_MARKER") }
+}
+
+test "chunks respect characters and always move forward" {
+    assert chunk_text("é ab", 1, 0) == ["é ", "ab"]
+    assert chunk_text("abcd", 1, 1) == ["abc", "bcd"]
+    assert chunk_text("short", 100, 10) == ["short"]
+    assert chunk_text("", 10, 1).is_empty() && chunk_text("abc", 0, 0).is_empty()
+}
+
+test "token counts use characters, not bytes" {
+    assert rough_token_count("") == 0
+    assert rough_token_count("abc") == 2
+    assert rough_token_count("会議の内容") == 2
+}
+
+test "closed reasoning blocks go everywhere" {
+    let c = clean_markdown("Intro\n<think>private</think>\n# Meeting\nHello\n<thinking>also private</thinking>\nTail")
+    assert c.reasoning_stripped && c.markdown == "Intro\n\n# Meeting\nHello\n\nTail"
+    let fenced = clean_markdown("```\n<think>private</think>\nvisible\n```")
+    assert fenced.reasoning_stripped && fenced.markdown == "visible"
+    let attributed = clean_markdown("Visible\n<THINKING class=\"internal\">private</thinking >\nTail")
+    assert attributed.reasoning_stripped && attributed.markdown == "Visible\n\nTail"
+    let literal = clean_markdown("<thinker>Visible</thinker>")
+    assert !literal.reasoning_stripped && literal.markdown == "<thinker>Visible</thinker>"
+}
+
+test "unterminated reasoning is refused" {
+    for raw in ["Visible\n<think>private", "Visible\n</thinking>", "Visible\n<think class=\"internal\">private"] {
+        assert problem(raw) == .Some(.UnterminatedReasoning)
+    }
+    assert Unusable.UnterminatedReasoning.message("Final summary") == "Final summary contained an unterminated reasoning marker"
+}
+
+test "replies with nothing to show are refused" {
+    for raw in ["<think>private</think>", "```\n```", "```markdown\n```", "```\r\n```", "```markdown\r\n```"] {
+        assert problem(raw) == .Some(.Empty)
+    }
+}
+
+test "only the outer fence goes and inner line endings stay" {
+    let inner = "# Heading\r\n\r\n```rust\r\nlet x = 1;\r\n```"
+    let c = clean_markdown("```\r\n$inner\r\n```")
+    assert c.markdown == inner && !c.reasoning_stripped
+    assert clean_markdown(inner).markdown == inner
+}
+
+test "trimming covers Unicode spaces" { assert clean_markdown("\u{3000}\u{00A0}hi\u{2003}\n").markdown == "hi" }
+
+test "the first heading names the meeting" {
+    assert meeting_name("\n# Weekly sync \r\nNotes") == .Some("Weekly sync")
+    for raw in ["", "Notes\n# Later", "# ", "# <Add Title here>", "# [AI-Generated Title]", "## Sub"] {
+        assert meeting_name(raw).is_none()
+    }
+}
+
+test "language tags" {
+    assert language_name("pt-BR") == .Some("Portuguese")
+    assert language_name("en_GB") == .Some("English")
+    assert language_name("ZH-TW") == .Some("Traditional Chinese")
+    assert language_name("zh-CN") == .Some("Chinese")
+    assert language_name("zz-unknown").is_none()
+}
+
+test "language steps" {
+    assert language_step(.Some("en"), .Some("en")) == .KeepEnglish
+    assert language_step(.Some("en"), .Some("ja")) == .NormalizeEnglish
+    assert language_step(.Some("en"), .None) == .NormalizeEnglish
+    assert language_step(.Some("fr"), .Some("ja")) == .Translate("French")
+}
+
+test "a saved English report is reused only for translation" {
+    for wanted in ["fr", "FR"] { assert can_reuse_english(.Some("body"), .Some(wanted.clone())) }
+    for wanted in ["en", "en-GB", "en_GB", "EN", "zz-unknown"] { assert !can_reuse_english(.Some("body"), .Some(wanted.clone())) }
+    assert !can_reuse_english(.Some("body"), .None)
+    assert !can_reuse_english(.None, .Some("fr"))
+    assert !can_reuse_english(.Some("   \n"), .Some("fr"))
+}
+
+test "every prompt asks for English and cited times and forbids reasoning" {
+    for prompt in [chunk_prompt("会議の内容"), combine_prompt("one\n---\ntwo"), report_prompt("Fill the section", "# <Add Title here>")] {
+        assert prompt.contains(ENGLISH_ONLY) && prompt.contains(CITE_TIMES)
+        assert prompt.contains("Do not include reasoning") && prompt.contains("meta-commentary")
+    }
+    assert chunk_prompt("会議の内容").contains("<transcript_chunk>\n会議の内容\n</transcript_chunk>")
+    assert translation_prompt("French").contains("into French while preserving")
+    assert ENGLISH_ONLY.contains("non-English prose is invalid") && ENGLISH_ONLY.len() <= 120
+}
+
+test "the language of a text is told from its words and letters" {
+    assert spoken_language("I think that we have to move the date, and it is not the only one.") == .Some("en")
+    assert spoken_language("ICH GLAUBE, dass wir das nicht mehr so machen, und das ist auch gut.") == .Some("de")
+    assert spoken_language("Creo que es muy tarde para eso, pero lo vemos con los demás.") == .Some("es")
+    assert spoken_language("会議を始めましょう。今日の議題は三つあります。") == .Some("ja")
+    assert spoken_language("我们需要在下周之前完成这个项目。") == .Some("zh")
+    assert spoken_language("Нам треба закінчити це до п'ятниці, і я її чекаю.") == .Some("uk")
+    // A few foreign names don't change it.
+    assert spoken_language("We met with 田中さん and it was good for the plan that we have.") == .Some("en")
+    assert spoken_language("Okay. 12:30.") == .None && spoken_language("") == .None
+}

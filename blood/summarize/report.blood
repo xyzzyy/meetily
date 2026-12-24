@@ -1,0 +1,190 @@
+/// Turns a transcript into a report. Port of `generate_meeting_summary` in `summary/processor.rs`.
+///
+/// What is different: the parts of a long meeting are summarized and go straight into the report,
+/// without a pass that only merges them, and a report that is already in English isn't rewritten.
+namespace meetily.summarize
+
+/// What the model is busy with.
+@derive(Copy, Eq)
+pub enum Step { Reading(u64, u64), Writing, Translating }
+
+/// The model that writes the report.
+pub service Model {
+    fn ask(step: Step, system: str, question: str) -> str fails { meetily.local.Problem, meetily.local.Cancelled }
+}
+
+pub struct Line { pub text: str, pub start: Option<f64> = .None, pub end: Option<f64> = .None }
+
+/// A meeting to write a report about.
+pub struct Request {
+    pub meeting: str
+    pub lines: Vec<Line>
+    pub template: Template
+    /// A code from `meetily.summary.LANGUAGES`, or `.None` for the language of the meeting.
+    pub language: Option<str> = .None
+    /// What the user wants the model to know.
+    pub context: str = ""
+    /// The report that the meeting has now, as it was saved.
+    pub earlier: str = ""
+    pub access: Access
+}
+
+/// `saved` goes into the database.
+@derive(Eq)
+pub struct Report { pub title: Option<str>, pub saved: str }
+
+@derive(std.Json)
+priv struct Saved { markdown: str = "", english: Option<English> = .None }
+
+/// The report before it was translated, so that another language takes only another translation.
+@derive(std.Json)
+priv struct English {
+    markdown: str
+    title: str
+    /// Stands for everything that it was made from.
+    source: str
+    language: str
+}
+
+/// `context` is how many tokens the model can handle at once.
+pub fn write_report(r: Request, context: u64) -> Report needs { Model } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let text = transcript(r.lines)
+    if text.is_empty() { fail meetily.local.Problem { why: "This meeting has no transcript to summarize." } }
+    let spoken = meetily.summary.spoken_language(text)
+    let wanted = if r.language.is_some() { r.language.clone() } else { spoken.clone() }
+    let source = fingerprint(r, text)
+    let earlier = english_of(r.earlier, source, wanted)
+    let markdown = if earlier is .Some(e) { e.markdown.clone() } else { write_english(r, text, context)? }
+    let title = if earlier is .Some(e) { e.title.clone() } else { meetily.summary.meeting_name(markdown) ?? "" }
+    let english = English { markdown: markdown.clone(), title: title.clone(), source, language: wanted.clone() ?? "en" }
+    match meetily.summary.language_step(wanted, spoken) {
+        .KeepEnglish => {}
+        .NormalizeEnglish => if meetily.summary.spoken_language(markdown) != .Some("en") {
+            // The report is worth having even if this fails.
+            let question = "Convert the following Markdown document into English. Return ONLY the English Markdown, nothing else.\n\n<document>\n$markdown\n</document>"
+            let better = try { reply(.Translating, "English", meetily.summary.NORMALIZE_PROMPT, question)? } catch {
+                meetily.local.Problem { .. } => markdown.clone()
+                meetily.local.Cancelled {} => fail meetily.local.Cancelled {}
+            }
+            markdown = move better
+            english.markdown = markdown.clone()
+        }
+        .Translate(language) => {
+            let question = "Translate the following Markdown document into $language. Return ONLY the translated Markdown, nothing else.\n\n<document>\n$markdown\n</document>"
+            markdown = reply(.Translating, "The translation", meetily.summary.translation_prompt(language), question)?
+            title = meetily.summary.meeting_name(markdown) ?? title
+        }
+    }
+    let body = without_title(markdown)
+    if body.is_empty() { fail meetily.local.Problem { why: "The model only wrote a title. Try again or use another model." } }
+    Report {
+        title: if title.is_empty() { .None } else { .Some(title) }
+        saved: std.json.encode(Saved { markdown: body, english: .Some(english) })
+    }
+}
+
+priv fn write_english(r: Request, text: str, context: u64) -> str needs { Model } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let system = meetily.summary.report_prompt(r.template.instructions(), r.template.outline())
+    let extra = if r.context.trim().is_empty() { "" } else { "\n\nUser Provided Context:\n\n<user_context>\n${r.context.trim()}\n</user_context>" }
+    let taken = reply_limit(context) + tokens(system) + tokens(extra) + SPARE
+    if taken + SPARE > context { fail meetily.local.Problem { why: "The template and the context are too long for this model." } }
+    let source = text.clone()
+    // The summaries of a very long meeting can be too long as well.
+    while tokens(source) > context - taken {
+        let shorter = condense(source, context)?
+        if tokens(shorter) >= tokens(source) { fail meetily.local.Problem { why: "This meeting is too long for this model." } }
+        source = move shorter
+    }
+    reply(.Writing, "The report", system, "<transcript_chunks>\n$source\n</transcript_chunks>\n$extra")?
+}
+
+/// Room for the words around a question, and for estimates that are a bit off.
+priv const SPARE: u64 = 400
+
+/// How much of `context` to leave for the reply.
+pub fn reply_limit(context: u64) -> u64 { std.num.min(REPLY, context / 4) }
+
+/// Tokens that two parts have in common, so that no thought is lost at the border.
+priv const OVERLAP: u64 = 100
+
+/// Summarizes `text` in as few equal parts as the model can handle.
+priv fn condense(text: str, context: u64) -> str needs { Model } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let taken = reply_limit(context) + tokens(meetily.summary.chunk_prompt("")) + SPARE + 2 * OVERLAP
+    if taken + SPARE > context { fail meetily.local.Problem { why: "This model can't handle texts long enough for a report." } }
+    let count = tokens(text) / (context - taken) + 1
+    let parts = meetily.summary.chunk_text(text, meetily.summary.rough_token_count(text) / count + OVERLAP + 1, OVERLAP)
+    let summaries: Vec<str> = []
+    for i in 0..parts.len() {
+        let question = meetily.summary.chunk_prompt(parts[i])
+        let step: Step = .Reading(i + 1, parts.len())
+        // One bad reply shouldn't cost the whole meeting.
+        let first: Option<str> = try { .Some(reply(step, "A part", "You are an expert meeting summarizer.", question)?) } catch {
+            meetily.local.Problem { .. } => .None
+            meetily.local.Cancelled {} => fail meetily.local.Cancelled {}
+        }
+        summaries.push(if first is .Some(text) { text.clone() } else { reply(step, "A part", "You are an expert meeting summarizer.", question)? })
+    }
+    std.text.join(summaries, "\n---\n")
+}
+
+/// The clean text of a reply.
+priv fn reply(step: Step, what: str, system: str, question: str) -> str needs { Model } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let cleaned = meetily.summary.clean_markdown(Model.ask(step, system, question)?)
+    try { cleaned.check_visible()? } catch { why => fail meetily.local.Problem { why: "The model's reply can't be used: ${why.message(what)}. Try again or use another model." } }
+    cleaned.markdown.clone()
+}
+
+/// A cautious guess of how many tokens `text` is. There are about three letters to a token in the
+/// Latin alphabet and two in others. Digits, signs and Chinese characters take a token each.
+pub fn tokens(text: str) -> u64 {
+    let bytes: [u8] = text
+    let hundredths: u64 = 0
+    for b in bytes { hundredths = hundredths + if b == ' ' || std.text.is_ascii_alpha(b) { 35 } else if b < 128 { 100 } else if b >= 0xE0 { 100 } else if b >= 0xC0 { 60 } else { 0 } }
+    (hundredths + 99) / 100
+}
+
+/// One line for each piece of speech, with its time.
+pub fn transcript(lines: Vec<Line>) -> str {
+    let out: Vec<str> = []
+    for l in lines {
+        if l.text.trim().is_empty() { continue }
+        let when = if l.start is .Some(a) && l.end is .Some(b) { "[${clock(a)}–${clock(b)}] " } else { "" }
+        out.push("$when${l.text.trim()}")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn clock(seconds: f64) -> str {
+    let all = if seconds > 0.0 { std.f64.floor(seconds).to_u64() } else { 0 }
+    let (m, s) = (all / 60, all % 60)
+    "${if m < 10 { "0" } else { "" }}$m:${if s < 10 { "0" } else { "" }}$s"
+}
+
+/// The report without the title that it opens with.
+priv fn without_title(markdown: str) -> str {
+    let text: view str = markdown.trim()
+    if !text.starts_with("# ") { return text.to_owned() }
+    let bytes: [u8] = text
+    text[std.bytes.find_byte(bytes, 0, bytes.len(), '\n')..text.len()].trim()
+}
+
+/// The same for the same report, and different when anything that matters changes.
+priv fn fingerprint(r: Request, text: str) -> str {
+    let sha = std.crypto.Sha256.new()
+    for part in [text.clone(), r.context.clone(), r.template.instructions(), r.template.outline(), r.access.provider.id(), r.access.model.clone(), r.access.address.clone()] {
+        sha.update("${part.len()}:$part")
+    }
+    let out: Vec<u8> = []
+    for byte in sha.finish() { out.push_hex(byte.to_u64(), 2, .Lower) }
+    std.sys.decode_utf8_lossy(out)
+}
+
+/// The English version of `saved`, if it only needs a translation into `wanted`. Asking for the
+/// same language again means that the user wants a new report.
+priv fn english_of(saved: str, source: str, wanted: Option<str>) -> Option<English> {
+    let old = (try std.json.decode<Saved>(saved)).ok() ?? Saved {}
+    if move old.english is .Some(e) && e.source == source && (wanted ?? "") != e.language && meetily.summary.can_reuse_english(.Some(e.markdown.clone()), wanted) {
+        return .Some(e)
+    }
+    .None
+}

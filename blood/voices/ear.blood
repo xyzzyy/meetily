@@ -1,0 +1,125 @@
+/// How loud each pitch is over time, the way the network was trained to hear it: Kaldi's filterbank
+/// with 80 bands, 25 ms windows every 10 ms, less the average of each band.
+/// Port of `diarization/fbank.rs`.
+namespace meetily.voices
+
+pub const RATE: u64 = 16000
+const PITCHES: u64 = 80
+priv const WINDOW: u64 = 400
+priv const HOP: u64 = 160
+priv const SPAN: u64 = 512
+priv const PI: f32 = 3.14159265358979
+
+struct Ear {
+    window: Vec<f32>
+    /// For each pitch, the first frequency it hears and how much of each from there.
+    bands: Vec<(u64, Vec<f32>)>
+    /// Half a turn of a circle in `SPAN / 2` steps.
+    cos: Vec<f32>
+    sin: Vec<f32>
+}
+
+/// The mel scale, where equal steps sound equally far apart.
+priv fn mel(hertz: f32) -> f32 { 1127.0 * std.f32.ln(1.0 + hertz / 700.0) }
+
+fn Ear.new() -> Ear {
+    let window: Vec<f32> = []
+    for i in 0..WINDOW {
+        let hann = 0.5 - 0.5 * std.f32.cos(2.0 * PI * i.to_f32() / (WINDOW - 1).to_f32())
+        window.push(std.f32.pow(hann, 0.85))
+    }
+    let low = mel(20.0)
+    let step = (mel(8000.0) - low) / (PITCHES + 1).to_f32()
+    let bands: Vec<(u64, Vec<f32>)> = []
+    for p in 0..PITCHES {
+        let left = low + p.to_f32() * step
+        let center = low + (p + 1).to_f32() * step
+        let right = low + (p + 2).to_f32() * step
+        let first: u64 = 0
+        let shares: Vec<f32> = []
+        for f in 0..SPAN / 2 {
+            let at = mel(f.to_f32() * RATE.to_f32() / SPAN.to_f32())
+            if at <= left || at >= right { continue }
+            if shares.is_empty() { first = f }
+            shares.push(if at <= center { (at - left) / (center - left) } else { (right - at) / (right - center) })
+        }
+        bands.push((first, shares))
+    }
+    let cos: Vec<f32> = []
+    let sin: Vec<f32> = []
+    for i in 0..SPAN / 2 {
+        cos.push(std.f32.cos(2.0 * PI * i.to_f32() / SPAN.to_f32()))
+        sin.push(-std.f32.sin(2.0 * PI * i.to_f32() / SPAN.to_f32()))
+    }
+    Ear { window, bands, cos, sin }
+}
+
+/// One row of `PITCHES` per 10 ms. Nothing when there isn't a whole window.
+fn Ear.hear(e: Ear, samples: [f32]) -> Vec<f32> {
+    if samples.len() < WINDOW { return [] }
+    let steps = 1 + (samples.len() - WINDOW) / HOP
+    let out = Vec.with_capacity<f32>(steps * PITCHES)
+    let means = Vec.filled<f32>(PITCHES, 0.0)
+    let re = Vec.filled<f32>(SPAN, 0.0)
+    let im = Vec.filled<f32>(SPAN, 0.0)
+    for t in 0..steps {
+        let sound = samples[t * HOP..t * HOP + WINDOW]
+        let sum: f32 = 0.0
+        for x in sound { sum = sum + x }
+        let mean = sum / WINDOW.to_f32()
+        let last = sound[0] - mean
+        for i in 0..SPAN {
+            re[i] = 0.0
+            im[i] = 0.0
+        }
+        for i in 0..WINDOW {
+            let x = sound[i] - mean
+            re[turned(i)] = (x - 0.97 * last) * e.window[i]
+            last = x
+        }
+        e.transform(mut re, mut im)
+        for p in 0..PITCHES {
+            let first = e.bands[p].0
+            let energy: f32 = 0.0
+            for i in 0..e.bands[p].1.len() {
+                let f = first + i
+                energy = energy + e.bands[p].1[i] * (re[f] * re[f] + im[f] * im[f])
+            }
+            let loud = std.f32.ln(std.num.max(energy, 0.00000011920929f32))
+            means[p] = means[p] + loud / steps.to_f32()
+            out.push(loud)
+        }
+    }
+    for t in 0..steps { for p in 0..PITCHES { out[t * PITCHES + p] = out[t * PITCHES + p] - means[p] } }
+    out
+}
+
+/// Where the transform wants the sample at `i`: its nine bits in reverse.
+priv fn turned(i: u64) -> u64 {
+    let out: u64 = 0
+    for bit in 0..9 { out = out << 1 | i >> bit & 1 }
+    out
+}
+
+/// The Fourier transform of `SPAN` samples that are in the order of `turned`.
+fn Ear.transform(e: Ear, mut re: Vec<f32>, mut im: Vec<f32>) {
+    let half: u64 = 1
+    while half < SPAN {
+        let start: u64 = 0
+        while start < SPAN {
+            for k in 0..half {
+                let turn = k * (SPAN / 2 / half)
+                let a = start + k
+                let b = a + half
+                let x = re[b] * e.cos[turn] - im[b] * e.sin[turn]
+                let y = re[b] * e.sin[turn] + im[b] * e.cos[turn]
+                re[b] = re[a] - x
+                im[b] = im[a] - y
+                re[a] = re[a] + x
+                im[a] = im[a] + y
+            }
+            start = start + 2 * half
+        }
+        half = 2 * half
+    }
+}

@@ -1,0 +1,194 @@
+/// EBU R128 loudness metering and the microphone normalizer built on it.
+///
+/// `LoudnessMeter` follows the integrated-loudness path of the `ebur128` crate 0.1.10 operation for
+/// operation, so it reports the same bits. That crate is MIT licensed:
+/// Copyright (c) 2011 Jan Kokemüller, Copyright (c) 2020 Sebastian Dröge.
+namespace meetily.audio
+
+/// Blocks quieter than -70 LUFS never count.
+priv const ABSOLUTE_GATE: f64 = 0.000000117246530458229809506033624374
+priv const TARGET_LUFS: f64 = -23.0
+priv const ANALYZE_SAMPLES: u64 = 512
+/// Filter state below this is flushed to zero so silence never reaches slow denormal numbers.
+/// The crate sets the CPU's flush-to-zero flag instead. Neither can affect a gated block.
+priv const SILENT_STATE: f64 = 1.0e-300
+
+/// Integrated loudness of a mono stream.
+pub struct LoudnessMeter {
+    priv b: [f64; 5]
+    priv a: [f64; 5]
+    priv s1: f64 = 0.0
+    priv s2: f64 = 0.0
+    priv s3: f64 = 0.0
+    priv s4: f64 = 0.0
+    /// The last 400 ms after K-weighting, as a ring.
+    priv window: Vec<f64>
+    priv at: u64 = 0
+    priv needed: u64
+    priv step: u64
+    /// Energy of every block above the absolute gate, and their running sum.
+    priv energies: Vec<f64>
+    priv total: f64 = 0.0
+}
+
+pub fn LoudnessMeter.new(sample_rate: u32) -> LoudnessMeter requires sample_rate >= 100 {
+    let step = (sample_rate.to_u64() + 5) / 10
+    let (b, a) = k_weighting(sample_rate.to_f64())
+    LoudnessMeter {
+        b: b,
+        a: a,
+        window: Vec.filled<f64>(step * 4, 0.0),
+        needed: step * 4,
+        step: step,
+        energies: [],
+    }
+}
+
+/// BS.1770 shelving and high-pass filters combined into one fourth-order filter.
+priv fn k_weighting(rate: f64) -> ([f64; 5], [f64; 5]) {
+    let pi: f64 = 3.14159265358979323846
+    let q1: f64 = 0.7071752369554196
+    let k: f64 = std.f64.tan(pi * 1681.974450955533 / rate)
+    let vh: f64 = std.f64.pow(10.0, 3.999843853973347 / 20.0)
+    let vb: f64 = std.f64.pow(vh, 0.4996667741545416)
+    let a0 = 1.0 + k / q1 + k * k
+    let pb0 = (vh + vb * k / q1 + k * k) / a0
+    let pb1 = 2.0 * (k * k - vh) / a0
+    let pb2 = (vh - vb * k / q1 + k * k) / a0
+    let pa1 = 2.0 * (k * k - 1.0) / a0
+    let pa2 = (1.0 - k / q1 + k * k) / a0
+
+    let q2: f64 = 0.5003270373238773
+    let h: f64 = std.f64.tan(pi * 38.13547087602444 / rate)
+    let ra1 = 2.0 * (h * h - 1.0) / (1.0 + h / q2 + h * h)
+    let ra2 = (1.0 - h / q2 + h * h) / (1.0 + h / q2 + h * h)
+
+    (
+        [pb0, pb0 * -2.0 + pb1, pb0 + pb1 * -2.0 + pb2, pb1 + pb2 * -2.0, pb2],
+        [1.0, ra1 + pa1, ra2 + pa1 * ra1 + pa2, pa1 * ra2 + pa2 * ra1, pa2 * ra2],
+    )
+}
+
+/// Number of blocks that passed the absolute gate. Integrated loudness changes only when it does.
+pub fn LoudnessMeter.gated_blocks(m: LoudnessMeter) -> u64 { m.energies.len() }
+
+pub fn LoudnessMeter.add(mut m: LoudnessMeter, samples: [f32]) {
+    let rest = samples
+    while rest.len() >= m.needed {
+        let take = m.needed
+        m.filter(rest[0..take])
+        rest = rest[take..rest.len()]
+        m.close_block()
+        m.needed = m.step
+    }
+    if rest.len() > 0 {
+        m.filter(rest)
+        m.needed = m.needed - rest.len()
+    }
+}
+
+/// K-weights `samples` into the ring. The caller never crosses the ring's end.
+priv fn LoudnessMeter.filter(mut m: LoudnessMeter, samples: [f32]) {
+    let b = m.b
+    let a = m.a
+    let s1 = m.s1
+    let s2 = m.s2
+    let s3 = m.s3
+    let s4 = m.s4
+    let out = m.window.slice_mut(m.at, m.at + samples.len())
+    for i in 0..samples.len() {
+        let s0 = samples[i].to_f64() - a[1] * s1 - a[2] * s2 - a[3] * s3 - a[4] * s4
+        out[i] = b[0] * s0 + b[1] * s1 + b[2] * s2 + b[3] * s3 + b[4] * s4
+        s4 = s3
+        s3 = s2
+        s2 = s1
+        s1 = s0
+    }
+    m.s1 = flushed(s1)
+    m.s2 = flushed(s2)
+    m.s3 = flushed(s3)
+    m.s4 = flushed(s4)
+    m.at = m.at + samples.len()
+}
+
+@inline(always)
+priv fn flushed(x: f64) -> f64 { if x.abs() < SILENT_STATE { 0.0 } else { x } }
+
+priv fn LoudnessMeter.close_block(mut m: LoudnessMeter) {
+    let sum: f64 = 0.0
+    for x in m.window.view_of() { sum = sum + x * x }
+    let energy = sum / m.window.len().to_f64()
+    if m.at == m.window.len() { m.at = 0 }
+    if energy >= ABSOLUTE_GATE {
+        m.energies.push(energy)
+        m.total = m.total + energy
+    }
+}
+
+/// Integrated loudness in LUFS, or `.None` before any block passes the gate.
+pub fn LoudnessMeter.integrated(m: LoudnessMeter) -> Option<f64> {
+    if m.energies.is_empty() { return .None }
+    // Blocks more than 10 LU below the mean are pauses, not speech.
+    let gate = m.total / m.energies.len().to_f64() * 0.1
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for energy in m.energies.view_of() {
+        if energy >= gate {
+            sum = sum + energy
+            count = count + 1
+        }
+    }
+    .Some(10.0 * std.f64.log10(sum / count.to_f64()) - 0.691)
+}
+
+/// Brings speech to -23 LUFS using the loudness of everything heard so far, with a -1 dBTP limit.
+pub struct LoudnessNormalizer {
+    priv meter: LoudnessMeter
+    priv gain: f32 = 1.0
+    priv pending: Vec<f32>
+    priv limit: f32
+    priv measured_blocks: u64 = 0
+}
+
+pub fn LoudnessNormalizer.new(sample_rate: u32) -> LoudnessNormalizer {
+    LoudnessNormalizer {
+        meter: LoudnessMeter.new(sample_rate),
+        pending: Vec.with_capacity<f32>(ANALYZE_SAMPLES),
+        limit: std.f32.pow(10.0, -1.0 / 20.0),
+    }
+}
+
+/// Returns one output sample per input sample.
+pub fn LoudnessNormalizer.process(mut n: LoudnessNormalizer, samples: [f32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(samples.len(), 0.0)
+    let done: u64 = 0
+    while done < samples.len() {
+        let take = std.num.min(samples.len() - done, ANALYZE_SAMPLES - n.pending.len())
+        let next = done + take
+        append(mut n.pending, samples[done..next])
+        if n.pending.len() == ANALYZE_SAMPLES {
+            // The sample that completes a block already gets the new gain.
+            apply_gain(samples[done..next - 1], mut out.slice_mut(done, next - 1), n.gain, n.limit)
+            n.measure()
+            out[next - 1] = limit_true_peak(samples[next - 1] * n.gain, n.limit)
+        } else {
+            apply_gain(samples[done..next], mut out.slice_mut(done, next), n.gain, n.limit)
+        }
+        done = next
+    }
+    out
+}
+
+priv fn LoudnessNormalizer.measure(mut n: LoudnessNormalizer) {
+    n.meter.add(n.pending.view_of())
+    n.pending.clear()
+    if n.meter.gated_blocks() == n.measured_blocks { return }
+    n.measured_blocks = n.meter.gated_blocks()
+    if n.meter.integrated() is .Some(lufs) && lufs < 0.0 {
+        n.gain = std.f32.pow(10.0, (TARGET_LUFS - lufs).to_f32() / 20.0)
+    }
+}
+
+priv fn apply_gain(input: [f32], mut out: [f32], gain: f32, limit: f32) {
+    for i in 0..input.len() { out[i] = limit_true_peak(input[i] * gain, limit) }
+}

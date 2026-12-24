@@ -1,0 +1,120 @@
+namespace meetily.transcribe
+
+test "the pinned files are complete" {
+    let ids: Vec<str> = []
+    for m in models() {
+        assert m.file.url.starts_with("https://huggingface.co/") && m.file.url.contains("/resolve/")
+        assert m.file.sha256.len() == 64
+        assert !ids.contains(m.id)
+        ids.push(m.id.clone())
+    }
+    assert library("", false).model("cohere-transcribe-2-q5_k").is_some()
+    assert library("", false).model("whisper").is_none()
+}
+
+test "a model only hears languages that it knows" {
+    assert family("whisper-base") is .Whisper && family("parakeet-tdt-0.6b-v2-q8_0") is .Parakeet
+    assert family("funasr-nano-2512-q4_k") is .FunAsr && family("cohere-transcribe-2-q5_k") is .Cohere
+    assert heard_as("whisper-base", "sv") == "sv" && heard_as("whisper-base", TO_ENGLISH) == TO_ENGLISH
+    assert heard_as("cohere-transcribe-2-q5_k", "sv") == ANY && heard_as("cohere-transcribe-2-q5_k", "de") == "de"
+    assert heard_as("cohere-transcribe-2-q5_k", TO_ENGLISH) == ANY
+    assert heard_as("parakeet-tdt-0.6b-v3-q8_0", "de") == ANY
+    assert heard_as("funasr-nano-2512-q4_k", "ja") == "ja" && heard_as("funasr-nano-2512-q4_k", "de") == ANY
+    assert heard_as("whisper-base", "xx") == ANY
+}
+
+test "what Whisper makes up is left out" {
+    assert clean("Applause, applause! Applause.") == ""
+    assert clean("Thanks for watching. Like and subscribe.") == ""
+    assert clean("Uh, um...") == ""
+    assert clean("Thank you for watching the build.") == "Thank you for watching the build."
+    assert clean("...........") == ""
+    assert clean("we ship we ship we ship we ship") == "we ship we ship"
+    assert clean("we should we should ship it") == "we should ship it"
+    assert clean("  Two   spaces\nand a line ") == "Two spaces and a line"
+    assert clean("Ja.") == "Ja."
+    assert clean("") == ""
+}
+
+test "sound becomes a WAV file" {
+    let bytes = wav([0.0, 1.0, -1.0, 2.0, -0.5])
+    assert bytes.len() == 54
+    assert bytes[0..4].to_vec().to_str()? == "RIFF"
+    assert bytes[4] == 46 && bytes[40] == 10
+    assert bytes[44..54].to_vec() == [0u8, 0, 255, 127, 1, 128, 255, 127, 1, 192]
+}
+
+test "a form ends every part and itself" {
+    let form = Upload.new("XX")
+    form.field("language", "auto")
+    form.file("file", "a.wav", "audio/wav", [104u8, 105])
+    assert form.content_type() == "multipart/form-data; boundary=XX"
+    assert form.finish().to_str()? == "--XX\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nauto\r\n--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nhi\r\n--XX--\r\n"
+}
+
+test "answers and errors are understood" {
+    assert text_in("{\"text\":\" Hello there. \",\"language\":\"en\"}") == .Some("Hello there.")
+    assert text_in("oops").is_none()
+    assert error_in("{\"error\":{\"message\":\"bad sound\",\"code\":400}}") == .Some("bad sound")
+    assert error_in("{\"error\":\"no model\"}") == .Some("no model")
+    assert error_in("<html>").is_none()
+}
+
+fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in line.split(" ") { out.push(word.clone()) }
+    out
+}
+
+/// Transcribes with the real engine: MEETILY_MODELS is a folder with models, MEETILY_SOUND a file
+/// of 16 kHz floats, and MEETILY_PIECES says where the speech is, as printed by the tests of `speech`.
+test "live: transcribe a recording" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks } {
+        let root = std.sys.Env.var("MEETILY_MODELS") ?? ""
+        if root.is_empty() { return }
+        let bytes = std.sys.Fs.read(std.sys.Env.var("MEETILY_SOUND") ?? "")?
+        let pieces: Vec<meetily.speech.Speech> = []
+        for line in std.sys.Fs.read_text(std.sys.Env.var("MEETILY_PIECES") ?? "")?.split("\n") {
+            if !line.starts_with("piece ") { continue }
+            let start = ((std.num.parse_f64(words(line)[1])?) * 16000.0).to_u64()
+            let samples: Vec<f32> = []
+            for i in start..((std.num.parse_f64(words(line)[2])?) * 16000.0).to_u64() {
+                samples.push(std.f32.from_bits(bytes[4 * i].to_u32() | (bytes[4 * i + 1].to_u32() << 8) | (bytes[4 * i + 2].to_u32() << 16) | (bytes[4 * i + 3].to_u32() << 24)))
+            }
+            pieces.push(meetily.speech.Speech { start, samples })
+        }
+        let l = library(root, std.sys.Env.var("MEETILY_CARD").is_some())
+        let (shelf, desk) = open(l)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let installs = std.sync.Channel.unbounded<str>()
+        let voice_shelf = std.sync.Shared.new_mutex<meetily.local.Shelf>(meetily.local.Shelf {})
+        let voice_installs = std.sync.Channel.unbounded<str>()
+        provide { std.sys.Env.Fixed(std.sys.Env.snapshot()), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            scope {
+                let worker = fork { run(l, voice_library("$root/speakers"), jobs, shelf, desk) }
+                provide { Live(shelf, desk, jobs, installs, voice_shelf, voice_installs) } {
+                    Models.order(.Model(std.sys.Env.var("MEETILY_MODEL") ?? models()[0].id.clone()))
+                    let began = std.sys.Clock.now()
+                    meetily.speech.Transcriber.begin()
+                    for piece in pieces { meetily.speech.Transcriber.send(piece) }
+                    loop {
+                        let written = meetily.speech.Transcriber.collect()
+                        for line in written.lines { std.sys.Stdio.eprintln("line ${line.start} ${line.end} ${line.text}") }
+                        if written.waiting == 0 { break }
+                        std.sys.Clock.sleep(std.time.millis(5))
+                    }
+                    std.sys.Stdio.eprintln("took ${(std.sys.Clock.now() - began) / 1000000} ms ${Models.news().problem}")
+                    meetily.speech.Transcriber.end()
+                }
+                jobs.close()
+                worker.join_ok()
+            }
+        }
+        jobs.release()
+        installs.release()
+        voice_installs.release()
+        voice_shelf.release_mutex()
+        desk.release_mutex()
+        shelf.release_mutex()
+    }
+}

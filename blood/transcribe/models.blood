@@ -1,0 +1,202 @@
+/// Models that turn speech into text, and CrispASR, the engine that runs all of them. The engine,
+/// Cohere's and Whisper's files are the ones that the Rust app pins. It runs Parakeet and FUN-ASR
+/// with engines of their own, so those come from other conversions of the same models here.
+namespace meetily.transcribe
+
+/// Everything in `root`. With `graphics`, the engine runs on the graphics card.
+pub fn library(root: str, graphics: bool) -> meetily.local.Library { meetily.local.Library { root: root.clone(), runtime: .Some(if std.os.windows() { windows_runtime(graphics) } else { runtime() }), models: models() } }
+
+/// What the version of an engine for graphics cards ends with.
+const ON_CARD: str = "-vulkan"
+
+priv fn windows_runtime(graphics: bool) -> meetily.local.Runtime {
+    let name = if graphics { "crispasr-windows-x86_64-vulkan" } else { "crispasr-windows-x86_64-cpu" }
+    meetily.local.Runtime {
+        version: if graphics { "0.8.59$ON_CARD" } else { "0.8.59" }
+        folder: name.clone()
+        program: "crispasr.exe"
+        archive: meetily.local.Pinned {
+            url: "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.59/$name.zip"
+            bytes: if graphics { 38_182_166 } else { 9_998_643 }
+            sha256: if graphics { "08c555326f17cef477829241e02f81687072869ec77db4f99964fef4daf93392" } else { "e1e5ecb3e3bf11abedc8480a55238b98b39b2b9cf9cc60916dd550e4108a27dd" }
+        }
+    }
+}
+
+priv fn runtime() -> meetily.local.Runtime {
+    meetily.local.Runtime {
+        version: "0.8.59"
+        folder: "crispasr-linux-x86_64"
+        program: "crispasr"
+        archive: meetily.local.Pinned {
+            url: "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.59/crispasr-linux-x86_64.tar.gz"
+            bytes: 45_854_143
+            sha256: "14c0c17a2a67f2048b03f049451908dc4badc47ba4871dfa41b0c8ac91177900"
+        }
+    }
+}
+
+pub fn models() -> Vec<meetily.local.Model> {
+    let nano = "https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/e6ea048e799a67d0d41085ccb48d72f34a6aaecb"
+    let full = "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/22225efed010d41d55c7b6e188111088fab07be4"
+    let parakeet3 = "https://huggingface.co/cstr/parakeet-tdt-0.6b-v3-GGUF/resolve/dff69b0e675921ffd5a6133f5fbe2aac690d3ec3"
+    let parakeet2 = "https://huggingface.co/cstr/parakeet-tdt-0.6b-v2-GGUF/resolve/8878172f3c45ba231fac8cfd4aff2542b13bc875"
+    let whisper = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1"
+    let funasr = "https://huggingface.co/cstr/funasr-nano-GGUF/resolve/5d4346e47c268ba91a332a148a1fd39b766408ac"
+    [
+        meetily.local.Model {
+            id: "cohere-transcribe-2-nano-q8_0", name: "Cohere Transcribe 2 Nano"
+            about: "Fast. Uses about 1 GB of memory."
+            file: meetily.local.Pinned { url: "$nano/cohere-transcribe-2-nano-q8_0.gguf", bytes: 504_498_240, sha256: "190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037" }
+        }
+        meetily.local.Model {
+            id: "cohere-transcribe-2-q5_k", name: "Cohere Transcribe 2"
+            about: "More accurate, slower. Uses about 2 GB of memory."
+            file: meetily.local.Pinned { url: "$full/cohere-transcribe-2-q5_k.gguf", bytes: 1_517_371_360, sha256: "f13ebce25f139a2cff7055b185a54238bc63f47f849ca41cedc5592a9761bb41" }
+        }
+        meetily.local.Model {
+            id: "cohere-transcribe-2-q8_0", name: "Cohere Transcribe 2, high precision"
+            about: "Most accurate. Uses about 3 GB of memory."
+            file: meetily.local.Pinned { url: "$full/cohere-transcribe-2-q8_0.gguf", bytes: 2_313_732_064, sha256: "4f9e7fa9b5af1f4f993d6984f2218ffa38502a8578dc821f99aecefbea561820" }
+        }
+        meetily.local.Model {
+            id: "parakeet-tdt-0.6b-v3-q8_0", name: "Parakeet v3"
+            about: "25 European languages. Uses about 1.1 GB of memory."
+            file: meetily.local.Pinned { url: "$parakeet3/parakeet-tdt-0.6b-v3-q8_0.gguf", bytes: 674_342_336, sha256: "300de963db10e991a8c3c1674000245546f2e99d396f860aecbde2dd0534e43f" }
+        }
+        meetily.local.Model {
+            id: "parakeet-tdt-0.6b-v3-f16", name: "Parakeet v3, high precision"
+            about: "25 European languages."
+            file: meetily.local.Pinned { url: "$parakeet3/parakeet-tdt-0.6b-v3.gguf", bytes: 1_255_338_816, sha256: "8514b027fef4086412cc92a30fe72bba8457628a9e8c84624812bfd2f97f035f" }
+        }
+        meetily.local.Model {
+            id: "parakeet-tdt-0.6b-v2-q8_0", name: "Parakeet v2"
+            about: "English only."
+            file: meetily.local.Pinned { url: "$parakeet2/parakeet-tdt-0.6b-v2-q8_0.gguf", bytes: 664_466_368, sha256: "9da7c8a510778d3fe0fb6bf431cbf7a7ed905f5139ccf386edd6b34174bf806d" }
+        }
+        meetily.local.Model {
+            id: "whisper-large-v3-turbo-q5_0", name: "Whisper Large v3 Turbo, compact"
+            about: "Most accurate for its size. Needs a fast computer."
+            file: meetily.local.Pinned { url: "$whisper/ggml-large-v3-turbo-q5_0.bin", bytes: 574_041_195, sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2" }
+        }
+        meetily.local.Model {
+            id: "whisper-large-v3-turbo", name: "Whisper Large v3 Turbo"
+            about: "Accurate. Needs a fast computer."
+            file: meetily.local.Pinned { url: "$whisper/ggml-large-v3-turbo.bin", bytes: 1_624_555_275, sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69" }
+        }
+        meetily.local.Model {
+            id: "whisper-large-v3-q5_0", name: "Whisper Large v3, compact"
+            about: "Accurate, very slow."
+            file: meetily.local.Pinned { url: "$whisper/ggml-large-v3-q5_0.bin", bytes: 1_081_140_203, sha256: "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1" }
+        }
+        meetily.local.Model {
+            id: "whisper-large-v3", name: "Whisper Large v3"
+            about: "The most accurate Whisper, and the slowest."
+            file: meetily.local.Pinned { url: "$whisper/ggml-large-v3.bin", bytes: 3_095_033_483, sha256: "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2" }
+        }
+        meetily.local.Model {
+            id: "whisper-medium-q5_0", name: "Whisper Medium, compact"
+            about: "Accurate, slow."
+            file: meetily.local.Pinned { url: "$whisper/ggml-medium-q5_0.bin", bytes: 539_212_467, sha256: "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f" }
+        }
+        meetily.local.Model {
+            id: "whisper-medium", name: "Whisper Medium"
+            about: "Accurate, slow."
+            file: meetily.local.Pinned { url: "$whisper/ggml-medium.bin", bytes: 1_533_763_059, sha256: "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208" }
+        }
+        meetily.local.Model {
+            id: "whisper-small-q5_1", name: "Whisper Small, compact"
+            about: "Fairly accurate."
+            file: meetily.local.Pinned { url: "$whisper/ggml-small-q5_1.bin", bytes: 190_085_487, sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb" }
+        }
+        meetily.local.Model {
+            id: "whisper-small", name: "Whisper Small"
+            about: "Fairly accurate."
+            file: meetily.local.Pinned { url: "$whisper/ggml-small.bin", bytes: 487_601_967, sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b" }
+        }
+        meetily.local.Model {
+            id: "whisper-base-q5_1", name: "Whisper Base, compact"
+            about: "Fast, with more mistakes."
+            file: meetily.local.Pinned { url: "$whisper/ggml-base-q5_1.bin", bytes: 59_707_625, sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898" }
+        }
+        meetily.local.Model {
+            id: "whisper-base", name: "Whisper Base"
+            about: "Fast, with more mistakes."
+            file: meetily.local.Pinned { url: "$whisper/ggml-base.bin", bytes: 147_951_465, sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe" }
+        }
+        meetily.local.Model {
+            id: "whisper-tiny-q5_1", name: "Whisper Tiny, compact"
+            about: "The smallest and least accurate."
+            file: meetily.local.Pinned { url: "$whisper/ggml-tiny-q5_1.bin", bytes: 32_152_673, sha256: "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7" }
+        }
+        meetily.local.Model {
+            id: "whisper-tiny", name: "Whisper Tiny"
+            about: "Very fast, the least accurate."
+            file: meetily.local.Pinned { url: "$whisper/ggml-tiny.bin", bytes: 77_691_713, sha256: "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21" }
+        }
+        meetily.local.Model {
+            id: "funasr-nano-2512-q4_k", name: "FUN-ASR Nano"
+            about: "English, Chinese and Japanese. Uses about 1.1 GB of memory."
+            file: meetily.local.Pinned { url: "$funasr/funasr-nano-2512-q4_k.gguf", bytes: 896_875_328, sha256: "d6457bfb4e28402cc6150804a66051714f6753deb40c50ed33cf2936c6538585" }
+        }
+        meetily.local.Model {
+            id: "funasr-nano-2512-q8_0", name: "FUN-ASR Nano, high precision"
+            about: "English, Chinese and Japanese."
+            file: meetily.local.Pinned { url: "$funasr/funasr-nano-2512-q8_0.gguf", bytes: 1_272_658_784, sha256: "dac5e1b95659c0a95b2a1dc60083eb17740454a921ec39f9c24e50b930ca31ab" }
+        }
+    ]
+}
+
+/// Models that work alike.
+@derive(Eq)
+pub enum Family { Cohere, Parakeet, Whisper, FunAsr }
+
+pub const FAMILIES: [(Family, str); 4] = [(.Cohere, "Cohere"), (.Parakeet, "Parakeet"), (.Whisper, "Whisper"), (.FunAsr, "FUN-ASR")]
+
+pub fn family(model: str) -> Family {
+    if model.starts_with("whisper-") { return .Whisper }
+    if model.starts_with("parakeet-") { return .Parakeet }
+    if model.starts_with("funasr-") { .FunAsr } else { .Cohere }
+}
+
+/// What the engine calls it.
+fn Family.backend(f: Family) -> str {
+    match f { .Cohere => "cohere_v2", .Parakeet => "parakeet", .Whisper => "whisper", .FunAsr => "funasr" }
+}
+
+/// Lets the model decide which language it hears.
+pub const ANY: str = "auto"
+/// The same, and writes it in English.
+pub const TO_ENGLISH: str = "auto-translate"
+
+/// Whether `model` can be told to expect the language with this code.
+pub fn speaks(model: str, code: str) -> bool {
+    if code == ANY { return true }
+    let known = LANGUAGES.any({ l => l.0 == code })
+    match family(model) {
+        .Cohere => COHERE.any({ c => c == code })
+        // It hears the language by itself.
+        .Parakeet => false
+        .Whisper => known
+        .FunAsr => code == "en" || code == "ja" || code == "zh"
+    }
+}
+
+/// The language to expect, which is any when `model` doesn't know the chosen one.
+pub fn heard_as(model: str, code: str) -> str { if speaks(model, code) { code.clone() } else { ANY } }
+
+priv const COHERE: [str; 14] = ["ar", "zh", "nl", "en", "fr", "de", "el", "it", "ja", "ko", "pl", "pt", "es", "vi"]
+
+/// What can be spoken, by code and name.
+pub const LANGUAGES: [(str, str); 46] = [
+    ("auto", "Detect the language"), ("auto-translate", "Detect the language, write in English"), ("ar", "Arabic"), ("hy", "Armenian"), ("bn", "Bengali")
+    ("bg", "Bulgarian"), ("ca", "Catalan"), ("zh", "Chinese"), ("hr", "Croatian"), ("cs", "Czech")
+    ("da", "Danish"), ("nl", "Dutch"), ("en", "English"), ("et", "Estonian"), ("fi", "Finnish")
+    ("fr", "French"), ("de", "German"), ("el", "Greek"), ("he", "Hebrew"), ("hi", "Hindi")
+    ("hu", "Hungarian"), ("id", "Indonesian"), ("it", "Italian"), ("ja", "Japanese"), ("ko", "Korean")
+    ("lv", "Latvian"), ("lt", "Lithuanian"), ("ms", "Malay"), ("mt", "Maltese"), ("no", "Norwegian")
+    ("nn", "Norwegian Nynorsk"), ("pl", "Polish"), ("pt", "Portuguese"), ("ro", "Romanian"), ("ru", "Russian")
+    ("sk", "Slovak"), ("sl", "Slovenian"), ("es", "Spanish"), ("sv", "Swedish"), ("tl", "Tagalog")
+    ("ta", "Tamil"), ("th", "Thai"), ("tr", "Turkish"), ("uk", "Ukrainian"), ("ur", "Urdu")
+    ("vi", "Vietnamese")
+]

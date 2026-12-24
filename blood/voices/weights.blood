@@ -1,0 +1,115 @@
+/// Reads the numbers of a network out of an ONNX file.
+namespace meetily.voices
+
+/// The file isn't the network it should be.
+@derive(Eq)
+pub struct Damaged {}
+
+@derive(Copy)
+struct Part { from: u64, to: u64 }
+
+/// The weights in the order the network uses them.
+struct Weights { tensors: Vec<Vec<f32>>, at: u64 = 0 }
+
+/// The next tensor, which must have `count` numbers.
+fn Weights.take(mut w: Weights, count: u64) -> Vec<f32> fails { Damaged } {
+    if w.at == w.tensors.len() || w.tensors[w.at].len() != count { fail Damaged {} }
+    w.at = w.at + 1
+    std.mem.replace(mut w.tensors[w.at - 1], [])
+}
+
+// Field numbers in ONNX's protobuf messages.
+priv const MODEL_GRAPH: u64 = 7
+priv const GRAPH_NODE: u64 = 1
+priv const GRAPH_TENSOR: u64 = 5
+priv const NODE_INPUT: u64 = 1
+priv const NODE_OUTPUT: u64 = 2
+priv const NODE_KIND: u64 = 4
+priv const TENSOR_NAME: u64 = 8
+priv const TENSOR_DATA: u64 = 9
+
+fn read_weights(file: Vec<u8>) -> Weights fails { Damaged } {
+    let graph = Part { from: 0, to: 0 }
+    for (field, part) in parts(file, Part { from: 0, to: file.len() })? { if field == MODEL_GRAPH { graph = part } }
+    let nodes: Vec<Part> = []
+    let data: Map<str, Part> = Map.new<str, Part>()
+    for (field, part) in parts(file, graph)? {
+        if field == GRAPH_NODE { nodes.push(part) }
+        if field == GRAPH_TENSOR {
+            let name = ""
+            let numbers = Part { from: 0, to: 0 }
+            for (inner, p) in parts(file, part)? {
+                if inner == TENSOR_NAME { name = text(file, p)? }
+                if inner == TENSOR_DATA { numbers = p }
+            }
+            data.insert(move name, numbers)
+        }
+    }
+
+    // Tensors that are the same are stored once and go by several names.
+    let used: Vec<Part> = []
+    for node in nodes {
+        let kind = ""
+        let inputs: Vec<str> = []
+        let output = ""
+        for (field, p) in parts(file, node)? {
+            if field == NODE_KIND { kind = text(file, p)? }
+            if field == NODE_INPUT { inputs.push(text(file, p)?) }
+            if field == NODE_OUTPUT { output = text(file, p)? }
+        }
+        if kind == "Identity" && !inputs.is_empty() {
+            if (try data.get(inputs[0])).ok() is .Some(part) { data.insert(move output, part) }
+        }
+        if kind == "Conv" || kind == "BatchNormalization" || kind == "Sub" {
+            for i in 1..std.num.max(inputs.len(), 1) { if (try data.get(inputs[i])).ok() is .Some(part) { used.push(part) } }
+        }
+    }
+
+    let tensors = Vec.with_capacity<Vec<f32>>(used.len())
+    for part in used { tensors.push(numbers(file, part)) }
+    Weights { tensors }
+}
+
+/// The parts of a message that have a length, by field number.
+priv fn parts(file: Vec<u8>, whole: Part) -> Vec<(u64, Part)> fails { Damaged } {
+    let out: Vec<(u64, Part)> = []
+    let at = whole.from
+    while at < whole.to {
+        let key = varint(file, mut at, whole.to)?
+        let skip = match key & 7 {
+            0 => { let _ = varint(file, mut at, whole.to)?; 0 }
+            1 => 8
+            2 => varint(file, mut at, whole.to)?
+            5 => 4
+            _ => fail Damaged {}
+        }
+        if skip > whole.to - at { fail Damaged {} }
+        if key & 7 == 2 { out.push((key >> 3, Part { from: at, to: at + skip })) }
+        at = at + skip
+    }
+    out
+}
+
+priv fn varint(file: Vec<u8>, mut at: u64, end: u64) -> u64 fails { Damaged } {
+    let value: u64 = 0
+    // Nothing here needs more than nine groups of seven bits.
+    for i in 0..9 {
+        if at >= end { fail Damaged {} }
+        let byte = file[at].to_u64()
+        at = at + 1
+        value = value | (byte & 127) << (7 * i)
+        if byte < 128 { return value }
+    }
+    fail Damaged {}
+}
+
+priv fn text(file: Vec<u8>, p: Part) -> str fails { Damaged } {
+    try { file[p.from..p.to].to_vec().into_str()? } catch { _ => fail Damaged {} }
+}
+
+fn numbers(file: Vec<u8>, p: Part) -> Vec<f32> {
+    let count = (p.to - p.from) / 4
+    let out = Vec.with_capacity<f32>(count)
+    for i in 0..count { out.push(std.f32.from_bits(std.bytes.load_u32_le(file, p.from + 4 * i))) }
+    out
+}

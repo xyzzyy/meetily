@@ -1,0 +1,116 @@
+namespace meetily.files
+
+fn temp_folder() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-files")?)
+}
+
+/// Three seconds of a tone, in stereo at 44.1 kHz.
+fn make(path: str, more: [str]) needs { std.sys.Process } {
+    let words: Vec<str> = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=3", "-ac", "2"]
+    for w in more { words.push(w.clone()) }
+    words.push(path.clone())
+    let _done: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(words))
+}
+
+test "every kind of file is read whole" {
+    provide { std.sys.Host } {
+        let folder = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        for kind in KINDS {
+            // A name that would mean something to a shell or to FFmpeg.
+            let path = std.path.join(folder, "-a 'b' $$c: %d.$kind")
+            make(path, [])
+            assert unusable(path) == ""
+            let sound = Sound.open(path)?
+            let count: u64 = 0
+            let loudest: f32 = 0.0
+            loop {
+                let got = (try sound.read()).ok() ?? []
+                if got.is_empty() { break }
+                count = count + got.len()
+                for x in got { loudest = std.num.max(loudest, x) }
+            }
+            assert sound.close()
+            assert count > 47000 && count < 50000
+            assert loudest > 0.1 && loudest < 0.2
+            let seconds = length(path)?
+            assert seconds == 0.0 || (seconds > 2.9 && seconds < 3.2)
+        }
+    }
+}
+
+test "what isn't sound is refused with a reason" {
+    provide { std.sys.Host } {
+        let folder = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        assert unusable(std.path.join(folder, "gone.wav")).starts_with("There is no file")
+        let text = std.path.join(folder, "notes.txt")
+        std.sys.Fs.write_atomic(text, "hello")?
+        assert unusable(text).contains("mp4, m4a, wav")
+        let fake = std.path.join(folder, "fake.mp3")
+        std.sys.Fs.write_atomic(fake, "hello")?
+        assert (try length(fake)) is .Err(p) && p.why.contains("damaged")
+        // A playlist can't make FFmpeg open a connection.
+        let list = std.path.join(folder, "list.mp4")
+        std.sys.Fs.write_atomic(list, "#EXTM3U\n#EXTINF:3,\nhttp://127.0.0.1:9/a.ts\n#EXT-X-ENDLIST\n")?
+        assert (try length(list)).is_err()
+    }
+}
+
+test "a job at a time, and results are handed over once" {
+    let desk = new_desk()
+    let jobs = std.sync.Channel.unbounded<Job>()
+    provide { Live(desk, jobs) } {
+        let ear = Ear { model: "m", language: "auto" }
+        Files.order(.Import(Import { path: "a.wav", title: "A", ear: ear.clone() }))
+        Files.order(.Again(Again { meeting: "1", folder: "f", ear }))
+        assert Files.news().work is .Some(w) && w.title == "A" && w.stage is .Loading
+        assert jobs.try_recv() is .Ok(.Import(i)) && i.path == "a.wav"
+        assert jobs.try_recv().is_err()
+        assert wanted(desk)
+        Files.order(.Cancel)
+        assert !wanted(desk)
+        desk.with_mutex { mut d =>
+            d.status.work = .None
+            d.status.problem = "Bad"
+        }
+        assert Files.news().problem == "Bad" && Files.news().problem == ""
+        Files.order(.Choose)
+        assert wanted(desk)
+    }
+    jobs.release()
+    desk.release_mutex()
+}
+
+/// Transcribes a file with the real engine: MEETILY_MODELS is a folder with models.
+test "live: import a file" {
+    provide { std.sys.Host, Dialog, http.LiteralLookup, std.tasks.PoolTasks, meetily.speech.Silero } {
+        let root = std.sys.Env.var("MEETILY_MODELS") ?? ""
+        if root.is_empty() { return }
+        let folder = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let desk = new_desk()
+        let jobs = std.sync.Channel.unbounded<Job>()
+        provide { std.sys.Env.Fixed(std.sys.Env.snapshot()), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Live(desk, jobs) } {
+            scope {
+                let worker = fork { run(meetily.transcribe.library(root, std.sys.Env.var("MEETILY_CARD").is_some()), meetily.transcribe.voice_library("$root/speakers"), folder, jobs, desk) }
+                let ear = Ear { model: std.sys.Env.var("MEETILY_MODEL") ?? "cohere-transcribe-2-nano-q8_0", language: "auto", speakers: std.sys.Env.var("MEETILY_SPEAKERS").is_some() }
+                let began = std.sys.Clock.now()
+                Files.order(.Import(Import { path: std.sys.Env.var("MEETILY_FILE") ?? "", title: "File", ear }))
+                loop {
+                    let now = Files.news()
+                    if now.work.is_none() {
+                        std.sys.Stdio.eprintln("took ${(std.sys.Clock.now() - began) / 1000000} ms ${now.problem}")
+                        for saved in now.imported { for line in saved.lines { std.sys.Stdio.eprintln("line ${line.start} ${line.end} ${line.by.name} ${line.by.sure} ${line.text}") } }
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+                jobs.close()
+                worker.join_ok()
+            }
+        }
+        jobs.release()
+        desk.release_mutex()
+    }
+}

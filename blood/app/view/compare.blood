@@ -1,0 +1,68 @@
+/// Draws a transcript beside the one that replaced it.
+namespace meetily.view
+
+priv const TEXT_LINE: f32 = 20.0
+
+/// The room on both sides of a text.
+priv const SIDE: f32 = 20.0
+
+/// A line can be a little wider than its characters one by one, and would be cut off then.
+priv const SPARE: f32 = 6.0
+
+priv fn changes(s: meetily.app.State, c: meetily.app.Changes, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(colors(look).muted) })
+    v.row("orders", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+        v.text_box("about", if c.before.changed.is_empty() && c.now.changed.is_empty() { "Both transcripts have the same words." } else { "Words that only one of them has are marked." }, .Fill, .Hug, faint)
+        ui.kit.button(mut v, "swap", "Bring the old one back", ui.kit.ButtonStyle {}, look, meetily.app.Msg.File(.Swap))
+        if s.open is .Some(o) && o.meeting.folder_path.is_some() { ui.kit.button(mut v, "again", "Transcribe again", ui.kit.ButtonStyle { disabled: s.desk.now.work.is_some() }, look, meetily.app.Msg.Ask(.Again)) }
+        ui.kit.button(mut v, "done", "Done", ui.kit.ButtonStyle { kind: .Primary }, look, meetily.app.Msg.File(.Compare))
+    }
+    ui.kit.divider_h(mut v, "under", look)
+    let width = (v.vw - 257.0) / 2.0
+    let light = look is .Light
+    v.scroll("both", ui.Box { h: .Fill }) { mut v =>
+        v.row("sides", ui.Box { pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+            side(look, "before", "Before", c.before, ui.Color.from_rgb(if light { 0xfecaca } else { 0x7f1d1d }, 1.0), width, mut v)
+            side(look, "now", "Now", c.now, ui.Color.from_rgb(if light { 0xbbf7d0 } else { 0x14532d }, 1.0), width, mut v)
+        }
+    }
+}
+
+/// The text is laid out here, because the marks need to know where each word is.
+priv fn side(look: ui.tokens.Theme, key: str, name: str, s: meetily.app.Side, mark: ui.Color, width: f32, mut v: ui.View<meetily.app.Msg>) {
+    let t = colors(look)
+    let font = ui.Font.sized(14.0, ui.FACE_REGULAR)
+    let words = v.style(ui.Style { font, color: .Some(t.text) })
+    let title = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let widths = std.Vec.filled<f32>(128, -1.0)
+    let l = meetily.app.arrange(s.text, width - 2.0 * SIDE - SPARE) { c =>
+        if c.len() > 1 { v.measure_text(c, font) } else {
+            let i = c.byte(0).to_u64()
+            if widths[i] < 0.0 { widths[i] = v.measure_text(c, font) }
+            widths[i]
+        }
+    }
+    v.col(key, ui.Box { w: .Fixed(width), pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
+        let model = meetily.app.listener(s.model)
+        v.col("title", ui.Box { h: .Fixed(28.0) }) { mut v => v.text("name", if model.is_empty() { name.clone() } else { "$name: $model" }, title) }
+        let next: u64 = 0
+        for i in 0..l.rows.len() {
+            let (from, to) = l.rows[i]
+            v.row_ix(i, ui.Box { h: .Fixed(TEXT_LINE), align: .Center }) { mut v =>
+                while next < s.changed.len() && s.changed[next].1 <= from { next += 1 }
+                let n = next
+                while n < s.changed.len() && s.changed[n].0 < to {
+                    let (a, b) = (std.num.max(s.changed[n].0, from), std.num.min(s.changed[n].1, to))
+                    let end = if b == to { l.last(s.text, i) } else { b }
+                    let left = l.x(a)
+                    // The first byte of the next line is at its left edge.
+                    let right = if end < to || i + 1 == l.rows.len() { l.x(end) } else { let c = ui.prev_utf8_cluster(s.text, from, end); l.x(c) + v.measure_text(s.text[c..end], font) }
+                    if right > left { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left - 1.0, 1.0, right - left + 2.0, TEXT_LINE - 2.0), fill: mark, radius: 3.0 }) }
+                    n += 1
+                }
+                v.text("t", s.text[from..l.last(s.text, i)], words)
+            }
+        }
+    }
+}

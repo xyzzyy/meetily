@@ -1,0 +1,49 @@
+namespace meetily.app
+
+test "choices are kept, and a recording follows them" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        assert s.choices.save_audio && s.choices.remind && s.choices.notify && s.choices.microphone.is_none() && s.look() is .Dark
+        for c in [Choice.Theme(.Light), .SaveAudio, .Remind, .Notify, .Microphone(.Some(meetily.record.Device { name: "usb.1", label: "USB Mic" }))] { on(mut s, .Choose(c.clone())) }
+        assert s.problem == ""
+        let again = start("", "/recordings")
+        assert again.choices.theme is .Light && again.look() is .Light && !again.choices.save_audio && !again.choices.remind && !again.choices.notify
+        assert again.choices.microphone == .Some(meetily.record.Device { name: "usb.1", label: "USB Mic" }) && again.choices.speakers.is_none()
+        on(mut again, .Record)
+        assert Script.orders().ends_with(" silent usb.1;") && again.notice == ""
+        on(mut again, .Choose(.Remind))
+        on(mut again, .Choose(.Microphone(.None)))
+        assert start("", "/recordings").choices.microphone.is_none()
+    }
+}
+
+/// A recording with sound in its folder.
+fn heard(folder: str) -> meetily.record.Status {
+    meetily.record.Status { saved: [meetily.record.Saved { folder: folder.clone(), title: "Meeting 1", created_at: "2026-12-03T09:00:00Z", lines: [meetily.speech.Line { text: "Hello", start: 0.0, end: 1.0 }] }] }
+}
+
+test "a recording is transcribed again before it is summarized" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-again")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        std.sys.Fs.write(std.path.join(folder, "audio.mp4"), std.bytes.of_str("sound"))?
+        PenScript.tell(with_model())
+        let s = sample()?
+        on(mut s, .Summary(.Automatic))
+        on(mut s, .Choose(.AgainAlways))
+        Script.report(heard(folder))
+        on(mut s, .Tick)
+        let id = s.open_id() ?? ""
+        assert ReadScript.file_orders() == "again $id $folder;" && s.waits()
+        ReadScript.finish(meetily.files.Status { work: .Some(meetily.files.Work { meeting: id.clone() }) })
+        on(mut s, .Tick)
+        assert PenScript.requests().is_empty()
+        ReadScript.finish(meetily.files.Status { rewritten: [meetily.files.Rewritten { meeting: id.clone(), folder: folder.clone(), lines: [meetily.speech.Line { text: "Hello all", start: 0.0, end: 1.0 }] }] })
+        on(mut s, .Tick)
+        assert PenScript.requests().len() == 1 && PenScript.requests()[0].lines[0].text == "Hello all"
+        // Without sound there is nothing to listen to, so the summary doesn't wait.
+        Script.report(heard("/none"))
+        on(mut s, .Tick)
+        assert PenScript.requests().len() == 2 && s.problem == ""
+    }
+}

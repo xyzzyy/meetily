@@ -1,0 +1,110 @@
+/// The user's choices about the window and about recording. Those about models are with the models.
+namespace meetily.app
+
+@derive(Copy, Eq)
+pub enum Theme { System, Light, Dark }
+
+/// What `Theme` is called in the database, as in the Rust app.
+pub const THEMES: [(Theme, str); 3] = [(.System, "system"), (.Light, "light"), (.Dark, "dark")]
+
+pub struct Choices {
+    pub theme: Theme = .System
+    /// Say on the desktop when a recording starts and stops.
+    pub notify: bool = true
+    pub save_audio: bool = true
+    /// Remind the user to tell the others about the recording.
+    pub remind: bool = true
+    /// What to record, or nothing for the default devices.
+    pub microphone: Option<meetily.record.Device> = .None
+    pub speakers: Option<meetily.record.Device> = .None
+    /// The model that writes down meetings again, or empty for the usual one.
+    pub again: str = ""
+    /// Whether that happens after every recording.
+    pub again_always: bool = false
+}
+
+pub enum Choice {
+    Theme(Theme)
+    Notify
+    SaveAudio
+    Remind
+    Microphone(Option<meetily.record.Device>)
+    Speakers(Option<meetily.record.Device>)
+    Again(str)
+    AgainAlways
+    /// Look for devices once more.
+    Devices
+    /// Show where the recordings are.
+    Folder
+}
+
+/// How the window looks now.
+pub fn State.look(s: State) -> ui.tokens.Theme {
+    match s.choices.theme {
+        .Light => .Light
+        .Dark => .Dark
+        .System => if s.dark { .Dark } else { .Light }
+    }
+}
+
+/// Loads the choices.
+priv fn recall() -> Choices needs { sql.Db } fails { sql.Error } {
+    let c = Choices {
+        notify: meetily.store.preference("notifications")? != "no"
+        save_audio: meetily.store.preference("save audio")? != "no"
+        remind: meetily.store.preference("recording reminder")? != "no"
+        microphone: device(meetily.store.preference("microphone")?)
+        speakers: device(meetily.store.preference("speakers")?)
+        again: meetily.store.preference("second model")?
+        again_always: meetily.store.preference("second model always")? == "yes"
+    }
+    let theme = meetily.store.preference("theme")?
+    for t in THEMES { if t.1 == theme { c.theme = t.0 } }
+    c
+}
+
+priv fn choose(mut s: State, move c: Choice) needs { meetily.record.Recording, sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    match move c {
+        .Theme(theme) => {
+            for t in THEMES { if t.0 == theme { meetily.store.prefer("theme", t.1)? } }
+            s.choices.theme = theme
+        }
+        .Notify => s.choices.notify = turn_over("notifications", s.choices.notify)?
+        .SaveAudio => s.choices.save_audio = turn_over("save audio", s.choices.save_audio)?
+        .Remind => s.choices.remind = turn_over("recording reminder", s.choices.remind)?
+        .Microphone(d) => {
+            meetily.store.prefer("microphone", written(d))?
+            s.choices.microphone = move d
+        }
+        .Speakers(d) => {
+            meetily.store.prefer("speakers", written(d))?
+            s.choices.speakers = move d
+        }
+        .Again(model) => {
+            meetily.store.prefer("second model", model)?
+            s.choices.again = move model
+        }
+        .AgainAlways => s.choices.again_always = turn_over("second model always", s.choices.again_always)?
+        .Devices => meetily.record.Recording.order(.Devices)
+        .Folder => s.problem = show_folder(s.recordings)
+    }
+}
+
+/// Changes and saves a switch.
+priv fn turn_over(name: str, was: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    meetily.store.prefer(name, if was { "no" } else { "yes" })?
+    !was
+}
+
+/// The name of a device, and the one that people know it by.
+priv fn written(d: Option<meetily.record.Device>) -> str { if d is .Some(d) { "${d.name}\n${d.label}" } else { "" } }
+
+priv fn device(text: str) -> Option<meetily.record.Device> {
+    let end = text.find("\n") ?? return .None
+    .Some(meetily.record.Device { name: text[0..end].clone(), label: text[end + 1..text.len()].clone() })
+}
+
+/// The model that writes down a meeting again.
+pub fn State.second_model(s: State) -> str {
+    if s.speech.shelf.installed.contains(s.choices.again) { s.choices.again.clone() } else { s.speech.shelf.model.clone() }
+}

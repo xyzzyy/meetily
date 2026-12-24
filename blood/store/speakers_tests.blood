@@ -1,0 +1,117 @@
+namespace meetily.store
+
+fn said(text: str, at: f64, speaker: str) -> Line { Line { transcript: text.clone(), audio_start_time: .Some(at), audio_end_time: .Some(at + 2.0), speaker: speaker.clone(), sure: 0.7 } }
+
+/// Two strangers and Ann, whose voice is remembered.
+fn talk(id: str) needs { sql.Db } fails { sql.Error } {
+    save(NewMeeting {
+        id: id.clone(), title: "Talk $id", created_at: "2026-12-01T09:00:00Z"
+        lines: [said("Hello", 0.0, "speaker-1"), said("Hi", 3.0, "voice-ann"), said("Both", 6.0, "several"), said("So", 9.0, "speaker-2"), said("Well", 12.0, "speaker-1")]
+        named: [Named { id: "speaker-1", name: "Speaker 1" }, Named { id: "voice-ann", name: "Ann" }, Named { id: "speaker-2", name: "Speaker 2" }]
+    })?
+}
+
+test "a meeting keeps its speakers, each with a color" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare()?
+        talk("a")?
+        let p = people("a")?
+        assert p.len() == 3 && p[0].name == "Speaker 1" && p[0].lines == 2 && p[1].voice == "voice-ann" && p[2].voice == ""
+        assert p[0].color == COLORS[0].0 && p[1].color == COLORS[1].0 && p[2].color == COLORS[2].0
+        assert !color_person("a", "speaker-2", COLORS[0].0)?
+        assert color_person("a", "speaker-2", COLORS[5].0)?
+        // The others keep theirs.
+        let p = people("a")?
+        assert p[0].color == COLORS[0].0 && p[1].color == COLORS[1].0 && p[2].color == COLORS[5].0
+        assert transcript("a")?[2].speaker == "several"
+        assert delete("a")?
+        assert people("a")?.is_empty() && sql.scalar<i64>("SELECT count(*) FROM line_speakers", [])? == 0
+    }
+}
+
+test "the user names, merges and corrects speakers" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare()?
+        talk("a")?
+        name_person("a", "speaker-1", "Bo", "")?
+        let lines = transcript("a")?
+        assert people("a")?[0].name == "Bo" && lines[0].checked && lines[4].checked && !lines[1].checked
+        assign("a", [1, 2], "speaker-2", "")?
+        assert people("a")?.len() == 2 && transcript("a")?[2] == Line { checked: true, sure: 1.0, ..said("Both", 6.0, "speaker-2") }
+        assign("a", [1], "", "Cy")?
+        assert people("a")?[1].name == "Cy" && people("a")?[1].lines == 1
+        merge_people("a", "speaker-2", "speaker-1")?
+        assert people("a")?.len() == 2 && people("a")?[0].lines == 4
+        assign("a", [0], "several", "")?
+        assert people("a")?[1].lines == 3
+    }
+}
+
+test "a new analysis doesn't mix its speakers up with the last one's" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare()?
+        talk("a")?
+        name_person("a", "speaker-1", "Bo", "")?
+        let lines = transcript("a")?.map({ l => Line { speaker: "speaker-1", checked: false, ..l.clone() } })
+        assert replace_transcript("a", lines, [Named { id: "speaker-1", name: "Speaker 1" }])?
+        assert people("a")?.len() == 1 && people("a")?[0].name == "Speaker 1" && people("a")?[0].lines == 5 && people("a")?[0].color == COLORS[0].0
+        // The one before comes back with its people.
+        assert swap_transcript("a")?
+        assert people("a")?.len() == 3 && people("a")?[0].name == "Bo"
+        assert !save_speakers("a", [], [])?
+        assert save_speakers("a", transcript("a")?.map({ l => Line { speaker: "voice-ann", ..l.clone() } }), [Named { id: "voice-ann", name: "Ann" }])?
+        assert people("a")?.len() == 1 && people("a")?[0].name == "Ann" && people("a")?[0].lines == 5
+    }
+}
+
+test "a voice is learned from several meetings and forgotten again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare()?
+        talk("a")?
+        talk("b")?
+        learn("voice-bo", "Bo", "a", "speaker-1", [1.0, 0.0], 10.0)?
+        name_person("a", "speaker-1", "Bo", "voice-bo")?
+        assert voice_named(" bO ")? is .Some(v) && v.print == [1.0, 0.0] && v.samples[0].title == "Talk a"
+        // The second time says nothing new.
+        learn("voice-bo", "Bo", "a", "speaker-1", [0.0, 1.0], 10.0)?
+        learn("voice-bo", "Bo", "b", "speaker-1", [0.0, 1.0], 10.0)?
+        let v = voices()?[0].clone()
+        assert v.samples.len() == 2 && v.seconds() == 20.0 && (v.print[0] - 0.70710677).abs() < 0.0001 && (v.print[1] - 0.70710677).abs() < 0.0001
+        learn("voice-ann", "Ann", "b", "voice-ann", [0.0, 1.0], 8.0)?
+        assert !rename_voice("voice-ann", "BO")? && rename_voice("voice-ann", " Anna ")? && voices()?[0].name == "Anna"
+        forget_sample("voice-bo", "b", "speaker-1")?
+        assert voices()?[1].print == [1.0, 0.0]
+        forget_sample("voice-bo", "a", "speaker-1")?
+        assert voices()?.len() == 1 && people("a")?[0].voice == "" && people("a")?[0].name == "Bo"
+        forget_voice("voice-ann")?
+        assert voices()?.is_empty() && people("a")?[1].voice == "" && people("a")?[1].name == "Ann"
+    }
+}
+
+test "merging people joins what was learned from them" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare()?
+        talk("a")?
+        learn("voice-bo", "Bo", "a", "speaker-1", [1.0, 0.0], 30.0)?
+        learn("voice-bo", "Bo", "a", "speaker-2", [0.0, 1.0], 10.0)?
+        let before = voices()?[0].print.clone()
+        merge_people("a", "speaker-2", "speaker-1")?
+        let after = voices()?[0].clone()
+        assert after.samples.len() == 1 && after.samples[0].seconds == 40.0
+        for i in 0..2 { assert (after.print[i] - before[i]).abs() < 0.0001 }
+    }
+}
+
+test "speakers are carried over by when they spoke" {
+    let old: Vec<Line> = [said("a", 0.0, "ann"), said("b", 2.0, "bo"), said("c", 4.0, "ann"), said("d", 6.0, "")]
+    let new: Vec<Line> = [
+        Line { audio_end_time: .Some(1.9), ..said("in ann's", 0.1, "") }
+        Line { audio_end_time: .Some(6.0), ..said("mostly ann's", 1.0, "") }
+        Line { audio_end_time: .Some(3.0), ..said("half and half", 1.0, "") }
+        said("nobody's", 6.5, "")
+        Line { audio_start_time: .None, ..said("no time", 0.0, "") }
+    ]
+    let got = carry_over(old, new)
+    assert got[0].speaker == "ann" && got[0].sure == 0.7 && got[1].speaker == "ann"
+    assert got[2].speaker == "" && got[3].speaker == "" && got[4].speaker == "" && got[4].transcript == "no time"
+}

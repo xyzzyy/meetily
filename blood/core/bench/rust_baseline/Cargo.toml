@@ -1,0 +1,15 @@
+# Benchmark-only crate. It is its own workspace so the app's Cargo workspace ignores it.
+[workspace]
+
+[package]
+name = "meetily-rust-baseline"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Same versions the app locks.
+[dependencies]
+anyhow = "1.0"
+ebur128 = "=0.1.10"
+once_cell = "1.17.1"
+regex = "=1.12.3"

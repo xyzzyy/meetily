@@ -1,0 +1,55 @@
+/// The window's side of transcription.
+namespace meetily.app
+
+/// Takes the news about models, and whatever went wrong with them.
+priv fn look(mut s: State) needs { meetily.summarize.Reports, meetily.transcribe.Models } {
+    s.speech = meetily.transcribe.Models.news()
+    if !s.speech.problem.is_empty() { s.problem = s.speech.problem.clone() }
+    s.writer.take(meetily.summarize.Reports.news())
+    if !s.writer.now.problem.is_empty() { s.problem = s.writer.now.problem.clone() }
+}
+
+priv fn order_speech(move o: ModelAct) needs { meetily.transcribe.Models } {
+    match move o {
+        .Use(id) => meetily.transcribe.Models.order(.Model(id))
+        .Get(id) => meetily.transcribe.Models.order(.Install(id))
+        .Cancel => meetily.transcribe.Models.order(.Cancel)
+        .Remove(id) => meetily.transcribe.Models.order(.Remove(id))
+    }
+}
+
+/// `504 MB` or `1.5 GB`.
+pub fn size(bytes: u64) -> str {
+    if bytes < 1_000_000_000 { return "${(bytes + 500_000) / 1_000_000} MB" }
+    let tenths = (bytes + 50_000_000) / 100_000_000
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+/// How much of a download is done, from 0 to 1.
+pub fn part_done(d: meetily.local.Download) -> f32 {
+    if d.total == 0 { 0.0 } else { (d.done.to_f64() / d.total.to_f64()).to_f32() }
+}
+
+pub fn percent(d: meetily.local.Download) -> str { "${(part_done(d) * 100.0).to_u64()}%" }
+
+/// The language to expect, by its code. A model that doesn't know the chosen one detects it.
+pub fn State.language(s: State) -> str { meetily.transcribe.heard_as(s.speech.shelf.model, s.speech.language) }
+
+pub fn State.language_name(s: State) -> str {
+    for l in meetily.transcribe.LANGUAGES { if l.0 == s.language() { return l.1.clone() } }
+    ""
+}
+
+/// The name of the chosen model.
+pub fn State.speech_model(s: State) -> str { listener(s.speech.shelf.model) }
+
+/// The name of a model for transcription by its id, or nothing.
+pub fn listener(id: str) -> str {
+    for m in meetily.transcribe.models() { if m.id == id { return m.name.clone() } }
+    ""
+}
+
+priv fn family_of(model: str) -> u64 {
+    for i in 0..meetily.transcribe.FAMILIES.len() { if meetily.transcribe.FAMILIES[i].0 == meetily.transcribe.family(model) { return i } }
+    0
+}

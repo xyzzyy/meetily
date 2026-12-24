@@ -1,0 +1,51 @@
+/// Records from the sound server that PULSE_SERVER names, into MEETILY_LIVE, for MEETILY_SECONDS.
+/// `live.sh` runs this against a server with made-up devices, so it never hears a real room.
+namespace meetily.record
+
+fn wait(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+test "record from the sound server" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, Capture, meetily.speech.Silero, meetily.speech.Transcriber.Silent, std.tasks.PoolTasks } {
+        let base = std.sys.Env.var("MEETILY_LIVE") ?? ""
+        if base.is_empty() { return }
+        let seconds = std.num.parse_f64(std.sys.Env.var("MEETILY_SECONDS") ?? "4") ?? 4.0
+        let pause = std.sys.Env.var("MEETILY_PAUSE").is_some()
+        let commands = std.sync.Channel.unbounded<Command>()
+        let status = std.sync.Shared.new_mutex<Status>(Status {})
+        scope {
+            let worker = fork { run(base, commands, status) }
+            let _ = commands.send(.Start(Plan { title: "Live test" }))
+            let before = std.sys.Clock.now()
+            let said = ""
+            let loudest: (f32, f32) = (0.0, 0.0)
+            let paused = false
+            loop {
+                wait(20)
+                let (phase, at, notice, problem, mic, system) = status.with_mutex { mut s => (s.phase, s.seconds, s.notice.clone(), s.problem.clone(), s.microphone.level, s.system.level) }
+                if notice != said { std.sys.Stdio.eprintln("at $at: $notice"); said = move notice }
+                loudest = (std.num.max(loudest.0, mic), std.num.max(loudest.1, system))
+                if phase is .Idle && !problem.is_empty() { break }
+                if pause && !paused && at >= seconds / 2.0 {
+                    paused = true
+                    let _ = commands.send(.Pause)
+                    wait(1500)
+                    let _ = commands.send(.Resume)
+                }
+                if at >= seconds { break }
+            }
+            std.sys.Stdio.eprintln("meters: microphone ${loudest.0}, system ${loudest.1}")
+            let stop = std.sys.Clock.now()
+            let _ = commands.send(.Stop)
+            while !(status.with_mutex { mut s => s.phase } is .Idle) { wait(1) }
+            std.sys.Stdio.eprintln("stop to saved: ${(std.sys.Clock.now() - stop) / 1_000_000} ms, in all ${(stop - before) / 1_000_000} ms")
+            commands.close()
+            worker.join_ok()
+        }
+        status.with_mutex { mut s =>
+            std.sys.Stdio.eprintln("problem: '${s.problem}'")
+            for m in s.saved { std.sys.Stdio.eprintln("saved: ${m.folder}") }
+        }
+        status.release_mutex()
+        commands.release()
+    }
+}

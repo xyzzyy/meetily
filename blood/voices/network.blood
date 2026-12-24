@@ -1,0 +1,483 @@
+/// WeSpeaker's CAM++: turns speech into a voice print, 512 numbers that point the same way whenever
+/// the same person speaks. The same network and weights the old app ran on ONNX Runtime.
+namespace meetily.voices
+
+/// Numbers in a voice print.
+pub const WIDTH: u64 = 512
+
+/// What the first layers and the dense blocks work with.
+priv const PLANES: u64 = 32
+priv const FLAT: u64 = PLANES * PITCHES / 8
+priv const NARROW: u64 = 128
+priv const GROWTH: u64 = 32
+priv const SQUEEZED: u64 = 64
+/// Steps that share a gate.
+priv const STRETCH: u64 = 100
+
+pub struct Network {
+    priv first: Conv
+    priv bends: Vec<Bend>
+    priv last: Conv
+    /// One row per output, over five steps.
+    priv flat: Dense
+    priv blocks: Vec<Block>
+    priv out: Dense
+    priv mean: Vec<f32>
+}
+
+/// Every output plane sees a square of 3 pitches by 3 steps of every input plane.
+struct Conv { squares: Vec<f32>, bias: Vec<f32> }
+
+/// Two layers and the input itself, or `skip` of it when half the pitches are left out.
+struct Bend { a: Conv, b: Conv, skip: Option<Dense> }
+
+/// Every output is a weighted sum of all inputs. One row of weights per output.
+struct Dense { rows: Vec<f32>, bias: Vec<f32> }
+
+struct Norm { scale: Vec<f32>, shift: Vec<f32> }
+
+/// Adds `GROWTH` channels to those it sees.
+struct Layer { norm: Norm, narrow: Dense, near: Dense, squeeze: Dense, gate: Dense }
+
+struct Block { layers: Vec<Layer>, reach: u64, norm: Norm, out: Dense }
+
+priv fn Weights.conv(mut w: Weights, inputs: u64) -> Conv fails { Damaged } { Conv { squares: w.take(PLANES * inputs * 9)?, bias: w.take(PLANES)? } }
+
+priv fn Weights.bend(mut w: Weights, shrinks: bool) -> Bend fails { Damaged } {
+    Bend { a: w.conv(PLANES)?, b: w.conv(PLANES)?, skip: if shrinks { .Some(w.dense(PLANES, PLANES, true)?) } else { .None } }
+}
+
+priv fn Weights.dense(mut w: Weights, inputs: u64, outputs: u64, biased: bool) -> Dense fails { Damaged } {
+    Dense { rows: w.take(inputs * outputs)?, bias: if biased { w.take(outputs)? } else { Vec.filled<f32>(outputs, 0.0) } }
+}
+
+/// Over `reach` steps. The weights of a step are put side by side.
+priv fn Weights.over(mut w: Weights, inputs: u64, outputs: u64, reach: u64, biased: bool) -> Dense fails { Damaged } {
+    let stored = w.dense(inputs * reach, outputs, biased)?
+    let rows = Vec.filled<f32>(stored.rows.len(), 0.0)
+    for o in 0..outputs {
+        for i in 0..inputs {
+            for k in 0..reach { rows[(o * reach + k) * inputs + i] = stored.rows[(o * inputs + i) * reach + k] }
+        }
+    }
+    Dense { rows, bias: stored.bias.clone() }
+}
+
+priv fn Weights.norm(mut w: Weights, channels: u64) -> Norm fails { Damaged } {
+    let scale = w.take(channels)?
+    let shift = w.take(channels)?
+    let mean = w.take(channels)?
+    let spread = w.take(channels)?
+    for i in 0..channels {
+        scale[i] = scale[i] / std.f32.sqrt(spread[i] + 0.00001)
+        shift[i] = shift[i] - mean[i] * scale[i]
+    }
+    Norm { scale, shift }
+}
+
+pub fn Network.load(path: str) -> Network needs { std.sys.Fs } fails { Damaged } {
+    let file: Vec<u8> = try { std.sys.Fs.read(path)? } catch { _ => fail Damaged {} }
+    let w = read_weights(file)?
+    let first = w.conv(1)?
+    let bends: Vec<Bend> = [w.bend(true)?, w.bend(false)?, w.bend(true)?, w.bend(false)?]
+    let last = w.conv(PLANES)?
+    let flat = w.over(FLAT, NARROW, 5, true)?
+    let blocks: Vec<Block> = []
+    let channels = NARROW
+    let counts: [u64; 3] = [12, 24, 16]
+    for b in 0..counts.len() {
+        let layers: Vec<Layer> = []
+        for _ in 0..counts[b] {
+            layers.push(Layer {
+                norm: w.norm(channels)?
+                narrow: w.dense(channels, NARROW, true)?
+                near: w.over(NARROW, GROWTH, 3, false)?
+                squeeze: w.dense(NARROW, SQUEEZED, true)?
+                gate: w.dense(SQUEEZED, GROWTH, true)?
+            })
+            channels = channels + GROWTH
+        }
+        let norm = w.norm(channels)?
+        // Only the last one has a bias.
+        blocks.push(Block { layers, reach: if b == 0 { 1 } else { 2 }, norm, out: w.dense(channels, channels / 2, b == 2)? })
+        channels = channels / 2
+    }
+    let out = w.dense(2 * channels, WIDTH, false)?
+    let mean = w.take(WIDTH)?
+    let spread = w.take(WIDTH)?
+    let rest = w.take(WIDTH)?
+    // The last step is a plain shift and scale. It goes into the weights.
+    for o in 0..WIDTH {
+        let scale = 1.0 / std.f32.sqrt(spread[o] + 0.00001)
+        for i in o * 2 * channels..(o + 1) * 2 * channels { out.rows[i] = out.rows[i] * scale }
+        mean[o] = mean[o] * scale + rest[o]
+    }
+    if w.at != w.tensors.len() { fail Damaged {} }
+    Network { first, bends, last, flat, blocks, out, mean }
+}
+
+/// The voice print of `sound`, one row of `PITCHES` per step as `Ear.hear` gives it. Its length is 1.
+fn Network.run(n: Network, sound: Vec<f32>) -> Vec<f32> {
+    let grid = Grid.of(sound)
+    grid = n.first.run(grid, 1)
+    grid.relu()
+    for bend in n.bends { grid = bend.run(grid) }
+    grid = n.last.run(grid, 2)
+    grid.relu()
+    let x = n.flat.halve(grid.flatten())
+    clip(mut x)
+    for block in n.blocks { x = block.run(move x) }
+    clip(mut x)
+    let print = n.out.run(spread(x))
+    for i in 0..WIDTH { print[i] = print[i] - n.mean[i] }
+    normalize(mut print)
+    print
+}
+
+/// Makes the length 1.
+fn normalize(mut xs: Vec<f32>) {
+    let size = std.f32.sqrt(dot(xs, xs))
+    if size > 0.0 { for i in 0..xs.len() { xs[i] = xs[i] / size } }
+}
+
+/// Planes of pitches by steps, with silence around each of them. Behind it, rows are silent up to
+/// a whole number of strips.
+struct Grid { pitches: u64, steps: u64, planes: u64, width: u64, values: Vec<f32> }
+
+fn Grid.empty(planes: u64, pitches: u64, steps: u64) -> Grid {
+    let width = (steps + STRIP - 1) / STRIP * STRIP + 2
+    Grid { pitches, steps, planes, width, values: Vec.filled<f32>(planes * (pitches + 2) * width, 0.0) }
+}
+
+/// Where a pitch of a plane starts, counting from the silent one before the first.
+@inline(always)
+fn Grid.row(g: Grid, plane: u64, pitch: u64) -> u64 { (plane * (g.pitches + 2) + pitch) * g.width }
+
+fn Grid.of(sound: Vec<f32>) -> Grid {
+    let g = Grid.empty(1, PITCHES, sound.len() / PITCHES)
+    for p in 0..PITCHES {
+        let row = g.row(0, p + 1) + 1
+        for t in 0..g.steps { g.values[row + t] = sound[t * PITCHES + p] }
+    }
+    g
+}
+
+fn Grid.relu(mut g: Grid) { clip(mut g.values) }
+
+/// One row per step, with two silent steps before and after.
+fn Grid.flatten(g: Grid) -> Vec<f32> {
+    let out = Vec.filled<f32>((g.steps + 4) * FLAT, 0.0)
+    for plane in 0..g.planes {
+        for p in 0..g.pitches {
+            let row = g.row(plane, p + 1) + 1
+            for t in 0..g.steps { out[(t + 2) * FLAT + plane * g.pitches + p] = g.values[row + t] }
+        }
+    }
+    out
+}
+
+/// Takes every `stride`th pitch.
+fn Conv.run(c: Conv, x: Grid, stride: u64) -> Grid {
+    let out = Grid.empty(PLANES, x.pitches / stride, x.steps)
+    for p in 0..out.pitches {
+        let from: u64 = 0
+        while from < x.steps {
+            let o: u64 = 0
+            while o < PLANES {
+                let plane = out.row(o, p + 1) + 1 + from
+                let next = (out.pitches + 2) * out.width
+                c.strips(x, p * stride, from, o, mut out.values.slice_mut(plane, plane + next + STRIP), next)
+                o = o + 2
+            }
+            from = from + STRIP
+        }
+    }
+    // The steps after the last one have heard something of it.
+    for o in 0..PLANES {
+        for p in 1..out.pitches + 1 {
+            let row = out.row(o, p)
+            for t in x.steps + 1..x.width { out.values[row + t] = 0.0 }
+        }
+    }
+    out
+}
+
+/// Steps that are worked out together.
+priv const STRIP: u64 = 32
+
+/// A strip of plane `o` and one of the plane after it, out of the squares that start at `pitch` and
+/// the step `from`. `out` begins at the first one's, and the
+/// other one's is at `next`. Two at once is what keeps the processor busy without a wait.
+priv fn Conv.strips(c: Conv, x: Grid, pitch: u64, from: u64, o: u64, mut out: [f32], next: u64) {
+    let a0 = std.simd.f32x8.splat(c.bias[o])
+    let a1 = a0
+    let a2 = a0
+    let a3 = a0
+    let b0 = std.simd.f32x8.splat(c.bias[o + 1])
+    let b1 = b0
+    let b2 = b0
+    let b3 = b0
+    for i in 0..x.planes {
+        let a = c.squares[(o * x.planes + i) * 9..(o * x.planes + i + 1) * 9]
+        let b = c.squares[((o + 1) * x.planes + i) * 9..((o + 1) * x.planes + i + 1) * 9]
+        let k: u64 = 0
+        for p in pitch..pitch + 3 {
+            let start = x.row(i, p) + from
+            for t in start..start + 3 {
+                let wa = std.simd.f32x8.splat(a[k])
+                let wb = std.simd.f32x8.splat(b[k])
+                k = k + 1
+                let row = x.values[t..t + STRIP]
+                let x0 = std.simd.f32x8.load_slice(row, 0)
+                let x1 = std.simd.f32x8.load_slice(row, 8)
+                let x2 = std.simd.f32x8.load_slice(row, 16)
+                let x3 = std.simd.f32x8.load_slice(row, 24)
+                a0 = std.simd.f32x8.fma(wa, x0, a0)
+                a1 = std.simd.f32x8.fma(wa, x1, a1)
+                a2 = std.simd.f32x8.fma(wa, x2, a2)
+                a3 = std.simd.f32x8.fma(wa, x3, a3)
+                b0 = std.simd.f32x8.fma(wb, x0, b0)
+                b1 = std.simd.f32x8.fma(wb, x1, b1)
+                b2 = std.simd.f32x8.fma(wb, x2, b2)
+                b3 = std.simd.f32x8.fma(wb, x3, b3)
+            }
+        }
+    }
+    std.simd.f32x8.store_slice(a0, mut out, 0)
+    std.simd.f32x8.store_slice(a1, mut out, 8)
+    std.simd.f32x8.store_slice(a2, mut out, 16)
+    std.simd.f32x8.store_slice(a3, mut out, 24)
+    std.simd.f32x8.store_slice(b0, mut out, next)
+    std.simd.f32x8.store_slice(b1, mut out, next + 8)
+    std.simd.f32x8.store_slice(b2, mut out, next + 16)
+    std.simd.f32x8.store_slice(b3, mut out, next + 24)
+}
+
+fn Bend.run(b: Bend, x: Grid) -> Grid {
+    let half = b.a.run(x, if b.skip.is_some() { 2 } else { 1 })
+    half.relu()
+    let out = b.b.run(half, 1)
+    if b.skip is .Some(skip) {
+        for o in 0..PLANES {
+            for p in 0..out.pitches {
+                let row = out.row(o, p + 1) + 1
+                for t in row..row + x.steps { out.values[t] = out.values[t] + skip.bias[o] }
+                for i in 0..PLANES {
+                    let from = x.row(i, 2 * p + 1) + 1
+                    add_scaled(mut out.values.slice_mut(row, row + x.steps), x.values[from..from + x.steps], skip.rows[o * PLANES + i])
+                }
+            }
+        }
+    } else {
+        // The silence around the planes stays silent.
+        add_scaled(mut out.values.slice_mut(0, out.values.len()), x.values, 1.0)
+    }
+    out.relu()
+    out
+}
+
+/// Every other step of `x`, over the five steps around it. `x` has two more on both ends.
+fn Dense.halve(d: Dense, x: Vec<f32>) -> Vec<f32> {
+    let steps = (x.len() / FLAT - 4 + 1) / 2
+    let out = Vec.filled<f32>(steps * NARROW, 0.0)
+    d.each(steps, mut out, NARROW, 0, { t, mut row =>
+        for i in 0..5 * FLAT { row[i] = x[2 * t * FLAT + i] }
+    })
+    out
+}
+
+/// Works out all steps. `fill` puts the inputs of a step in place, and the outputs of step `t` go
+/// to `t * width + at`.
+fn Dense.each(d: Dense, steps: u64, mut out: Vec<f32>, width: u64, at: u64, fill: |u64, mut [f32]| -> ()) {
+    let outputs = d.bias.len()
+    let inputs = d.rows.len() / outputs
+    let four = Vec.filled<f32>(4 * inputs, 0.0)
+    let sums = Vec.filled<f32>(4 * outputs, 0.0)
+    let from: u64 = 0
+    while from < steps {
+        let count = std.num.min(4, steps - from)
+        for t in 0..count { fill(from + t, mut four.slice_mut(t * inputs, (t + 1) * inputs)) }
+        d.run_four(four, mut sums)
+        for t in 0..count {
+            for o in 0..outputs { out[(from + t) * width + at + o] = sums[t * outputs + o] }
+        }
+        from = from + 4
+    }
+}
+
+/// Four steps at once, which needs a quarter of the trips to the weights. All sizes are multiples of 8.
+priv fn Dense.run_four(d: Dense, x: Vec<f32>, mut out: Vec<f32>) {
+    let outputs = d.bias.len()
+    let n = x.len() / 4
+    let x0 = x[0..n]
+    let x1 = x[n..2 * n]
+    let x2 = x[2 * n..3 * n]
+    let x3 = x[3 * n..4 * n]
+    let o: u64 = 0
+    while o < outputs {
+        let a = d.rows[o * n..(o + 1) * n]
+        let b = d.rows[(o + 1) * n..(o + 2) * n]
+        let a0 = std.simd.f32x8.splat(0.0)
+        let a1 = a0
+        let a2 = a0
+        let a3 = a0
+        let b0 = a0
+        let b1 = a0
+        let b2 = a0
+        let b3 = a0
+        let i: u64 = 0
+        while i + 8 <= n {
+            let wa = std.simd.f32x8.load_slice(a, i)
+            let wb = std.simd.f32x8.load_slice(b, i)
+            let y0 = std.simd.f32x8.load_slice(x0, i)
+            let y1 = std.simd.f32x8.load_slice(x1, i)
+            let y2 = std.simd.f32x8.load_slice(x2, i)
+            let y3 = std.simd.f32x8.load_slice(x3, i)
+            a0 = std.simd.f32x8.fma(wa, y0, a0)
+            a1 = std.simd.f32x8.fma(wa, y1, a1)
+            a2 = std.simd.f32x8.fma(wa, y2, a2)
+            a3 = std.simd.f32x8.fma(wa, y3, a3)
+            b0 = std.simd.f32x8.fma(wb, y0, b0)
+            b1 = std.simd.f32x8.fma(wb, y1, b1)
+            b2 = std.simd.f32x8.fma(wb, y2, b2)
+            b3 = std.simd.f32x8.fma(wb, y3, b3)
+            i = i + 8
+        }
+        out[o] = d.bias[o] + std.simd.f32x8.reduce_add(a0)
+        out[outputs + o] = d.bias[o] + std.simd.f32x8.reduce_add(a1)
+        out[2 * outputs + o] = d.bias[o] + std.simd.f32x8.reduce_add(a2)
+        out[3 * outputs + o] = d.bias[o] + std.simd.f32x8.reduce_add(a3)
+        out[o + 1] = d.bias[o + 1] + std.simd.f32x8.reduce_add(b0)
+        out[outputs + o + 1] = d.bias[o + 1] + std.simd.f32x8.reduce_add(b1)
+        out[2 * outputs + o + 1] = d.bias[o + 1] + std.simd.f32x8.reduce_add(b2)
+        out[3 * outputs + o + 1] = d.bias[o + 1] + std.simd.f32x8.reduce_add(b3)
+        o = o + 2
+    }
+}
+
+/// One step.
+fn Dense.run(d: Dense, x: Vec<f32>) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(d.bias.len())
+    for o in 0..d.bias.len() { out.push(d.bias[o] + dot(d.rows[o * x.len()..(o + 1) * x.len()], x)) }
+    out
+}
+
+/// `x` after the shift and scale, and nothing below zero.
+priv fn Norm.run(n: Norm, x: [f32], mut out: [f32]) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    // There is always a multiple of `GROWTH` channels.
+    while i + 8 <= x.len() {
+        let y = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(n.scale, i), std.simd.f32x8.load_slice(n.shift, i))
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(y, zero), mut out, i)
+        i = i + 8
+    }
+}
+
+fn Block.run(b: Block, move x: Vec<f32>) -> Vec<f32> {
+    let width = b.norm.scale.len()
+    let first = width - b.layers.len() * GROWTH
+    let steps = x.len() / first
+    let all = Vec.filled<f32>(steps * width, 0.0)
+    for t in 0..steps {
+        for i in 0..first { all[t * width + i] = x[t * first + i] }
+    }
+    let channels = first
+    for layer in b.layers {
+        layer.run(mut all, width, channels, b.reach)
+        channels = channels + GROWTH
+    }
+    let half = b.out.bias.len()
+    let out = Vec.filled<f32>(steps * half, 0.0)
+    b.out.each(steps, mut out, half, 0, { t, mut row => b.norm.run(all[t * width..(t + 1) * width], mut row) })
+    out
+}
+
+/// Puts its channels after the first `channels` of every step of `all`.
+priv fn Layer.run(l: Layer, mut all: Vec<f32>, width: u64, channels: u64, reach: u64) {
+    let steps = all.len() / width
+    // With `reach` silent steps on both ends.
+    let mid = Vec.filled<f32>((steps + 2 * reach) * NARROW, 0.0)
+    l.narrow.each(steps, mut mid, NARROW, reach * NARROW, { t, mut row => l.norm.run(all[t * width..t * width + channels], mut row) })
+    clip(mut mid)
+    l.near.each(steps, mut all, width, channels, { t, mut row =>
+        for k in 0..3 {
+            let step = (t + k * reach) * NARROW
+            for i in 0..NARROW { row[k * NARROW + i] = mid[step + i] }
+        }
+    })
+    let everywhere = average(mid, reach, steps)
+    let from: u64 = 0
+    while from < steps {
+        let count = std.num.min(STRETCH, steps - from)
+        let around = average(mid, reach + from, count)
+        for i in 0..NARROW { around[i] = around[i] + everywhere[i] }
+        let squeezed = l.squeeze.run(around)
+        clip(mut squeezed)
+        let gate = l.gate.run(squeezed)
+        for i in 0..GROWTH { gate[i] = 1.0 / (1.0 + std.f32.exp(-gate[i])) }
+        for t in from..from + count {
+            for o in 0..GROWTH { all[t * width + channels + o] = all[t * width + channels + o] * gate[o] }
+        }
+        from = from + count
+    }
+}
+
+/// The average of `count` steps.
+priv fn average(x: Vec<f32>, from: u64, count: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(NARROW, 0.0)
+    for t in from..from + count { add_scaled(mut out.slice_mut(0, NARROW), x[t * NARROW..(t + 1) * NARROW], 1.0) }
+    for i in 0..NARROW { out[i] = out[i] / count.to_f32() }
+    out
+}
+
+/// The average of each channel over all steps, then how far they stray from it.
+priv fn spread(x: Vec<f32>) -> Vec<f32> {
+    let steps = x.len() / WIDTH
+    let out = Vec.filled<f32>(2 * WIDTH, 0.0)
+    for t in 0..steps { for i in 0..WIDTH { out[i] = out[i] + x[t * WIDTH + i] } }
+    for i in 0..WIDTH { out[i] = out[i] / steps.to_f32() }
+    for t in 0..steps {
+        for i in 0..WIDTH {
+            let off = x[t * WIDTH + i] - out[i]
+            out[WIDTH + i] = out[WIDTH + i] + off * off
+        }
+    }
+    for i in WIDTH..2 * WIDTH { out[i] = std.f32.sqrt(out[i] / (steps - 1).to_f32() + 0.0000001) }
+    out
+}
+
+fn clip(mut xs: Vec<f32>) {
+    for i in 0..xs.len() { xs[i] = if xs[i] > 0.0 { xs[i] } else { 0.0 } }
+}
+
+fn dot(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let n = a.len()
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while i + 32 <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 16), std.simd.f32x8.load_slice(b, i + 16), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 24), std.simd.f32x8.load_slice(b, i + 24), s3)
+        i = i + 32
+    }
+    let sum = std.simd.f32x8.reduce_add(s0 + s1 + (s2 + s3))
+    while i < n { sum = sum + a[i] * b[i]; i = i + 1 }
+    sum
+}
+
+/// Adds `by` times `x` to `to`, place by place.
+priv fn add_scaled(mut to: [f32], x: [f32], by: f32) {
+    let n = to.len()
+    let all = std.simd.f32x8.splat(by)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(all, std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(to, i)), mut to, i)
+        i = i + 8
+    }
+    while i < n { to[i] = to[i] + by * x[i]; i = i + 1 }
+}

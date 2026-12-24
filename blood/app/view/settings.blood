@@ -1,0 +1,128 @@
+/// Draws the settings. Each tab is a dialog, so that it can ask for more.
+namespace meetily.view
+
+priv const TABS: [(meetily.app.Ask, str); 5] = [(.General, "General"), (.Recordings, "Recording"), (.Speech, "Speech"), (.Speakers, "Speakers"), (.Summary, "Summary")]
+
+/// The top of each tab: the tabs, and what went wrong.
+priv fn tabs(s: meetily.app.State, tab: meetily.app.Ask, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let t = colors(look)
+    // `ui.kit.tabs` leaves so much room around its labels that five of them are cut off here.
+    v.col("tabs", ui.Box {}) { mut v =>
+        v.row("items", ui.Box { gap: 2.0 }) { mut v =>
+            for i in 0..TABS.len() {
+                let chosen = TABS[i].0 == tab
+                v.col_ix(i, ui.Box { w: .Hug }) { mut v =>
+                    let style = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(7.0, 8.0), bg: .Some(ui.Color.clear()), color: .Some(if chosen { t.text } else { t.muted }), hover_bg: .Some(t.border) })
+                    v.button_styled("tab", TABS[i].1, style, meetily.app.Msg.Ask(TABS[i].0))
+                    v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    v.rect("line", ui.Box { h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(if chosen { t.accent } else { ui.Color.clear() }) }) })
+                }
+            }
+        }
+        ui.kit.divider_h(mut v, "under", look)
+    }
+    if !s.problem.is_empty() { ui.kit.callout(mut v, "problem", .Danger, "", s.problem, look) }
+}
+
+/// What is in a tab. Each is as high as the others, so that the tabs stay where they are.
+priv fn page(s: meetily.app.State, tab: meetily.app.Ask, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    v.scroll("page", ui.Box { h: .Fixed((v.vh - 220.0).min(500.0)), gap: 14.0 }) { mut v =>
+        match tab {
+            .General => general(s, words, mut v)
+            .Recordings => recordings(s, words, mut v)
+            .Speech => speech_page(s, words, mut v)
+            .Speakers => speakers_page(s, words, mut v)
+            _ => summary_page(s, words, mut v)
+        }
+    }
+}
+
+priv fn done(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>) {
+    v.row("done", ui.Box { gap: 8.0 }) { mut v =>
+        v.space()
+        ui.kit.button(mut v, "close", "Done", ui.kit.ButtonStyle { kind: .Primary }, look, meetily.app.Msg.Ask(.Nothing))
+    }
+}
+
+priv fn settings_dialogs(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    ui.kit.dialog(mut v, "general", s.ask is .General, "Settings", look, meetily.app.Msg.Ask(.Nothing)) { mut v =>
+        tabs(s, .General, mut v)
+        page(s, .General, words, mut v)
+        done(look, mut v)
+    }
+    ui.kit.dialog(mut v, "recordings", s.ask is .Recordings, "Settings", look, meetily.app.Msg.Ask(.Nothing)) { mut v =>
+        tabs(s, .Recordings, mut v)
+        page(s, .Recordings, words, mut v)
+        done(look, mut v)
+    }
+}
+
+priv fn general(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    v.text("theme_label", "Theme", words)
+    let at: u64 = 0
+    for i in 0..meetily.app.THEMES.len() { if meetily.app.THEMES[i].0 == s.choices.theme { at = i } }
+    ui.kit.segments(mut v, "theme", ["System", "Light", "Dark"], at, 380.0, look) { i => meetily.app.Msg.Choose(.Theme(meetily.app.THEMES[i].0)) }
+    ui.kit.switch(mut v, "notify", "Notify me about recordings", s.choices.notify, meetily.app.Msg.Choose(.Notify), look)
+    v.text("place_label", "Your recordings are in", words)
+    v.row("place", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("path", s.recordings, .Fill, .Hug, words)
+        ui.kit.button(mut v, "show", "Show", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Choose(.Folder))
+    }
+    if !s.old.is_empty() {
+        v.row("old", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("about", if s.notice.is_empty() { "The earlier Meetily has meetings on this computer." } else { s.notice }, .Fill, .Hug, words)
+            ui.kit.button(mut v, "bring", "Bring over", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Welcome(.Bring))
+        }
+    }
+    v.row("about", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("version", "Meetily Blood ${meetily.app.VERSION}", .Fill, .Hug, words)
+        ui.kit.button(mut v, "issues", "Report a problem", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Visit(.Issues))
+    }
+}
+
+priv fn recordings(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    ui.kit.switch(mut v, "save", "Save the sound of recordings", s.choices.save_audio, meetily.app.Msg.Choose(.SaveAudio), look)
+    if !s.choices.save_audio { v.text_box("lost", "Only the transcript is kept. It can't be written again later.", .Fill, .Hug, words) }
+    ui.kit.switch(mut v, "remind", "Remind me to tell the others", s.choices.remind, meetily.app.Msg.Choose(.Remind), look)
+    if s.recording() {
+        v.text_box("locked", "What is recorded can't be changed during a recording.", .Fill, .Hug, words)
+        return
+    }
+    devices(look, "microphone", "Microphone", s.live.microphones, s.choices.microphone, words, mut v) { move d => meetily.app.Choice.Microphone(move d) }
+    devices(look, "speakers", "System audio", s.live.speakers, s.choices.speakers, words, mut v) { move d => meetily.app.Choice.Speakers(move d) }
+    v.row("again", ui.Box {}) { mut v => ui.kit.button(mut v, "look", "Look for devices again", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Choose(.Devices)) }
+}
+
+/// The devices of one kind. A chosen one that isn't there now stays in the list.
+priv fn devices(look: ui.tokens.Theme, key: str, name: str, found: Vec<meetily.record.Device>, chosen: Option<meetily.record.Device>, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>, pick: |move Option<meetily.record.Device>| -> meetily.app.Choice) {
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        v.text("label", name, words)
+        ui.kit.radio_row(mut v, "default", "Whatever the system uses", chosen.is_none(), meetily.app.Msg.Choose(pick(.None)), look)
+        let there = false
+        for i in 0..found.len() {
+            let on = chosen is .Some(c) && c.name == found[i].name
+            if on { there = true }
+            ui.kit.radio_row(mut v, "device$i", found[i].label, on, meetily.app.Msg.Choose(pick(.Some(found[i].clone()))), look)
+        }
+        if chosen is .Some(c) && !there { ui.kit.radio_row(mut v, "gone", "${c.label} (not connected)", true, meetily.app.Msg.Choose(pick(.Some(c.clone()))), look) }
+    }
+}
+
+/// The model that writes down meetings again.
+priv fn second_model(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    if s.speech.shelf.installed.is_empty() { return }
+    v.col("again", ui.Box { gap: 4.0 }) { mut v =>
+        v.text("again_label", "Model to transcribe again with", words)
+        ui.kit.radio_row(mut v, "same", "The same model", s.choices.again.is_empty(), meetily.app.Msg.Choose(.Again("")), look)
+        for m in meetily.transcribe.models() {
+            if s.speech.shelf.installed.contains(m.id) { ui.kit.radio_row(mut v, "again_${m.id}", m.name, s.choices.again == m.id, meetily.app.Msg.Choose(.Again(m.id.clone())), look) }
+            else if m.id == s.choices.again { ui.kit.radio_row(mut v, "again_gone", "${m.name} (not downloaded)", true, meetily.app.Msg.Choose(.Again(m.id.clone())), look) }
+        }
+    }
+    ui.kit.switch(mut v, "always", "Transcribe every recording again", s.choices.again_always, meetily.app.Msg.Choose(.AgainAlways), look)
+}

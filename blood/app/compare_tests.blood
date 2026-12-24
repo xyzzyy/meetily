@@ -1,0 +1,38 @@
+/// The comparison of two transcripts.
+namespace meetily.app
+
+/// The changed parts between marks.
+fn marked(s: Side) -> str {
+    let out = ""
+    let at: u64 = 0
+    for (from, to) in s.changed {
+        out.push("${s.text[at..from]}<${s.text[from..to]}>")
+        at = to
+    }
+    "$out${s.text[at..s.text.len()]}"
+}
+
+test "changed words are marked in both texts" {
+    let c = compare("The cost is five euros. Good.", "The costs are five euros, I think. Good.")
+    assert marked(c.before) == "The <cost is> five <euros.> Good." && marked(c.now) == "The <costs are> five <euros, I think.> Good."
+    let same = compare("One  two\n\nthree", "One two three")
+    assert same.before.changed.is_empty() && same.now.changed.is_empty()
+    assert compare("", "New").now.changed == [(0, 3)] && compare("Gone", "").before.changed == [(0, 4)] && compare("", "").now.changed.is_empty()
+}
+
+test "long texts with little in common are compared too" {
+    let (a, b): (str, str) = ("", "")
+    for i in 0..9000u64 {
+        a.push(if i % 3 == 0 { "a$i " } else { "w$i " })
+        b.push(if i % 3 == 0 { "b$i more " } else { "w$i " })
+    }
+    let c = compare(a, b)
+    assert c.before.changed.len() == 3000 && c.now.changed.len() == 3000
+    assert marked(c.now).starts_with("<b0 more> w1 w2 <b3 more>")
+}
+
+test "lines flow into paragraphs that end with a sentence" {
+    let long = "This line has some words in it and it doesn't end with the sentence, which goes on in the next line of the transcript as it so often does, and then it goes on a bit longer still, because a paragraph needs some length, so that not every single sentence stands alone on its own, or so"
+    let lines: Vec<meetily.store.Line> = [says(long, 0.0, 1.0), says(" ", 1.0, 2.0), says("they “say.”", 1.0, 2.0), says("Next.", 3.0, 4.0), says("Same one.", 4.0, 5.0)]
+    assert flowing(lines) == "$long they “say.”\n\nNext. Same one." && flowing([]) == ""
+}

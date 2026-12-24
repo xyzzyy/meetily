@@ -1,0 +1,255 @@
+/// Silero VAD v4 at 16 kHz: how likely it is that a frame of sound holds speech.
+/// The same network and weights as `silero-rs`, which the old app ran on ONNX Runtime.
+namespace meetily.speech
+
+pub shareable extern service Silero {
+    priv fn weights(mut out: [f32]) -> i32 = "meetily_silero_weights";
+}
+
+/// Samples in a frame: 30 ms at 16 kHz.
+pub const FRAME: u64 = 480
+
+priv const WEIGHTS: u64 = 155908
+/// The spectrum: windows of `WINDOW` samples, `HOP` apart, over a frame mirrored by `EDGE` at both ends.
+priv const WINDOW: u64 = 256
+priv const HOP: u64 = 64
+priv const EDGE: u64 = 96
+priv const STEPS: u64 = 7
+priv const BINS: u64 = 129
+priv const HIDDEN: u64 = 64
+/// How many neighbouring steps a depthwise layer sees.
+priv const REACH: u64 = 5
+
+/// The weights. They never change, so all detectors share one.
+pub struct Network {
+    priv basis: Vec<f32>
+    priv smoothing: Vec<f32>
+    priv first: Block
+    priv shrink: Vec<Dense>
+    priv blocks: Vec<Block>
+    priv last: Dense
+    priv memory: Vec<Lstm>
+    priv out: Dense
+}
+
+/// What the network remembers of the sound so far.
+pub struct Memory { priv hidden: Vec<Vec<f32>>, priv cell: Vec<Vec<f32>> }
+
+pub fn Memory.new() -> Memory {
+    Memory {
+        hidden: [Vec.filled<f32>(HIDDEN, 0.0), Vec.filled<f32>(HIDDEN, 0.0)]
+        cell: [Vec.filled<f32>(HIDDEN, 0.0), Vec.filled<f32>(HIDDEN, 0.0)]
+    }
+}
+
+/// Every output is a weighted sum of all inputs, for each step on its own. One row of weights per output.
+priv struct Dense { rows: Vec<f32>, bias: Vec<f32> }
+
+/// Every channel is smoothed over neighbouring steps. One row of channels per neighbour.
+priv struct Depthwise { rows: Vec<f32>, bias: Vec<f32> }
+
+/// Both kinds in turn, plus the input itself, or `skip` of it when the width changes.
+priv struct Block { across: Depthwise, mix: Dense, skip: Option<Dense> }
+
+priv struct Lstm { input: Vec<f32>, hidden: Vec<f32>, bias: Vec<f32> }
+
+priv struct Reader { all: Vec<f32>, at: u64 = 0 }
+
+priv fn Reader.take(mut r: Reader, count: u64) -> Vec<f32> {
+    r.at = r.at + count
+    r.all[r.at - count..r.at].to_vec()
+}
+
+priv fn Reader.dense(mut r: Reader, inputs: u64, outputs: u64) -> Dense {
+    let rows = r.take(inputs * outputs)
+    Dense { rows, bias: r.take(outputs) }
+}
+
+priv fn Reader.depthwise(mut r: Reader, channels: u64) -> Depthwise {
+    let stored = r.take(channels * REACH)
+    let rows = Vec.filled<f32>(channels * REACH, 0.0)
+    for c in 0..channels {
+        for k in 0..REACH { rows[k * channels + c] = stored[c * REACH + k] }
+    }
+    Depthwise { rows, bias: r.take(channels) }
+}
+
+priv fn Reader.block(mut r: Reader, inputs: u64, outputs: u64) -> Block {
+    let across = r.depthwise(inputs)
+    let mix = r.dense(inputs, outputs)
+    Block { across, mix, skip: if inputs == outputs { .None } else { .Some(r.dense(inputs, outputs)) } }
+}
+
+priv fn Reader.lstm(mut r: Reader) -> Lstm {
+    let input = r.take(4 * HIDDEN * HIDDEN)
+    let hidden = r.take(4 * HIDDEN * HIDDEN)
+    // Stored as two parts that are always added together.
+    let bias = r.take(4 * HIDDEN)
+    let more = r.take(4 * HIDDEN)
+    for i in 0..bias.len() { bias[i] = bias[i] + more[i] }
+    Lstm { input, hidden, bias }
+}
+
+pub fn Network.load() -> Network needs { Silero } {
+    let all = Vec.filled<f32>(WEIGHTS, 0.0)
+    let copied = Silero.weights(mut all.slice_mut(0, WEIGHTS))
+    assert copied == 1
+    let r = Reader { all }
+    let basis = r.take(2 * BINS * WINDOW)
+    let smoothing = r.take(STEPS)
+    let first = r.block(2 * BINS, 16)
+    let shrink: Vec<Dense> = [r.dense(16, 16)]
+    let blocks: Vec<Block> = [r.block(16, 32)]
+    shrink.push(r.dense(32, 32))
+    blocks.push(r.block(32, 32))
+    shrink.push(r.dense(32, 32))
+    blocks.push(r.block(32, 64))
+    let last = r.dense(64, 64)
+    let memory: Vec<Lstm> = [r.lstm(), r.lstm()]
+    let out = r.dense(HIDDEN, 1)
+    assert r.at == WEIGHTS
+    Network { basis, smoothing, first, shrink, blocks, last, memory, out }
+}
+
+/// How likely the next `FRAME` samples hold speech, from 0 to 1. `m` carries over between frames.
+pub fn Network.probability(n: Network, mut m: Memory, frame: [f32]) -> f32 requires frame.len() == FRAME {
+    let x = n.first.run(n.spectrum(frame))
+    for i in 0..n.blocks.len() { x = n.blocks[i].run(relu(n.shrink[i].run(x, 2))) }
+    x = relu(n.last.run(x, 1))
+    let steps = x.len() / HIDDEN
+    let total: f32 = 0.0
+    for t in 0..steps {
+        n.memory[0].step(x[t * HIDDEN..(t + 1) * HIDDEN], mut m.hidden[0], mut m.cell[0])
+        let below = m.hidden[0].clone()
+        n.memory[1].step(below, mut m.hidden[1], mut m.cell[1])
+        total = total + sigmoid(n.out.run(relu(m.hidden[1].clone()), 1)[0])
+    }
+    total / steps.to_f32()
+}
+
+/// Loudness of each pitch, then its logarithm less the recent average. One row per step.
+priv fn Network.spectrum(n: Network, frame: [f32]) -> Vec<f32> {
+    let sound = Vec.with_capacity<f32>(FRAME + 2 * EDGE)
+    for i in 0..EDGE { sound.push(frame[EDGE - i]) }
+    for x in frame { sound.push(x) }
+    for i in 0..EDGE { sound.push(frame[FRAME - 2 - i]) }
+
+    let out = Vec.filled<f32>(STEPS * 2 * BINS, 0.0)
+    let means = Vec.with_capacity<f32>(STEPS)
+    for t in 0..STEPS {
+        let window = sound[t * HOP..t * HOP + WINDOW]
+        let sum: f32 = 0.0
+        for b in 0..BINS {
+            let re = dot(n.basis[b * WINDOW..(b + 1) * WINDOW], window)
+            let im = dot(n.basis[(b + BINS) * WINDOW..(b + BINS + 1) * WINDOW], window)
+            let size = std.f32.sqrt(re * re + im * im)
+            let log = std.f32.ln(1.0 + size * 1048576.0)
+            out[t * 2 * BINS + b] = size
+            out[t * 2 * BINS + BINS + b] = log
+            sum = sum + log
+        }
+        means.push(sum / BINS.to_f32())
+    }
+    // Each step's average, smoothed over the steps around it, mirrored at the ends.
+    let half = STEPS / 2
+    let mean: f32 = 0.0
+    for t in 0..STEPS {
+        for k in 0..STEPS {
+            let at = if t + k < half { half - t - k } else { t + k - half }
+            if at >= STEPS { at = 2 * (STEPS - 1) - at }
+            mean = mean + means[at] * n.smoothing[k]
+        }
+    }
+    mean = mean / STEPS.to_f32()
+    for t in 0..STEPS {
+        for b in 0..BINS { out[t * 2 * BINS + BINS + b] = out[t * 2 * BINS + BINS + b] - mean }
+    }
+    out
+}
+
+/// `x` has one row per step. Takes every `stride`th step.
+priv fn Dense.run(d: Dense, x: [f32], stride: u64) -> Vec<f32> {
+    let outputs = d.bias.len()
+    let inputs = d.rows.len() / outputs
+    let steps = (x.len() / inputs + stride - 1) / stride
+    let out = Vec.filled<f32>(steps * outputs, 0.0)
+    for t in 0..steps {
+        let step = x[t * stride * inputs..(t * stride + 1) * inputs]
+        for o in 0..outputs { out[t * outputs + o] = d.bias[o] + dot(d.rows[o * inputs..(o + 1) * inputs], step) }
+    }
+    out
+}
+
+priv fn Depthwise.run(d: Depthwise, x: [f32]) -> Vec<f32> {
+    let channels = d.bias.len()
+    let steps = x.len() / channels
+    let half = REACH / 2
+    let out = Vec.with_capacity<f32>(x.len())
+    for _ in 0..steps { out.append_copy(d.bias) }
+    for t in 0..steps {
+        for k in 0..REACH {
+            // Silence before the first step and after the last.
+            if t + k < half || t + k - half >= steps { continue }
+            let from = (t + k - half) * channels
+            multiply_add(mut out.slice_mut(t * channels, (t + 1) * channels), d.rows[k * channels..(k + 1) * channels], x[from..from + channels])
+        }
+    }
+    out
+}
+
+priv fn Block.run(b: Block, x: Vec<f32>) -> Vec<f32> {
+    let out = b.mix.run(relu(b.across.run(x)), 1)
+    let added = if b.skip is .Some(skip) { skip.run(x, 1) } else { x.clone() }
+    for i in 0..out.len() { out[i] = out[i] + added[i] }
+    relu(out)
+}
+
+priv fn Lstm.step(l: Lstm, x: [f32], mut hidden: Vec<f32>, mut cell: Vec<f32>) {
+    let gates = Vec.with_capacity<f32>(4 * HIDDEN)
+    for g in 0..4 * HIDDEN {
+        let row = g * HIDDEN
+        gates.push(l.bias[g] + dot(l.input[row..row + HIDDEN], x) + dot(l.hidden[row..row + HIDDEN], hidden))
+    }
+    // The gates come as input, output, forget, then the new content.
+    for i in 0..HIDDEN {
+        cell[i] = sigmoid(gates[2 * HIDDEN + i]) * cell[i] + sigmoid(gates[i]) * std.f32.tanh(gates[3 * HIDDEN + i])
+        hidden[i] = sigmoid(gates[HIDDEN + i]) * std.f32.tanh(cell[i])
+    }
+}
+
+/// Nothing below zero.
+priv fn relu(move xs: Vec<f32>) -> Vec<f32> {
+    for i in 0..xs.len() { if xs[i] < 0.0 { xs[i] = 0.0 } }
+    xs
+}
+
+@inline(always)
+priv fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
+
+@inline(always)
+priv fn dot(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let n = a.len()
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let i: u64 = 0
+    while i + 16 <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), s1)
+        i = i + 16
+    }
+    let sum = std.simd.f32x8.reduce_add(s0 + s1)
+    while i < n { sum = sum + a[i] * b[i]; i = i + 1 }
+    sum
+}
+
+/// Adds `a * b` to `to`, place by place.
+priv fn multiply_add(mut to: [f32], a: [f32], b: [f32]) {
+    let n = to.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), std.simd.f32x8.load_slice(to, i))
+        std.simd.f32x8.store_slice(sum, mut to, i)
+        i = i + 8
+    }
+    while i < n { to[i] = to[i] + a[i] * b[i]; i = i + 1 }
+}

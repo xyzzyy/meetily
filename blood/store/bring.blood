@@ -1,0 +1,148 @@
+/// Brings over what the Rust app has: meetings, summaries, speakers, remembered voices and who writes
+/// the summaries. Its files are copied and only the copies are opened, so it goes on as before.
+namespace meetily.store
+
+pub struct Brought { pub meetings: u64 = 0, pub voices: u64 = 0 }
+
+/// The Rust app's files in its folder.
+pub const OLD_MEETINGS: str = "meeting_minutes.sqlite"
+priv const OLD_SPEAKERS: str = "speaker_recognition.sqlite"
+
+/// Everything that can be brought over. It is read at once, because the copies go away.
+priv struct Old {
+    meetings: Vec<OldMeeting> = []
+    lines: Vec<OldLine> = []
+    summaries: Vec<OldSummary> = []
+    settings: SummarySettings = SummarySettings {}
+    speakers: OldSpeakers = OldSpeakers {}
+}
+
+priv struct OldSpeakers { by: Vec<OldBy> = [], colors: Vec<OldColor> = [], voices: Vec<OldVoice> = [], samples: Vec<OldSample> = [] }
+
+@derive(sql.Row)
+priv struct OldMeeting { pub id: str, pub title: str, pub created_at: str, pub updated_at: str, pub folder_path: Option<str> }
+
+@derive(sql.Row)
+priv struct OldLine { pub id: str, pub meeting_id: str, pub transcript: str, pub timestamp: str, pub start: Option<f64>, pub stop: Option<f64> }
+
+@derive(sql.Row)
+priv struct OldSummary { pub meeting_id: str, pub status: str, pub created_at: str, pub updated_at: str, pub result: Option<str> }
+
+@derive(sql.Row)
+priv struct OldBy { pub line: str, pub meeting_id: str, pub speaker: str, pub name: str, pub voice: str, pub several: bool, pub sure: f64, pub checked: bool }
+
+@derive(sql.Row)
+priv struct OldColor { pub meeting_id: str, pub speaker: str, pub color: str }
+
+@derive(sql.Row)
+priv struct OldVoice { pub id: str, pub name: str, pub print: Vec<u8>, pub seconds: f64, pub created_at: str }
+
+@derive(sql.Row)
+priv struct OldSample { pub voice: str, pub meeting_id: str, pub speaker: str, pub print: Vec<u8>, pub seconds: f64, pub created_at: str }
+
+/// Voice prints from this network can be compared with ours.
+priv const OUR_VOICES: str = "wespeaker-campp-voxceleb-2023"
+
+/// Brings over everything from the Rust app in `folder` that isn't here yet. `room` is a folder that
+/// doesn't exist, for the copies.
+pub fn bring(folder: str, room: str) -> Brought needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(room, 0o700)?
+    defer { let _ = try std.sys.Fs.remove_tree(room) }
+    let meetings = copied(folder, OLD_MEETINGS, room)?
+    let old = provide { sql.sqlite.Open(meetings, .{}) } { read_old()? }
+    if std.sys.Fs.exists(std.path.join(folder, OLD_SPEAKERS))? {
+        let speakers = copied(folder, OLD_SPEAKERS, room)?
+        old.speakers = provide { sql.sqlite.Open(speakers, .{}) } { read_speakers()? }
+    }
+    keep_old(old)?
+}
+
+/// Copies a database, with the changes that are still in the file beside it.
+priv fn copied(folder: str, name: str, room: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let to = std.path.join(room, name)
+    let _ = std.sys.Fs.copy_file(std.path.join(folder, name), to)?
+    let changes = std.path.join(folder, "$name-wal")
+    if std.sys.Fs.exists(changes)? { let _ = std.sys.Fs.copy_file(changes, "$to-wal")? }
+    to
+}
+
+priv fn read_old() -> Old needs { sql.Db } fails { sql.Error } {
+    Old {
+        meetings: sql.query_as<OldMeeting>("SELECT id, title, created_at, updated_at, folder_path FROM meetings", [])?
+        lines: sql.query_as<OldLine>("SELECT id, meeting_id, transcript, timestamp, audio_start_time AS start, audio_end_time AS stop FROM transcripts ORDER BY meeting_id, audio_start_time, rowid", [])?
+        summaries: sql.query_as<OldSummary>("SELECT meeting_id, status, created_at, updated_at, result FROM summary_processes WHERE result IS NOT NULL", [])?
+        settings: summary_settings()?
+    }
+}
+
+priv fn read_speakers() -> OldSpeakers needs { sql.Db } fails { sql.Error } {
+    OldSpeakers {
+        by: sql.query_as<OldBy>("SELECT transcript_id AS line, meeting_id, ifnull(speaker_id, '') AS speaker, ifnull(speaker_label, '') AS name, ifnull(speaker_profile_id, '') AS voice, is_overlap AS several, ifnull(diarization_confidence, 0.0) AS sure, ifnull(diarization_method, '') = 'manual' AS checked FROM transcript_speakers WHERE published = 1 AND diarization_status <> 'none'", [])?
+        colors: sql.query_as<OldColor>("SELECT meeting_id, speaker_id AS speaker, color FROM meeting_speaker_colors", [])?
+        voices: sql.query_as<OldVoice>("SELECT id, name, embedding AS print, speech_seconds AS seconds, created_at FROM speaker_profiles WHERE model_version = ?", [sql.text(OUR_VOICES)])?
+        samples: sql.query_as<OldSample>("SELECT profile_id AS voice, meeting_id, speaker_id AS speaker, embedding AS print, speech_seconds AS seconds, created_at FROM speaker_profile_samples WHERE embedding IS NOT NULL AND speech_seconds > 0", [])?
+    }
+}
+
+priv fn keep_old(old: Old) -> Brought needs { sql.Db } fails { sql.Error } {
+    let here = std.Set.new<str>()
+    for m in meetings()? { here.insert(m.id.clone()) }
+    let known = voices()?
+    let own = summary_settings()?
+    let brought = Brought {}
+    sql.tx_write { mut tx =>
+        let new = std.Set.new<str>()
+        for m in old.meetings {
+            if here.contains(m.id) { continue }
+            new.insert(m.id.clone())
+            let _ = tx.exec(sql"INSERT INTO meetings (id, title, created_at, updated_at, folder_path) VALUES (${m.id}, ${m.title}, ${m.created_at}, ${m.updated_at}, ${m.folder_path})")?
+        }
+        for l in old.lines { if new.contains(l.meeting_id) { let _ = tx.exec(sql"INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time) VALUES (${l.id}, ${l.meeting_id}, ${l.transcript}, ${l.timestamp}, ${l.start}, ${l.stop})")? } }
+        for s in old.summaries { if new.contains(s.meeting_id) { let _ = tx.exec(sql"INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result) VALUES (${s.meeting_id}, ${s.status}, ${s.created_at}, ${s.updated_at}, ${s.result})")? } }
+        brought.meetings = new.len()
+        // The voices first, as people refer to them. One with the name of a voice that is here is that one.
+        let ids = std.Map.new<str, str>()
+        for v in old.speakers.voices {
+            if v.print.len() != 4 * PRINT { continue }
+            let id = "$VOICE${v.id}"
+            let there = false
+            for k in known { if k.id == id || std.text.ascii_lower_str(k.name.trim()) == std.text.ascii_lower_str(v.name.trim()) { id = k.id.clone(); there = true } }
+            if !there {
+                let _ = tx.exec(sql"INSERT INTO voices (id, name) VALUES (${id}, ${v.name}) ON CONFLICT(id) DO NOTHING")?
+                brought.voices = brought.voices + 1
+            }
+            let samples: u64 = 0
+            for s in old.speakers.samples {
+                if s.voice != v.id || s.print.len() != 4 * PRINT { continue }
+                let _ = tx.exec(sql"INSERT INTO voice_samples (voice, meeting_id, speaker, print, seconds, created_at) VALUES (${id}, ${s.meeting_id}, ${s.speaker}, ${s.print}, ${s.seconds}, ${s.created_at}) ON CONFLICT DO NOTHING")?
+                samples = samples + 1
+            }
+            // The oldest voices don't know what they were learned from.
+            if samples == 0 { let _ = tx.exec(sql"INSERT INTO voice_samples (voice, meeting_id, speaker, print, seconds, created_at) VALUES (${id}, '', '', ${v.print}, ${v.seconds.max(1.0)}, ${v.created_at}) ON CONFLICT DO NOTHING")? }
+            ids.insert(v.id.clone(), id)
+        }
+        let met = std.Set.new<str>()
+        let colors = std.Map.new<str, Vec<str>>()
+        for by in old.speakers.by {
+            if !new.contains(by.meeting_id) { continue }
+            let speaker = if by.several { "several" } else if by.speaker.is_empty() { "unknown" } else { by.speaker.clone() }
+            let _ = tx.exec(sql"INSERT INTO line_speakers (transcript_id, meeting_id, speaker, sure, checked) VALUES (${by.line}, ${by.meeting_id}, ${speaker}, ${by.sure}, ${by.checked}) ON CONFLICT DO NOTHING")?
+            if by.several || by.speaker.is_empty() || met.contains("${by.meeting_id} $speaker") { continue }
+            met.insert("${by.meeting_id} $speaker")
+            let taken = colors.get(by.meeting_id) ?? []
+            let color = ""
+            for c in old.speakers.colors { if c.meeting_id == by.meeting_id { if c.speaker == speaker { color = c.color.clone() } else { taken.push(c.color.clone()) } } }
+            if color.is_empty() { color = free_color(taken) }
+            taken.push(color.clone())
+            colors.insert(by.meeting_id.clone(), taken)
+            let name = if by.name.trim().is_empty() { speaker.clone() } else { by.name.clone() }
+            let voice = ids.get(by.voice) ?? ""
+            let _ = tx.exec(sql"INSERT INTO meeting_speakers (meeting_id, id, name, color, voice) VALUES (${by.meeting_id}, ${speaker}, ${name}, ${color}, ${voice}) ON CONFLICT DO NOTHING")?
+        }
+    }?
+    if own.provider.is_empty() && !old.settings.provider.is_empty() { save_summary_settings(old.settings)? }
+    brought
+}
+
+/// The numbers in a voice print.
+priv const PRINT: u64 = 512

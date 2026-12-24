@@ -1,0 +1,79 @@
+namespace meetily.voices
+
+/// A voice print that points mostly along one number.
+fn along(which: u64, share: f32) -> Vec<f32> {
+    let out = Vec.filled<f32>(WIDTH, 0.0)
+    out[which] = share
+    out[WIDTH - 1] = std.f32.sqrt(1.0 - share * share)
+    out
+}
+
+fn known(id: str, print: Vec<f32>) -> Known { Known { id: "voice-$id", name: id.clone(), print: print.clone() } }
+
+test "the same voice stays the same speaker and another one is new" {
+    let p = People.new([])
+    assert p.recognize(along(0, 1.0)) == meetily.speech.Speaker { id: "speaker-1", name: "Speaker 1", sure: 1.0 }
+    let again = p.recognize(along(0, 0.9))
+    assert again.id == "speaker-1" && (again.sure - 0.9).abs() < 0.0001
+    assert p.recognize(along(1, 1.0)).name == "Speaker 2"
+    assert p.recognize(along(2, 1.0)).name == "Speaker 3"
+}
+
+test "a remembered voice goes by its name, unless it is hard to say whose it is" {
+    let p = People.new([known("Ann", along(0, 1.0)), known("Bo", along(1, 1.0))])
+    assert p.recognize(along(0, 0.99)).id == "voice-Ann"
+    assert p.recognize(along(2, 1.0)).id == "speaker-1"
+    assert p.recognize(along(1, 0.7)).name == "Bo"
+    // Two that sound alike.
+    let p = People.new([known("Ann", along(0, 1.0)), known("Annie", along(0, 0.99))])
+    assert p.recognize(along(0, 1.0)).id == "speaker-1"
+    // One that is only just like it, but still nobody else's.
+    let p = People.new([known("Ann", along(0, 0.66)), known("Bo", along(0, 0.64))])
+    assert p.recognize(along(0, 1.0)).id == "speaker-1"
+}
+
+test "someone who is speaking already isn't taken for a remembered voice" {
+    let p = People.new([known("Ann", along(0, 0.66))])
+    let ann = along(0, 1.0)
+    p.known.push(Person { id: "speaker-9", name: "Speaker 9", print: ann.clone(), heard: 1 })
+    assert p.recognize(ann).id == "speaker-9"
+}
+
+test "strange sound makes no more than twenty speakers" {
+    let p = People.new([])
+    for i in 0..20 { assert p.recognize(along(i, 1.0)).id == "speaker-${i + 1}" }
+    assert p.recognize(along(20, 1.0)) == meetily.speech.unknown()
+}
+
+test "a short turn goes to the last speaker of the same source" {
+    let p = People.new([known("Ann", along(0, 1.0)), known("Bo", along(1, 1.0))])
+    assert p.who(.System, along(1, 1.0)).name == "Bo"
+    assert p.who(.Microphone, []) == meetily.speech.unknown()
+    assert p.who(.Microphone, along(0, 1.0)).name == "Ann"
+    let short = p.who(.System, [])
+    assert short.name == "Bo" && short.sure == 0.0
+    assert p.who(.Microphone, []).name == "Ann"
+    assert needs_print(.System, ENOUGH) && !needs_print(.System, ENOUGH - 1) && !needs_print(.Together, ENOUGH)
+    assert p.who(.Together, along(0, 1.0)) == meetily.speech.several()
+    assert p.who(.Turns, along(0, 1.0)) == meetily.speech.unknown()
+}
+
+test "the ear hears every 10 ms, and each pitch around its average" {
+    let tone: Vec<f32> = []
+    for i in 0..RATE { tone.push(0.5 * std.f32.sin(0.3 * i.to_f32())) }
+    let ear = Ear.new()
+    let sound = ear.hear(tone)
+    assert sound.len() == 98 * PITCHES
+    for p in 0..PITCHES {
+        let sum: f32 = 0.0
+        for t in 0..98 { sum = sum + sound[t * PITCHES + p] }
+        assert (sum / 98.0).abs() < 0.001
+    }
+    assert ear.hear(tone[0..399]).is_empty()
+}
+
+test "a file that isn't the network is refused" {
+    assert read_weights([])?.tensors.is_empty()
+    assert (try read_weights([0x3a, 0x05, 0x01])) is .Err(_)
+    assert (try read_weights([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])) is .Err(_)
+}

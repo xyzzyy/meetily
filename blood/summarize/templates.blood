@@ -1,0 +1,140 @@
+/// What goes into a report: its sections, and what each should say.
+/// Port of `summary/templates/`, with the same templates.
+namespace meetily.summarize
+
+@derive(std.Json)
+pub struct Template { pub name: str, pub description: str, pub sections: Vec<Section> }
+
+@derive(std.Json)
+pub struct Section {
+    pub title: str
+    pub instruction: str
+    /// How to write each item, often the head of a table.
+    pub item_format: Option<str> = .None
+    pub example_item_format: Option<str> = .None
+}
+
+/// The empty report for the model to fill in.
+pub fn Template.outline(t: Template) -> str {
+    let out = "# <Add Title here>\n\n"
+    for s in t.sections { out.push("**${s.title}**\n\n") }
+    out
+}
+
+pub fn Template.instructions(t: Template) -> str {
+    let out = "- **For the main title (`# [AI-Generated Title]`):** Analyze the entire transcript and create a concise, descriptive title for the meeting.\n"
+    for s in t.sections {
+        out.push("- **For the '${s.title}' section:** ${s.instruction}.\n")
+        let format = if s.item_format.is_some() { s.item_format.clone() } else { s.example_item_format.clone() }
+        if format is .Some(f) { out.push("  - Items in this section should follow the format: `$f`.\n") }
+    }
+    out
+}
+
+/// The templates by id: the ones that come with the app, and `*.json` files in `folder`. A file
+/// with the name of a built-in template replaces it, and a file that can't be used is left out.
+pub fn templates(folder: str) -> Vec<(str, Template)> needs { std.sys.Fs } {
+    let all = built_in()
+    let files: Vec<str> = []
+    let found = (try std.sys.Fs.list(folder)).ok() ?? []
+    for entry in found { if entry.name.ends_with(".json") { files.push(entry.name.clone()) } }
+    files.sort()
+    for file in files {
+        let id = file[0..file.len() - 5].clone()
+        let own = try { std.json.decode<Template>(std.sys.Fs.read_text(std.path.join(folder, file))?)? } catch { _ => continue }
+        if own.name.is_empty() || own.sections.is_empty() { continue }
+        let known = false
+        for i in 0..all.len() {
+            if all[i].0 == id {
+                all[i].1 = own.clone()
+                known = true
+            }
+        }
+        if !known { all.push((id, move own)) }
+    }
+    all
+}
+
+pub fn built_in() -> Vec<(str, Template)> {
+    [
+        ("standard_meeting", Template {
+            name: "Standard Meeting Notes"
+            description: "A standard template for general meetings, focusing on key outcomes and actions."
+            sections: [
+                Section { title: "Summary", instruction: "Provide a brief, one-paragraph executive summary of the entire meeting." }
+                Section { title: "Key Decisions", instruction: "List the most important decisions made during the meeting." }
+                Section { title: "Action Items", instruction: "List all assigned tasks with their owners and due date. In Reference Transcript Segment, include the supporting transcript words or a brief description of the supporting statement. Do not put timestamps in this column. In Segment Time stamp, include one transcript timestamp range in [MM:SS-MM:SS] format. Use the times supplied with the transcript; if no time is supplied, write Not specified. Do not repeat the timestamp in the task or reference text. Keep the supporting text and timestamp in their separate columns.", item_format: .Some("| **Owner** | Task | Due | Reference Transcript Segment | Segment Time stamp |\n| --- | --- | --- | --- | --- |") }
+                Section { title: "Discussion Highlights", instruction: "Summarize the main topics of discussion, key arguments, and important insights." }
+            ]
+        }),
+        ("daily_standup", Template {
+            name: "Daily Standup"
+            description: "Time-boxed daily updates for engineering/product teams."
+            sections: [
+                Section { title: "Date", instruction: "YYYY-MM-DD" }
+                Section { title: "Attendees", instruction: "List of participants present" }
+                Section { title: "Yesterday", instruction: "What I completed yesterday (short bullets)", item_format: .Some("| **Owner** | **Completed Work** |\n| --- | --- |") }
+                Section { title: "Today", instruction: "Planned work for today (short bullets)", item_format: .Some("| **Owner** | **Planned Work** |\n| --- | --- |") }
+                Section { title: "Blockers", instruction: "Any impediments and owner if known", item_format: .Some("| **Owner** | **Blocker** | Impact |\n| --- | --- | --- |") }
+                Section { title: "Notes", instruction: "Optional quick notes or announcements" }
+            ]
+        }),
+        ("project_sync", Template {
+            name: "Project Sync / Status Update"
+            description: "Weekly or bi-weekly project status meeting focusing on milestones and risks."
+            sections: [
+                Section { title: "Meeting Date & Time", instruction: "Date, start/end time, facilitator name" }
+                Section { title: "Attendees", instruction: "List attendees and their roles" }
+                Section { title: "Milestones & Status", instruction: "Current milestones with status and estimated completion date", item_format: .Some("| **Milestone** | **Status** | **ETA** |\n| --- | --- | --- |") }
+                Section { title: "Progress Summary", instruction: "Short paragraph summarizing progress since last sync meeting" }
+                Section { title: "Top Risks & Mitigations", instruction: "List top risks with impact level, mitigation plan, and owner", item_format: .Some("| **Risk** | **Impact** | **Mitigation** | **Owner** |\n| --- | --- | --- | --- |") }
+                Section { title: "Key Decisions", instruction: "Decisions made in this meeting with rationale and timestamp", item_format: .Some("| **Decision** | **Rationale** | **Timestamp** |\n| --- | --- | --- |") }
+                Section { title: "Action Items", instruction: "Tasks with owners, due dates, priority, and status", item_format: .Some("| **Owner** | **Task** | **Due Date** | **Priority** | **Status** |\n| --- | --- | --- | --- | --- |") }
+                Section { title: "Related Documents", instruction: "Links to relevant documents, tickets, or designs discussed", item_format: .Some("| **Document Title** | **URL** | **Type** |\n| --- | --- | --- |") }
+            ]
+        }),
+        ("retrospective", Template {
+            name: "Retrospective (Agile)"
+            description: "Sprint retrospective template for continuous improvement."
+            sections: [
+                Section { title: "Sprint", instruction: "Sprint name/number and date range" }
+                Section { title: "Attendance", instruction: "List of participants" }
+                Section { title: "Start Doing", instruction: "Actions or experiments to start next sprint", item_format: .Some("| **Idea** | **Proposer** |\n| --- | --- |") }
+                Section { title: "Stop Doing", instruction: "Practices to stop", item_format: .Some("| **Practice** | **Reason** |\n| --- | --- |") }
+                Section { title: "Continue Doing", instruction: "Practices to continue", item_format: .Some("| **Practice** | **Notes** |\n| --- | --- |") }
+                Section { title: "Action Items", instruction: "Concrete experiments with owners and success metrics", item_format: .Some("| **Owner** | **Task** | **Due Date** | **Success Metric** |\n| --- | --- | --- | --- |") }
+                Section { title: "Notes & Votes", instruction: "Summary and top-voted items" }
+            ]
+        }),
+        ("sales_marketing_client_call", Template {
+            name: "Client / Sales Meeting"
+            description: "Capture client goals, deliverables, and next steps."
+            sections: [
+                Section { title: "Meeting Metadata", instruction: "Date, time, location/modality, account manager" }
+                Section { title: "Attendees", instruction: "Client and vendor attendees with roles" }
+                Section { title: "Client Goals & Success Criteria", instruction: "What the client wants to achieve and how success will be measured" }
+                Section { title: "Agreed Deliverables", instruction: "Deliverables, owners, and due dates", item_format: .Some("| **Deliverable** | **Owner** | **Due Date** |\n| --- | --- | --- |") }
+                Section { title: "Commercial Terms Discussed", instruction: "Pricing, SLAs, payment terms or contract items discussed" }
+                Section { title: "Risks & Concerns", instruction: "Client concerns, blockers, or escalation items", item_format: .Some("| **Concern** | **Impact** | **Owner** |\n| --- | --- | --- |") }
+                Section { title: "Next Steps", instruction: "Actions, owners, and due dates", item_format: .Some("| **Owner** | **Action** | **Due Date** |\n| --- | --- | --- |") }
+            ]
+        }),
+        ("psychatric_session", Template {
+            name: "Psychiatric Session Note (SOAP + AI Hybrid)"
+            description: "AI-assisted psychiatric progress note template based on SOAP, with clinical metadata and AI summary."
+            sections: [
+                Section { title: "Session Metadata", instruction: "Patient initials/ID, session date, provider, session type, duration (HIPAA-sensitive)" }
+                Section { title: "AI Session Summary", instruction: "One-line takeaway and one-paragraph executive summary (AI-generated). Include confidence score." }
+                Section { title: "Subjective (S)", instruction: "Patient's self-reported mood, symptoms, sleep, appetite, stressors" }
+                Section { title: "Objective (O)", instruction: "Observable findings: affect, speech, behavior, orientation, vitals if relevant" }
+                Section { title: "Assessment (A)", instruction: "Diagnostic impression, risk assessment (SI/HI), progress vs treatment goals" }
+                Section { title: "Plan (P)", instruction: "Interventions, medication changes, referrals, therapy tasks and follow-up", item_format: .Some("| **Intervention** | **Owner** | **Frequency** | **Follow-up Date** |\n| --- | --- | --- | --- |") }
+                Section { title: "Medications", instruction: "Current medications, doses, changes, and rationale", item_format: .Some("| **Medication** | **Dose** | **Route** | **Start/Change Date** |\n| --- | --- | --- | --- |") }
+                Section { title: "Diagnoses (DSM/ICD)", instruction: "List diagnostic codes and working diagnosis", item_format: .Some("| **Code** | **System** | **Diagnosis** |\n| --- | --- | --- |") }
+                Section { title: "Safety & Risk Management", instruction: "Safety plan, emergency contacts, hospitalization considerations" }
+                Section { title: "Next Appointment", instruction: "Date, time and modality of next session" }
+                Section { title: "Audit Trail", instruction: "Human review flag, reviewer name and timestamp, AI version" }
+            ]
+        }),
+    ]
+}

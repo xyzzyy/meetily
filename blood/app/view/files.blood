@@ -1,0 +1,96 @@
+/// Draws the work on audio files.
+namespace meetily.view
+
+/// What is being done with a file, or the button to import one.
+priv fn file_work(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let .Some(w) = s.desk.now.work else {
+        ui.kit.button(mut v, "import", "Import a recording", ui.kit.ButtonStyle { fill: true }, look, meetily.app.Msg.Ask(.Import))
+        return
+    }
+    if w.stage is .Choosing { return }
+    let t = colors(look)
+    let card = v.style(ui.Style { bg: .Some(t.bg), radius: 8.0, pad: ui.Insets.all(12.0), border_w: 1.0, border: .Some(t.border) })
+    let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    v.col("file", ui.Box { gap: 8.0, style: card }) { mut v =>
+        v.text_box("what", if w.meeting.is_empty() { "Importing ${w.title}" } else if w.stage is .Voices { "Listening to the speakers: ${s.title_of(w.meeting)}" } else { "Transcribing again: ${s.title_of(w.meeting)}" }, .Fill, .Hug, name)
+        v.text_box("stage", match w.stage {
+            .Copying => "Copying the file…"
+            .Waiting => "Waiting for the recording to end…"
+            .Voices => "${(w.done * 100.0).to_u64()}% heard"
+            .Listening => "${(w.done * 100.0).to_u64()}% transcribed"
+            _ => "Getting the model ready…"
+        }, .Fill, .Hug, faint)
+        ui.kit.progress_bar(mut v, "done", w.done, 0.0, look)
+        ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle { fill: true }, look, meetily.app.Msg.File(.Cancel))
+    }
+}
+
+priv fn import_dialog(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let choosing = s.desk.now.work.is_some()
+    ui.kit.dialog(mut v, "import", s.ask is .Import, "Import a recording", look, meetily.app.Msg.Ask(.Nothing)) { mut v =>
+        v.text_box("about", "Makes a meeting out of an audio or video file. The file stays where it is, and the meeting gets a copy.", .Fill, .Hug, words)
+        if !s.problem.is_empty() { ui.kit.callout(mut v, "problem", .Danger, "", s.problem, look) }
+        file_fields(look, s.desk, choosing, words, mut v)
+        ear(s, words, mut v)
+        choices(look, mut v, "Import", .Primary, choosing || std.text.trim(s.desk.path.value).is_empty(), .File(.Import))
+    }
+    ui.kit.dialog(mut v, "again", s.ask is .Again, "Transcribe again", look, meetily.app.Msg.Ask(.Nothing)) { mut v =>
+        v.text_box("about", "Listens to the recording once more and replaces the transcript. You can go back to the old one afterwards. The summary stays as it is.", .Fill, .Hug, words)
+        ear(s, words, mut v)
+        choices(look, mut v, "Transcribe again", .Primary, choosing, .File(.Again))
+    }
+}
+
+/// What happens with a file that is dragged over the window.
+priv fn drop_dialog(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    ui.kit.dialog(mut v, "drop", s.dragging, "Drop the file to import it", s.look(), meetily.app.Msg.Ask(s.ask)) { mut v =>
+        v.text_box("kinds", "Meetily can read ${std.text.join(meetily.files.kinds(), ", ")}.", .Fill, .Hug, words)
+    }
+}
+
+priv fn file_fields(look: ui.tokens.Theme, d: meetily.app.Desk, choosing: bool, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    v.text("file_label", "File", words)
+    v.row("file", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.col("typed", ui.Box {}) { mut v => ui.kit.field(mut v, "path", "Where it is", d.path, look) { move c => meetily.app.Msg.File(.Path(move c)) } }
+        ui.kit.button(mut v, "choose", "Choose…", ui.kit.ButtonStyle { disabled: choosing }, look, meetily.app.Msg.File(.Choose))
+    }
+    v.text("name_label", "Name of the meeting", words)
+    ui.kit.field(mut v, "name", "The file's name", d.name, look) { move c => meetily.app.Msg.File(.Name(move c)) }
+}
+
+/// The model and the language that are used, and where to change them. With several models there is
+/// a choice.
+priv fn ear(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let several = s.speech.shelf.installed.len() > 1
+    if several {
+        v.text("who", "Model", words)
+        v.scroll("models", ui.Box { h: .Fixed(std.num.min(s.speech.shelf.installed.len(), 4).to_f32() * 30.0), gap: 4.0 }) { mut v =>
+            for m in meetily.transcribe.models() {
+                if s.speech.shelf.installed.contains(m.id) { ui.kit.radio_row(mut v, m.id, m.name, s.desk.model == m.id, meetily.app.Msg.File(.Model(m.id.clone())), look) }
+            }
+        }
+    }
+    v.row("ear", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("model", if s.speech.shelf.model.is_empty() { "No model yet" } else if several { "Spoken language: ${s.language_name()}" } else { "${s.speech_model()}. ${s.language_name()}." }, .Fill, .Hug, words)
+        ui.kit.button(mut v, "change", "Change", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Ask(.Speech))
+    }
+}
+
+/// What can be done with the transcript of the open meeting.
+priv fn transcript_orders(s: meetily.app.State, o: meetily.app.Open, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(colors(look).muted) })
+    v.row("orders", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+        v.text_box("count", if o.lines.len() == 1 { "1 line" } else { "${o.lines.len()} lines" }, .Fill, .Hug, faint)
+        ui.kit.button(mut v, "copy", if s.copied == .Some(.Transcript) { "Copied" } else { "Copy" }, ui.kit.ButtonStyle { disabled: o.lines.is_empty() }, look, meetily.app.Msg.Copy(.Transcript))
+        ui.kit.button(mut v, "people", "Speakers", ui.kit.ButtonStyle { disabled: o.lines.is_empty() }, look, meetily.app.Msg.Ask(.People))
+        // There is no room for both, and the comparison has the other one too.
+        if o.earlier { ui.kit.button(mut v, "compare", "Compare", ui.kit.ButtonStyle {}, look, meetily.app.Msg.File(.Compare)) }
+        else if o.meeting.folder_path.is_some() { ui.kit.button(mut v, "again", "Transcribe again", ui.kit.ButtonStyle { disabled: s.desk.now.work.is_some() }, look, meetily.app.Msg.Ask(.Again)) }
+    }
+    ui.kit.divider_h(mut v, "under", look)
+}

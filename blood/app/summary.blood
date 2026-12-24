@@ -1,0 +1,375 @@
+/// The window's side of writing reports.
+namespace meetily.app
+
+/// Who writes the reports, and how.
+pub struct Writer {
+    /// The thread that writes, as last reported.
+    pub now: meetily.summarize.Status = meetily.summarize.Status {}
+    pub settings: meetily.store.SummarySettings = meetily.store.SummarySettings {}
+    pub templates: Vec<(str, meetily.summarize.Template)> = []
+    /// The id of the one in use.
+    pub template: str = "standard_meeting"
+    /// A code, or empty for the language of the meeting.
+    pub language: str = ""
+    /// The one for the open meeting, or empty to use `language`.
+    pub own_language: str = ""
+    /// Whether every recording gets a report.
+    pub automatic: bool = false
+    pub page: Page = .Overview
+    /// The models of the provider, once it was asked.
+    pub found: Vec<str> = []
+    pub searching: bool = false
+    /// Whether it answered when it was tried.
+    pub works: bool = false
+    /// The text fields. The key is only shown while it is typed.
+    pub key: ui.TextField = ui.TextField {}
+    pub address: ui.TextField = ui.TextField {}
+    pub model: ui.TextField = ui.TextField {}
+    pub longest: ui.TextField = ui.TextField {}
+    pub temperature: ui.TextField = ui.TextField {}
+    pub top_p: ui.TextField = ui.TextField {}
+    pub context: ui.TextField = ui.TextField {}
+}
+
+/// The parts of the dialog.
+@derive(Copy, Eq)
+pub enum Page { Overview, Provider, Template, Language, OwnLanguage }
+
+@derive(Copy, Eq)
+pub enum Entry { Key, Address, Model, Longest, Temperature, TopP, Context }
+
+pub enum Summarize {
+    /// Write a report about the open meeting.
+    Write
+    Stop
+    Page(Page)
+    Provider(meetily.summarize.Provider)
+    Type(Entry, ui.FieldChange)
+    /// Ask the provider which models it has.
+    Find
+    /// Ask it something small.
+    Try
+    /// Have Ollama download `OLLAMA_MODEL`.
+    Pull
+    CancelPull
+    /// Use this model of the provider.
+    Pick(str)
+    ForgetKey
+    Template(str)
+    /// For all meetings, or for the open one on its page.
+    Language(str)
+    Automatic
+}
+
+/// What to start with, as in the Rust app.
+pub const OLLAMA_MODEL: str = "gemma3:1b"
+
+pub fn Writer.provider(w: Writer) -> meetily.summarize.Provider { meetily.summarize.provider(w.settings.provider) }
+
+/// The model in use, or nothing.
+pub fn Writer.model_id(w: Writer) -> str { if w.provider() is .Local { w.now.shelf.model.clone() } else { w.settings.model.clone() } }
+
+/// The model in use, in words for the user.
+pub fn Writer.model_title(w: Writer) -> str {
+    let id = w.model_id()
+    if id.is_empty() { return "No model yet" }
+    if w.provider() is .Local { for m in meetily.summarize.library("").models { if m.id == id { return m.name.clone() } } }
+    "${w.provider().name()}, $id"
+}
+
+pub fn Writer.template_name(w: Writer) -> str {
+    for t in w.templates { if t.0 == w.template { return t.1.name.clone() } }
+    ""
+}
+
+/// Whether there is a model to write with.
+pub fn Writer.ready(w: Writer) -> bool { !w.model_id().is_empty() }
+
+pub fn Writer.has_key(w: Writer) -> bool { !w.access().key.is_empty() }
+
+/// Whether the window must keep asking for news.
+fn Writer.busy(w: Writer) -> bool { w.searching || w.now.pull.is_some() || !w.now.writing.is_empty() || w.now.shelf.download.is_some() }
+
+/// How far the report of this meeting is, if it is getting one.
+pub fn Writer.progress(w: Writer, meeting: str) -> Option<meetily.summarize.Progress> {
+    for p in w.now.writing { if p.meeting == meeting { return .Some(p.clone()) } }
+    .None
+}
+
+/// The name under which the last model of a provider is remembered.
+pub fn model_name(p: meetily.summarize.Provider) -> str { "summary model ${p.id()}" }
+
+pub fn Writer.access(w: Writer) -> meetily.summarize.Access {
+    let p = w.provider()
+    let model = w.model_id()
+    let s = w.settings
+    match p {
+        .Local => meetily.summarize.Access { provider: p, model }
+        .Ollama => meetily.summarize.Access { provider: p, model, address: s.ollama_address.clone() }
+        .OpenAi => meetily.summarize.Access { provider: p, model, key: s.openai_key.clone() }
+        .Claude => meetily.summarize.Access { provider: p, model, key: s.claude_key.clone() }
+        .Groq => meetily.summarize.Access { provider: p, model, key: s.groq_key.clone() }
+        .OpenRouter => meetily.summarize.Access { provider: p, model, key: s.openrouter_key.clone() }
+        .Custom => {
+            let c = s.service()
+            meetily.summarize.Access { provider: p, model, key: c.api_key.clone() ?? "", address: c.endpoint.clone(), max_tokens: c.max_tokens, temperature: c.temperature, top_p: c.top_p }
+        }
+    }
+}
+
+fn Writer.take(mut w: Writer, move news: meetily.summarize.Status) {
+    if news.listed is .Some(l) && (w.searching || w.now.pull.is_some()) {
+        w.searching = false
+        if l.provider == w.provider() {
+            w.found = l.models.clone()
+            w.works = l.works
+            news.problem = if l.problem.is_empty() && l.models.is_empty() && !l.works { "${l.provider.name()} has no models." } else { l.problem.clone() }
+        }
+    }
+    w.now = move news
+}
+
+/// Loads what was chosen the last time.
+priv fn remember(mut s: State) needs { sql.Db } fails { sql.Error } {
+    s.writer.settings = meetily.store.summary_settings()?
+    let template = meetily.store.preference("summary template")?
+    for t in s.writer.templates { if t.0 == template { s.writer.template = template.clone() } }
+    s.writer.language = meetily.store.preference("summary language")?
+    s.writer.automatic = meetily.store.preference("summary automatic")? == "yes"
+}
+
+priv fn order_writer(mut s: State, move o: ModelAct) needs { meetily.summarize.Reports, sql.Db } fails { sql.Error } {
+    match move o {
+        .Use(id) => {
+            meetily.summarize.Reports.order(.Choose(id.clone()))
+            use_model(mut s, id)?
+        }
+        .Get(id) => meetily.summarize.Reports.order(.Install(id))
+        .Cancel => meetily.summarize.Reports.order(.CancelInstall)
+        .Remove(id) => meetily.summarize.Reports.order(.Remove(id))
+    }
+}
+
+priv fn use_model(mut s: State, id: str) needs { sql.Db } fails { sql.Error } {
+    let p = s.writer.provider()
+    s.writer.settings.provider = p.id()
+    s.writer.settings.model = id.clone()
+    if p is .Custom {
+        let c = s.writer.settings.service()
+        c.model = id.clone()
+        s.writer.settings.custom = std.json.encode(c)
+    }
+    meetily.store.prefer(model_name(p), id)?
+    meetily.store.save_summary_settings(s.writer.settings)?
+}
+
+priv fn summarize(mut s: State, move o: Summarize) needs { meetily.summarize.Reports, sql.Db } fails { sql.Error } {
+    match move o {
+        .Write => {
+            let .Some(id) = s.open_id() else { return }
+            if s.writer.ready() {
+                s.ask = .Nothing
+                write(s, id)?
+                s.writer.take(meetily.summarize.Reports.news())
+            } else {
+                s.ask = .Summary
+                s.writer.page = .Provider
+                show_provider(mut s.writer)
+            }
+        }
+        .Stop => if s.open_id() is .Some(id) {
+            meetily.summarize.Reports.order(.Stop(id))
+            s.writer.take(meetily.summarize.Reports.news())
+        }
+        .Page(page) => {
+            // What was typed counts without another button.
+            if s.writer.page is .Provider && !keep_fields(mut s)? { return }
+            s.writer.page = page
+            show_provider(mut s.writer)
+        }
+        .Provider(p) => {
+            if !keep_fields(mut s)? { return }
+            s.writer.settings.provider = p.id()
+            s.writer.settings.model = meetily.store.preference(model_name(p))?
+            meetily.store.save_summary_settings(s.writer.settings)?
+            show_provider(mut s.writer)
+        }
+        .Type(entry, change) => {
+            match entry {
+                .Key => { let _ = s.writer.key.apply_change(change) }
+                .Address => { let _ = s.writer.address.apply_change(change) }
+                .Model => { let _ = s.writer.model.apply_change(change) }
+                .Longest => { let _ = s.writer.longest.apply_change(change) }
+                .Temperature => { let _ = s.writer.temperature.apply_change(change) }
+                .TopP => { let _ = s.writer.top_p.apply_change(change) }
+                .Context => { let _ = s.writer.context.apply_change(change) }
+            }
+        }
+        .Find => {
+            if !keep_fields(mut s)? { return }
+            s.writer.searching = true
+            meetily.summarize.Reports.order(.List(s.writer.access()))
+        }
+        .Try => {
+            if !keep_fields(mut s)? { return }
+            s.writer.works = false
+            s.writer.searching = true
+            meetily.summarize.Reports.order(.Try(s.writer.access()))
+        }
+        .Pull => {
+            if !keep_fields(mut s)? { return }
+            meetily.summarize.Reports.order(.Pull(meetily.summarize.Access { model: OLLAMA_MODEL, ..s.writer.access() }))
+            s.writer.take(meetily.summarize.Reports.news())
+        }
+        .CancelPull => {
+            meetily.summarize.Reports.order(.CancelPull)
+            s.writer.take(meetily.summarize.Reports.news())
+        }
+        .Pick(id) => {
+            s.writer.model.set(id)
+            let _ = keep_fields(mut s)?
+        }
+        .ForgetKey => {
+            s.writer.key.set("")
+            set_key(mut s.writer.settings, s.writer.provider(), "")
+            meetily.store.save_summary_settings(s.writer.settings)?
+        }
+        .Template(id) => {
+            s.writer.template = id.clone()
+            s.writer.page = .Overview
+            meetily.store.prefer("summary template", id)?
+        }
+        .Language(code) => {
+            if s.writer.page is .OwnLanguage && s.open_id() is .Some(id) {
+                meetily.store.prefer(own_language(id), code)?
+                s.writer.own_language = move code
+            } else {
+                meetily.store.prefer("summary language", code)?
+                s.writer.language = move code
+            }
+            s.writer.page = .Overview
+        }
+        .Automatic => {
+            s.writer.automatic = !s.writer.automatic
+            meetily.store.prefer("summary automatic", if s.writer.automatic { "yes" } else { "" })?
+        }
+    }
+}
+
+/// The name under which the language for one meeting is remembered.
+pub fn own_language(meeting: str) -> str { "summary language $meeting" }
+
+/// Fills the fields for the provider in use.
+priv fn show_provider(mut w: Writer) {
+    w.key.set("")
+    w.found = []
+    w.searching = false
+    w.address.set(w.access().address)
+    w.model.set(w.settings.model)
+    w.works = false
+    let a = w.access()
+    w.longest.set(if a.max_tokens is .Some(n) { "$n" } else { "" })
+    w.temperature.set(if a.temperature is .Some(x) { "$x" } else { "" })
+    w.top_p.set(if a.top_p is .Some(x) { "$x" } else { "" })
+}
+
+/// A number from `least` to `most`, nothing when the field is empty, or `false`.
+fn number(text: str, least: f64, most: f64) -> (Option<f64>, bool) {
+    if text.trim().is_empty() { return (.None, true) }
+    let x = try { std.num.parse_f64(text.trim().replace(",", "."))? } catch { _ => return (.None, false) }
+    if x >= least && x <= most { (.Some(x), true) } else { (.None, false) }
+}
+
+/// Saves what is in the fields about the provider. Returns false when something in them can't be.
+priv fn keep_fields(mut s: State) -> bool needs { sql.Db } fails { sql.Error } {
+    let p = s.writer.provider()
+    if p is .Local { return true }
+    let (longest, whole) = number(s.writer.longest.value, 1.0, 1_000_000.0)
+    let (temperature, warm) = number(s.writer.temperature.value, 0.0, 2.0)
+    let (top_p, likely) = number(s.writer.top_p.value, 0.0, 1.0)
+    if p is .Custom && !(whole && warm && likely) {
+        s.problem = if !whole { "The most tokens must be a number from 1 on." } else if !warm { "The temperature must be from 0 to 2." } else { "Top P must be from 0 to 1." }
+        return false
+    }
+    let key = s.writer.key.value.trim()
+    if !key.is_empty() {
+        set_key(mut s.writer.settings, p, key)
+        s.writer.key.set("")
+    }
+    let address = s.writer.address.value.trim()
+    if p is .Ollama { s.writer.settings.ollama_address = address.clone() }
+    if p is .Custom {
+        let c = s.writer.settings.service()
+        c.endpoint = address.clone()
+        c.max_tokens = if longest is .Some(n) { .Some(n.to_u64()) } else { .None }
+        c.temperature = temperature
+        c.top_p = top_p
+        s.writer.settings.custom = std.json.encode(c)
+    }
+    use_model(mut s, s.writer.model.value.trim())?
+    true
+}
+
+priv fn set_key(mut settings: meetily.store.SummarySettings, p: meetily.summarize.Provider, key: str) {
+    match p {
+        .OpenAi => settings.openai_key = key.clone()
+        .Claude => settings.claude_key = key.clone()
+        .Groq => settings.groq_key = key.clone()
+        .OpenRouter => settings.openrouter_key = key.clone()
+        .Custom => {
+            let c = settings.service()
+            c.api_key = if key.is_empty() { .None } else { .Some(key.clone()) }
+            settings.custom = std.json.encode(c)
+        }
+        .Local | .Ollama => {}
+    }
+}
+
+/// Orders a report about a saved meeting.
+priv fn write(s: State, id: str) needs { meetily.summarize.Reports, sql.Db } fails { sql.Error } {
+    let own = meetily.store.preference(own_language(id))?
+    let language = if own.is_empty() { s.writer.language } else { own }
+    let lines: Vec<meetily.summarize.Line> = []
+    let people = meetily.store.people(id)?
+    for l in meetily.store.transcript(id)? {
+        // A guess about who it was would end up as a fact in the summary.
+        let name = if l.checked { name_in(people, l.speaker).0 } else { "" }
+        lines.push(meetily.summarize.Line { text: if name.is_empty() { l.transcript.clone() } else { "$name: ${l.transcript}" }, start: l.audio_start_time, end: l.audio_end_time })
+    }
+    for t in s.writer.templates {
+        if t.0 != s.writer.template { continue }
+        meetily.summarize.Reports.order(.Write(meetily.summarize.Request {
+            meeting: id.clone(), lines, template: t.1.clone(), earlier: meetily.store.summary_json(id)?, access: s.writer.access()
+            language: if language.is_empty() { .None } else { .Some(language.clone()) }
+            context: if s.open_id() == .Some(id.clone()) { s.writer.context.value.clone() } else { "" }
+        }))
+        return
+    }
+}
+
+/// Saves the reports that are finished, and shows the one about the open meeting.
+priv fn collect(mut s: State) needs { sql.Db, std.sys.Clock } {
+    for done in std.mem.replace(mut s.writer.now.done, []) {
+        let title = meetily.store.title(done.meeting) ?? ""
+        let .Some(report) = done.report else {
+            s.problem = "Couldn't summarize $title. ${done.problem}"
+            continue
+        }
+        try {
+            if !meetily.store.save_summary(done.meeting, report.saved, done.text, (done.provider.id(), done.model.clone()))? { continue }
+            // A name that the user chose is better than any other.
+            if report.title is .Some(better) && is_default_title(title) {
+                let _ = meetily.store.rename(done.meeting, better)?
+                title = better.clone()
+                refresh(mut s)?
+            }
+            if s.open_id() == .Some(done.meeting.clone()) {
+                if move s.open.take() is .Some(o) { s.open = .Some(Open { meeting: meetily.store.Meeting { title: title.clone(), ..o.meeting }, ..o }) }
+                show_report(mut s, done.meeting, meetily.store.summary(done.meeting)? ?? "")
+            }
+        } catch { e => s.problem = "The summary of $title is written, but it couldn't be saved: $e" }
+    }
+}
+
+/// Whether the name is the one that a recording gets, as in `Meeting 23 Dec 2026, 14:05`.
+fn is_default_title(title: str) -> bool { title.len() == 26 && title.starts_with("Meeting ") && title[19..21] == ", " && title[23..24] == ":" }

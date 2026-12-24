@@ -1,0 +1,8 @@
+/// Tells voices apart, and knows the ones it has been taught.
+Package {
+    name: "meetily.voices"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Clock, .Env, .Stdio]
+    deps: [Dep { name: "meetily.speech", allow_ffi: true }]
+}

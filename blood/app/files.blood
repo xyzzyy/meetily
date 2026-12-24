@@ -1,0 +1,330 @@
+/// The window's side of importing files and transcribing a meeting again.
+namespace meetily.app
+
+pub struct Desk {
+    /// The work as last reported.
+    pub now: meetily.files.Status = meetily.files.Status {}
+    /// The file to import, and the name that its meeting gets.
+    pub path: ui.TextField = ui.TextField {}
+    pub name: ui.TextField = ui.TextField {}
+    /// The model that listens.
+    pub model: str = ""
+    /// Recordings to listen to again, and meetings that get a summary after that.
+    next: Vec<Next> = []
+    to_summarize: Vec<str> = []
+}
+
+/// With a `person`, the recording is only listened to for how they sound.
+struct Next { meeting: str, folder: str, person: str }
+
+pub enum FileAct {
+    Choose
+    Path(ui.FieldChange)
+    Name(ui.FieldChange)
+    /// Files that were dropped on the window, by path or address.
+    Dropped(Vec<str>)
+    Model(str)
+    Import
+    /// Transcribe the open meeting again.
+    Again
+    /// Show what the last new transcript changed, or stop that.
+    Compare
+    /// Put the transcript before the last one back, or return from it.
+    Swap
+    Cancel
+}
+
+priv fn files(mut s: State, move act: FileAct) needs { meetily.files.Files, meetily.record.Recording, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    match move act {
+        .Choose => meetily.files.Files.order(.Choose)
+        .Path(c) => {
+            let _ = s.desk.path.apply_change(c)
+            s.desk.name.set(name_of(s.desk.path.value))
+        }
+        .Name(c) => { let _ = s.desk.name.apply_change(c) }
+        .Dropped(paths) => {
+            let .Some(path) = playable(paths) else {
+                s.problem = "Meetily can't import that. It can read ${std.text.join(meetily.files.kinds(), ", ")}."
+                return
+            }
+            if s.desk.now.work.is_some() {
+                s.problem = "Meetily is still busy with another file. Drop this one again when that is done."
+                return
+            }
+            bring_up(mut s, .Import)
+            s.desk.path.set(path)
+            s.desk.name.set(name_of(path))
+        }
+        .Model(id) => s.desk.model = move id
+        .Import => {
+            let path = clean_path(s.desk.path.value)
+            if let_in(mut s) {
+                s.problem = meetily.files.unusable(path)
+                if !s.problem.is_empty() { return }
+                let typed = s.desk.name.value.trim()
+                meetily.files.Files.order(.Import(meetily.files.Import { path, title: if typed.is_empty() { name_of(path) } else { typed }, ear: s.ear(s.desk.model) }))
+                s.desk.path.set("")
+                s.desk.name.set("")
+                s.ask = .Nothing
+            }
+        }
+        .Again => {
+            if s.open is .Some(o) && o.meeting.folder_path is .Some(folder) && let_in(mut s) {
+                meetily.files.Files.order(.Again(meetily.files.Again { meeting: o.meeting.id.clone(), folder: folder.clone(), ear: s.ear_again(s.desk.model, o.meeting.id)? }))
+                s.ask = .Nothing
+            }
+        }
+        .Compare => {
+            let shown = s.changes.is_some()
+            s.changes = .None
+            if !shown && s.open_id() is .Some(id) && meetily.store.earlier_transcript(id)? is .Some(before) {
+                let c = compare(flowing(before), flowing(meetily.store.transcript(id)?))
+                c.before.model = meetily.store.preference(earlier_model(id))?
+                c.now.model = meetily.store.preference(own_model(id))?
+                s.changes = .Some(move c)
+            }
+        }
+        .Swap => {
+            let .Some(id) = s.open_id() else { return }
+            s.changes = .None
+            if meetily.store.swap_transcript(id)? {
+                wrote(id, meetily.store.preference(earlier_model(id))?)?
+                rewrite_folder(mut s, id)?
+            }
+        }
+        .Cancel => meetily.files.Files.order(.Cancel)
+    }
+    s.desk.now = meetily.files.Files.news()
+}
+
+/// Whether there is a model to work with. If not, the window shows where to get one.
+priv fn let_in(mut s: State) -> bool {
+    if !s.speech.shelf.model.is_empty() { return true }
+    s.ask = .Speech
+    s.problem = "Download a model first."
+    false
+}
+
+priv fn State.ear(s: State, model: str) -> meetily.files.Ear {
+    let model = if s.speech.shelf.installed.contains(model) { model } else { s.speech.shelf.model.clone() }
+    meetily.files.Ear { language: meetily.transcribe.heard_as(model, s.speech.language), model, speakers: s.tells_speakers(), known: s.known() }
+}
+
+/// The same for a meeting that is there. If it has speakers they are kept.
+priv fn State.ear_again(s: State, model: str, meeting: str) -> meetily.files.Ear needs { sql.Db } fails { sql.Error } {
+    let has = !meetily.store.people(meeting)?.is_empty()
+    meetily.files.Ear { speakers: s.tells_speakers() && !has, ..s.ear(model) }
+}
+
+/// A path as people paste it: with quotes, or as the address that a file manager copies.
+priv fn clean_path(typed: str) -> str {
+    let path = typed.trim()
+    for mark in ["\"", "'"] {
+        if path.len() > 1 && path.starts_with(mark) && path.ends_with(mark) { return path[1..path.len() - 1].clone() }
+    }
+    if path.starts_with("file://") {
+        let out = ""
+        std.enc.push_percent_decode_lossy(mut out, path[7..path.len()])
+        // `/C:/Users` for a drive.
+        path = if std.os.windows() && out.len() > 2 && out.byte(2) == ':' { out[1..out.len()].clone() } else { move out }
+    }
+    if std.os.windows() { path.replace("\\", "/") } else { path }
+}
+
+/// The first of the files that has sound.
+priv fn playable(paths: Vec<str>) -> Option<str> {
+    for p in paths {
+        let path = clean_path(p)
+        let ending = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+        if meetily.files.KINDS.any({ k => k == ending }) { return .Some(move path) }
+    }
+    .None
+}
+
+/// `Call with Ann` for `/music/Call with Ann.m4a`.
+priv fn name_of(path: str) -> str {
+    let clean = clean_path(path)
+    let file = "${clean[if clean.contains("/") { (clean.rfind("/") ?? 0) + 1 } else { 0 }..clean.len()]}"
+    "${file[0..file.rfind(".") ?? file.len()]}"
+}
+
+/// Takes what is done: new meetings, and new transcripts for old ones.
+priv fn take_files(mut s: State) needs { meetily.files.Files, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if s.desk.now.work.is_some() { meetily.files.Files.order(.Hold(s.recording())) }
+    s.desk.now = meetily.files.Files.news()
+    if !s.desk.now.problem.is_empty() { s.problem = s.desk.now.problem.clone() }
+    if !s.desk.now.chosen.is_empty() {
+        s.desk.path.set(s.desk.now.chosen)
+        s.desk.name.set(name_of(s.desk.now.chosen))
+    }
+    for done in std.mem.replace(mut s.desk.now.imported, []) {
+        arrive(mut s, done, false)
+        if done.lines.is_empty() { s.good = false; s.notice = "Found no speech in the file, so “${done.title}” has no transcript." }
+    }
+    for done in std.mem.replace(mut s.desk.now.rewritten, []) {
+        try { take_rewritten(mut s, done)? } catch { _ => s.problem = "Couldn't save the new transcript. The old one is still there." }
+    }
+    for heard in std.mem.replace(mut s.desk.now.heard, []) {
+        try { take_heard(mut s, heard)? } catch { _ => s.problem = "Couldn't save who the speakers are." }
+    }
+    go_on(mut s)
+}
+
+/// Starts the next transcript, and the summaries that waited for one. Those are written even when
+/// the new transcript failed.
+priv fn go_on(mut s: State) needs { meetily.files.Files, meetily.summarize.Reports, sql.Db } {
+    if s.desk.now.work.is_none() && (try s.desk.next.remove(0)) is .Ok(n) {
+        let Next { meeting, folder, person } = n.clone()
+        try {
+            meetily.files.Files.order(if person.is_empty() { .Again(meetily.files.Again { ear: s.ear_again(s.second_model(), meeting)?, meeting, folder }) }
+                else { .Listen(meetily.files.Listen { stretches: clearly(meeting, person)?, meeting, folder, person }) })
+        } catch { _ => s.problem = "Couldn't read the transcript of ${s.title_of(n.meeting)}." }
+        s.desk.now = meetily.files.Files.news()
+    }
+    let waiting = std.mem.replace(mut s.desk.to_summarize, [])
+    for id in move waiting {
+        let busy = s.desk.now.work is .Some(w) && w.meeting == id
+        for n in s.desk.next { if n.meeting == id && n.person.is_empty() { busy = true } }
+        if busy { s.desk.to_summarize.push(move id) } else { try { write(s, id)? } catch { _ => s.problem = "Couldn't summarize ${s.title_of(id)}." } }
+    }
+}
+
+priv fn take_rewritten(mut s: State, done: meetily.files.Rewritten) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let old = meetily.store.transcript(done.meeting)?
+    let speakers = old.any({ l => !l.speaker.is_empty() })
+    let new = if speakers { meetily.store.carry_over(old, to_store(done.lines)) } else { to_store(done.lines) }
+    if !meetily.store.replace_transcript(done.meeting, new, if speakers { [] } else { named_in(done.lines) })? { return }
+    wrote(done.meeting, done.model)?
+    let open = s.open_id() == .Some(done.meeting.clone())
+    if open { s.changes = .None; s.cast.picked = .None }
+    meetily.record.replace_transcript(done.folder, done.lines)
+    let gaps = lost(old, new)
+    s.good = gaps.is_empty()
+    let which = if open { "The new transcript" } else { "The new transcript of ${s.title_of(done.meeting)}" }
+    s.notice = if gaps.is_empty() { "$which is ready. “Compare” shows what is different, and can bring the old one back." }
+        else { "$which has no words at ${std.text.join(gaps, ", ")}, where the old one had some. “Compare” shows both, and can bring the old one back." }
+    if open { reopen(mut s, done.meeting)? }
+}
+
+/// The models that wrote a meeting's transcript and the one before it, where that is known.
+pub fn own_model(meeting: str) -> str { "transcript model $meeting" }
+pub fn earlier_model(meeting: str) -> str { "earlier transcript model $meeting" }
+
+/// Keeps which model wrote the transcript that has just taken the place of another one.
+priv fn wrote(meeting: str, model: str) needs { sql.Db } fails { sql.Error } {
+    meetily.store.prefer(earlier_model(meeting), meetily.store.preference(own_model(meeting))?)?
+    meetily.store.prefer(own_model(meeting), model)?
+}
+
+pub fn to_store(lines: Vec<meetily.speech.Line>) -> Vec<meetily.store.Line> {
+    let out: Vec<meetily.store.Line> = []
+    for line in lines { out.push(meetily.store.Line { transcript: line.text.clone(), audio_start_time: .Some(line.start), audio_end_time: .Some(line.end), speaker: line.by.id.clone(), sure: line.by.sure }) }
+    out
+}
+
+/// Gives the recording's folder the transcript that the meeting has now, and shows it.
+priv fn rewrite_folder(mut s: State, id: str) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    s.cast.picked = .None
+    if s.open is .Some(o) && o.meeting.folder_path is .Some(folder) {
+        let lines: Vec<meetily.speech.Line> = []
+        let people = meetily.store.people(id)?
+        for line in meetily.store.transcript(id)? {
+            let start = line.audio_start_time ?? 0.0
+            lines.push(meetily.speech.Line { text: line.transcript.clone(), start, end: line.audio_end_time ?? start, by: meetily.speech.Speaker { id: line.speaker.clone(), name: name_in(people, line.speaker).0, sure: line.sure } })
+        }
+        if (try std.sys.Fs.exists(folder)) is .Ok(true) { meetily.record.replace_transcript(folder, lines) }
+    }
+    reopen(mut s, id)?
+}
+
+/// Seconds that the times of two transcripts may differ by.
+priv const ROOM: f64 = 2.0
+
+/// Where `old` had words and `new` has none nearby, as times. Port of `baseline_gaps` in
+/// `audio/enhancement_review.rs`. At most 5.
+priv fn lost(old: Vec<meetily.store.Line>, new: Vec<meetily.store.Line>) -> Vec<str> {
+    let out: Vec<str> = []
+    let more: u64 = 0
+    for line in old {
+        let (.Some(start), .Some(end)) = (line.audio_start_time, line.audio_end_time) else { continue }
+        let had = plain_words(line.transcript)
+        if end <= start || had.is_empty() { continue }
+        for (from, to) in bare(start, end, new) {
+            if still_there(new, expected(had, start, end, from, to), from, to) { continue }
+            let time = clock(.Some(from))
+            if out.is_empty() || out[out.len() - 1] != time { if out.len() < 5 { out.push(time) } else { more = more + 1 } }
+            break
+        }
+    }
+    if more > 0 { out.push("$more more") }
+    out
+}
+
+/// The stretches of a line that are away from all words of `new`, which is in order.
+priv fn bare(start: f64, end: f64, new: Vec<meetily.store.Line>) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let at = start
+    let near = false
+    for n in new {
+        let (.Some(a), .Some(b)) = (n.audio_start_time, n.audio_end_time) else { continue }
+        if b <= a || b + ROOM <= start || a - ROOM >= end || plain_words(n.transcript).is_empty() { continue }
+        near = true
+        if a - ROOM - at > ROOM { out.push((at, a - ROOM)) }
+        at = at.max(b + ROOM)
+    }
+    if !near { return [(start, end)] }
+    if end - at > ROOM { out.push((at, end)) }
+    out
+}
+
+/// The words of a line that belong in a stretch of it, or the nearest one. They have no times of
+/// their own, so this goes by their place in the line.
+priv fn expected(words: Vec<str>, start: f64, end: f64, from: f64, to: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    let (nearest, far): (u64, f64) = (0, end - start)
+    for i in 0..words.len() {
+        let at = start + (i.to_f64() + 0.5) / words.len().to_f64() * (end - start)
+        if at >= from && at <= to { out.push(words[i].clone()) }
+        let away = (at - (from + to) / 2.0).abs()
+        if away < far { nearest = i; far = away }
+    }
+    if out.is_empty() { [words[nearest].clone()] } else { out }
+}
+
+/// Seconds around a stretch in which its words may be. The times that a model gives can be off by
+/// more than `ROOM` where the words are right.
+priv const REACH: f64 = 10.0
+
+/// Whether most of the words are near the stretch after all, in the same order.
+priv fn still_there(new: Vec<meetily.store.Line>, words: Vec<str>, from: f64, to: f64) -> bool {
+    let found: Vec<str> = []
+    for n in new {
+        if n.audio_start_time is .Some(a) && n.audio_end_time is .Some(b) && a < to + REACH && b > from - REACH { found.append_move(plain_words(n.transcript)) }
+    }
+    // The length of the longest common subsequence with the first words of `found`.
+    let common = std.Vec.filled<u64>(found.len() + 1, 0)
+    for word in words {
+        let corner: u64 = 0
+        for i in 0..found.len() {
+            let above = common[i + 1]
+            common[i + 1] = if word == found[i] { corner + 1 } else { std.num.max(above, common[i]) }
+            corner = above
+        }
+    }
+    common[found.len()] * 10 >= words.len() * 6
+}
+
+/// The words without punctuation, in lower case.
+priv fn plain_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if std.text.is_alphanumeric(c.c) { word.push(text[at..at + c.len]) }
+        else if is_blank(text.byte(at)) && !word.is_empty() { out.push(std.text.lower(std.mem.replace(mut word, ""))) }
+        at = at + c.len
+    }
+    if !word.is_empty() { out.push(std.text.lower(word)) }
+    out
+}

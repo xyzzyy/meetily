@@ -1,0 +1,44 @@
+/// The line between a recording and whatever turns its speech into text.
+namespace meetily.speech
+
+/// What someone said, in seconds from the beginning of the recording.
+@derive(Eq)
+pub struct Line { pub text: str, pub start: f64, pub end: f64, pub by: Speaker = Speaker {} }
+
+/// Who said something. All of it is empty when nobody looked.
+@derive(std.Json, Eq)
+pub struct Speaker {
+    /// Stays the same throughout a meeting. A remembered voice has its own one in every meeting.
+    pub id: str = ""
+    pub name: str = ""
+    /// How much the voice is like the speaker's others, up to 1.
+    pub sure: f64 = 0.0
+}
+
+/// Speakers that aren't one person: more than one at a time, and nobody can tell.
+pub const SEVERAL: str = "several"
+pub const UNKNOWN: str = "unknown"
+
+pub fn several() -> Speaker { Speaker { id: SEVERAL, name: "Multiple speakers" } }
+pub fn unknown() -> Speaker { Speaker { id: UNKNOWN, name: "Unknown speaker" } }
+
+/// The lines written since the last look, and how many pieces are still to come.
+pub struct Written { pub lines: Vec<Line>, pub waiting: u64 }
+
+/// Speech goes in and lines come out later, in the same order. Without a model nothing comes out.
+pub shareable service Transcriber {
+    /// A recording begins. Gets the model ready.
+    fn begin()
+    fn send(piece: Speech)
+    fn collect() -> Written
+    /// The recording has ended and its lines are collected. Lets go of the model.
+    fn end()
+}
+
+/// Writes nothing down.
+pub layer Transcriber.Silent: Transcriber {
+    fn begin() {}
+    fn send(_piece: Speech) {}
+    fn collect() -> Written { Written { lines: [], waiting: 0 } }
+    fn end() {}
+}

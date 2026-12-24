@@ -1,0 +1,116 @@
+/// The window itself: the loop that draws it, and what it does for the rest of the app.
+namespace meetily.app
+
+/// The clipboard of the desktop.
+pub service Clipboard {
+    fn put(text: str) -> bool
+    /// The text on it, or nothing.
+    fn take() -> str
+}
+
+/// `window` is the window's handle, which the system wants to know, once it is open.
+pub layer Host(window: std.sync.Shared<std.sync.Mutex<u64>>): Clipboard needs { ui.WindowHost } {
+    fn put(text: str) -> bool { ui.engine.host_clipboard_write(window.with_mutex { mut w => w }, text) }
+    fn take() -> str { ui.engine.host_clipboard_read(window.with_mutex { mut w => w }) ?? "" }
+}
+
+/// A row to bring into sight in a list that scrolls.
+@derive(Copy, Eq)
+pub struct Reveal { pub list: ui.Id, pub row: ui.Id }
+
+/// Shows the window until it is closed. Returns 2 when it can't be opened.
+pub fn show(move start: State, window: std.sync.Shared<std.sync.Mutex<u64>>) -> u8 needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    // The tray keeps the app alive without a window.
+    r.set_quit_policy(.Explicit)
+    // Windows has nothing like `Shell.fd` to wait for the desktop with. So the loop looks for news
+    // from the desktop itself, whenever it wakes.
+    r.set_idle_wait_ms(DESKTOP_MS)
+    let s = move start
+    let _ = hear(mut s)
+    announce(mut s)
+    let opened: u64 = 0
+    // A row can only be found once it has been drawn, which takes one more turn.
+    let drawn = false
+    while r.next(mut s, windows, { _, s, mut v => meetily.view.window(s, mut v) }, turn) {
+        if hear(mut s) {
+            if s.leaving { r.request_quit() }
+            announce(mut s)
+            r.invalidate(ui.app.MAIN)
+            r.wake_now()
+        }
+        if s.reopen {
+            s.reopen = false
+            r.wake_now()
+            continue
+        }
+        if r.has_open_error(ui.app.MAIN) { return 2 }
+        // A window that has just been asked for opens in the next turn.
+        if !r.is_open(ui.app.MAIN) {
+            if !s.hidden { r.wake_now() }
+            continue
+        }
+        let handle = r.window_handle(ui.app.MAIN)
+        if handle != opened {
+            opened = handle
+            window.with_mutex { mut w => w = handle }
+            meetily.desktop.Desktop.opened()
+        }
+        let .Some(goal) = s.reveal else { continue }
+        if !drawn {
+            drawn = true
+            r.wake_now()
+            continue
+        }
+        drawn = false
+        s.reveal = .None
+        if r.find_slot(ui.app.MAIN) is .Some(ix) && move r.take_slot(ix) is .Some(slot) {
+            scroll_to(mut slot.session.scene, goal)
+            r.restore_slot(ix, move slot)
+        }
+        r.invalidate(ui.app.MAIN)
+        r.wake_now()
+    }
+    0
+}
+
+/// How long the desktop may wait for an answer.
+priv const DESKTOP_MS: u64 = 50
+
+priv fn windows(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    if s.waits() { sh.every("news", std.time.millis(TICK_MS), .Tick) }
+    if s.hidden || s.reopen { return }
+    sh.window_with(ui.app.MAIN, "Meetily", ui.app.WindowSpec { theme: s.look(), kind: .Standard { initial_size: ui.app.Size { w: 1100.0, h: 720.0 }, min: .Some(ui.app.Size { w: 900.0, h: 560.0 }) } })
+    sh.on_close(.Close)
+    sh.on_change { now => .Focused(now.focused) }
+}
+
+priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    on(mut s, move msg)
+    if s.focus is .Some(id) { cmds.focus(id) }
+    s.focus = .None
+    if s.leaving { cmds.quit() }
+    announce(mut s)
+}
+
+/// Scrolls so that a row is in sight. `Cmds.animate(.Scroll)` doesn't move what a list shows, so this
+/// does what a mouse wheel does.
+priv fn scroll_to(mut scene: ui.Scene<Msg>, goal: Reveal) {
+    let (Option.Some(list), Option.Some(row)) = (scene.rect_of(goal.list), scene.rect_of(goal.row)) else { return }
+    let now = scene.scroll_of(goal.list)
+    let to = reveal(now, (list.y, list.h), (row.y, row.h))
+    let _ = scene.eph.scroll_by(goal.list, to - now, to.max(now), scene.now_ns)
+}
+
+/// Port of `getTranscriptRevealOffset` in `lib/transcript-navigation.ts`, with some room around the
+/// row. `list` and `row` are the top and the height.
+pub fn reveal(now: f32, list: (f32, f32), row: (f32, f32)) -> f32 {
+    let (top, bottom) = (list.0 + ROOM_AROUND, list.0 + list.1 - ROOM_AROUND)
+    let end = row.0 + row.1
+    if row.1 > bottom - top { return if row.0 < bottom && end > top { now } else { (now + row.0 - top).max(0.0) } }
+    if row.0 < top { return (now + row.0 - top).max(0.0) }
+    if end > bottom { now + end - bottom } else { now }
+}
+
+priv const ROOM_AROUND: f32 = 20.0

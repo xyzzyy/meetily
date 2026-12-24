@@ -1,0 +1,90 @@
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -54,6 +54,9 @@
+ }
+ #endif
+ 
++// Meetily: whether files are dragged over the window, and then the text/uri-list that was dropped.
++__attribute__((weak)) void meetily_desktop_files(int32_t over, const char *text, size_t size);
++
+ #define WL_CLIP_MAX              (4u * 1024u * 1024u)
+ #define WL_CLIP_TIMEOUT_NS       100000000uLL
+ #define WL_CLIP_HARD_TIMEOUT_NS  500000000uLL
+@@ -66,6 +69,7 @@
+     struct wl_data_offer *offer;
+     char                  mime[WL_CLIP_MIME_CAP];
+     int                   rank;
++    bool                  files;
+ } WlClipOffer;
+ 
+ typedef struct WlClipState {
+@@ -78,6 +82,7 @@
+     char                           sel_mime[WL_CLIP_MIME_CAP];
+     int                            sel_rank;
+     struct wl_data_offer          *dnd_offer;
++    bool                           dnd_files;
+     WlClipOffer                    pending_offers[WL_CLIP_PENDING_CAP];
+     uint32_t                       last_serial;
+     bool                           has_serial;
+@@ -201,6 +206,7 @@
+     if (!cs || !offer || !mime) return;
+     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
+         if (cs->pending_offers[i].offer == offer) {
++            if (strcmp(mime, "text/uri-list") == 0) cs->pending_offers[i].files = true;
+             wl_clip_record_mime(cs->pending_offers[i].mime, WL_CLIP_MIME_CAP, &cs->pending_offers[i].rank, mime);
+             return;
+         }
+@@ -254,10 +260,15 @@
+     if (!cs) { if (id) wl_data_offer_destroy(id); return; }
+     if (cs->dnd_offer && cs->dnd_offer != id) wl_data_offer_destroy(cs->dnd_offer);
+     cs->dnd_offer = id;
++    cs->dnd_files = false;
+     if (id) {
++        for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
++            if (cs->pending_offers[i].offer == id) cs->dnd_files = cs->pending_offers[i].files && meetily_desktop_files;
++        }
+         (void)wl_clip_take_pending(cs, id, NULL, NULL);
+-        wl_data_offer_accept(id, ser, NULL);
++        wl_data_offer_accept(id, ser, cs->dnd_files ? "text/uri-list" : NULL);
+     }
++    if (cs->dnd_files) meetily_desktop_files(1, NULL, 0u);
+ }
+ 
+ static void wl_clip_dd_leave(void *d, struct wl_data_device *dev) {
+@@ -267,11 +278,35 @@
+         wl_data_offer_destroy(cs->dnd_offer);
+         cs->dnd_offer = NULL;
+     }
++    if (cs && cs->dnd_files) meetily_desktop_files(0, NULL, 0u);
++    if (cs) cs->dnd_files = false;
+ }
+ static void wl_clip_dd_motion(void *d, struct wl_data_device *dev, uint32_t tm, wl_fixed_t x, wl_fixed_t y) {
+     (void)d; (void)dev; (void)tm; (void)x; (void)y;
+ }
+-static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) { (void)d; (void)dev; }
++static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) {
++    WlClipState *cs = (WlClipState *)d;
++    int fds[2];
++    if (cs && cs->dnd_files && cs->dnd_offer && pipe(fds) == 0) {
++        for (int i = 0; i < 2; i++) (void)fcntl(fds[i], F_SETFD, FD_CLOEXEC);
++        static char text[65536];
++        size_t got = 0u;
++        wl_data_offer_receive(cs->dnd_offer, "text/uri-list", fds[1]);
++        close(fds[1]);
++        (void)wl_display_flush(cs->owner->wl_dpy);
++        struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
++        while (got < sizeof(text) && poll(&pfd, 1, 1000) > 0) {
++            ssize_t rd = read(fds[0], text + got, sizeof(text) - got);
++            if (rd < 0 && errno == EINTR) continue;
++            if (rd <= 0) break;
++            got += (size_t)rd;
++        }
++        close(fds[0]);
++        meetily_desktop_files(0, text, got);
++        cs->dnd_files = false;
++    }
++    wl_clip_dd_leave(d, dev);
++}
+ 
+ static void wl_clip_dd_selection(void *d, struct wl_data_device *dev, struct wl_data_offer *id) {
+     (void)dev;

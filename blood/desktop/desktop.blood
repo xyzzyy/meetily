@@ -1,0 +1,129 @@
+/// The tray, notifications, the theme and dropped files, through the C files here. Port of `tray.rs`
+/// and `notifications/`. The thread that has the window uses it.
+namespace meetily.desktop
+
+pub extern service Host {
+    priv fn open(name: [u8]) -> u64 = "meetily_desktop_open";
+    priv fn close(handle: u64) = "meetily_desktop_close";
+    priv fn next(handle: u64) -> i32 = "meetily_desktop_next";
+    priv fn dark(handle: u64) -> i32 = "meetily_desktop_dark";
+    priv fn tray(handle: u64) -> i32 = "meetily_desktop_tray";
+    priv fn menu(handle: u64, items: [u8], recording: i32) = "meetily_desktop_menu";
+    priv fn notify(handle: u64, title: [u8], body: [u8]) = "meetily_desktop_notify";
+    priv fn memory() -> u64 = "meetily_desktop_memory";
+    priv fn graphics() -> u64 = "meetily_desktop_graphics";
+    priv fn opened() = "meetily_desktop_opened";
+    priv fn drag() -> i32 = "meetily_desktop_drag";
+    priv fn dropped(mut out: [u8]) -> u64 = "meetily_desktop_dropped";
+}
+
+/// A line of the tray's menu. `id` comes back when it is chosen. An empty label draws a line.
+@derive(Eq)
+pub struct Item { pub id: i32 = 0, pub label: str = "", pub enabled: bool = true }
+
+@derive(Copy, Eq)
+pub enum Event {
+    /// The icon was clicked.
+    Clicked
+    Chosen(i32)
+    /// The theme changed, or the tray came or went.
+    Changed
+}
+
+/// Files that the user drags with the mouse.
+pub enum Drag {
+    /// They are over the window, or gone from it.
+    Over
+    Away
+    /// Paths, or addresses that start with `file://`.
+    Dropped(Vec<str>)
+}
+
+pub service Desktop {
+    /// The next thing that has happened, if any.
+    fn next() -> Option<Event>
+    /// Whether the desktop prefers dark windows, if it says.
+    fn dark() -> Option<bool>
+    /// Whether there is a tray that shows the icon.
+    fn tray() -> bool
+    fn menu(items: Vec<Item>, recording: bool)
+    fn notify(title: str, body: str)
+    /// How much memory the computer has in KB, or 0 when it doesn't say.
+    fn memory_kb() -> u64
+    /// The app has a new window. Gives it its icon, and lets files be dropped on it.
+    fn opened()
+    /// The next thing that has happened with files, if any.
+    fn drag() -> Option<Drag>
+}
+
+pub linear struct Connection { priv handle: u64 }
+
+/// Connects to the desktop. Without one everything still works and does nothing. `.None` when the app
+/// runs already with the same `data`, which has come to the front then.
+pub fn connect(data: str) -> Option<Connection> needs { Host } {
+    let handle = Host.open(std.bytes.of_str(data))
+    if handle == RUNNING { .None } else { .Some(Connection { handle }) }
+}
+
+priv const RUNNING: u64 = 1
+
+/// Whether there is a graphics card that runs the models faster than the processor does.
+pub fn has_graphics() -> bool needs { Host } { Host.graphics() >= 3000 }
+
+pub fn Connection.handle(c: Connection) -> u64 { c.handle }
+
+pub fn Connection.close(move c: Connection) needs { Host } {
+    let Connection { handle } = move c
+    if handle != 0 { Host.close(handle) }
+}
+
+pub layer Live(handle: u64): Desktop needs { Host } {
+    fn next() -> Option<Event> {
+        let event = if handle == 0 { 0 } else { Host.next(handle) }
+        if event > 0 { .Some(.Chosen(event)) } else if event == CLICKED { .Some(.Clicked) } else if event == CHANGED { .Some(.Changed) } else { .None }
+    }
+    fn dark() -> Option<bool> {
+        let dark = if handle == 0 { -1 } else { Host.dark(handle) }
+        if dark < 0 { .None } else { .Some(dark == 1) }
+    }
+    fn tray() -> bool { handle != 0 && Host.tray(handle) == 1 }
+    fn menu(items: Vec<Item>, recording: bool) {
+        if handle == 0 { return }
+        let text = written(items)
+        Host.menu(handle, std.bytes.of_str(text), if recording { 1 } else { 0 })
+    }
+    fn notify(title: str, body: str) { if handle != 0 { Host.notify(handle, std.bytes.of_str(title), std.bytes.of_str(body)) } }
+    fn memory_kb() -> u64 { Host.memory() }
+    fn opened() { Host.opened() }
+    fn drag() -> Option<Drag> {
+        let what = Host.drag()
+        if what == OVER { .Some(.Over) } else if what == AWAY { .Some(.Away) } else if what == DROPPED { .Some(.Dropped(dropped())) } else { .None }
+    }
+}
+
+priv const CLICKED: i32 = -2
+priv const CHANGED: i32 = -3
+priv const OVER: i32 = 1
+priv const AWAY: i32 = 2
+priv const DROPPED: i32 = 3
+
+priv fn dropped() -> Vec<str> needs { Host } {
+    let out = std.Vec.filled(1 << 14, 0u8)
+    let length = Host.dropped(mut out)
+    if length > out.len() {
+        out = std.Vec.filled(length, 0u8)
+        length = Host.dropped(mut out)
+    }
+    out.truncate(length)
+    let text = std.sys.decode_utf8_lossy(out)
+    let lines: Vec<str> = []
+    for line in text.lines() { if !line.trim().is_empty() { lines.push(line.trim().clone()) } }
+    lines
+}
+
+/// A line for each item: its id, `+` or `-`, and the label.
+fn written(items: Vec<Item>) -> str {
+    let out = ""
+    for i in items { out.push("${i.id}${if i.enabled { "+" } else { "-" }}${i.label.replace("\n", " ")}\n") }
+    out
+}

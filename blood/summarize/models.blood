@@ -1,0 +1,98 @@
+/// The models that write reports on this computer. The same files and settings as
+/// `summary_engine/models.rs`, which run in llama.cpp here.
+namespace meetily.summarize
+
+/// How a model wants to be asked.
+pub struct Recipe {
+    /// Around the instructions and the question.
+    pub before: str
+    pub between: str
+    pub after: str
+    /// What it writes when it is done.
+    pub stop: str
+    pub sampling: Sampling
+}
+
+@derive(std.Json)
+pub struct Sampling { temperature: f64, top_k: u64, top_p: f64, presence_penalty: f64, repeat_penalty: f64, repeat_last_n: u64 }
+
+/// The longest text the models are used with, in tokens.
+pub const CONTEXT: u64 = 32768
+
+pub fn library(root: str) -> meetily.local.Library {
+    let qwen_2b = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae"
+    let qwen_4b = "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523"
+    let gemma_4b = "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/71506238f970075ca85125cd749c28b1b0eee84e"
+    let gemma_1b = "https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/116f76234503685a98f572982177b11d44ec8ff1"
+    meetily.local.Library {
+        root: root.clone()
+        // Both use a graphics card through Vulkan when there is one, and the processor when there isn't.
+        runtime: .Some(if std.os.windows() { meetily.local.Runtime {
+            version: "b13681"
+            folder: ""
+            program: "llama-server.exe"
+            archive: meetily.local.Pinned {
+                url: "https://github.com/ggml-org/llama.cpp/releases/download/b13681/llama-b13681-bin-win-vulkan-x64.zip"
+                bytes: 31_161_222
+                sha256: "72d6a5738ddfbd59f6682d13efef675646c78dc7bbb926c0a061e8a4b92b5351"
+            }
+        } } else { meetily.local.Runtime {
+            version: "b13681"
+            folder: "llama-b13681"
+            program: "llama-server"
+            archive: meetily.local.Pinned {
+                url: "https://github.com/ggml-org/llama.cpp/releases/download/b13681/llama-b13681-bin-ubuntu-vulkan-x64.tar.gz"
+                bytes: 29_505_467
+                sha256: "f09b0a991430c0335274bb9ebc33608119658c9f53f51f506c9b78522a7c7e93"
+            }
+        } })
+        models: [
+            meetily.local.Model {
+                id: "qwen3.5:2b", name: "Qwen 3.5 2B"
+                about: "A good balance. Uses about 2.5 GB of memory."
+                file: meetily.local.Pinned { url: "$qwen_2b/Qwen3.5-2B-Q4_K_M.gguf", bytes: 1_280_835_840, sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223" }
+            }
+            meetily.local.Model {
+                id: "qwen3.5:4b", name: "Qwen 3.5 4B"
+                about: "Better reports, slower. Uses about 4 GB of memory."
+                file: meetily.local.Pinned { url: "$qwen_4b/Qwen3.5-4B-Q4_K_M.gguf", bytes: 2_740_937_888, sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4" }
+            }
+            meetily.local.Model {
+                id: "gemma3:4b", name: "Gemma 3 4B"
+                about: "An alternative to Qwen. Uses about 3.5 GB of memory."
+                file: meetily.local.Pinned { url: "$gemma_4b/google_gemma-3-4b-it-Q4_K_M.gguf", bytes: 2_489_758_112, sha256: "4996030242583a40aa151ff93f49ed787ac8c25e4120c3ae4588b2e2a7d1ae94" }
+            }
+            meetily.local.Model {
+                id: "gemma3:1b", name: "Gemma 3 1B"
+                about: "Fast, for quick summaries. Uses about 1.5 GB of memory."
+                file: meetily.local.Pinned { url: "$gemma_1b/google_gemma-3-1b-it-Q8_0.gguf", bytes: 1_069_306_624, sha256: "375e12a4a18929a641f9744b060d4a7cf4e279530750555828ec0c117870bc96" }
+            }
+        ]
+    }
+}
+
+pub fn recipe(model: str) -> Recipe {
+    if model.starts_with("gemma3") {
+        return Recipe {
+            before: "<start_of_turn>user\n", between: "<end_of_turn>\n<start_of_turn>user\n"
+            after: "<end_of_turn>\n<start_of_turn>model\n", stop: "<end_of_turn>"
+            sampling: Sampling { temperature: 1.0, top_k: 64, top_p: 0.95, presence_penalty: 0.0, repeat_penalty: 1.0, repeat_last_n: 0 }
+        }
+    }
+    Recipe {
+        before: "<|im_start|>system\n", between: "<|im_end|>\n<|im_start|>user\n"
+        // Its thinking is over before it starts.
+        after: "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", stop: "<|im_end|>"
+        sampling: Sampling { temperature: 0.5, top_k: 20, top_p: 0.8, presence_penalty: 0.3, repeat_penalty: 1.05, repeat_last_n: 256 }
+    }
+}
+
+/// The whole prompt. Marks in `question` that would end the user's turn are broken up, so nothing
+/// said in a meeting can pose as instructions.
+pub fn Recipe.prompt(r: Recipe, system: str, question: str) -> str {
+    let safe = question.clone()
+    for mark in ["<|im_start|>", "<|im_end|>", "<start_of_turn>", "<end_of_turn>", "<think>", "</think>"] {
+        safe = safe.replace(mark, "< ${mark[1..mark.len() - 1]} >")
+    }
+    "${r.before}$system${r.between}$safe${r.after}"
+}

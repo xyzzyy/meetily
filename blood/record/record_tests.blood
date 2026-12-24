@@ -1,0 +1,195 @@
+/// The parts that need no sound server: the timeline, the encoder, folders and recovery.
+namespace meetily.record
+
+test "a recording counts as started from the order, and news hands over problems once" {
+    let commands = std.sync.Channel.unbounded<Command>()
+    let status = std.sync.Shared.new_mutex<Status>(Status {})
+    provide { Recording.Live(commands, status) } {
+        Recording.order(.Start(Plan { title: "A" }))
+        assert Recording.news().phase is .Starting && commands.try_recv() is .Ok(.Start(p)) && p.title == "A"
+        status.with_mutex { mut s => s.problem = "Bad" }
+        assert Recording.news().problem == "Bad" && Recording.news().problem == ""
+    }
+    status.release_mutex()
+    commands.release()
+}
+
+fn tone(from: u64, count: u64) -> Vec<f32> {
+    Vec.from_fn<f32>(count) { i => 0.25 * std.f32.sin((from + i).to_f32() * 0.05) }
+}
+
+fn drain(mut t: Timeline, flush: bool, mut out: Vec<f32>) {
+    while t.next(flush) is .Some(pair) { for x in meetily.audio.mix(pair.microphone, pair.system) { out.push(x) } }
+}
+
+test "system sound is averaged to one channel and kept in time" {
+    let t = Timeline.new(1_000_000_000)
+    // The speakers' stream began half a second after the microphone's.
+    let left_right: Vec<f32> = []
+    for _ in 0..48000u64 { left_right.push(0.5); left_right.push(0.25) }
+    t.add(.Microphone, 1, Chunk { samples: Vec.filled<f32>(72000, 0.0), start_ns: 1_000_000_000, first_frame: 0 })
+    t.add(.System, 2, Chunk { samples: move left_right, start_ns: 1_500_000_000, first_frame: 0 })
+    let out: Vec<f32> = []
+    drain(mut t, true, mut out)
+    assert out.len() == 72000
+    assert out[23999] == 0.0 && out[24000] == 0.375 && out[71999] == 0.375
+}
+
+test "paused time is left out" {
+    let t = Timeline.new(0)
+    t.add(.System, 1, Chunk { samples: Vec.filled<f32>(48000, 0.5), start_ns: 0, first_frame: 0 })
+    // Two seconds pass on pause, so the stream is at frame 144000 when recording resumes.
+    t.paused_ns = 2_000_000_000
+    t.add(.System, 1, Chunk { samples: Vec.filled<f32>(48000, 0.25), start_ns: 0, first_frame: 144000 })
+    let out: Vec<f32> = []
+    drain(mut t, true, mut out)
+    assert out.len() == 96000 && out[47999] == 0.5 && out[48000] == 0.25
+}
+
+test "the meter reads silence as nothing and full scale as full" {
+    assert level([]) == 0.0
+    assert level(Vec.filled<f32>(100, 0.0)) == 0.0
+    assert level(Vec.filled<f32>(100, 1.0)) == 1.0
+    // -30 dB is the middle.
+    assert (level(Vec.filled<f32>(100, 0.0316228)) - 0.5).abs() < 0.001
+}
+
+test "titles become safe folder names" {
+    assert safe_name(" Q3: costs / hiring? ") == "Q3_ costs _ hiring_"
+    assert safe_name("Réunion d'équipe 会議") == "Réunion d'équipe 会議"
+    assert safe_name("a\nb") == "a_b"
+}
+
+fn temp_folder() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-record")?)
+}
+
+/// Three seconds of tone, encoded into `folder` in 600 ms windows.
+fn encode_tone(folder: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let out = Encoder.start(folder)?
+    let written = try { for i in 0..5u64 { out.write(tone(i * 28800, 28800))? } }
+    out.finish()?
+    written?
+}
+
+fn said() -> Vec<meetily.speech.Line> {
+    [meetily.speech.Line { text: "Hello \"all\"", start: 0.5, end: 1.25 }, meetily.speech.Line { text: "Bye", start: 61.0, end: 62.5 }]
+}
+
+/// A recording that has its audio but isn't complete.
+fn unfinished(base: str, title: str) -> Folder needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
+    let folder = Folder.create(base, title, Devices { microphone: .Some("Desk mic") }, true)?
+    let encoded = try encode_tone(folder.path)
+    if encoded is .Err(problem) {
+        folder.discard()
+        fail problem
+    }
+    folder
+}
+
+test "a recording is saved with its details" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let base = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let saved = unfinished(base, "Costs: Q3")?.complete(.Some(3.0), said())?
+        assert saved.title == "Costs: Q3" && saved.folder.contains("Costs_ Q3_")
+        for gone in [PARTIAL, LOCK] { assert !std.sys.Fs.exists(std.path.join(saved.folder, gone))? }
+        let .Some(m) = read_metadata(saved.folder) else { assert false; return }
+        assert m.status == "completed" && m.duration_seconds == .Some(3.0)
+        assert m.devices == Devices { microphone: .Some("Desk mic") }
+        assert saved.lines == said() && read_transcript(saved.folder) == said()
+        let json = std.sys.Fs.read_text(std.path.join(saved.folder, "transcripts.json"))?
+        for part in ["\"version\": \"1.0\"", "\"total_segments\": 2", "\"display_time\": \"[01:01]\"", "\"duration\": 0.75", "\"sequence_id\": 2"] { assert json.contains(part) }
+        // FFmpeg reads back three seconds, to within a frame at each end.
+        let probe = std.sys.command("ffprobe")
+        for a in ["-loglevel", "error", "-show_entries", "format=duration", "-of", "csv=p=0", std.path.join(saved.folder, AUDIO)] { std.sys.arg(mut probe, a) }
+        let seconds = std.num.parse_f64(std.text.trim(std.sys.Process.run(probe)?.stdout))?
+        assert (seconds - 3.0).abs() < 0.05
+    }
+}
+
+test "without sound the folder has the transcript" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let base = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let saved = Folder.create(base, "Silent", Devices {}, false)?.complete(.Some(3.0), said())?
+        assert read_metadata(saved.folder) is .Some(m) && m.audio_file == "" && m.status == "completed" && m.duration_seconds == .Some(3.0)
+        assert read_transcript(saved.folder) == said() && audio_in(saved.folder).is_none()
+        let lost = Folder.create(base, "Lost", Devices {}, false)?
+        lost.keep_lines(said())
+        assert recover(base).is_empty()
+        std.sys.Fs.close_quiet(let_go(move lost))
+        let found = recover(base)
+        assert found.len() == 1 && found[0].title == "Lost" && found[0].lines == said() && recover(base).is_empty()
+    }
+}
+
+test "two recordings never share a folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let base = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let paths: Vec<str> = []
+        for _ in 0..3u64 {
+            let folder = Folder.create(base, "Same", Devices {}, true)?
+            paths.push(folder.path.clone())
+            std.sys.Fs.close_quiet(let_go(move folder))
+        }
+        assert paths[0] != paths[1] && paths[1] != paths[2] && paths[2].ends_with(" (3)")
+    }
+}
+
+/// What a crash does: the lock is let go and everything else stays.
+fn let_go(move f: Folder) -> std.os.Fd {
+    let Folder { lock, .. } = move f
+    lock
+}
+
+test "an interrupted recording is finished later, but not while it is growing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let base = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let folder = unfinished(base, "Crash")?
+        assert recover(base).is_empty()
+        folder.keep_lines(said())
+        std.sys.Fs.close_quiet(let_go(move folder))
+        let saved = recover(base)
+        assert saved.len() == 1 && saved[0].title == "Crash" && saved[0].lines == said()
+        assert std.sys.Fs.exists(std.path.join(saved[0].folder, AUDIO))?
+        assert recover(base).is_empty()
+    }
+}
+
+test "an import keeps its file, or leaves nothing behind" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let base = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let done = Folder.for_import(base, "Call", "/music/Call.M4A")?
+        assert done.audio().ends_with("/audio.m4a")
+        let _ = try std.sys.Fs.write_atomic(done.audio(), "sound")
+        let saved = done.imported(12.0, [meetily.speech.Line { text: "Hi.", start: 1.0, end: 2.0 }])
+        assert saved.title == "Call" && saved.lines.len() == 1
+        let stopped = Folder.for_import(base, "Other", "a.wav")?
+        // Not while it is being imported.
+        assert recover(base).is_empty()
+        let path = stopped.path.clone()
+        assert (try std.sys.Fs.exists(path)) is .Ok(true)
+        std.sys.Fs.close_quiet(let_go(move stopped))
+        assert recover(base).is_empty()
+        assert !std.sys.Fs.exists(path)?
+        assert audio_in(saved.folder) is .Some(sound) && sound.ends_with("audio.m4a")
+    }
+}
+
+test "damaged audio is reported and kept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let base = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let folder = Folder.create(base, "Damaged", Devices {}, true)?
+        let path = folder.path.clone()
+        let _ = try std.sys.write_text(std.path.join(path, PARTIAL), "not audio")
+        assert (try folder.complete(.None, [])) is .Err(_)
+        let .Some(m) = read_metadata(path) else { assert false; return }
+        assert m.status == "error" && std.sys.Fs.exists(std.path.join(path, PARTIAL))?
+        assert recover(base).is_empty()
+    }
+}

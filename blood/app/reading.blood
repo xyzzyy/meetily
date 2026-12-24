@@ -1,0 +1,74 @@
+/// What the user does with the open meeting besides asking for work: copying it, changing its
+/// summary, and jumping to what was said.
+namespace meetily.app
+
+/// The summary of a meeting while the user changes it.
+pub struct Editing {
+    pub meeting: str
+    pub editor: Editor
+    /// The text as it was saved.
+    pub before: str
+}
+
+pub fn Editing.changed(e: Editing) -> bool { e.editor.text != e.before }
+
+@derive(Copy, Eq)
+pub enum ReportAct { Edit, Save, Discard }
+
+@derive(Copy, Eq)
+pub enum Part { Transcript, Summary }
+
+priv fn change_report(mut s: State, act: ReportAct) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    match act {
+        .Edit => {
+            let .Some(o) = s.open else { return }
+            s.editing = .Some(Editing { meeting: o.meeting.id.clone(), editor: Editor.new(o.markdown), before: o.markdown.clone() })
+            s.focus = .Some(meetily.view.typing_place())
+        }
+        .Save => {
+            if s.editing is .Some(e) && e.editor.text.trim().is_empty() {
+                s.problem = "A summary can't be empty."
+                return
+            }
+            put_away(mut s)?
+        }
+        .Discard => s.editing = .None
+    }
+}
+
+/// Saves what was changed in the summary and closes the editor. This also happens when the user
+/// goes elsewhere, so nothing that was typed is lost.
+priv fn put_away(mut s: State) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(e) = s.editing else { return }
+    if e.changed() && !e.editor.text.trim().is_empty() {
+        let (id, text) = (e.meeting.clone(), e.editor.text.clone())
+        let _ = meetily.store.change_summary(id, text)?
+        show_report(mut s, id, text)
+    }
+    s.editing = .None
+}
+
+/// Shows a new summary, if its meeting is open.
+priv fn show_report(mut s: State, meeting: str, markdown: str) {
+    if s.open_id() != .Some(meeting.clone()) { return }
+    let report = meetily.view.read_markdown(markdown)
+    if move s.open.take() is .Some(o) { s.open = .Some(Open { report, markdown: markdown.clone(), ..o }) }
+}
+
+priv fn copy(mut s: State, part: Part) needs { Clipboard, std.sys.Clock } {
+    let .Some(o) = s.open else { return }
+    let text = match part {
+        .Transcript => transcript_text(o.meeting, o.lines, o.when)
+        .Summary => summary_text(o.meeting, o.markdown, o.when, long_date(std.sys.Clock.wall()))
+    }
+    if Clipboard.put(text) { s.copied = .Some(part) } else { s.problem = "Couldn't copy that." }
+}
+
+/// Shows the line of the transcript that a time in the summary points at.
+priv fn jump(mut s: State, time: u64) {
+    if move s.open.take() is .Some(o) {
+        let line = line_at(o.lines, time.to_f64())
+        if line is .Some(i) { s.reveal = .Some(meetily.view.line_place(o.meeting.id, i)) }
+        s.open = .Some(Open { pointed: line, ..o })
+    }
+}

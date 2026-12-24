@@ -1,0 +1,11 @@
+Workspace {
+    members: ["core", "store", "local", "speech", "voices", "summarize", "transcribe", "record", "files", "desktop", "app"]
+    grants: [
+        // `bsqlite` reads and writes the database file.
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        // The HTTP client that talks to the engines on this computer.
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,25 @@
+/// Runs the real network. Skipped unless MEETILY_VOICES is a folder with `campp.onnx` and `*.f32`
+/// files: speech at 16 kHz as floats. Prints one voice print per file.
+namespace meetily.voices
+
+test "live: the voice prints of real speech" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let folder = std.sys.Env.var("MEETILY_VOICES") ?? ""
+        if folder.is_empty() { return }
+        let start = std.sys.Clock.now()
+        let network = Network.load(std.path.join(folder, "campp.onnx"))?
+        std.sys.Stdio.eprintln("loaded in ${(std.sys.Clock.now() - start) / 1000} us")
+        let ear = Ear.new()
+        for entry in std.sys.Fs.list(folder)? {
+            let name = entry.name.clone()
+            if !name.ends_with(".f32") { continue }
+            let file: Vec<u8> = std.sys.Fs.read(std.path.join(folder, name))?
+            let samples = numbers(file, Part { from: 0, to: file.len() })
+            let start = std.sys.Clock.now()
+            let voice = network.run(ear.hear(samples))
+            let line = "voice $name ${samples.len()} ${(std.sys.Clock.now() - start) / 1000}"
+            for x in voice { line.push(" $x") }
+            std.sys.Stdio.eprintln(line)
+        }
+    }
+}

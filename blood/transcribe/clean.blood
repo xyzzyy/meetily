@@ -1,0 +1,109 @@
+/// Takes out what Whisper makes up from noise, and what it says twice. Port of `whisper_engine.rs`.
+namespace meetily.transcribe
+
+/// What Whisper hears in silence, music and noise. A piece with any other word is speech.
+priv const MADE_UP: [str; 10] = [
+    "thank you for watching", "thanks for watching", "like and subscribe", "music playing", "laughter and applause"
+    "applause", "laughter", "um", "uh", "ah"
+]
+
+/// `text` without repeated words and phrases, or nothing if no one said anything.
+pub fn clean(text: str) -> str {
+    let words = split(text)
+    if nothing_said(text) { return "" }
+    if words.len() < 3 { return std.text.join(words, " ") }
+    let once = without_doubles(words)
+    let out: Vec<str> = []
+    let i = 0
+    while i < once.len() {
+        let n = doubled(once, i)
+        for k in 0..std.num.max(n, 1) { out.push(once[i + k].clone()) }
+        i = i + if n > 0 { 2 * n } else { 1 }
+    }
+    let kept = std.text.join(out, " ")
+    if nothing_said(kept) || mostly_repeats(out) { "" } else { kept }
+}
+
+/// How many words from `at` on are said again right after, from 2 to 5, or 0.
+priv fn doubled(words: [str], at: u64) -> u64 {
+    if words.len() < 4 { return 0 }
+    for n in 2..6 {
+        if at + 2 * n > words.len() { break }
+        let same = true
+        for k in 0..n { if words[at + k] != words[at + n + k] { same = false } }
+        if same { return n }
+    }
+    0
+}
+
+priv fn without_doubles(words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..words.len() { if i == 0 || words[i] != words[i - 1] { out.push(words[i].clone()) } }
+    out
+}
+
+priv fn mostly_repeats(words: [str]) -> bool {
+    if words.len() < 4 { return false }
+    let seen = Set.new<str>()
+    for word in words { let _ = seen.insert(std.text.lower(word)) }
+    (words.len() - seen.len()) * 10 > words.len() * 7
+}
+
+priv fn nothing_said(text: str) -> bool {
+    let words = without_doubles(plain_words(text))
+    if !words.is_empty() && made_up(words) { return true }
+    text.len() > 10 && few_letters(text)
+}
+
+/// Whether `words` are nothing but phrases from `MADE_UP`, in any order.
+priv fn made_up(words: [str]) -> bool {
+    let reached: Vec<bool> = std.Vec.filled(words.len() + 1, false)
+    reached[0] = true
+    for start in 0..words.len() {
+        if !reached[start] { continue }
+        for phrase in MADE_UP {
+            let parts = split(phrase)
+            if start + parts.len() > words.len() { continue }
+            let same = true
+            for k in 0..parts.len() { if words[start + k] != parts[k] { same = false } }
+            if same { reached[start + parts.len()] = true }
+        }
+    }
+    reached[words.len()]
+}
+
+priv fn few_letters(text: str) -> bool {
+    let seen: Vec<str> = []
+    let at = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let letter = text[at..at + c.len]
+        if !seen.contains(letter) {
+            if seen.len() == 3 { return false }
+            seen.push(letter.clone())
+        }
+        at = at + c.len
+    }
+    true
+}
+
+priv fn split(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in text.replace("\n", " ").split(" ") { if !word.is_empty() { out.push(word.clone()) } }
+    out
+}
+
+/// The words in small letters, without punctuation.
+priv fn plain_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let at = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if std.text.is_alphanumeric(c.c) { word = "$word${text[at..at + c.len]}" }
+        else if !word.is_empty() { out.push(std.text.lower(word)); word = "" }
+        at = at + c.len
+    }
+    if !word.is_empty() { out.push(std.text.lower(word)) }
+    out
+}

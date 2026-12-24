@@ -1,0 +1,97 @@
+/// Per-sample audio processing for the capture path.
+/// Port of `audio/audio_processing.rs` and the resampler in `audio/vad.rs`.
+namespace meetily.audio
+
+/// Scales a sample down so it does not exceed `limit`. No latency and no tail.
+@inline(always)
+pub fn limit_true_peak(sample: f32, limit: f32) -> f32 {
+    let size = sample.abs()
+    if size > limit { sample * (limit / size) } else { sample }
+}
+
+/// First-order high-pass filter that removes rumble from the microphone.
+pub struct HighPassFilter {
+    priv alpha: f32
+    priv prev_input: f32 = 0.0
+    priv prev_output: f32 = 0.0
+}
+
+pub fn HighPassFilter.new(sample_rate: u32, cutoff_hz: f32) -> HighPassFilter {
+    let pi: f32 = 3.14159265358979323846
+    let rc: f32 = 1.0 / (2.0 * pi * cutoff_hz)
+    let dt: f32 = 1.0 / sample_rate.to_f32()
+    HighPassFilter { alpha: rc / (rc + dt) }
+}
+
+pub fn HighPassFilter.process(mut f: HighPassFilter, samples: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(samples.len())
+    let alpha = f.alpha
+    let input = f.prev_input
+    let output = f.prev_output
+    for sample in samples {
+        output = alpha * (output + sample - input)
+        input = sample
+        out.push(output)
+    }
+    f.prev_input = input
+    f.prev_output = output
+    out
+}
+
+/// Clears filter state. Call when a new recording starts.
+pub fn HighPassFilter.reset(mut f: HighPassFilter) {
+    f.prev_input = 0.0
+    f.prev_output = 0.0
+}
+
+/// Averages interleaved audio to mono. Only the first two channels count: the extra channels of
+/// microphone arrays can be in anti-phase and would cancel the speech.
+pub fn to_mono(audio: [f32], channels: u64) -> Vec<f32> requires channels > 0 {
+    let used = std.num.min(channels, 2)
+    let scale = used.to_f32()
+    let out = Vec.with_capacity<f32>(audio.len() / channels + 1)
+    let at: u64 = 0
+    while at < audio.len() {
+        let sum: f32 = audio[at]
+        if used == 2 && at + 1 < audio.len() { sum = sum + audio[at + 1] }
+        out.push(sum / scale)
+        at = at + channels
+    }
+    out
+}
+
+/// Half-width of the moving average that `resample_to_16k` runs before it drops samples.
+priv const SMOOTH: u64 = 2
+
+/// Resamples to the 16 kHz the voice detector and speech models expect: a five-sample moving
+/// average, then linear interpolation.
+pub fn resample_to_16k(samples: [f32], sample_rate: u32) -> Vec<f32> requires sample_rate > 0 {
+    if sample_rate == 16000 { return samples.to_vec() }
+    let n = samples.len()
+    let ratio = sample_rate.to_f64() / 16000.0
+    let count = (n.to_f64() / ratio).to_u64()
+    let out = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let position = i.to_f64() * ratio
+        let index = position.to_u64()
+        let fraction = (position - index.to_f64()).to_f32()
+        if index + 1 < n {
+            let a = smoothed(samples, index)
+            let b = smoothed(samples, index + 1)
+            out.push(a + (b - a) * fraction)
+        } else if index < n {
+            out.push(smoothed(samples, index))
+        }
+    }
+    out
+}
+
+/// Mean of the samples within `SMOOTH` of `i`, clipped at both ends.
+@inline(always)
+priv fn smoothed(samples: [f32], i: u64) -> f32 {
+    let start = if i >= SMOOTH { i - SMOOTH } else { 0 }
+    let end = std.num.min(i + SMOOTH + 1, samples.len())
+    let sum: f32 = samples[start]
+    for x in samples[start + 1..end] { sum = sum + x }
+    sum / (end - start).to_f32()
+}

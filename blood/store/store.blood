@@ -1,0 +1,244 @@
+/// Meetings, transcripts and summaries.
+/// Port of the read, search, rename, save and delete queries in `database/repositories/`.
+namespace meetily.store
+
+@derive(sql.Row, Eq)
+pub struct Meeting {
+    pub id: str
+    pub title: str
+    pub created_at: str
+    /// Where its recording is, if it has one.
+    pub folder_path: Option<str>
+}
+
+@derive(sql.Row, std.Json, Eq)
+pub struct Line {
+    pub transcript: str
+    pub audio_start_time: Option<f64>
+    pub audio_end_time: Option<f64>
+    /// Who says it: a `Person`, or one of `SEVERAL` and `UNKNOWN` in `meetily.speech`. Empty when nobody looked.
+    pub speaker: str = ""
+    pub sure: f64 = 0.0
+    /// Whether the user has said so.
+    pub checked: bool = false
+}
+
+/// A meeting that matches a search, with the words around the first match. `excerpt` is empty when
+/// only the title matches.
+@derive(Eq)
+pub struct Hit { pub meeting: Meeting, pub excerpt: str }
+
+/// Newest first.
+pub fn meetings() -> Vec<Meeting> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Meeting>("SELECT id, title, created_at, folder_path FROM meetings ORDER BY created_at DESC", [])?
+}
+
+/// The name of a meeting, or nothing when it is gone.
+pub fn title(meeting_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT title FROM meetings WHERE id = ?", [sql.text(meeting_id)])? ?? ""
+}
+
+priv fn lines_of(meeting_id: str) -> sql.Query {
+    sql"SELECT t.transcript, t.audio_start_time, t.audio_end_time, ifnull(s.speaker, '') AS speaker, ifnull(s.sure, 0.0) AS sure, ifnull(s.checked, 0) AS checked FROM transcripts t LEFT JOIN line_speakers s ON s.transcript_id = t.id WHERE t.meeting_id = ${meeting_id} ORDER BY t.audio_start_time, t.rowid"
+}
+
+pub fn transcript(meeting_id: str) -> Vec<Line> needs { sql.Db } fails { sql.Error } {
+    lines_of(meeting_id).query_as<Line>()?
+}
+
+/// Puts a new transcript in place of the old one, which `swap_transcript` brings back. `named` are
+/// the people in it who are new. Returns false when the meeting is gone.
+pub fn replace_transcript(meeting_id: str, lines: Vec<Line>, named: Vec<Named>) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now()
+    let tries: u64 = 0
+    loop {
+        tries = tries + 1
+        try { return write_lines(meeting_id, lines, named, now)? } catch { e => if !(e is .Busy) || tries == TRIES { fail e } }
+    }
+}
+
+priv fn write_lines(meeting_id: str, lines: Vec<Line>, named: Vec<Named>, now: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        if tx.exec(sql"UPDATE meetings SET updated_at = ${now} WHERE id = ${meeting_id}")? == 0 { false } else {
+            let old = std.json.encode(tx.query_as<Line>(lines_of(meeting_id))?)
+            let lines = renamed(lines, add_people(mut tx, meeting_id, named, true)?)
+            let _ = tx.exec(sql"DELETE FROM line_speakers WHERE meeting_id = ${meeting_id}")?
+            let _ = tx.exec(sql"INSERT INTO earlier_transcripts (meeting_id, lines) VALUES (${meeting_id}, ${old}) ON CONFLICT(meeting_id) DO UPDATE SET lines = excluded.lines")?
+            let _ = tx.exec(sql"DELETE FROM transcripts WHERE meeting_id = ${meeting_id}")?
+            for i in 0..lines.len() {
+                let line = lines[i]
+                let id = line_id(meeting_id, i)
+                let _ = tx.exec(sql"INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time) VALUES (${id}, ${meeting_id}, ${line.transcript}, ${now}, ${line.audio_start_time}, ${line.audio_end_time})")?
+                put_speaker(mut tx, meeting_id, id, line)?
+            }
+            true
+        }
+    }?
+}
+
+priv fn line_id(meeting_id: str, i: u64) -> str { "transcript-$meeting_id-$i" }
+
+/// The transcript that was replaced last, if there is one.
+pub fn earlier_transcript(meeting_id: str) -> Option<Vec<Line>> needs { sql.Db } fails { sql.Error } {
+    let .Some(json) = sql.scalar_opt<str>("SELECT lines FROM earlier_transcripts WHERE meeting_id = ?", [sql.text(meeting_id)])? else { return .None }
+    (try std.json.decode<Vec<Line>>(json)).ok()
+}
+
+/// Goes back to the transcript that was replaced last. Doing it again returns to the newer one.
+pub fn swap_transcript(meeting_id: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(lines) = earlier_transcript(meeting_id)? else { return false }
+    replace_transcript(meeting_id, lines, [])?
+}
+
+/// The saved report as Markdown, or `.None` when there is none.
+pub fn summary(meeting_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let json = summary_json(meeting_id)?
+    let markdown = try { std.json.Cursor.new(json).opt_str("markdown")? } catch { std.json.Bad { .. } => .None }
+    if markdown is .Some(m) && m.is_empty() { .None } else { markdown }
+}
+
+/// The report as it was saved, or nothing.
+pub fn summary_json(meeting_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    // The outer row is missing without a report, and the value is empty when none was finished.
+    sql.scalar_opt<str>("SELECT ifnull(result, '') FROM summary_processes WHERE meeting_id = ?", [sql.text(meeting_id)])? ?? ""
+}
+
+/// Saves a finished report in place of the last one, and the text it was made from, which the Rust
+/// app looks for. `model` is the provider and its model. Returns false when the meeting is gone.
+pub fn save_summary(meeting_id: str, json: str, transcript: str, model: (str, str)) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now()
+    let tries: u64 = 0
+    loop {
+        tries = tries + 1
+        try { return replace_summary(meeting_id, json, transcript, model, now)? } catch { e => if !(e is .Busy) || tries == TRIES { fail e } }
+    }
+}
+
+/// Saves the summary as the user changed it. Returns false when the meeting is gone.
+pub fn change_summary(meeting_id: str, markdown: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // Without the English version that was kept for translations, which doesn't have the changes.
+    let result = "{\"markdown\":${std.json.encode(markdown)}}"
+    let now = now()
+    let tries: u64 = 0
+    loop {
+        tries = tries + 1
+        try {
+            return sql.tx_write { mut tx =>
+                if tx.exec(sql"UPDATE meetings SET updated_at = ${now} WHERE id = ${meeting_id}")? == 0 { false } else {
+                    let _ = tx.exec(sql"INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result) VALUES (${meeting_id}, 'completed', ${now}, ${now}, ${result}) ON CONFLICT(meeting_id) DO UPDATE SET status = 'completed', updated_at = excluded.updated_at, result = excluded.result, error = NULL")?
+                    true
+                }
+            }?
+        } catch { e => if !(e is .Busy) || tries == TRIES { fail e } }
+    }
+}
+
+priv fn replace_summary(meeting_id: str, json: str, transcript: str, model: (str, str), now: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        if tx.exec(sql"UPDATE meetings SET updated_at = ${now} WHERE id = ${meeting_id}")? == 0 { false } else {
+            let _ = tx.exec(sql"INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, start_time, end_time, result) VALUES (${meeting_id}, 'completed', ${now}, ${now}, ${now}, ${now}, ${json}) ON CONFLICT(meeting_id) DO UPDATE SET status = 'completed', updated_at = excluded.updated_at, end_time = excluded.end_time, result = excluded.result, error = NULL, result_backup = NULL, result_backup_timestamp = NULL")?
+            let _ = tx.exec(sql"INSERT INTO transcript_chunks (meeting_id, transcript_text, model, model_name, created_at) VALUES (${meeting_id}, ${transcript}, ${model.0}, ${model.1}, ${now}) ON CONFLICT(meeting_id) DO UPDATE SET transcript_text = excluded.transcript_text, model = excluded.model, model_name = excluded.model_name, created_at = excluded.created_at")?
+            true
+        }
+    }?
+}
+
+/// Finds `query` in titles and transcripts, ignoring ASCII case. Newest meeting first.
+pub fn search(query: str) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
+    let wanted = std.text.ascii_lower_str(std.text.trim(query))
+    let hits: Vec<Hit> = []
+    if wanted.is_empty() { return hits }
+    let excerpts: Map<str, str> = Map.new<str, str>()
+    // `instr` takes the query literally. `LIKE` would treat `%` and `_` as wildcards.
+    let found = sql.query_as<Match>(
+        "SELECT meeting_id, transcript FROM transcripts WHERE instr(lower(transcript), ?) > 0 ORDER BY audio_start_time, rowid",
+        [sql.text(wanted)],
+    )?
+    for m in found { if !excerpts.contains(m.meeting_id) { excerpts.insert(m.meeting_id.clone(), excerpt(m.transcript, wanted)) } }
+    for meeting in move meetings()? {
+        if (try excerpts.get(meeting.id)).ok() is .Some(excerpt) {
+            hits.push(Hit { meeting: move meeting, excerpt: move excerpt })
+        } else if std.text.ascii_lower_str(meeting.title).contains(wanted) {
+            hits.push(Hit { meeting: move meeting, excerpt: "" })
+        }
+    }
+    hits
+}
+
+@derive(sql.Row)
+priv struct Match { pub meeting_id: str, pub transcript: str }
+
+/// Bytes of context kept before the match in an excerpt.
+priv const LEAD: u64 = 24
+
+/// `line` from just before the first `wanted`, which is lower case.
+priv fn excerpt(line: str, wanted: str) -> str {
+    let at = std.text.ascii_lower_str(line).find(wanted) ?? 0
+    if at <= LEAD { return line.clone() }
+    // Start on a whole word when one begins before the match.
+    let start = line.floor_char_boundary(at - LEAD)
+    let lead = line[start..at]
+    let skip = try { lead.find(" ")? + 1 } catch { std.NotFound { .. } => 0 }
+    "…${line[start + skip..line.len()]}"
+}
+
+/// Returns false when the meeting no longer exists.
+pub fn rename(meeting_id: str, title: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.exec(
+        "UPDATE meetings SET title = ?, updated_at = ? WHERE id = ?",
+        [sql.text(title), sql.text(now()), sql.text(meeting_id)],
+    )? > 0
+}
+
+/// Deletes a meeting with its transcript, summary and notes. The recording's folder stays on disk.
+pub fn delete(meeting_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        for table in ["transcript_chunks", "summary_processes", "transcripts", "earlier_transcripts", "meeting_notes", "meeting_speakers", "line_speakers"] {
+            let _ = tx.exec(sql"DELETE FROM ${sql.ident(table)} WHERE meeting_id = ${meeting_id}")?
+        }
+        tx.exec(sql"DELETE FROM meetings WHERE id = ${meeting_id}")? > 0
+    }?
+}
+
+/// A meeting to save, all or nothing.
+pub struct NewMeeting {
+    pub id: str
+    pub title: str
+    pub created_at: str
+    pub folder_path: Option<str> = .None
+    pub lines: Vec<Line> = []
+    /// The people in it.
+    pub named: Vec<Named> = []
+    pub markdown: Option<str> = .None
+}
+
+pub fn save(m: NewMeeting) needs { sql.Db } fails { sql.Error } {
+    let tries: u64 = 0
+    loop {
+        tries = tries + 1
+        try { return insert(m)? } catch { e => if !(e is .Busy) || tries == TRIES { fail e } }
+    }
+}
+
+/// Another program that opens the database can make a write fail once. What was recorded or
+/// written shouldn't be lost to that.
+priv const TRIES: u64 = 5
+
+priv fn insert(m: NewMeeting) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"INSERT INTO meetings (id, title, created_at, updated_at, folder_path) VALUES (${m.id}, ${m.title}, ${m.created_at}, ${m.created_at}, ${m.folder_path})")?
+        let lines = renamed(m.lines, add_people(mut tx, m.id, m.named, false)?)
+        for i in 0..lines.len() {
+            let line = lines[i]
+            let id = line_id(m.id, i)
+            let _ = tx.exec(sql"INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time) VALUES (${id}, ${m.id}, ${line.transcript}, ${m.created_at}, ${line.audio_start_time}, ${line.audio_end_time})")?
+            put_speaker(mut tx, m.id, id, line)?
+        }
+        if m.markdown is .Some(markdown) {
+            let result = "{\"markdown\":${std.json.encode(markdown)}}"
+            let _ = tx.exec(sql"INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result) VALUES (${m.id}, 'completed', ${m.created_at}, ${m.created_at}, ${result})")?
+        }
+    }?
+}
+
+priv fn now() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }

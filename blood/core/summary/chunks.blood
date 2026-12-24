@@ -1,0 +1,49 @@
+/// Splits long transcripts to fit a model's context.
+/// Port of `rough_token_count` and `chunk_text` in `summary/processor.rs`.
+namespace meetily.summary
+
+priv const TOKENS_PER_CHAR: f64 = 0.35
+
+/// Estimated tokens, from the number of characters.
+pub fn rough_token_count(text: str) -> u64 {
+    std.f64.ceil(std.text.char_count(text).to_f64() * TOKENS_PER_CHAR).to_u64()
+}
+
+priv fn chars_for(tokens: u64) -> u64 {
+    std.f64.ceil(tokens.to_f64() * (1.0 / TOKENS_PER_CHAR)).to_u64()
+}
+
+/// Splits `text` into chunks of about `chunk_tokens` that repeat the last `overlap_tokens` of the
+/// chunk before. Each ends after a sentence if it can, else after a word.
+pub fn chunk_text(text: str, chunk_tokens: u64, overlap_tokens: u64) -> Vec<str> {
+    let chunks: Vec<str> = []
+    if text.is_empty() || chunk_tokens == 0 { return chunks }
+    let size = chars_for(chunk_tokens)
+    let overlap = chars_for(overlap_tokens)
+    let bytes: [u8] = text
+
+    let start: u64 = 0
+    loop {
+        let limit = forward(bytes, start, size)
+        let end = limit
+        if limit < bytes.len() {
+            // A break inside the overlap would only repeat what the last chunk already had.
+            let least = forward(bytes, start, overlap)
+            end = break_after(text, start, limit, least) ?? limit
+        }
+        chunks.push(text[start..end].clone())
+        if end >= bytes.len() { break }
+        start = std.num.max(backward(bytes, end, overlap), forward(bytes, start, 1))
+    }
+    chunks
+}
+
+/// The last sentence end in `text[start..limit]`, or else the last word end, that is past `least`.
+priv fn break_after(text: str, start: u64, limit: u64, least: u64) -> Option<u64> {
+    let slice: view str = text[start..limit]
+    for mark in [". ", " "] {
+        let end = try { start + std.text.rfind(slice, mark)? + mark.len() } catch { std.NotFound { .. } => 0 }
+        if end > least { return .Some(end) }
+    }
+    .None
+}

@@ -1,0 +1,54 @@
+namespace meetily.app
+
+fn sample() -> State needs { meetily.desktop.Desktop, std.sys.Fs, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db } fails { sql.Error } {
+    meetily.store.prepare()?
+    meetily.store.save(meetily.store.NewMeeting {
+        id: "a", title: "Budget review", created_at: "2026-12-01T09:00:00Z"
+        lines: [meetily.store.Line { transcript: "Costs rose", audio_start_time: .Some(75.4), audio_end_time: .None }]
+        markdown: .Some("# Budget\n\n- **Cut** travel")
+    })?
+    meetily.store.save(meetily.store.NewMeeting { id: "b", title: "Standup", created_at: "2026-12-02T09:00:00Z", lines: [], markdown: .None })?
+    start("", "/recordings")
+}
+
+test "opening a meeting loads its lines and report" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        assert s.shown.len() == 2 && s.shown[0].meeting.id == "b"
+        on(mut s, .Open("a"))
+        let .Some(o) = s.open else { assert false; return }
+        assert o.when == "2026-12-01 09:00" && o.lines[0].time == "[01:15]"
+        assert o.report == [.Heading { level: 1, text: "Budget" }, .Item { depth: 0, mark: "•", text: meetily.view.Said { text: "Cut travel" } }]
+    }
+}
+
+test "renaming trims the title, keeps the meeting open and updates the sidebar" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        on(mut s, .Open("a"))
+        on(mut s, .Ask(.Rename))
+        assert s.title.value == "Budget review"
+        s.title.set("  ")
+        on(mut s, .Rename)
+        assert s.ask is .Rename
+        s.title.set(" Q3 ")
+        on(mut s, .Rename)
+        assert s.ask is .Nothing && s.shown[1].meeting.title == "Q3" && s.open is .Some(o) && o.meeting.title == "Q3" && o.lines.len() == 1
+    }
+}
+
+test "deleting closes the meeting" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        on(mut s, .Open("a"))
+        on(mut s, .Delete)
+        assert s.open is .None && s.shown.len() == 1 && s.problem == ""
+    }
+}
+
+test "a database failure becomes a message" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = start("", "/recordings")
+        assert s.problem == "Couldn't load your meetings."
+    }
+}

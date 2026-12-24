@@ -1,0 +1,37 @@
+/// The texts that the copy buttons put on the clipboard, and the times that summaries mention.
+/// Port of `useCopyOperations.ts` and `transcript-navigation.ts`.
+namespace meetily.app
+
+pub fn transcript_text(m: meetily.store.Meeting, lines: Vec<Spoken>, date: str) -> str {
+    let out = "# Transcript of the Meeting: ${m.id} - ${m.title}\n\n## Date: $date\n\n"
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push("${lines[i].time} ${if lines[i].name.is_empty() { "" } else { "${lines[i].name}: " }}${lines[i].text}  ")
+    }
+    out
+}
+
+pub fn summary_text(m: meetily.store.Meeting, markdown: str, written: str, copied: str) -> str {
+    "# Meeting Summary: ${m.title}\n\n**Meeting ID:** ${m.id}\n**Date:** $written\n**Copied on:** $copied\n\n---\n\n$markdown"
+}
+
+/// `24 December 2026, 14:05` in local time.
+pub fn long_date(at: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let local = try { std.time.local(at)? } catch { _ => std.time.utc(at) }
+    std.time.format_civil(local, "%d %B %Y, %H:%M")
+}
+
+/// The line that a time in a summary points at. Such times are whole seconds, so a line that
+/// starts in the same second wins, then one that was being said, then the nearest.
+pub fn line_at(lines: Vec<Spoken>, time: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let far = 0.0
+    for i in 0..lines.len() {
+        let .Some(start) = lines[i].from else { continue }
+        if start.floor() == time.floor() { return .Some(i) }
+        let end = lines[i].to ?? start
+        let away = if time < start { start - time } else if time > end { time - end } else { 0.0 }
+        if best.is_none() || away < far { best = .Some(i); far = away }
+    }
+    best
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "meetily.store"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Env, .Process]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

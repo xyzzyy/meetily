@@ -1,0 +1,307 @@
+/// A small editor for Markdown: the text, its history, and what the keys do. Blood's own editor
+/// draws text, but its window doesn't pass it what is typed.
+namespace meetily.app
+
+pub struct Editor {
+    priv doc: ui.doc.Document
+    /// The text as it is now.
+    pub text: str
+    pub at: ui.doc.Selection = ui.doc.Selection {}
+    pub focused: bool = false
+    /// What an input method is still putting together, shown at the caret.
+    pub composing: str = ""
+    /// Whether the mouse is selecting.
+    pub pressing: bool = false
+    /// Where the caret wants to be when it goes up and down.
+    pub aim: Option<f32> = .None
+    /// How many edits each thing the user did took, for undo and redo.
+    priv done: Vec<u64> = []
+    priv undone: Vec<u64> = []
+    /// Where the next character would go on with the word that is being typed.
+    priv typing: Option<u64> = .None
+}
+
+pub enum EditAct {
+    Select { at: ui.doc.Selection, aim: Option<f32> = .None }
+    /// Where the mouse went down.
+    Press(ui.doc.Selection)
+    Release
+    Type(str)
+    Replace(ui.doc.Selection, str)
+    Enter
+    /// Put a mark around what is selected, or take it away.
+    Around(str)
+    Undo
+    Redo
+    Copy
+    Cut
+    Paste
+    Compose(str)
+    Focus(bool)
+}
+
+pub fn Editor.new(text: str) -> Editor {
+    Editor { doc: ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit { edits: 10000, bytes: 4000000 }), text: text.clone() }
+}
+
+pub fn low(s: ui.doc.Selection) -> u64 { std.num.min(s.anchor, s.caret) }
+
+pub fn high(s: ui.doc.Selection) -> u64 { std.num.max(s.anchor, s.caret) }
+
+pub fn caret(at: u64) -> ui.doc.Selection { ui.doc.Selection { anchor: at, caret: at } }
+
+pub fn Editor.selected(e: Editor) -> str { e.text[low(e.at)..high(e.at)].clone() }
+
+pub fn edit(mut e: Editor, act: EditAct) needs { Clipboard } {
+    if !(act is .Compose(_) || act is .Focus(_)) { e.composing = "" }
+    match act {
+        .Select { at, aim } => { e.at = at; e.aim = aim; e.typing = .None }
+        .Press(at) => { e.at = at; e.aim = .None; e.typing = .None; e.pressing = true }
+        .Release => e.pressing = false
+        .Type(text) => type_in(mut e, text)
+        .Replace(at, text) => change(mut e, at, text)
+        .Enter => enter(mut e)
+        .Around(mark) => around(mut e, mark)
+        .Undo => step(mut e, true)
+        .Redo => step(mut e, false)
+        .Copy => if low(e.at) < high(e.at) { let _ = Clipboard.put(e.selected()) }
+        .Cut => if low(e.at) < high(e.at) && Clipboard.put(e.selected()) { let at = e.at; change(mut e, at, "") }
+        .Paste => {
+            let text = Clipboard.take().replace("\r\n", "\n").replace("\r", "\n")
+            if !text.is_empty() { let at = e.at; change(mut e, at, text) }
+        }
+        .Compose(text) => e.composing = text.clone()
+        .Focus(yes) => { e.focused = yes; if !yes { e.composing = ""; e.pressing = false } }
+    }
+}
+
+priv fn change(mut e: Editor, at: ui.doc.Selection, text: str) {
+    if splice(mut e, at, text) { e.done.push(1); e.undone.clear() }
+    e.typing = .None
+}
+
+priv fn splice(mut e: Editor, at: ui.doc.Selection, text: str) -> bool {
+    e.aim = .None
+    let .Some(d) = e.doc.apply(e.doc.rev(), .Replace { selection: at, text: text.clone() }) else { return false }
+    e.text = e.doc.to_str()
+    e.at = caret(d.at + d.inserted_len)
+    true
+}
+
+/// Characters typed in a row are undone together, a word at a time.
+priv fn type_in(mut e: Editor, text: str) {
+    let goes_on = e.typing == .Some(e.at.caret) && low(e.at) == high(e.at) && !text.trim().is_empty() && !e.done.is_empty()
+    let at = e.at
+    if !splice(mut e, at, text) { return }
+    if goes_on { e.done[e.done.len() - 1] += 1 } else { e.done.push(1) }
+    e.undone.clear()
+    e.typing = .Some(e.at.caret)
+}
+
+priv fn step(mut e: Editor, back: bool) {
+    let taken = if back { e.done.pop() ?? 0 } else { e.undone.pop() ?? 0 }
+    if taken == 0 { return }
+    for _ in 0..taken {
+        let delta = if back { e.doc.apply(e.doc.rev(), .Undo) } else { e.doc.apply(e.doc.rev(), .Redo) }
+        if delta is .Some(d) { e.at = caret(d.at + d.inserted_len) }
+    }
+    if back { e.undone.push(taken) } else { e.done.push(taken) }
+    e.text = e.doc.to_str()
+    e.aim = .None
+    e.typing = .None
+}
+
+/// Starts a line. In a list it starts an item, and on an empty item it ends the list.
+priv fn enter(mut e: Editor) {
+    let at = low(e.at)
+    let from = line_start(e.text, at)
+    let line = e.text[from..at]
+    let mark = item_mark(line)
+    if mark > 0 && line.len() == mark && low(e.at) == high(e.at) {
+        change(mut e, ui.doc.Selection { anchor: from, caret: at }, "")
+        return
+    }
+    let next = if mark == 0 { "\n" } else { "\n${next_mark(line[0..mark].clone())}" }
+    let all = e.at
+    change(mut e, all, next)
+}
+
+pub fn line_start(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+pub fn line_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// How long the mark of a list item is at the start of `line`: `  - `, `* `, `12. `, `- [ ] `.
+priv fn item_mark(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == ' ' { i += 1 }
+    let mark = i
+    while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' { i += 1 }
+    if i > mark { if i < line.len() && line.byte(i) == '.' { i += 1 } else { return 0 } }
+    else if i < line.len() && (line.byte(i) == '-' || line.byte(i) == '*' || line.byte(i) == '+') { i += 1 }
+    else { return 0 }
+    if i >= line.len() || line.byte(i) != ' ' { return 0 }
+    i += 1
+    let rest = line[i..line.len()]
+    if rest.starts_with("[ ] ") || rest.starts_with("[x] ") || rest.starts_with("[X] ") { i + 4 } else { i }
+}
+
+/// The mark of the item after one with `mark`: the next number, and a box that isn't ticked.
+priv fn next_mark(mark: str) -> str {
+    let digits = mark.trim()
+    if digits.ends_with(".") {
+        let n = std.num.parse_u64(digits[0..digits.len() - 1]) ?? 0
+        return mark.replace("$n.", "${n + 1}.")
+    }
+    mark.replace("[x]", "[ ]").replace("[X]", "[ ]")
+}
+
+priv fn around(mut e: Editor, mark: str) {
+    let (lo, hi, n) = (low(e.at), high(e.at), mark.len())
+    let on = lo >= n && hi + n <= e.text.len() && e.text[lo - n..lo] == mark && e.text[hi..hi + n] == mark
+    let words = e.selected()
+    if on {
+        change(mut e, ui.doc.Selection { anchor: lo - n, caret: hi + n }, words)
+        e.at = ui.doc.Selection { anchor: lo - n, caret: hi - n }
+    } else {
+        change(mut e, ui.doc.Selection { anchor: lo, caret: hi }, "$mark$words$mark")
+        e.at = ui.doc.Selection { anchor: lo + n, caret: hi + n }
+    }
+}
+
+/// The text laid out in lines that fit a width.
+pub struct Layout {
+    /// The first byte of each line and the one after its last.
+    pub rows: Vec<(u64, u64)>
+    /// How far each byte is from the left edge of its line.
+    priv x: Vec<f32>
+}
+
+/// Lays `text` out, breaking lines at spaces where that is possible. `measure` gives the width of
+/// one character.
+pub fn arrange(text: str, width: f32, measure: |str| -> f32) -> Layout {
+    let rows: Vec<(u64, u64)> = []
+    let x = std.Vec.filled<f32>(text.len() + 1, 0.0)
+    let (from, at, left): (u64, u64, f32) = (0, 0, 0.0)
+    let space: Option<u64> = .None
+    while at < text.len() {
+        let next = ui.next_utf8_cluster(text, at, text.len())
+        if text.byte(at) == '\n' {
+            x[at] = left
+            rows.push((from, at))
+            from = next
+            at = next
+            left = 0.0
+            space = .None
+            continue
+        }
+        let w = measure(text[at..next].clone())
+        let blank = text.byte(at) == ' '
+        if left + w > width && at > from && !blank {
+            let cut = space ?? at
+            let shift = if cut == at { left } else { x[cut] }
+            rows.push((from, cut))
+            for i in cut..at { x[i] -= shift }
+            left -= shift
+            from = cut
+            space = .None
+        }
+        for i in at..next { x[i] = left }
+        left += w
+        if blank { space = .Some(next) }
+        at = next
+    }
+    x[text.len()] = left
+    rows.push((from, text.len()))
+    Layout { rows: move rows, x: move x }
+}
+
+/// The line that the caret is on when it is before the byte `at`.
+pub fn Layout.row(l: Layout, at: u64) -> u64 {
+    let r: u64 = 0
+    for i in 0..l.rows.len() { if l.rows[i].0 <= at { r = i } }
+    r
+}
+
+pub fn Layout.x(l: Layout, at: u64) -> f32 { l.x[at] }
+
+/// The last place for the caret on a line: before the space where the line was broken.
+pub fn Layout.last(l: Layout, text: str, row: u64) -> u64 {
+    let (from, to) = l.rows[row]
+    if row + 1 < l.rows.len() && l.rows[row + 1].0 == to && to > from { ui.prev_utf8_cluster(text, from, to) } else { to }
+}
+
+/// The place on a line that is nearest to `x`.
+pub fn Layout.at(l: Layout, text: str, row: u64, x: f32) -> u64 {
+    let at = l.rows[row].0
+    let last = l.last(text, row)
+    while at < last {
+        let next = ui.next_utf8_cluster(text, at, text.len())
+        if (l.x[at] + l.x[next]) / 2.0 > x && next <= last { break }
+        at = next
+    }
+    at
+}
+
+/// What a key does, or nothing when it isn't one for the editor.
+pub fn key(e: Editor, l: Layout, k: ui.KeyIn, mods: ui.Mods) -> Option<EditAct> {
+    let row = l.row(e.at.caret)
+    if mods.cmd && !mods.opt && !mods.ctrl {
+        match k {
+            .Char { ch } => {
+                if ch == 'b' { return .Some(.Around("**")) }
+                if ch == 'i' { return .Some(.Around("*")) }
+            }
+            .Home => return .Some(select(e, 0, mods.shift, .None))
+            .End => return .Some(select(e, e.text.len(), mods.shift, .None))
+            _ => {}
+        }
+    }
+    match ui.edit_key(k, mods) {
+        .SelectAll => return .Some(.Select { at: ui.doc.Selection { anchor: 0, caret: e.text.len() } })
+        .Copy => return .Some(.Copy)
+        .Cut => return .Some(.Cut)
+        .Paste => return .Some(.Paste)
+        .Undo => return .Some(.Undo)
+        .Redo => return .Some(.Redo)
+        .Move { unit, right, extend } => {
+            if unit is .Grapheme && !extend && low(e.at) < high(e.at) { return .Some(select(e, if right { high(e.at) } else { low(e.at) }, false, .None)) }
+            return .Some(select(e, goal(e, l, unit, right), extend, .None))
+        }
+        .Delete { unit, right } => {
+            let to = if low(e.at) < high(e.at) { e.at.anchor } else { goal(e, l, unit, right) }
+            return .Some(.Replace(ui.doc.Selection { anchor: to, caret: e.at.caret }, ""))
+        }
+        .Pass => {}
+    }
+    if mods.cmd || mods.ctrl || mods.opt { return .None }
+    match k {
+        .Enter => .Some(.Enter)
+        .Up | .Down => {
+            let x = e.aim ?? l.x(e.at.caret)
+            if k is .Up { if row == 0 { return .Some(select(e, 0, mods.shift, .None)) } }
+            else if row + 1 == l.rows.len() { return .Some(select(e, e.text.len(), mods.shift, .None)) }
+            .Some(select(e, l.at(e.text, if k is .Up { row - 1 } else { row + 1 }, x), mods.shift, .Some(x)))
+        }
+        _ => .None
+    }
+}
+
+priv fn goal(e: Editor, l: Layout, unit: ui.CaretUnit, right: bool) -> u64 {
+    if unit is .Line {
+        let row = l.row(e.at.caret)
+        return if right { l.last(e.text, row) } else { l.rows[row].0 }
+    }
+    ui.edit_step(e.text, 0, e.text.len(), e.at.caret, right, unit)
+}
+
+priv fn select(e: Editor, to: u64, extend: bool, aim: Option<f32>) -> EditAct {
+    .Select { at: ui.doc.Selection { anchor: if extend { e.at.anchor } else { to }, caret: to }, aim }
+}

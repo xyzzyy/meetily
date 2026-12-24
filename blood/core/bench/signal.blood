@@ -1,0 +1,88 @@
+/// Deterministic synthetic input, bit for bit the same as `rust_baseline/src/signal.rs`.
+namespace meetily.bench
+
+struct Signal { state: u64 }
+
+const WORDS: [str; 16] = [
+    "budget", "the", "migration", "we", "should", "ship", "Zürich", "team", "agreed", "on",
+    "会議", "timeline", "risk", "naïve", "and", "review",
+]
+
+fn Signal.new(seed: u64) -> Signal { Signal { state: 0x9E3779B97F4A7C15u64 ^ (seed << 32) ^ seed } }
+
+@inline @overflow(wrap)
+fn Signal.next(mut s: Signal) -> u64 {
+    let x = s.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s.state = x
+    x
+}
+
+fn speech(seed: u64, samples: u64) -> Vec<f32> { let s = Signal.new(seed); s.speech(samples) }
+fn transcript(seed: u64, bytes: u64) -> str { let s = Signal.new(seed); s.transcript(bytes) }
+fn markdown(seed: u64, bytes: u64) -> str { let s = Signal.new(seed); s.markdown(bytes) }
+
+/// Smoothed noise in 100 ms bursts of varying level, a quarter of them silent.
+fn Signal.speech(mut s: Signal, samples: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(samples)
+    let low: f32 = 0.0
+    let level: f32 = 0.0
+    for i in 0..samples {
+        if i % 4800 == 0 {
+            let r = s.next() >> 61
+            level = if r < 2 { 0.0 } else { r.to_f32() / 4.0 }
+        }
+        let noise = (s.next() >> 40).to_f32() / 8388608.0 - 1.0
+        low = low + 0.25 * (noise - low)
+        out.push(low * level)
+    }
+    out
+}
+
+fn Signal.transcript(mut s: Signal, bytes: u64) -> str {
+    let out: str = ""
+    while out.len() < bytes {
+        let words = 5 + s.next() % 14
+        for i in 0..words {
+            if i > 0 { out.push(" ") }
+            out.push(WORDS[s.next() >> 60])
+        }
+        out.push(if s.next() % 6 == 0 { ".\n" } else { ". " })
+    }
+    out
+}
+
+/// A fenced report with reasoning blocks scattered through it.
+fn Signal.markdown(mut s: Signal, bytes: u64) -> str {
+    let out: str = "```markdown\n# Weekly sync\n"
+    while out.len() < bytes {
+        let kind = s.next() % 5
+        if kind == 0 { out.push("<think>"); out.push(s.transcript(400)); out.push("</think>\n") }
+        else if kind == 1 { out.push("## Decisions <b>bold</b>\n") }
+        else if kind == 2 { out.push("<THINKING class=\"x\">"); out.push(s.transcript(100)); out.push("</Thinking >\n") }
+        else { out.push("- "); out.push(s.transcript(300)); out.push("\n") }
+    }
+    out.push("```\n")
+    out
+}
+
+const CHECK_START: u64 = 0xcbf29ce484222325
+
+/// One step of FNV-1a over 64-bit words.
+@inline(always) @overflow(wrap)
+fn check(sum: u64, word: u64) -> u64 { (sum ^ word) * 0x100000001b3 }
+
+fn check_samples(xs: [f32]) -> u64 {
+    let sum = CHECK_START
+    for x in xs { sum = check(sum, std.f32.to_bits(x).to_u64()) }
+    sum
+}
+
+fn check_text(text: str) -> u64 {
+    let bytes: [u8] = text
+    let sum = CHECK_START
+    for b in bytes { sum = check(sum, b.to_u64()) }
+    sum
+}

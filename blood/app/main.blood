@@ -1,0 +1,142 @@
+/// Opens the meetings database, the threads and the window: `meetily [DATABASE]`.
+namespace meetily.app
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    let args = std.os.args()
+    let path = if args.len() > 0 { slashed(args[0]) } else { default_path() ?? "" }
+    if path.is_empty() {
+        std.sys.Stdio.eprintln("Couldn't create the Meetily data folder.")
+        return 1
+    }
+    // The app that runs already comes to the front instead.
+    let opened = provide { meetily.desktop.Host } { meetily.desktop.connect(path) }
+    let .Some(desktop) = move opened else { return 0 }
+    defer provide { meetily.desktop.Host } { desktop.close() }
+    let folder = std.path.parent(path) ?? "."
+    let recordings = std.path.join(folder, "recordings")
+    let library = meetily.transcribe.library(std.path.join(folder, "models/speech"), provide { meetily.desktop.Host } { meetily.desktop.has_graphics() })
+    let voices = meetily.transcribe.voice_library(std.path.join(folder, "models/speakers"))
+    let writers = meetily.summarize.library(std.path.join(folder, "models/summary"))
+    try {
+        provide { sql.sqlite.Open(path, .{}) } {
+            meetily.store.prepare()?
+            for done in meetily.record.recover(recordings) { keep_or_say(done) }
+            let writer = meetily.store.preference(model_name(.Local))?
+            let commands = std.sync.Channel.unbounded<meetily.record.Command>()
+            let status = std.sync.Shared.new_mutex<meetily.record.Status>(meetily.record.Status {})
+            let jobs = std.sync.Channel.unbounded<meetily.transcribe.Job>()
+            let installs = std.sync.Channel.unbounded<str>()
+            let (shelf, desk) = meetily.transcribe.open(library)
+            let voice_shelf = std.sync.Shared.new_mutex<meetily.local.Shelf>(meetily.local.Shelf.open(voices, ""))
+            let voice_installs = std.sync.Channel.unbounded<str>()
+            let reports = std.sync.Channel.unbounded<meetily.summarize.Job>()
+            let queries = std.sync.Channel.unbounded<meetily.summarize.Query>()
+            let report_installs = std.sync.Channel.unbounded<str>()
+            let (report_shelf, report_desk) = meetily.summarize.open(writers, writer)
+            let file_jobs = std.sync.Channel.unbounded<meetily.files.Job>()
+            let file_desk = meetily.files.new_desk()
+            let code: u8 = 0
+            // The engines are servers on this computer, and the only ones the app talks to itself.
+            provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                provide { meetily.record.Capture, meetily.speech.Silero, std.tasks.PoolTasks, meetily.transcribe.Live(shelf, desk, jobs, installs, voice_shelf, voice_installs), meetily.summarize.Live(report_shelf, report_desk, reports, queries, report_installs), meetily.files.Live(file_desk, file_jobs), meetily.files.Dialog, std.sys.Env.Fixed(std.sys.Env.snapshot()), meetily.desktop.Host, meetily.desktop.Live(desktop.handle()) } {
+                    scope {
+                        let recorder = fork { meetily.record.run(recordings, commands, status) }
+                        let writer = fork { meetily.transcribe.run(library, voices, jobs, shelf, desk) }
+                        let installer = fork { meetily.local.fill(library, installs, shelf) { let _ = jobs.send(.Save) } }
+                        let voice_installer = fork { meetily.local.fill(voices, voice_installs, voice_shelf) { () } }
+                        let reporter = fork { meetily.summarize.run(writers, reports, report_desk) }
+                        let asker = fork { meetily.summarize.run_queries(queries, report_desk) }
+                        let puller = fork { meetily.summarize.run_queries(queries, report_desk) }
+                        let report_installer = fork { meetily.local.fill(writers, report_installs, report_shelf) { () } }
+                        let reader = fork { meetily.files.run(library, voices, recordings, file_jobs, file_desk) }
+                        let window = std.sync.Shared.new_mutex<u64>(0)
+                        provide { ui.WindowHost, Host(window), meetily.record.Recording.Live(commands, status) } {
+                            code = show(start(std.path.join(folder, "templates"), recordings.clone(), old_folder(path)), window)
+                        }
+                        window.release_mutex()
+                        // An unfinished import is given up. The file is still where it was.
+                        meetily.files.Files.order(.Cancel)
+                        file_jobs.close()
+                        reader.join_ok()
+                        // Unless it was complete before the window took it.
+                        for done in meetily.files.Files.news().imported { keep_or_say(done) }
+                        // Closing the window ends a recording, and saves it with its whole transcript.
+                        commands.close()
+                        recorder.join_ok()
+                        // A download goes on the next time, and an unfinished report is given up.
+                        meetily.transcribe.Models.order(.Cancel)
+                        meetily.transcribe.Models.order(.CancelVoices)
+                        meetily.summarize.Reports.order(.CancelInstall)
+                        meetily.summarize.Reports.order(.StopAll)
+                        reports.close()
+                        queries.close()
+                        report_installs.close()
+                        reporter.join_ok()
+                        asker.join_ok()
+                        puller.join_ok()
+                        report_installer.join_ok()
+                        voice_installs.close()
+                        voice_installer.join_ok()
+                        installs.close()
+                        installer.join_ok()
+                        jobs.close()
+                        writer.join_ok()
+                    }
+                }
+            }
+            let left = status.with_mutex { mut now => std.mem.replace(mut now.saved, []) }
+            let model = shelf.with_mutex { mut s => s.model.clone() }
+            for done in left { keep_or_say(meetily.record.Saved { model: model.clone(), ..done.clone() }) }
+            file_desk.release_mutex()
+            file_jobs.release()
+            status.release_mutex()
+            commands.release()
+            desk.release_mutex()
+            shelf.release_mutex()
+            voice_shelf.release_mutex()
+            voice_installs.release()
+            report_desk.release_mutex()
+            report_shelf.release_mutex()
+            report_installs.release()
+            queries.release()
+            reports.release()
+            installs.release()
+            jobs.release()
+            code
+        }
+    } catch { e => { std.sys.Stdio.eprintln("Couldn't open $path: $e"); 1 } }
+}
+
+priv fn keep_or_say(done: meetily.record.Saved) needs { sql.Db, std.sys.Random, std.sys.Stdio } {
+    let _ = keep(done) catch { _ => { std.sys.Stdio.eprintln(not_listed(done)); "" } }
+}
+
+/// Its own folder: the Rust app's database is opened only when named.
+priv fn default_path() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let base = data_home()
+    let dir = std.path.join(base, "meetily-blood")
+    std.sys.Fs.make_dir_all(base)?
+    // Recordings and keys are nobody else's business.
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+    std.path.join(dir, "meetings.sqlite")
+}
+
+/// A path that is divided by slashes, which Windows understands too.
+priv fn slashed(path: str) -> str { if std.os.windows() { path.replace("\\", "/") } else { path.clone() } }
+
+/// Where programs keep their data.
+priv fn data_home() -> str needs { std.sys.Env } {
+    if std.os.windows() { return slashed(std.sys.Env.var("APPDATA") ?? ".") }
+    std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? ".", ".local/share")
+}
+
+/// The folder of the Rust app, which this fork or the original of it has made, or nothing. Not when
+/// its database is the one that is open.
+priv fn old_folder(open: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    for name in ["com.meetily.ai.branch", "com.meetily.ai"] {
+        let folder = std.path.join(data_home(), name)
+        let file = std.path.join(folder, meetily.store.OLD_MEETINGS)
+        if file != open && (try std.sys.Fs.exists(file)) is .Ok(true) { return folder }
+    }
+    ""
+}

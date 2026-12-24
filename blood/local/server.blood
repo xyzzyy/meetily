@@ -1,0 +1,135 @@
+/// Runs an engine as a server that only this app can use.
+namespace meetily.local
+
+/// A running engine. It listens on 127.0.0.1 and answers whoever has the key.
+pub struct Server { pub port: u16, pub key: str, priv process: std.sys.IoChild }
+
+/// How to start one.
+pub struct Launch {
+    pub program: str
+    /// The address and the port are added to these.
+    pub args: Vec<str>
+    /// `NAME=VALUE` for its environment.
+    pub env: Vec<str> = []
+    /// The variable that it takes its key from.
+    pub key_name: str
+    /// Where its messages go.
+    pub log: str
+}
+
+/// How long a model may take to load.
+priv const LOAD_NS: u64 = 300_000_000_000
+
+/// Starts the engine and kills it when standard input closes, which also happens when the app
+/// crashes. The key comes in that way too, so other programs can't read it from the list of processes.
+/// Windows needs none of this: there an engine ends with the app that started it.
+priv const KEEPER: str = r#"
+read -r key
+export "$1=$key"
+log=$2
+shift 2
+exec 3<&0
+"$@" </dev/null >"$log" 2>&1 3<&- &
+engine=$!
+(read -r _ <&3; kill -9 "$engine") >/dev/null 2>&1 &
+watch=$!
+exec 3<&-
+wait "$engine"
+code=$?
+kill "$watch" 2>/dev/null
+exit "$code"
+"#
+
+///
+/// `wanted` is asked while the model loads, and returns false to give up.
+pub fn Server.start(l: Launch, wanted: || -> bool) -> Server needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { Problem, Cancelled } {
+    let port = try { free_port()? } catch { _ => fail Problem { why: "Couldn't start the engine: no free port." } }
+    let key = try { "${std.Uuid.v4()?}${std.Uuid.v4()?}" } catch { e => fail Problem { why: "Couldn't start the engine: $e" } }
+    // A write after the engine has quit should fail, not end the app.
+    std.sys.Process.ignore_sigpipe()
+    let process = try { std.sys.spawn_io(l.command(port, key), l.options())? } catch { e => fail Problem { why: "Couldn't start the engine: $e" } }
+    let told = std.os.windows() || (try process.write_all("$key\n")) is .Ok(_)
+    let server = Server { process: move process, port, key }
+    let began = std.sys.Clock.now()
+    while told && std.sys.Clock.now() - began < LOAD_NS {
+        let ended = try { server.process.wait_within(50_000_000)?.is_some() } catch { _ => true }
+        if ended { break }
+        if !wanted() {
+            server.stop()
+            fail Cancelled {}
+        }
+        let answer = try http.Client.execute(http.ClientRequest.get("http://127.0.0.1:$port/health").with_timeout(patience(5000)))
+        if answer is .Ok(reply) && reply.is_ok() { return server }
+    }
+    server.stop()
+    fail Problem { why: "The engine didn't start. ${last_line(l.log)}" }
+}
+
+priv fn Launch.command(l: Launch, port: u16, key: str) -> std.sys.Command needs { std.sys.Env, std.sys.Process } {
+    let words: Vec<str> = []
+    if !std.os.windows() {
+        words.push("env")
+        words.append_cloned(l.env)
+        for word in ["sh", "-c", KEEPER, "sh", l.key_name.clone(), l.log.clone()] { words.push(word.clone()) }
+    }
+    words.push(l.program.clone())
+    words.append_cloned(l.args)
+    for word in ["--host", "127.0.0.1", "--port", "$port"] { words.push(word.clone()) }
+    let cmd = std.sys.argv_command(words)
+    if std.os.windows() {
+        let env = l.env.clone()
+        env.push("${l.key_name}=$key")
+        for had in std.sys.Env.vars_bytes() {
+            let name = had.key.clone().into_str_lossy()
+            // The engines need Microsoft's C++ runtime, which not every computer has. It is beside the app.
+            let more = if std.text.ascii_lower_str(name) == "path" { "${own_folder()};" } else { "" }
+            env.push("$name=$more${had.value.clone().into_str_lossy()}")
+        }
+        cmd.env = .Some(move env)
+    }
+    cmd
+}
+
+/// Where the app's program is, on Windows.
+priv fn own_folder() -> str needs { std.sys.Process } {
+    let program = (try { std.sys.Process.self_path()? } catch { _ => "" }).replace("/", "\\")
+    "${program[0..program.rfind("\\") ?? 0]}"
+}
+
+priv fn Launch.options(l: Launch) -> std.sys.SpawnOptions {
+    if !std.os.windows() { return std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true } }
+    std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: l.log.clone() }, stderr: .File { path: l.log.clone() }, own_group: true, reset_sigpipe: true }
+}
+
+pub fn Server.stop(move s: Server) needs { std.sys.Process } {
+    let Server { process, .. } = move s
+    if std.os.windows() {
+        process.abort()
+        return
+    }
+    process.close_stdin()
+    // The keeper kills the engine at once. If it can't, this kills them both.
+    let ended = try { process.wait_within(2_000_000_000)?.is_some() } catch { _ => false }
+    if ended { let _ = try process.close_exit() } else { process.abort() }
+}
+
+/// A slow computer may take long to answer, but always lets others connect.
+pub fn patience(ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 5000, headers_ms: ms, total_ms: ms, idle_ms: ms }
+}
+
+/// A port nobody uses now.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+    let port = try std.sys.Net.local_port(listener)
+    std.sys.Net.close_quiet(move listener)
+    port?
+}
+
+/// What the engine said last, which is usually why it quit.
+priv fn last_line(path: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    let last = ""
+    for line in text.split("\n") { if !line.trim().is_empty() { last = line.trim() } }
+    last
+}

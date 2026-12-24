@@ -1,0 +1,110 @@
+/// Tells the speakers of a meeting apart while it goes on. Someone whose voice is remembered goes by
+/// their name, and everyone else is "Speaker 1", "Speaker 2" and so on.
+/// Port of `diarization/clustering.rs` and `diarization/session.rs`.
+namespace meetily.voices
+
+/// A voice that is remembered from other meetings.
+@derive(Eq)
+pub struct Known { pub id: str, pub name: str, pub print: Vec<f32> }
+
+/// How much two voice prints must have in common, as a cosine, to be from the same speaker.
+priv const SAME: f32 = 0.55
+/// The same for a remembered voice, which also has to be more alike than any other by `MARGIN`.
+pub const SURE: f32 = 0.65
+priv const MARGIN: f32 = 0.08
+/// Strange sound shouldn't make up more and more speakers.
+priv const MOST: u64 = 20
+/// Less speech than this says too little about a voice.
+pub const ENOUGH: u64 = RATE
+
+/// Everyone who has spoken so far, and the remembered voices.
+pub struct People {
+    priv known: Vec<Person>
+    /// The last speaker on the microphone, on the system, and where the sources can't be told apart.
+    priv last: [Option<meetily.speech.Speaker>; 3] = [.None, .None, .None]
+    priv strangers: u64 = 0
+}
+
+priv struct Person { id: str, name: str, print: Vec<f32>, heard: u64 }
+
+pub fn People.new(voices: Vec<Known>) -> People {
+    let known: Vec<Person> = []
+    for v in voices { if v.print.len() == WIDTH { known.push(Person { id: v.id.clone(), name: v.name.clone(), print: v.print.clone(), heard: 0 }) } }
+    People { known }
+}
+
+/// Whose voice this is.
+pub fn People.recognize(mut p: People, print: Vec<f32>) -> meetily.speech.Speaker {
+    // The best among those who have spoken, and among the voices that haven't yet.
+    let here: Option<u64> = .None
+    let near: f32 = SAME
+    let saved: Option<u64> = .None
+    let first: f32 = -1.0
+    let second: f32 = -1.0
+    for i in 0..p.known.len() {
+        let like = dot(p.known[i].print, print)
+        if p.known[i].heard > 0 {
+            if like >= near { here = .Some(i); near = like }
+        } else if like > first {
+            second = first
+            first = like
+            saved = .Some(i)
+        } else { second = std.num.max(second, like) }
+    }
+    let rival = std.num.max(second, if here.is_some() { near } else { -1.0f32 })
+    if saved is .Some(i) && first >= SURE && first - rival >= MARGIN { return p.hear(i, print, first) }
+    if here is .Some(i) { return p.hear(i, print, near) }
+    if p.strangers == MOST { return meetily.speech.unknown() }
+    p.strangers = p.strangers + 1
+    let name = "Speaker ${p.strangers}"
+    p.known.push(Person { id: "speaker-${p.strangers}", name: name.clone(), print: print.clone(), heard: 1 })
+    meetily.speech.Speaker { id: "speaker-${p.strangers}", name, sure: 1.0 }
+}
+
+/// Adds a print to a person's average.
+priv fn People.hear(mut p: People, i: u64, print: Vec<f32>, like: f32) -> meetily.speech.Speaker {
+    let heard = p.known[i].heard.to_f32()
+    p.known[i].print = blend(p.known[i].print, heard, print, 1.0)
+    p.known[i].heard = p.known[i].heard + 1
+    meetily.speech.Speaker { id: p.known[i].id.clone(), name: p.known[i].name.clone(), sure: like.to_f64() }
+}
+
+/// Whether it takes a voice print to say who this is.
+pub fn needs_print(from: meetily.speech.From, samples: u64) -> bool { samples >= ENOUGH && !(from is .Together || from is .Turns) }
+
+/// Who says this. Without a voice print, because the turn was too short for one, it is the last
+/// speaker of the same source, never someone on the other side.
+pub fn People.who(mut p: People, from: meetily.speech.From, print: Vec<f32>) -> meetily.speech.Speaker {
+    let side: u64 = match from {
+        .Together => return meetily.speech.several()
+        .Turns => return meetily.speech.unknown()
+        .Microphone => 0
+        .System => 1
+        .Anywhere => 2
+    }
+    if print.len() == WIDTH {
+        let speaker = p.recognize(print)
+        p.last[side] = .Some(speaker.clone())
+        return speaker
+    }
+    if p.last[side] is .Some(last) { meetily.speech.Speaker { sure: 0.0, ..last.clone() } } else { meetily.speech.unknown() }
+}
+
+/// Two voice prints as one, each with its weight.
+pub fn blend(a: Vec<f32>, a_weight: f32, b: Vec<f32>, b_weight: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(a.len())
+    for i in 0..a.len() { out.push(a[i] * a_weight + b[i] * b_weight) }
+    normalize(mut out)
+    out
+}
+
+/// The network and its ear.
+pub struct Listener { priv network: Network, priv ear: Ear }
+
+pub fn Listener.load(path: str) -> Listener needs { std.sys.Fs } fails { Damaged } { Listener { network: Network.load(path)?, ear: Ear.new() } }
+
+/// The voice print of speech at 16 kHz, or nothing when there is less than a tenth of a second.
+pub fn Listener.print(l: Listener, samples: [f32]) -> Vec<f32> {
+    let sound = l.ear.hear(samples)
+    if sound.len() < 10 * PITCHES { [] } else { l.network.run(sound) }
+}

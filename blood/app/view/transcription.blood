@@ -1,0 +1,147 @@
+/// Draws the live transcript and the choice of a model.
+namespace meetily.view
+
+/// What has been said so far, the newest line first, so that it is always in sight.
+priv fn live(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let t = colors(look)
+    let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    if s.said.is_empty() {
+        if s.speech.shelf.model.is_empty() {
+            if s.speech.shelf.download is .Some(d) { ui.kit.empty_state(mut v, "none", "", "No transcript yet", "The model is downloading: ${meetily.app.percent(d)}.", "", look, .None) }
+            else { ui.kit.empty_state(mut v, "none", "", "No transcript", "Download a model to see what is said as text. The recording works without one.", "Set up transcription", look, .Some(meetily.app.Msg.Ask(.Speech))) }
+        } else if s.speech.loading { ui.kit.empty_state(mut v, "none", "", "Getting the model ready", "Speech is kept until then.", "", look, .None) }
+        else { ui.kit.empty_state(mut v, "none", "", "Listening", "What is said appears here a moment later.", "", look, .None) }
+        return
+    }
+    v.row("head", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 14.0) }) { mut v =>
+        v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("title", "Live transcript", title)
+            v.text("order", "Newest first", faint)
+        }
+    }
+    ui.kit.divider_h(mut v, "under", look)
+    v.scroll("said", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        for i in 0..s.said.len() {
+            let line = s.said[s.said.len() - 1 - i]
+            spoken(look, mut v, s.said.len() - 1 - i, line, false, s.cast.show && !line.name.is_empty(), .None)
+        }
+    }
+}
+
+/// One line of a transcript, when it was said and, if `named`, by whom. `key` stays with the line, and
+/// `act` is what happens when the name is pressed.
+priv fn spoken(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>, key: u64, line: meetily.app.Spoken, pointed: bool, named: bool, act: Option<meetily.app.PersonAct>) {
+    let t = colors(look)
+    let time = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.muted) })
+    let said = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(t.text) })
+    v.row_ix(key, ui.Box { gap: 10.0 }) { mut v =>
+        if pointed { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-10.0, -2.0, 3.0, 22.0), fill: t.accent, radius: 1.5 }) }
+        v.text_box("time", line.time, .Fixed(58.0), .Hug, time)
+        if !named { return v.text_box("text", line.text, .Fill, .Hug, said) }
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            speaker_name(look, mut v, line, act)
+            v.text_box("text", line.text, .Fill, .Hug, said)
+        }
+    }
+}
+
+/// Opens the settings, and says when they need attention or are busy.
+priv fn transcription_button(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let label = if s.speech.shelf.download is .Some(d) { "Downloading model: ${meetily.app.percent(d)}" }
+        else if s.speech.shelf.model.is_empty() { "Set up transcription" } else { "Settings" }
+    ui.kit.button(mut v, "speech", label, ui.kit.ButtonStyle { fill: true }, look, meetily.app.Msg.Ask(if label == "Settings" { .General } else { .Speech }))
+}
+
+priv fn transcription_dialog(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let body = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(colors(look).muted) })
+    let models = s.ask is .Speech && !s.languages
+    let spoken = s.ask is .Speech && s.languages
+    ui.kit.dialog(mut v, "speech", models, "Settings", look, meetily.app.Msg.Ask(.Nothing)) { mut v =>
+        tabs(s, .Speech, mut v)
+        page(s, .Speech, body, mut v)
+        done(look, mut v)
+    }
+    ui.kit.dialog(mut v, "languages", spoken, "Spoken language", look, meetily.app.Msg.Languages) { mut v =>
+        languages(s, body, mut v)
+        leave_languages(look, mut v)
+    }
+}
+
+priv fn speech_page(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    v.text_box("where", "Models run on this computer. What you record stays here.", .Fill, .Hug, words)
+    speech_models(s, mut v)
+    language(s, words, mut v)
+    second_model(s, words, mut v)
+}
+
+priv fn leave_languages(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>) {
+    v.row("back", ui.Box {}) { mut v => ui.kit.button(mut v, "go", "Back", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Languages) }
+}
+
+/// The models of one family, and a switch between families.
+priv fn speech_models(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    ui.kit.segments(mut v, "families", family_names(), s.family, 380.0, look) { i => meetily.app.Msg.Family(i) }
+    v.col("models", ui.Box { gap: 12.0 }) { mut v =>
+        for m in meetily.transcribe.models() {
+            if meetily.transcribe.family(m.id) == meetily.transcribe.FAMILIES[s.family].0 { model(look, s.speech.shelf, .Speech, s.recording(), m, mut v) }
+        }
+    }
+    if meetily.transcribe.FAMILIES[s.family].0 is .Cohere {
+        v.row("about", ui.Box {}) { mut v => ui.kit.button(mut v, "page", "About these models", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Visit(.Cohere)) }
+    }
+}
+
+priv fn language(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    v.row("spoken", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("label", "Spoken language", .Fill, .Hug, words)
+        ui.kit.button(mut v, "change", s.language_name(), ui.kit.ButtonStyle {}, look, meetily.app.Msg.Languages)
+    }
+}
+
+priv fn languages(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    v.scroll("list", ui.Box { h: .Fixed(400.0), gap: 4.0 }) { mut v =>
+        for i in 0..meetily.transcribe.LANGUAGES.len() {
+            let (code, name) = meetily.transcribe.LANGUAGES[i]
+            if meetily.transcribe.speaks(s.speech.shelf.model, code) { ui.kit.radio_row(mut v, code, name, code == s.language(), meetily.app.Msg.Spoken(code.clone()), look) }
+        }
+        if s.speech.shelf.model.starts_with("parakeet-") { v.text_box("why", "Parakeet always detects the language by itself.", .Fill, .Hug, words) }
+    }
+}
+
+priv fn family_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for f in meetily.transcribe.FAMILIES { out.push(f.1.clone()) }
+    out
+}
+
+/// A model: choose it when it is here, download it when it isn't. A `busy` one can't be deleted.
+priv fn model(look: ui.tokens.Theme, shelf: meetily.local.Shelf, kind: meetily.app.Kind, busy: bool, m: meetily.local.Model, mut v: ui.View<meetily.app.Msg>) {
+    let t = colors(look)
+    let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let here = shelf.installed.contains(m.id)
+    let coming: Option<meetily.local.Download> = if shelf.download is .Some(d) && d.model == m.id { Option.Some(d.clone()) } else { Option.None }
+    v.col(m.id, ui.Box { gap: 4.0 }) { mut v =>
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+                if here { ui.kit.radio_row(mut v, "use", m.name, shelf.model == m.id, meetily.app.Msg.Model(kind, .Use(m.id.clone())), look) }
+                else { v.text_box("name", m.name, .Fill, .Hug, name) }
+                v.text_box("about", m.about, .Fill, .Hug, faint)
+            }
+            if coming.is_some() { ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Model(kind, .Cancel)) }
+            else if here { ui.kit.button(mut v, "remove", "Delete", ui.kit.ButtonStyle { disabled: busy }, look, meetily.app.Msg.Model(kind, .Remove(m.id.clone()))) }
+            else { ui.kit.button(mut v, "get", "Download ${meetily.app.size(m.file.bytes)}", ui.kit.ButtonStyle { disabled: shelf.download.is_some() }, look, meetily.app.Msg.Model(kind, .Get(m.id.clone()))) }
+        }
+        if coming is .Some(d) {
+            ui.kit.progress_bar(mut v, "progress", meetily.app.part_done(d), 0.0, look)
+            v.text("bytes", if d.total == 0 { "Starting…" } else if d.done == d.total { "Checking…" } else { "${meetily.app.size(d.done)} of ${meetily.app.size(d.total)}" }, faint)
+        }
+    }
+}

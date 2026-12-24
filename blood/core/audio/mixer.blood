@@ -1,0 +1,252 @@
+/// Lines up microphone and system audio in fixed windows and mixes them.
+/// Port of `AudioMixerRingBuffer` and `ProfessionalAudioMixer` in `audio/pipeline.rs`.
+namespace meetily.audio
+
+pub const MIXING_WINDOW_MS: u64 = 600
+/// How far one source may run ahead before the other is padded with silence: 1 s at 48 kHz.
+priv const MAX_LEAD_SAMPLES: u64 = 48000
+
+@derive(Copy, Eq)
+pub enum Source { Microphone, System }
+
+/// One mixing window from each source, equally long.
+pub struct SourcePair { microphone: Vec<f32>, system: Vec<f32> }
+
+@derive(Copy, Eq)
+pub struct Dropped { microphone: u64 = 0, system: u64 = 0 }
+
+pub fn window_samples(sample_rate: u32) -> u64 { sample_rate.to_u64() * MIXING_WINDOW_MS / 1000 }
+
+/// Appends a run of samples in one copy.
+priv fn append(mut to: Vec<f32>, samples: [f32]) {
+    let n = samples.len()
+    if n == 0 { return }
+    let at = to.len()
+    to.items.reserve(n)
+    to.items.copy_from_slice(at, samples, 0, n)
+}
+
+priv fn pad(mut to: Vec<f32>, length: u64) { while to.len() < length { to.push(0.0) } }
+
+/// Sums both sources. A sum past full scale is brought back to exactly full scale.
+pub fn mix(microphone: [f32], system: [f32]) -> Vec<f32> {
+    let both = std.num.min(microphone.len(), system.len())
+    let longer = if microphone.len() > both { microphone } else { system }
+    let out = Vec.filled<f32>(longer.len(), 0.0)
+    let mixed = out.slice_mut(0, longer.len())
+    for i in 0..both { mixed[i] = full_scale(microphone[i] + system[i]) }
+    for i in both..longer.len() { mixed[i] = full_scale(longer[i] + 0.0) }
+    out
+}
+
+@inline(always)
+priv fn full_scale(sum: f32) -> f32 {
+    let size = sum.abs()
+    if size > 1.0 { sum / size } else { sum }
+}
+
+/// Samples in arrival order: a flat buffer with a read cursor, so windows leave in one copy.
+priv struct SampleQueue { data: Vec<f32>, head: u64 = 0 }
+
+priv fn SampleQueue.len(q: SampleQueue) -> u64 { q.data.len() - q.head }
+
+priv fn SampleQueue.push(mut q: SampleQueue, samples: [f32]) {
+    let live = q.len()
+    if q.head > live {
+        // Reuse the space in front once it outgrows what is queued.
+        q.data.items.copy_within(0, q.head, live)
+        q.data.truncate(live)
+        q.head = 0
+    }
+    append(mut q.data, samples)
+}
+
+/// Removes up to `count` samples and pads the result with silence to exactly `count`.
+priv fn SampleQueue.take_padded(mut q: SampleQueue, count: u64) -> Vec<f32> {
+    let have = std.num.min(q.len(), count)
+    let out = Vec.with_capacity<f32>(count)
+    append(mut out, q.data.view_of()[q.head..q.head + have])
+    pad(mut out, count)
+    q.head = q.head + have
+    out
+}
+
+/// Drops the oldest samples past `capacity` and returns how many went.
+priv fn SampleQueue.trim_to(mut q: SampleQueue, capacity: u64) -> u64 {
+    if q.len() <= capacity { return 0 }
+    let extra = q.len() - capacity
+    q.head = q.head + extra
+    extra
+}
+
+/// Mixing buffer for macOS and Windows, where samples carry no position.
+pub struct ArrivalBuffer {
+    priv microphone: SampleQueue
+    priv system: SampleQueue
+    priv window: u64
+    priv capacity: u64
+    priv dropped: Dropped
+}
+
+pub fn ArrivalBuffer.new(sample_rate: u32) -> ArrivalBuffer {
+    let window = window_samples(sample_rate)
+    ArrivalBuffer {
+        microphone: SampleQueue { data: [] },
+        system: SampleQueue { data: [] },
+        window: window,
+        capacity: window * 8,
+        dropped: Dropped {},
+    }
+}
+
+/// Adds samples. When a source overflows, its oldest samples go.
+pub fn ArrivalBuffer.add(mut r: ArrivalBuffer, source: Source, samples: [f32]) {
+    match source {
+        .Microphone => {
+            r.microphone.push(samples)
+            r.dropped.microphone = r.dropped.microphone + r.microphone.trim_to(r.capacity)
+        }
+        .System => {
+            r.system.push(samples)
+            r.dropped.system = r.dropped.system + r.system.trim_to(r.capacity)
+        }
+    }
+}
+
+/// The next full window once either source has one. The other is padded with silence.
+pub fn ArrivalBuffer.next_window(mut r: ArrivalBuffer) -> Option<SourcePair> {
+    if r.microphone.len() < r.window && r.system.len() < r.window { return .None }
+    let count = r.window
+    .Some(SourcePair { microphone: r.microphone.take_padded(count), system: r.system.take_padded(count) })
+}
+
+/// Everything left, for when recording stops.
+pub fn ArrivalBuffer.remaining(mut r: ArrivalBuffer) -> Option<SourcePair> {
+    let count = std.num.max(r.microphone.len(), r.system.len())
+    if count == 0 { return .None }
+    .Some(SourcePair { microphone: r.microphone.take_padded(count), system: r.system.take_padded(count) })
+}
+
+/// Returns how many samples were dropped since the last call.
+pub fn ArrivalBuffer.take_dropped(mut r: ArrivalBuffer) -> Dropped {
+    let dropped = r.dropped
+    r.dropped = Dropped {}
+    dropped
+}
+
+/// A run of samples whose place on the recording timeline is known.
+priv struct Packet { start: u64, samples: Vec<f32>, used: u64 = 0 }
+
+priv fn Packet.end(p: Packet) -> u64 { p.start + p.samples.len() - p.used }
+
+priv struct Timeline {
+    packets: std.VecDeque<Packet>
+    buffered: u64 = 0
+    dropped: u64 = 0
+}
+
+priv fn Timeline.new() -> Timeline { Timeline { packets: std.VecDeque.new<Packet>() } }
+
+priv fn Timeline.end(t: Timeline, cursor: u64) -> u64 {
+    if t.packets.back() is .Some(p) { std.num.max(p.end(), cursor) } else { cursor }
+}
+
+/// Mixing buffer for Linux, where every packet has a sample position. Gaps become silence and
+/// overlaps keep the samples that arrived first.
+pub struct AlignedBuffer {
+    priv microphone: Timeline
+    priv system: Timeline
+    priv window: u64
+    priv capacity: u64
+    priv position: Option<u64>
+    priv emitted: bool = false
+}
+
+pub fn AlignedBuffer.new(sample_rate: u32) -> AlignedBuffer {
+    let window = window_samples(sample_rate)
+    AlignedBuffer.with_window(window, window * 8)
+}
+
+pub fn AlignedBuffer.with_window(window: u64, capacity: u64) -> AlignedBuffer {
+    AlignedBuffer {
+        microphone: Timeline.new(),
+        system: Timeline.new(),
+        window: window,
+        capacity: capacity,
+        position: .None,
+    }
+}
+
+pub fn AlignedBuffer.add(mut r: AlignedBuffer, source: Source, samples: [f32], position: u64) {
+    if samples.len() == 0 { return }
+    let cursor = r.position ?? position
+    // Until the first window leaves, a late source may still move the start back.
+    if !r.emitted && position < cursor { cursor = position }
+    r.position = .Some(cursor)
+    let capacity = r.capacity
+    match source {
+        .Microphone => r.microphone.add(samples, position, cursor, capacity),
+        .System => r.system.add(samples, position, cursor, capacity),
+    }
+}
+
+priv fn Timeline.add(mut t: Timeline, samples: [f32], position: u64, cursor: u64, capacity: u64) {
+    let end = t.end(cursor)
+    let skip = if end > position { std.num.min(end - position, samples.len()) } else { 0 }
+    let fresh = samples.len() - skip
+    // Gaps consume timeline, not storage that recovered speech needs.
+    let accepted = std.num.min(fresh, capacity - t.buffered)
+    t.dropped = t.dropped + (fresh - accepted)
+    if accepted == 0 { return }
+    t.buffered = t.buffered + accepted
+    t.packets.push_back(Packet { start: position + skip, samples: samples[skip..skip + accepted].to_vec() })
+}
+
+/// The next window. It waits up to a second for a lagging source, because capture sources differ
+/// in delivery latency and padding sooner would discard real samples. `flush` never waits.
+pub fn AlignedBuffer.next_window(mut r: AlignedBuffer, flush: bool) -> Option<SourcePair> {
+    let .Some(cursor) = r.position else { return .None }
+    let microphone_end = r.microphone.end(cursor)
+    let system_end = r.system.end(cursor)
+    let latest = std.num.max(microphone_end, system_end)
+    let available = latest - cursor
+    if available == 0 || (!flush && available < r.window) { return .None }
+    let count = std.num.min(available, r.window)
+    let end = cursor + count
+    if !flush && std.num.min(microphone_end, system_end) < end && latest < end + MAX_LEAD_SAMPLES {
+        return .None
+    }
+    r.emitted = true
+    r.position = .Some(end)
+    .Some(SourcePair { microphone: r.microphone.take(cursor, count), system: r.system.take(cursor, count) })
+}
+
+priv fn Timeline.take(mut t: Timeline, cursor: u64, count: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(count)
+    let end = cursor + count
+    while t.packets.pop_front() is .Some(packet) {
+        if packet.start >= end {
+            t.packets.push_front(move packet)
+            break
+        }
+        pad(mut out, packet.start - cursor)
+        let taken = std.num.min(packet.samples.len() - packet.used, count - out.len())
+        append(mut out, packet.samples.view_of()[packet.used..packet.used + taken])
+        t.buffered = t.buffered - taken
+        packet.used = packet.used + taken
+        packet.start = packet.start + taken
+        if packet.used < packet.samples.len() {
+            t.packets.push_front(move packet)
+            break
+        }
+    }
+    pad(mut out, count)
+    out
+}
+
+pub fn AlignedBuffer.take_dropped(mut r: AlignedBuffer) -> Dropped {
+    let dropped = Dropped { microphone: r.microphone.dropped, system: r.system.dropped }
+    r.microphone.dropped = 0
+    r.system.dropped = 0
+    dropped
+}

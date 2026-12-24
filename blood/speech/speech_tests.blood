@@ -1,0 +1,181 @@
+namespace meetily.speech
+
+/// A sentence from LibriSpeech with a second of silence around it, and what the original network
+/// says about it on ONNX Runtime.
+fn clip() -> Vec<f32> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("speech/testdata/speech.s16") ?? []
+    let out = Vec.with_capacity<f32>(bytes.len() / 2)
+    for i in 0..bytes.len() / 2 {
+        let x = bytes[2 * i].to_i32() + bytes[2 * i + 1].to_i32() * 256
+        out.push((if x >= 32768 { x - 65536 } else { x }).to_f32() / 32768.0)
+    }
+    out
+}
+
+fn floats(path: str) -> Vec<f32> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? []
+    let out = Vec.with_capacity<f32>(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 {
+        let bits = bytes[4 * i].to_u32() | (bytes[4 * i + 1].to_u32() << 8) | (bytes[4 * i + 2].to_u32() << 16) | (bytes[4 * i + 3].to_u32() << 24)
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+fn silence(seconds: f64) -> Vec<f32> { Vec.filled<f32>((seconds * RATE.to_f64()).to_u64(), 0.0) }
+
+/// Plays both sources to a listener in stretches of 600 ms, as the recorder does.
+fn listen(microphone: Vec<f32>, system: Vec<f32>) -> Vec<Speech> needs { Silero } {
+    let l = Listener.new()
+    let out: Vec<Speech> = []
+    let at: u64 = 0
+    while at < microphone.len() {
+        let end = std.num.min(at + 9600, microphone.len())
+        out.append_move(l.push(microphone[at..end], system[at..end]))
+        at = end
+    }
+    out.append_move(l.finish())
+    out
+}
+
+/// Past the padding before the first word, where the gate may still be closed.
+fn assert_same_sound(piece: Speech, sound: Vec<f32>) {
+    let skip = RATE / 10
+    assert piece.samples[skip..].to_vec() == sound[piece.start + skip..piece.start + piece.samples.len()].to_vec()
+}
+
+test "the network agrees with the original" {
+    provide { Silero, std.sys.SystemFs } {
+        let n = Network.load()
+        let sound = clip()
+        let expected = floats("speech/testdata/likelihood.f32")
+        let m = Memory.new()
+        assert expected.len() == sound.len() / FRAME
+        for i in 0..expected.len() {
+            let got = n.probability(mut m, sound[i * FRAME..(i + 1) * FRAME])
+            assert (got - expected[i]).abs() < 0.001
+        }
+    }
+}
+
+test "speech becomes one piece with its words whole" {
+    provide { Silero, std.sys.SystemFs } {
+        let sound = clip()
+        let pieces = listen(sound.clone(), silence(sound.len().to_f64() / 16000.0))
+        assert pieces.len() == 1
+        let piece = pieces[0]
+        // The first word begins 1.8 s in.
+        assert piece.start_seconds() > 1.4 && piece.start_seconds() < 1.7
+        assert piece.end_seconds() > sound.len().to_f64() / 16000.0 - 1.2
+        assert_same_sound(piece, sound)
+    }
+}
+
+test "silence and hum are not speech" {
+    provide { Silero } {
+        assert listen(silence(5.0), silence(5.0)).is_empty()
+        let hum: Vec<f32> = []
+        for i in 0..5 * RATE { hum.push(0.3 * std.f32.sin(i.to_f32() * 0.0393)) }
+        assert listen(hum, silence(5.0)).is_empty()
+    }
+}
+
+test "noise on the microphone is kept out while someone speaks on the system" {
+    provide { Silero, std.sys.SystemFs } {
+        let sound = clip()
+        let noise: Vec<f32> = []
+        let seed: u64 = 1
+        for _ in 0..sound.len() {
+            seed = (seed * 48271) % 2147483647
+            noise.push((seed.to_f32() / 2147483647.0 - 0.5) * 0.1)
+        }
+        let pieces = listen(noise, sound.clone())
+        assert pieces.len() == 1
+        assert_same_sound(pieces[0], sound)
+    }
+}
+
+test "speech that is cut off by the end is kept" {
+    provide { Silero, std.sys.SystemFs } {
+        let sound = clip()[0..40000].to_vec()
+        let pieces = listen(sound.clone(), silence(2.5))
+        assert pieces.len() == 1
+        assert pieces[0].start + pieces[0].samples.len() == 40000
+    }
+}
+
+test "someone who never pauses is cut without losing or repeating sound" {
+    provide { Silero, std.sys.SystemFs } {
+        let word = clip()[20000..52000].to_vec()
+        let sound: Vec<f32> = []
+        while sound.len() < 75 * RATE { sound.append_copy(word) }
+        let pieces = listen(sound.clone(), Vec.filled<f32>(sound.len(), 0.0))
+        assert pieces.len() >= 3
+        for i in 0..pieces.len() {
+            assert pieces[i].samples.len() <= LONGEST
+            if i > 0 { assert pieces[i].start == pieces[i - 1].start + pieces[i - 1].samples.len() }
+        }
+    }
+}
+
+/// Runs over a long recording: MEETILY_SOUND is a file of 16 kHz floats. Prints the pieces it finds.
+test "measure a long recording" {
+    provide { Silero, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let path = std.sys.Env.var("MEETILY_SOUND") ?? ""
+        if path.is_empty() { return }
+        let sound = floats(path)
+        let expected = floats(path.replace(".f32", ".prob.f32"))
+        let n = Network.load()
+        let m = Memory.new()
+        let worst: f32 = 0.0
+        let began = std.sys.Clock.now()
+        for i in 0..expected.len() {
+            worst = std.num.max(worst, (n.probability(mut m, sound[i * FRAME..(i + 1) * FRAME]) - expected[i]).abs())
+        }
+        let network = std.sys.Clock.now() - began
+        let quiet = Vec.filled<f32>(sound.len(), 0.0)
+        began = std.sys.Clock.now()
+        let pieces = listen(sound, quiet)
+        let all = std.sys.Clock.now() - began
+        std.sys.Stdio.eprintln("network ${network / 1000000} ms, listener ${all / 1000000} ms, worst difference $worst, ${pieces.len()} pieces")
+        for p in pieces { std.sys.Stdio.eprintln("piece ${p.start_seconds()} ${p.end_seconds()}") }
+    }
+}
+
+test "a file is cut the same way as live sound" {
+    provide { Silero, std.sys.SystemFs } {
+        let sound = clip()
+        sound.append_move(silence(2.0))
+        let listener = FileListener.new()
+        let pieces: Vec<Speech> = []
+        let at: u64 = 0
+        while at < sound.len() {
+            let to = std.num.min(at + 7000, sound.len())
+            pieces.append_move(listener.push(sound[at..to].to_vec()))
+            at = to
+        }
+        pieces.append_move(listener.finish())
+        assert pieces.len() == 1
+        assert_same_sound(pieces[0], sound)
+        // The gate of live sound makes the silence before the first word complete, which can move the start by a frame.
+        let live = listen(sound.clone(), Vec.filled<f32>(sound.len(), 0.0))[0].start
+        assert std.num.max(pieces[0].start, live) - std.num.min(pieces[0].start, live) <= FRAME
+    }
+}
+
+test "each piece says which source it is from" {
+    provide { Silero, std.sys.SystemFs } {
+        let sound = clip()
+        let quiet = Vec.filled<f32>(sound.len(), 0.0)
+        // One after the other.
+        let microphone = sound.clone()
+        microphone.append_copy(quiet)
+        let system = quiet.clone()
+        system.append_copy(sound)
+        let pieces = listen(microphone, system)
+        assert pieces.len() == 2 && pieces[0].from is .Microphone && pieces[1].from is .System
+        // Both at once.
+        let pieces = listen(sound.clone(), sound)
+        assert pieces.len() == 1 && pieces[0].from is .Together
+    }
+}

@@ -1,0 +1,101 @@
+/// Draws the editor for summaries.
+namespace meetily.view
+
+priv const LINE: f32 = 20.0
+
+priv const EDGE: f32 = 20.0
+
+/// Where the caret is drawn, which is what comes into sight while the user types.
+pub fn caret_place() -> meetily.app.Reveal {
+    let list = report_place().child("editor")
+    meetily.app.Reveal { list, row: list.child("page").child("over").child("caret") }
+}
+
+fn meeting_place() -> ui.Id { ui.key("root").child("panes").child("main").child("split") }
+
+fn report_place() -> ui.Id { meeting_place().child("report") }
+
+/// The place that takes what is typed.
+pub fn typing_place() -> ui.Id { report_place().child("editor").child("page") }
+
+/// The line of the open transcript that is the `i`th.
+pub fn line_place(meeting: str, i: u64) -> meetily.app.Reveal {
+    let list = meeting_place().child("transcript").child(meeting)
+    meetily.app.Reveal { list, row: list.index(i) }
+}
+
+/// `width` is how wide the page is. The lines are laid out here, because the keys need to know
+/// where each one breaks.
+priv fn editor(look: ui.tokens.Theme, e: meetily.app.Editor, width: f32, mut v: ui.View<meetily.app.Msg>) {
+    let t = colors(look)
+    let font = ui.Font.sized(13.0, ui.FACE_MONO)
+    let words = v.style(ui.Style { font, color: .Some(t.text) })
+    let one = v.measure_text("m", font)
+    let at = e.at.caret
+    // What an input method is putting together isn't part of the text yet.
+    let text = if e.composing.is_empty() { e.text.clone() } else { "${e.text[0..at]}${e.composing}${e.text[at..e.text.len()]}" }
+    let l = meetily.app.arrange(text, width - 2.0 * EDGE - 2.0) { c => if c.len() == 1 { one } else { v.measure_text(c, font) } }
+    let caret = at + e.composing.len()
+    let row = l.row(caret)
+    let (lo, hi) = (meetily.app.low(e.at), meetily.app.high(e.at))
+    v.scroll("editor", ui.Box { h: .Fill }) { mut v =>
+        v.stack("page", ui.Box { pad: ui.Insets.all(EDGE) }) { mut v =>
+            v.col("lines", ui.Box {}) { mut v =>
+                for i in 0..l.rows.len() {
+                    let (from, to) = l.rows[i]
+                    v.row_ix(i, ui.Box { h: .Fixed(LINE), align: .Center }) { mut v =>
+                        if lo < hi && lo <= to && hi > from {
+                            let (a, b) = (std.num.max(lo, from), std.num.min(hi, to))
+                            let left = l.x(a)
+                            // The end of a line that goes on is where the next one starts.
+                            let right = if hi > to { l.x(l.last(text, i)) + one } else if b == from { left } else { l.x(ui.prev_utf8_cluster(text, from, b)) + v.measure_text(text[ui.prev_utf8_cluster(text, from, b)..b], font) }
+                            if right > left { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, 0.0, right - left, LINE), fill: t.accent.with_alpha(0.35), radius: 2.0 }) }
+                        }
+                        if e.focused && i == row { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(l.x(caret), 2.0, 1.5, LINE - 4.0), fill: t.text }) }
+                        v.text("t", text[from..to], words)
+                    }
+                }
+                // The rest of the page takes clicks too.
+                let used = l.rows.len().to_f32() * LINE + 2.0 * EDGE
+                v.col("rest", ui.Box { h: .Fixed((v.vh - 220.0 - used).max(0.0)) }) { mut _ => () }
+            }
+            v.col("over", ui.Box { pad: ui.Insets { top: row.to_f32() * LINE } }) { mut v => v.col("caret", ui.Box { w: .Fixed(1.0), h: .Fixed(LINE) }) { mut _ => () } }
+        }
+        v.on_input { move ev =>
+            match respond(e, l, move ev) {
+                .Send(act) => .Send(meetily.app.Msg.Edit(move act))
+                .Take => .Take
+                .Pass => .Pass
+            }
+        }
+    }
+}
+
+/// What the mouse and the keys mean for the text.
+priv fn respond(e: meetily.app.Editor, l: meetily.app.Layout, move ev: ui.InputEvent) -> ui.Reply<meetily.app.EditAct> {
+    let under = std.num.min((ev.y - EDGE).max(0.0) / LINE, 100000.0).to_u64()
+    let row = std.num.min(under, l.rows.len() - 1)
+    let at = if e.composing.is_empty() { l.at(e.text, row, ev.x - EDGE) } else { e.at.caret }
+    match move ev.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            if clicks == 2 {
+                let (lo, hi) = ui.edit_run(e.text, 0, e.text.len(), at)
+                return .Send(.Press(ui.doc.Selection { anchor: lo, caret: hi }))
+            }
+            if clicks > 2 { return .Send(.Press(ui.doc.Selection { anchor: meetily.app.line_start(e.text, at), caret: meetily.app.line_end(e.text, at) })) }
+            .Send(.Press(ui.doc.Selection { anchor: if ev.mods.shift { e.at.anchor } else { at }, caret: at }))
+        }
+        .Move => if e.pressing && at != e.at.caret { .Send(.Select { at: ui.doc.Selection { anchor: e.at.anchor, caret: at } }) } else { .Pass }
+        .Up { .. } | .Cancel => .Send(.Release)
+        .Key { key, .. } => {
+            if key is .Space && !ev.mods.cmd && !ev.mods.ctrl { return .Send(.Type(" ")) }
+            if meetily.app.key(e, l, key, ev.mods) is .Some(act) { .Send(move act) } else { .Pass }
+        }
+        .Text { text } => if text.is_empty() || text.byte(0) < 32 { .Pass } else { .Send(.Type(move text)) }
+        .Composing { text, .. } => .Send(.Compose(move text))
+        .Focus => .Send(.Focus(true))
+        .Blur => .Send(.Focus(false))
+        _ => .Pass
+    }
+}

@@ -1,0 +1,59 @@
+/// The first start: the models to get, and the meetings of the Rust app. Port of `onboarding/` and of
+/// `LegacyDatabaseImport`.
+namespace meetily.app
+
+pub enum WelcomeAct {
+    /// Bring over what the Rust app has.
+    Bring
+    Done
+}
+
+/// Whether the window greets the user instead of showing meetings.
+pub fn State.greets(s: State) -> bool { s.welcome && s.open.is_none() && !s.recording() }
+
+/// The model for summaries that goes with this computer. Port of `recommend_summary_model`.
+pub fn best_writer(memory_kb: u64) -> str { if memory_kb >= 14 * 1024 * 1024 { "qwen3.5:4b" } else { "qwen3.5:2b" } }
+
+/// Gets ready for someone who has nothing yet.
+priv fn greet(mut s: State, old: str) needs { meetily.desktop.Desktop, sql.Db, std.sys.Fs } fails { sql.Error } {
+    if !old.is_empty() && (try std.sys.Fs.exists(std.path.join(old, meetily.store.OLD_MEETINGS))) is .Ok(true) { s.old = old.clone() }
+    s.best = best_writer(meetily.desktop.Desktop.memory_kb())
+    s.welcome = s.shown.is_empty() && s.speech.shelf.model.is_empty() && meetily.store.preference("welcomed")?.is_empty()
+}
+
+priv fn welcome(mut s: State, act: WelcomeAct) needs { sql.sqlite.Sqlite, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    match act {
+        .Bring => bring_over(mut s)
+        .Done => {
+            meetily.store.prefer("welcomed", "yes")?
+            s.welcome = false
+        }
+    }
+}
+
+priv fn bring_over(mut s: State) needs { sql.sqlite.Sqlite, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if s.old.is_empty() { return }
+    try {
+        let b = meetily.store.bring(s.old, std.path.join(std.path.parent(s.recordings) ?? ".", "bring-${std.Uuid.v4()?}"))?
+        bring_templates(s.old, s.templates)
+        s.writer.templates = meetily.summarize.templates(s.templates)
+        refresh(mut s)?
+        remember(mut s)?
+        know(mut s)?
+        s.notice = if b.meetings == 0 && b.voices == 0 { "There is nothing new to bring over." } else { "Brought over ${counted(b.meetings, "meeting")} and ${counted(b.voices, "remembered voice")}." }
+    } catch { _ => s.problem = "Couldn't read what the earlier Meetily has. Close it if it is open, and try again." }
+}
+
+priv fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+/// Copies the user's own templates, which the Rust app keeps beside its folder, unless they are here.
+priv fn bring_templates(old: str, templates: str) needs { std.sys.Fs } {
+    let from = std.path.join(std.path.parent(old) ?? ".", "Meetily/templates")
+    let found = (try std.sys.Fs.list(from)).ok() ?? []
+    if found.is_empty() || templates.is_empty() { return }
+    let _ = try std.sys.Fs.make_dir_all(templates)
+    for entry in found {
+        let to = std.path.join(templates, entry.name)
+        if entry.name.ends_with(".json") && (try std.sys.Fs.exists(to)) is .Ok(false) { let _ = try std.sys.Fs.copy_file(std.path.join(from, entry.name), to) }
+    }
+}

@@ -1,0 +1,42 @@
+namespace meetily.view
+
+test "lists nest, number and keep task marks" {
+    let got = read_markdown("3. a\n4. b\n   - [x] c\n\nafter")
+    assert got == [
+        .Item { depth: 0, mark: "3.", text: Said { text: "a" } }
+        .Item { depth: 0, mark: "4.", text: Said { text: "b" } }
+        .Item { depth: 1, mark: "☑", text: Said { text: "c" } }
+        .Para { text: Said { text: "after" } }
+    ]
+}
+
+test "a table keeps its cells, and short rows are padded" {
+    let got = read_markdown("| A | B |\n|---|---|\n| **x** | y\\|z |\n| only |\n")
+    assert got == [
+        .Row { cells: [Said { text: "A" }, Said { text: "B" }], head: true }
+        .Row { cells: [Said { text: "x" }, Said { text: "y|z" }], head: false }
+        .Row { cells: [Said { text: "only" }, Said { text: "" }], head: false }
+    ]
+}
+
+test "code, rules and nothing" {
+    assert read_markdown("```sh\nls\n```\n\n---\n") == [.Code { text: "ls" }, .Rule]
+    assert read_markdown("").is_empty()
+}
+
+test "a paragraph in bold is the name of a section" {
+    assert read_markdown("**Key Decisions**\nFirst\nsecond\n\n**All**\n\n**One** and **two**\n\n- **x**") == [
+        .Heading { level: 3, text: "Key Decisions" }
+        .Para { text: Said { text: "First second" } }
+        .Heading { level: 3, text: "All" }
+        .Para { text: Said { text: "One and two" } }
+        .Item { depth: 0, mark: "•", text: Said { text: "x" } }
+    ]
+}
+
+test "times in a report are taken out of the words" {
+    assert said("Ship it [12:05], then rest [75:10–76:00]") == Said { text: "Ship it, then rest", times: [Time { label: "12:05", at: 725 }, Time { label: "75:10–76:00", at: 4510 }] }
+    assert said("Costs went up. [01:02 - 01:09], [02:00]") == Said { text: "Costs went up.", times: [Time { label: "01:02 - 01:09", at: 62 }, Time { label: "02:00", at: 120 }] }
+    for words in ["[x] a [1] b [1:2] c [12:05", "[12345:00]", "é [", "[12:05-x]", "a, b"] { assert said(words) == Said { text: words.clone() } }
+    assert read_markdown("- Ann sends it [00:07]") == [.Item { depth: 0, mark: "•", text: Said { text: "Ann sends it", times: [Time { label: "00:07", at: 7 }] } }]
+}

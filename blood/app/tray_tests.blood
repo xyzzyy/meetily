@@ -1,0 +1,111 @@
+/// The tray and the notifications. How they reach the desktop is tried with the real app.
+namespace meetily.app
+
+service PanelScript {
+    fn click(event: meetily.desktop.Event)
+    fn drags(move what: meetily.desktop.Drag)
+    fn shows(tray: bool, dark: bool)
+    /// The first words of the menu, and what was said, since the last time.
+    fn seen() -> str
+}
+
+struct Board { events: Vec<meetily.desktop.Event> = [], drags: Vec<meetily.desktop.Drag> = [], tray: bool = false, dark: bool = true, seen: str = "" }
+
+fn new_board() -> std.sync.Shared<std.sync.Mutex<Board>> { std.sync.Shared.new_mutex<Board>(Board {}) }
+
+layer Panel: meetily.desktop.Desktop, PanelScript {
+    let board: std.sync.Shared<std.sync.Mutex<Board>> = new_board()
+    fn next() -> Option<meetily.desktop.Event> { board.with_mutex { mut b => if b.events.is_empty() { .None } else { let first = b.events[0]; b.events.drop_front(1); .Some(first) } } }
+    fn dark() -> Option<bool> { board.with_mutex { mut b => .Some(b.dark) } }
+    fn tray() -> bool { board.with_mutex { mut b => b.tray } }
+    fn menu(items: Vec<meetily.desktop.Item>, _recording: bool) { let word = items[0].label.clone(); board.with_mutex { mut b => b.seen.push("[$word]") } }
+    fn notify(_title: str, body: str) { let word = body.clone(); board.with_mutex { mut b => b.seen.push("$word ") } }
+    fn memory_kb() -> u64 { 16 * 1024 * 1024 }
+    fn opened() {}
+    fn drag() -> Option<meetily.desktop.Drag> { board.with_mutex { mut b => if move (try b.drags.remove(0)) is .Ok(d) { .Some(move d) } else { .None } } }
+    fn drags(move what: meetily.desktop.Drag) { board.with_mutex { mut b => b.drags.push(move what) } }
+    fn click(event: meetily.desktop.Event) { board.with_mutex { mut b => b.events.push(event) } }
+    fn shows(tray: bool, dark: bool) { board.with_mutex { mut b => { b.tray = tray; b.dark = dark; b.events.push(.Changed) } } }
+    fn seen() -> str { board.with_mutex { mut b => std.mem.replace(mut b.seen, "") } }
+}
+
+test "with a tray the window closes and comes back" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        PanelScript.shows(true, false)
+        let _ = hear(mut s)
+        assert s.tray && s.look() is .Light
+        on(mut s, .Close)
+        assert s.hidden && !s.leaving
+        PanelScript.click(.Clicked)
+        let _ = hear(mut s)
+        assert !s.hidden && !s.reopen
+        // Behind other windows it is opened anew.
+        PanelScript.click(.Clicked)
+        let _ = hear(mut s)
+        assert s.reopen
+        s.reopen = false
+        on(mut s, .Close)
+        PanelScript.click(.Chosen(SETTINGS))
+        let _ = hear(mut s)
+        assert !s.hidden && s.ask is .General
+        // A panel that is gone can't bring the window back.
+        on(mut s, .Close)
+        PanelScript.shows(false, false)
+        let _ = hear(mut s)
+        assert !s.hidden && !s.leaving
+        on(mut s, .Close)
+        assert s.leaving
+    }
+}
+
+test "the tray records, and the desktop hears about it" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        PanelScript.shows(true, true)
+        let _ = hear(mut s)
+        announce(mut s)
+        on(mut s, .Close)
+        PanelScript.click(.Chosen(START))
+        let _ = hear(mut s)
+        announce(mut s)
+        assert s.recording() && !s.hidden && PanelScript.seen() == "[Start recording][Starting…]"
+        Script.report(meetily.record.Status { phase: .Recording })
+        on(mut s, .Tick)
+        announce(mut s)
+        assert PanelScript.seen() == "[Pause recording]Recording started for meeting: Meeting 01 Jan 1970, 00:00 "
+        PanelScript.click(.Chosen(QUIT))
+        let _ = hear(mut s)
+        assert !s.leaving && s.ask is .Leave
+        PanelScript.click(.Chosen(STOP))
+        let _ = hear(mut s)
+        assert Script.orders().ends_with("stop;")
+        Script.report(finished())
+        on(mut s, .Tick)
+        announce(mut s)
+        assert PanelScript.seen() == "[Start recording]The recording has stopped and is saved. "
+        assert s.ask is .Nothing
+        PanelScript.click(.Chosen(QUIT))
+        let _ = hear(mut s)
+        assert s.leaving
+    }
+}
+
+test "a file that is dropped on the window can be imported" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        PanelScript.drags(.Over)
+        assert hear(mut s) && s.dragging
+        PanelScript.drags(.Away)
+        assert hear(mut s) && !s.dragging
+        PanelScript.drags(.Over)
+        PanelScript.drags(.Dropped(["/music/notes.txt", "file:///music/A%20call.M4A", "/music/b.mp3"]))
+        let _ = hear(mut s)
+        assert !s.dragging && s.ask is .Import
+        assert s.desk.path.value == "/music/A call.M4A" && s.desk.name.value == "A call"
+        s.ask = .Nothing
+        PanelScript.drags(.Dropped(["/music/notes.txt"]))
+        let _ = hear(mut s)
+        assert s.ask is .Nothing && s.problem.contains("mp3")
+    }
+}

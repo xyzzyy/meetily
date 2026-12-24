@@ -1,0 +1,120 @@
+/// Sound from PulseAudio or PipeWire over `sound_linux.c`, and from Windows over `sound_windows.c`.
+/// Port of `audio/capture/`.
+namespace meetily.record
+
+pub shareable extern service Capture {
+    priv fn connect() -> u64 = "meetily_sound_connect";
+    priv fn close(handle: u64) = "meetily_sound_close";
+    priv fn watch(handle: u64) = "meetily_sound_watch";
+    priv fn changed(handle: u64) -> i32 = "meetily_sound_changed";
+    priv fn default(handle: u64, system: i32, mut name: [u8], mut label: [u8]) -> i32 = "meetily_sound_default";
+    priv fn devices(handle: u64, system: i32, mut text: [u8]) -> i64 = "meetily_sound_devices";
+    priv fn record(handle: u64, source: [u8], channels: u32) -> i32 = "meetily_sound_record";
+    priv fn read(handle: u64, mut out: [f32], mut start_ns: u64, mut first_frame: u64) -> i64 = "meetily_sound_read";
+}
+
+pub const SAMPLE_RATE: u32 = 48000
+
+/// Something to record: the system's exact name for it, and the name people know it by.
+@derive(Eq)
+pub struct Device { pub name: str, pub label: str }
+
+/// The sound server or the device went away.
+@derive(Eq)
+pub struct Lost {}
+
+/// A connection to the sound server, for finding devices.
+pub linear struct Server { priv handle: u64 }
+
+pub fn Server.open() -> Server needs { Capture } fails { Lost } {
+    let handle = Capture.connect()
+    if handle == 0 { fail Lost {} }
+    Capture.watch(handle)
+    Server { handle }
+}
+
+pub fn Server.close(move s: Server) needs { Capture } {
+    let Server { handle } = move s
+    Capture.close(handle)
+}
+
+/// Whether a device has come, gone, or become the default since the last call.
+pub fn Server.changed(s: Server) -> bool needs { Capture } { Capture.changed(s.handle) != 0 }
+
+/// The default microphone, or what the default speakers play. `.None` when there isn't one.
+pub fn Server.default_device(s: Server, source: meetily.audio.Source) -> Option<Device> needs { Capture } fails { Lost } {
+    let name = Vec.filled<u8>(512, 0)
+    let label = Vec.filled<u8>(512, 0)
+    let found = Capture.default(s.handle, if source is .System { 1 } else { 0 }, mut name.slice_mut(0, 512), mut label.slice_mut(0, 512))
+    if found < 0 { fail Lost {} }
+    if found == 0 { return .None }
+    .Some(Device { name: c_text(name), label: c_text(label) })
+}
+
+/// Every microphone, or the sound of every speaker.
+pub fn Server.devices(s: Server, source: meetily.audio.Source) -> Vec<Device> needs { Capture } fails { Lost } {
+    let text = Vec.filled<u8>(DEVICES_ROOM, 0)
+    let used = Capture.devices(s.handle, if source is .System { 1 } else { 0 }, mut text.slice_mut(0, DEVICES_ROOM))
+    if used < 0 { fail Lost {} }
+    let out: Vec<Device> = []
+    for line in std.text.lines(std.sys.decode_utf8_lossy(text[0..used.to_u64()].to_vec())) {
+        let tab = line.find("\t") ?? continue
+        out.push(Device { name: line[0..tab].clone(), label: line[tab + 1..line.len()].clone() })
+    }
+    out
+}
+
+priv const DEVICES_ROOM: u64 = 65536
+
+/// What to record: the device with the name `chosen`, or the default one when nothing is chosen or
+/// that one isn't there.
+pub fn Server.wanted(s: Server, source: meetily.audio.Source, chosen: str) -> Option<Device> needs { Capture } fails { Lost } {
+    if !chosen.is_empty() { for d in s.devices(source)? { if d.name == chosen { return .Some(d.clone()) } } }
+    s.default_device(source)?
+}
+
+priv fn c_text(bytes: [u8]) -> str {
+    let end: u64 = 0
+    while end < bytes.len() && bytes[end] != 0 { end = end + 1 }
+    std.sys.decode_utf8_lossy(bytes[0..end].to_vec())
+}
+
+/// A device being recorded, on a connection of its own.
+pub linear struct Stream {
+    priv handle: u64
+    pub channels: u64
+}
+
+/// Interleaved samples and where they belong: `first_frame` frames after `start_ns`, the monotonic
+/// time of the stream's first sample.
+pub struct Chunk { pub samples: Vec<f32>, pub start_ns: u64, pub first_frame: u64 }
+
+pub fn Stream.open(device: Device, source: meetily.audio.Source) -> Stream needs { Capture } fails { Lost } {
+    let handle = Capture.connect()
+    if handle == 0 { fail Lost {} }
+    // Call software often puts people left and right, so system sound keeps both channels.
+    let channels: u32 = if source is .System { 2 } else { 1 }
+    if Capture.record(handle, device.name, channels) == 0 {
+        Capture.close(handle)
+        fail Lost {}
+    }
+    Stream { handle, channels: channels.to_u64() }
+}
+
+pub fn Stream.close(move s: Stream) needs { Capture } {
+    let Stream { handle, .. } = move s
+    Capture.close(handle)
+}
+
+/// Up to 200 ms of sound that has arrived, or `.None` when nothing is waiting.
+pub fn Stream.read(s: Stream) -> Option<Chunk> needs { Capture } fails { Lost } {
+    let room = s.channels * 9600
+    let samples = Vec.filled<f32>(room, 0.0)
+    let start_ns: u64 = 0
+    let first_frame: u64 = 0
+    let count = Capture.read(s.handle, mut samples.slice_mut(0, room), mut start_ns, mut first_frame)
+    if count < 0 { fail Lost {} }
+    if count == 0 { return .None }
+    samples.truncate(count.to_u64())
+    .Some(Chunk { samples: move samples, start_ns, first_frame })
+}

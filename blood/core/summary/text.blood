@@ -1,0 +1,61 @@
+/// Small text helpers that treat every Unicode space as a space. `std.text.trim` is ASCII only.
+namespace meetily.summary
+
+/// Bytes in the whitespace character at `at`, or 0 when it is something else.
+priv fn space_len(text: str, at: u64) -> u64 {
+    if at >= text.len() { return 0 }
+    let first = text.byte(at)
+    if first < 128 { return if std.text.is_ascii_space(first) || first == 11 { 1 } else { 0 } }
+    let c = std.text.decode_char(text, at)
+    if std.text.is_whitespace(c.c) { c.len } else { 0 }
+}
+
+priv fn skip_spaces(text: str, from: u64) -> u64 {
+    let at = from
+    loop {
+        let n = space_len(text, at)
+        if n == 0 { break at }
+        at = at + n
+        continue
+    }
+}
+
+priv fn trimmed(text: str) -> view str {
+    let start = skip_spaces(text, 0)
+    let end = text.len()
+    while end > start {
+        let last = text.floor_char_boundary(end - 1)
+        if space_len(text, last) == 0 { break }
+        end = last
+    }
+    text[start..end]
+}
+
+/// True for bytes that start a character.
+@inline(always)
+priv fn starts_char(b: u8) -> bool { b & 0xC0 != 0x80 }
+
+/// Byte offset `count` characters after `from`, or the end of the text.
+priv fn forward(bytes: [u8], from: u64, count: u64) -> u64 {
+    let at = from
+    let left = count
+    while at < bytes.len() {
+        if starts_char(bytes[at]) {
+            if left == 0 { return at }
+            left = left - 1
+        }
+        at = at + 1
+    }
+    at
+}
+
+/// Byte offset `count` characters before `from`, or 0.
+priv fn backward(bytes: [u8], from: u64, count: u64) -> u64 {
+    let at = from
+    let left = count
+    while at > 0 && left > 0 {
+        at = at - 1
+        if starts_char(bytes[at]) { left = left - 1 }
+    }
+    at
+}

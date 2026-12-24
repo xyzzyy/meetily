@@ -1,0 +1,208 @@
+/// Reports: Markdown read once into pieces, then drawn from them on every frame.
+/// Bold, italic and link markup is dropped, and its words stay.
+namespace meetily.view
+
+@derive(Eq)
+pub enum Piece {
+    Heading { level: u64, text: str }
+    Para { text: Said }
+    Item { depth: u64, mark: str, text: Said }
+    Code { text: str }
+    Row { cells: Vec<Said>, head: bool }
+    Rule
+}
+
+/// Words, and the times in the meeting that they mention. The times aren't in `text` anymore.
+@derive(Eq)
+pub struct Said { pub text: str, pub times: Vec<Time> = [] }
+
+@derive(Eq)
+pub struct Time { pub label: str, pub at: u64 }
+
+/// Takes the times out of a text, like `[12:05]` and `[12:05-13:10]`. Port of
+/// `lib/transcript-reference-plugin.ts`, which makes links of them.
+pub fn said(text: str) -> Said {
+    let out = ""
+    let times: Vec<Time> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '[' && time_range(text, i + 1) is .Some((at, end)) {
+            times.push(Time { label: text[i + 1..end - 1].clone(), at })
+            // The space before it goes too, or a list of times would leave its commas and spaces.
+            while out.ends_with(" ") || (times.len() > 1 && out.ends_with(",")) { out = "${out[0..out.len() - 1]}" }
+            i = end
+            continue
+        }
+        let next = i + std.text.decode_char(text, i).len
+        out.push(text[i..next])
+        i = next
+    }
+    Said { text: if times.is_empty() { out } else { out.trim() }, times: move times }
+}
+
+/// The first of the times at `from`, in seconds, and the byte after the closing bracket.
+priv fn time_range(text: str, from: u64) -> Option<(u64, u64)> {
+    let (start, i) = time(text, from)?
+    let at = blanks(text, i)
+    for dash in ["-", "–", "—"] {
+        if text[at..text.len()].starts_with(dash) {
+            let (_, end) = time(text, blanks(text, at + dash.len()))?
+            return if end < text.len() && text.byte(end) == ']' { .Some((start, end + 1)) } else { .None }
+        }
+    }
+    if i < text.len() && text.byte(i) == ']' { .Some((start, i + 1)) } else { .None }
+}
+
+priv fn blanks(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text.byte(i) == ' ' { i += 1 }
+    i
+}
+
+/// Reads `MM:SS`, with up to 4 digits for the minutes.
+priv fn time(text: str, from: u64) -> Option<(u64, u64)> {
+    let i = from
+    let minutes: u64 = 0
+    while i < text.len() && digit(text.byte(i)) is .Some(d) { minutes = minutes * 10 + d; i += 1; if i - from > 4 { return .None } }
+    if i == from || i + 3 > text.len() || text.byte(i) != ':' { return .None }
+    let (a, b) = (digit(text.byte(i + 1))?, digit(text.byte(i + 2))?)
+    .Some((minutes * 60 + a * 10 + b, i + 3))
+}
+
+priv fn digit(b: u8) -> Option<u64> { if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) } else { .None } }
+
+pub fn read_markdown(markdown: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    // The next number of each open list, or 0 for a bulleted one.
+    let lists: Vec<u64> = []
+    let mark = ""
+    md.parse_events(markdown, .Gfm) { batch, mut inlines =>
+        for event in batch.events {
+            match event {
+                .Heading { level, text } => out.push(.Heading { level, text: words(mut inlines, text.slice(batch.text)) })
+                .Para { text, .. } => {
+                    let text = text.slice(batch.text)
+                    // How the templates write the names of their sections.
+                    let name = if lists.is_empty() { bold_line(text) } else { 0 }
+                    if name > 0 { out.push(.Heading { level: 3, text: words(mut inlines, text[0..name]) }) }
+                    let rest = words(mut inlines, text[name..text.len])
+                    if lists.is_empty() { if !rest.trim().is_empty() { out.push(.Para { text: said(rest.trim()) }) } }
+                    else { out.push(.Item { depth: lists.len() - 1, mark: mark.clone(), text: said(rest) }) }
+                    mark = ""
+                }
+                .Item { kind, position, task } => {
+                    if position is .First { .. } {
+                        lists.push(match kind { .Bullet => 0, .Ordered { start } => start })
+                    }
+                    let last = lists.len() - 1
+                    mark = match task {
+                        .Checked => "☑"
+                        .Unchecked => "☐"
+                        .None => if kind is .Bullet { "•" } else { "${lists[last]}." }
+                    }
+                    if !(kind is .Bullet) { lists[last] += 1 }
+                }
+                .EndList { count, .. } => lists.truncate(lists.len() - count)
+                .Code { text, .. } => out.push(.Code { text: std.text.trim_end(plain(text.slice(batch.text))).clone() })
+                .Table { text, layout } => {
+                    let table = text.slice(batch.text)
+                    let head: Vec<Said> = []
+                    for column in batch.columns[layout.start..layout.end] { head.push(said(cell(mut inlines, column.cell.slice(table)))) }
+                    let width = head.len()
+                    out.push(.Row { cells: move head, head: true })
+                    let spans: Vec<md.Span> = []
+                    for row in std.text.lines(plain(table[layout.body..table.len])) {
+                        md.split_table_row(row, mut spans)
+                        let cells: Vec<Said> = []
+                        for i in 0..width {
+                            cells.push(if i < spans.len() { said(cell(mut inlines, spans[i].slice(row))) } else { Said { text: "" } })
+                        }
+                        out.push(.Row { cells: move cells, head: false })
+                    }
+                }
+                .Rule => out.push(.Rule)
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// How long the first line is if all of it is in bold, or else 0.
+priv fn bold_line(text: [u8]) -> u64 {
+    let end = std.bytes.find_byte(text, 0, text.len, '\n')
+    let line = plain(text[0..end])
+    let words = line.trim()
+    if words.len() > 4 && words.starts_with("**") && words.ends_with("**") && !words[2..words.len() - 2].contains("**") { end } else { 0 }
+}
+
+priv fn plain(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+priv fn words(mut inlines: md.Inlines, text: [u8]) -> str {
+    let out = ""
+    inlines.parse(text) { part => add(mut out, part) }
+    out
+}
+
+priv fn cell(mut inlines: md.Inlines, text: [u8]) -> str {
+    let out = ""
+    inlines.parse_cell(text) { part => add(mut out, part) }
+    out
+}
+
+priv fn add(mut out: str, part: md.Inline) {
+    match part {
+        .Text { text } => out.push(plain(text))
+        .Code { text } => out.push(plain(text))
+        .Autolink { text, .. } => out.push(plain(text))
+        .Break { kind } => out.push(if kind is .Hard { "\n" } else { " " })
+        _ => {}
+    }
+}
+
+pub fn markdown(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>, pieces: [Piece]) {
+    let t = colors(look)
+    let body = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(t.text) })
+    let strong = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let faint = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let code = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MONO), color: .Some(t.text), bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(10.0) })
+    v.col("report", ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..pieces.len {
+            match pieces[i] {
+                .Heading { level, text } => {
+                    let size: f32 = if level == 1 { 20.0 } else if level == 2 { 17.0 } else { 15.0 }
+                    let style = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+                    v.col_ix(i, ui.Box { pad: ui.Insets { top: if i == 0 { 0.0 } else { 10.0 } } }) { mut v => v.text_box("t", text, .Fill, .Hug, style) }
+                }
+                .Para { text } => v.col_ix(i, ui.Box { gap: 4.0 }) { mut v => words_and_times(look, mut v, text, body) }
+                .Item { depth, mark, text } => v.row_ix(i, ui.Box { pad: ui.Insets { left: 18.0 * depth.to_f32() } }) { mut v =>
+                    v.text_box("mark", mark, .Fixed(22.0), .Hug, faint)
+                    v.col("words", ui.Box { gap: 4.0 }) { mut v => words_and_times(look, mut v, text, body) }
+                }
+                .Code { text } => v.col_ix(i, ui.Box {}) { mut v => v.text_box("t", text, .Fill, .Hug, code) }
+                .Row { cells, head } => v.row_ix(i, ui.Box { gap: 12.0 }) { mut v =>
+                    for c in 0..cells.len() {
+                        v.col_ix(c, ui.Box { gap: 4.0 }) { mut v => words_and_times(look, mut v, cells[c], if head { strong } else { body }) }
+                    }
+                }
+                .Rule => v.col_ix(i, ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v => ui.kit.divider_h(mut v, "r", look) }
+            }
+        }
+    }
+}
+
+/// The times are buttons that show what was said then.
+priv fn words_and_times(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>, s: Said, style: ui.StyleId) {
+    if !s.text.is_empty() || s.times.is_empty() { v.text_box("t", s.text, .Fill, .Hug, style) }
+    let i: u64 = 0
+    while i < s.times.len() {
+        v.row_ix(i, ui.Box { gap: 4.0 }) { mut v =>
+            for n in i..std.num.min(i + TIMES_IN_ROW, s.times.len()) {
+                ui.kit.button(mut v, "time$n", s.times[n].label, ui.kit.ButtonStyle { size: .Sm }, look, meetily.app.Msg.Jump(s.times[n].at))
+            }
+        }
+        i += TIMES_IN_ROW
+    }
+}
+
+priv const TIMES_IN_ROW: u64 = 3

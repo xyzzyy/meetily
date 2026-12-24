@@ -1,0 +1,146 @@
+/// What a new transcript changed. Port of `lib/transcript-comparison.ts`, for texts of any length.
+namespace meetily.app
+
+/// The transcript before the last one and the one that replaced it.
+pub struct Changes { pub before: Side, pub now: Side }
+
+/// A text, and the parts that the other one doesn't have, as first byte and the one after the last.
+@derive(Eq)
+pub struct Side {
+    pub text: str
+    pub changed: Vec<(u64, u64)> = []
+    /// The model that wrote it, if that is known.
+    pub model: str = ""
+}
+
+/// Lines end in the middle of sentences, so they flow into paragraphs. One ends with a sentence once
+/// it is long enough.
+pub fn flowing(lines: Vec<meetily.store.Line>) -> str {
+    let out = ""
+    let from: u64 = 0
+    let ended = false
+    for line in lines {
+        let text = line.transcript.trim()
+        if text.is_empty() { continue }
+        if !out.is_empty() { out.push(if ended { "\n\n" } else { " " }) }
+        if ended { from = out.len() }
+        out.push(text)
+        ended = out.len() - from >= PARAGRAPH && ends_sentence(text)
+    }
+    out
+}
+
+priv const PARAGRAPH: u64 = 280
+
+priv fn ends_sentence(text: str) -> bool {
+    let end = text.len()
+    while end > 0 {
+        let from = ui.prev_utf8_cluster(text, 0, end)
+        let c = text[from..end].clone()
+        if ".!?。！？".contains(c) { return true }
+        if !"\"'”’»）)]".contains(c) { return false }
+        end = from
+    }
+    false
+}
+
+/// Compares word by word.
+pub fn compare(before: str, now: str) -> Changes {
+    let ids: std.Map<str, u32> = std.Map.new()
+    let (a, b) = (words_in(before, mut ids), words_in(now, mut ids))
+    let (gone, new) = differences(a.map({ w => w.id }), b.map({ w => w.id }))
+    Changes { before: Side { text: before.clone(), changed: ranges(a, gone) }, now: Side { text: now.clone(), changed: ranges(b, new) } }
+}
+
+@derive(Copy)
+struct Word { id: u32, from: u64, to: u64 }
+
+priv fn words_in(text: str, mut ids: std.Map<str, u32>) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let at: u64 = 0
+    while at < text.len() {
+        if is_blank(text.byte(at)) { at += 1; continue }
+        let from = at
+        while at < text.len() && !is_blank(text.byte(at)) { at += 1 }
+        let word = text[from..at].clone()
+        let id = ids.get(word) ?? ids.len().to_u32()
+        ids.insert(move word, id)
+        out.push(Word { id, from, to: at })
+    }
+    out
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+/// Changed words next to each other are one part.
+priv fn ranges(words: Vec<Word>, changed: Vec<bool>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..words.len() {
+        if !changed[i] { continue }
+        if i > 0 && changed[i - 1] { let last = out.len() - 1; out[last] = (out[last].0, words[i].to) } else { out.push((words[i].from, words[i].to)) }
+    }
+    out
+}
+
+/// The words that only `a` has, and the ones that only `b` has.
+priv fn differences(a: Vec<u32>, b: Vec<u32>) -> (Vec<bool>, Vec<bool>) {
+    let (gone, new) = (std.Vec.filled(a.len(), true), std.Vec.filled(b.len(), true))
+    let at: (i64, i64) = (0, 0)
+    while at.0 < a.len().to_i64() || at.1 < b.len().to_i64() { at = stretch(a, b, at, mut gone, mut new) }
+    (gone, new)
+}
+
+/// Marks what both have, from `start` as far as `STEPS` changes reach, and returns where that is.
+/// Myers' "An O(ND) Difference Algorithm", but it stops there so that two texts with little in
+/// common don't take forever: a long meeting is done in a few stretches.
+priv fn stretch(a: Vec<u32>, b: Vec<u32>, start: (i64, i64), mut gone: Vec<bool>, mut new: Vec<bool>) -> (i64, i64) {
+    let (n, m) = (a.len().to_i64(), b.len().to_i64())
+    // How far into `a` each number of changes gets, for each lead that `a` has over `b`.
+    let reached: Vec<Vec<i64>> = []
+    let end = start
+    let d: i64 = 0
+    loop {
+        let row: Vec<i64> = []
+        let best: i64 = -1
+        let k = -d
+        while k <= d {
+            let x = if d == 0 { start.0 } else { let last = reached[(d - 1).to_u64()]; if down(last, d, k) { x_at(last, d - 1, k + 1) } else { x_at(last, d - 1, k - 1) + 1 } }
+            let y = x - start.0 + start.1 - k
+            while x < n && y < m && a[x.to_u64()] == b[y.to_u64()] { x += 1; y += 1 }
+            row.push(x)
+            if x <= n && y <= m && x + y > best { best = x + y; end = (x, y) }
+            k += 2
+        }
+        reached.push(move row)
+        if end == (n, m) || d == STEPS { break }
+        d += 1
+    }
+    // Back from there, over the same steps.
+    let (x, y) = end
+    let left = d
+    loop {
+        let k = (x - start.0) - (y - start.1)
+        let from = if left == 0 { start } else {
+            let last = reached[(left - 1).to_u64()]
+            let from_x = if down(last, left, k) { x_at(last, left - 1, k + 1) } else { x_at(last, left - 1, k - 1) }
+            (from_x, from_x - start.0 + start.1 - if down(last, left, k) { k + 1 } else { k - 1 })
+        }
+        while x > from.0 && y > from.1 {
+            x -= 1
+            y -= 1
+            gone[x.to_u64()] = false
+            new[y.to_u64()] = false
+        }
+        if left == 0 { return end }
+        x = from.0
+        y = from.1
+        left -= 1
+    }
+}
+
+/// Whether the best way to `k` after `d` changes is a word of `b`, and not one of `a`.
+priv fn down(last: Vec<i64>, d: i64, k: i64) -> bool { k == -d || (k != d && x_at(last, d - 1, k - 1) < x_at(last, d - 1, k + 1)) }
+
+priv fn x_at(row: Vec<i64>, d: i64, k: i64) -> i64 { row[((k + d) / 2).to_u64()] }
+
+priv const STEPS: i64 = 1000

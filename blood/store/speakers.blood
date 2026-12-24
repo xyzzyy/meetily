@@ -1,0 +1,280 @@
+/// Who speaks in a meeting, and the voices that are remembered from one meeting to the next.
+/// Port of `database/repositories/{diarization,speaker_profile}.rs` and `diarization/colors.rs`.
+namespace meetily.store
+
+/// Someone in a meeting. `voice` is the remembered voice that is theirs, or empty.
+@derive(sql.Row, Eq)
+pub struct Person { pub id: str, pub name: str, pub color: str, pub voice: str = "", pub lines: u64 = 0 }
+
+/// The name that someone has in a meeting from the start.
+@derive(Eq)
+pub struct Named { pub id: str, pub name: str }
+
+/// Colors for the names, and what they are called. All are dark enough to read on white.
+pub const COLORS: [(str, str); 16] = [
+    ("#2563eb", "Blue"), ("#15803d", "Green"), ("#7e22ce", "Purple"), ("#a16207", "Amber")
+    ("#be123c", "Rose"), ("#0f766e", "Teal"), ("#c2410c", "Orange"), ("#4338ca", "Indigo")
+    ("#be185d", "Pink"), ("#0e7490", "Cyan"), ("#4d7c0f", "Olive"), ("#92400e", "Brown")
+    ("#6d28d9", "Violet"), ("#b91c1c", "Red"), ("#475569", "Slate"), ("#065f46", "Deep green")
+]
+
+/// Everyone who says something in a meeting, in the order they first do.
+pub fn people(meeting_id: str) -> Vec<Person> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Person>(
+        "SELECT p.id, p.name, p.color, p.voice, count(*) AS lines FROM meeting_speakers p JOIN line_speakers l ON l.meeting_id = p.meeting_id AND l.speaker = p.id JOIN transcripts t ON t.id = l.transcript_id WHERE p.meeting_id = ? GROUP BY p.id ORDER BY min(t.audio_start_time), min(t.rowid)",
+        [sql.text(meeting_id)],
+    )?
+}
+
+/// Adds people to a meeting. Returns what they are called there: an id that someone else has had in
+/// it can't be used again, except by the same remembered voice. With `instead` they replace everyone
+/// who is there, whose colors are free then.
+priv fn add_people(mut tx: sql.Tx, meeting_id: str, named: Vec<Named>, instead: bool) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<(str, str)> = []
+    let there = tx.query_as<Person>(sql"SELECT id, name, color, voice, 0 AS lines FROM meeting_speakers WHERE meeting_id = ${meeting_id}")?
+    let colors: Vec<str> = []
+    for p in there { if !instead || named.any({ n => n.id == p.id && !p.voice.is_empty() }) { colors.push(p.color.clone()) } }
+    for n in named {
+        let voice = if n.id.starts_with(VOICE) { n.id.clone() } else { "" }
+        let id = n.id.clone()
+        if voice.is_empty() {
+            let number: u64 = 2
+            while there.any({ p => p.id == id }) {
+                id = "${n.id}-$number"
+                number = number + 1
+            }
+        }
+        if !there.any({ p => p.id == id }) {
+            let person = Person { id: id.clone(), name: n.name.clone(), color: free_color(colors), voice }
+            let _ = tx.exec(sql"INSERT INTO meeting_speakers (meeting_id, id, name, color, voice) VALUES (${meeting_id}, ${person.id}, ${person.name}, ${person.color}, ${person.voice})")?
+            colors.push(person.color.clone())
+            there.push(move person)
+        }
+        out.push((n.id.clone(), move id))
+    }
+    out
+}
+
+/// What the ids of remembered voices begin with.
+pub const VOICE: str = "voice-"
+
+/// The first color that nobody has, or the least worn one.
+priv fn free_color(colors: Vec<str>) -> str {
+    let round: u64 = 0
+    loop {
+        for c in COLORS {
+            let worn: u64 = 0
+            for color in colors { if color == c.0 { worn = worn + 1 } }
+            if worn <= round { return c.0.clone() }
+        }
+        round = round + 1
+    }
+}
+
+priv fn put_speaker(mut tx: sql.Tx, meeting_id: str, line_id: str, line: Line) needs { sql.Db } fails { sql.Error } {
+    if line.speaker.is_empty() { return }
+    let _ = tx.exec(sql"INSERT INTO line_speakers (transcript_id, meeting_id, speaker, sure, checked) VALUES (${line_id}, ${meeting_id}, ${line.speaker}, ${line.sure}, ${line.checked}) ON CONFLICT(transcript_id) DO UPDATE SET speaker = excluded.speaker, sure = excluded.sure, checked = excluded.checked")?
+}
+
+/// `lines` with the ids that `add_people` gave.
+priv fn renamed(lines: Vec<Line>, ids: Vec<(str, str)>) -> Vec<Line> {
+    lines.map({ line =>
+        let speaker = line.speaker.clone()
+        for id in ids { if id.0 == line.speaker { speaker = id.1.clone() } }
+        Line { speaker, ..line.clone() }
+    })
+}
+
+/// Says anew who says each line. `lines` are all of the meeting's, as `transcript` gives them.
+/// Returns false when the transcript isn't the same any more.
+pub fn save_speakers(meeting_id: str, lines: Vec<Line>, named: Vec<Named>) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        let ids = line_ids(mut tx, meeting_id)?
+        if ids.len() != lines.len() { false } else {
+            let lines = renamed(lines, add_people(mut tx, meeting_id, named, true)?)
+            let _ = tx.exec(sql"DELETE FROM line_speakers WHERE meeting_id = ${meeting_id}")?
+            for i in 0..lines.len() { put_speaker(mut tx, meeting_id, ids[i], lines[i])? }
+            true
+        }
+    }?
+}
+
+priv fn line_ids(mut tx: sql.Tx, meeting_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for row in tx.query_as<Id>(sql"SELECT id FROM transcripts WHERE meeting_id = ${meeting_id} ORDER BY audio_start_time, rowid")? { out.push(row.id.clone()) }
+    out
+}
+
+@derive(sql.Row)
+priv struct Id { pub id: str }
+
+/// The user says who speaks in some lines: someone of the meeting, or one of `SEVERAL` and `UNKNOWN`
+/// in `meetily.speech`. With `new` it is someone who gets that name.
+pub fn assign(meeting_id: str, lines: Vec<u64>, speaker: str, new: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        let ids = line_ids(mut tx, meeting_id)?
+        let speaker = speaker.clone()
+        if !new.is_empty() { speaker = add_people(mut tx, meeting_id, [Named { id: "person", name: new.clone() }], false)?[0].1.clone() }
+        for i in lines { if i < ids.len() { put_speaker(mut tx, meeting_id, ids[i], Line { transcript: "", audio_start_time: .None, audio_end_time: .None, speaker: speaker.clone(), sure: 1.0, checked: true })? } }
+    }?
+}
+
+/// Gives someone their name, and the remembered voice that is theirs if there is one.
+pub fn name_person(meeting_id: str, id: str, name: str, voice: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"UPDATE meeting_speakers SET name = ${name}, voice = ${voice} WHERE meeting_id = ${meeting_id} AND id = ${id}")?
+        let _ = tx.exec(sql"UPDATE line_speakers SET checked = 1 WHERE meeting_id = ${meeting_id} AND speaker = ${id}")?
+    }?
+}
+
+/// Returns false when someone else in the meeting has the color.
+pub fn color_person(meeting_id: str, id: str, color: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if people(meeting_id)?.any({ p => p.color == color && p.id != id }) { return false }
+    let _ = sql.exec("UPDATE meeting_speakers SET color = ? WHERE meeting_id = ? AND id = ?", [sql.text(color), sql.text(meeting_id), sql.text(id)])?
+    true
+}
+
+/// `from` turned out to be `into`. What was learned from either voice belongs to `into` then.
+pub fn merge_people(meeting_id: str, from: str, into: str) needs { sql.Db } fails { sql.Error } {
+    if from == into { return }
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"UPDATE line_speakers SET speaker = ${into}, checked = 1 WHERE meeting_id = ${meeting_id} AND speaker = ${from}")?
+        for s in tx.query_as<StoredSample>(sql"SELECT voice, print, seconds FROM voice_samples WHERE meeting_id = ${meeting_id} AND speaker = ${from}")? {
+            let other = tx.query_opt<StoredSample>(sql"SELECT voice, print, seconds FROM voice_samples WHERE voice = ${s.voice} AND meeting_id = ${meeting_id} AND speaker = ${into}")?
+            if other is .Some(o) {
+                let both = bytes_of(blend([sample_of(s), sample_of(o)]))
+                let seconds = s.seconds + o.seconds
+                let _ = tx.exec(sql"UPDATE voice_samples SET print = ${both}, seconds = ${seconds} WHERE voice = ${s.voice} AND meeting_id = ${meeting_id} AND speaker = ${into}")?
+                let _ = tx.exec(sql"DELETE FROM voice_samples WHERE voice = ${s.voice} AND meeting_id = ${meeting_id} AND speaker = ${from}")?
+            } else {
+                let _ = tx.exec(sql"UPDATE voice_samples SET speaker = ${into} WHERE voice = ${s.voice} AND meeting_id = ${meeting_id} AND speaker = ${from}")?
+            }
+        }
+    }?
+}
+
+/// A remembered voice, and what it was learned from.
+@derive(Eq)
+pub struct Voice { pub id: str, pub name: str, pub print: Vec<f32>, pub samples: Vec<Sample> }
+
+/// What someone said in one meeting. `title` is empty when that meeting is gone.
+@derive(sql.Row, Eq)
+pub struct Sample { pub meeting_id: str, pub speaker: str, pub title: str, pub seconds: f64 }
+
+pub fn Voice.seconds(v: Voice) -> f64 {
+    let all = 0.0
+    for s in v.samples { all = all + s.seconds }
+    all
+}
+
+@derive(sql.Row)
+priv struct StoredVoice { pub id: str, pub name: str }
+
+@derive(sql.Row)
+priv struct StoredSample { pub voice: str, pub print: Vec<u8>, pub seconds: f64 }
+
+/// Every remembered voice, by name.
+pub fn voices() -> Vec<Voice> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Voice> = []
+    for v in sql.query_as<StoredVoice>("SELECT id, name FROM voices ORDER BY name COLLATE NOCASE, id", [])? {
+        let prints: Vec<(Vec<f32>, f64)> = []
+        for s in sql.query_as<StoredSample>("SELECT voice, print, seconds FROM voice_samples WHERE voice = ?", [sql.text(v.id)])? { prints.push(sample_of(s)) }
+        let samples = sql.query_as<Sample>(
+            "SELECT s.meeting_id, s.speaker, ifnull(m.title, '') AS title, s.seconds FROM voice_samples s LEFT JOIN meetings m ON m.id = s.meeting_id WHERE s.voice = ? ORDER BY s.created_at DESC, s.rowid DESC",
+            [sql.text(v.id)],
+        )?
+        out.push(Voice { id: v.id.clone(), name: v.name.clone(), print: blend(prints), samples })
+    }
+    out
+}
+
+/// The voice that goes by a name, whatever its case.
+pub fn voice_named(name: str) -> Option<Voice> needs { sql.Db } fails { sql.Error } {
+    let wanted = std.text.ascii_lower_str(name.trim())
+    for v in voices()? { if std.text.ascii_lower_str(v.name.trim()) == wanted { return .Some(v.clone()) } }
+    .None
+}
+
+/// Learns how someone sounds from what they said in a meeting. A new `voice` gets the name. Learning
+/// from the same person in the same meeting twice changes nothing.
+pub fn learn(voice: str, name: str, meeting_id: str, speaker: str, print: Vec<f32>, seconds: f64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let bytes = bytes_of(print)
+    let now = now()
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"INSERT INTO voices (id, name) VALUES (${voice}, ${name}) ON CONFLICT(id) DO NOTHING")?
+        let _ = tx.exec(sql"INSERT INTO voice_samples (voice, meeting_id, speaker, print, seconds, created_at) VALUES (${voice}, ${meeting_id}, ${speaker}, ${bytes}, ${seconds}, ${now}) ON CONFLICT DO NOTHING")?
+    }?
+}
+
+/// Forgets what was learned in one meeting. A voice of which nothing is left goes too.
+pub fn forget_sample(voice: str, meeting_id: str, speaker: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"DELETE FROM voice_samples WHERE voice = ${voice} AND meeting_id = ${meeting_id} AND speaker = ${speaker}")?
+        let _ = tx.exec(sql"UPDATE meeting_speakers SET voice = '' WHERE voice = ${voice} AND meeting_id = ${meeting_id} AND id = ${speaker}")?
+        if tx.scalar<i64>(sql"SELECT count(*) FROM voice_samples WHERE voice = ${voice}")? == 0 { drop_voice(mut tx, voice)? }
+    }?
+}
+
+/// Forgets a voice. The people it belonged to keep their names.
+pub fn forget_voice(voice: str) needs { sql.Db } fails { sql.Error } { sql.tx_write { mut tx => drop_voice(mut tx, voice)? }? }
+
+priv fn drop_voice(mut tx: sql.Tx, voice: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM voice_samples WHERE voice = ${voice}")?
+    let _ = tx.exec(sql"UPDATE meeting_speakers SET voice = '' WHERE voice = ${voice}")?
+    let _ = tx.exec(sql"DELETE FROM voices WHERE id = ${voice}")?
+}
+
+/// Returns false when another voice has the name.
+pub fn rename_voice(voice: str, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if voice_named(name)? is .Some(other) && other.id != voice { return false }
+    let _ = sql.exec("UPDATE voices SET name = ? WHERE id = ?", [sql.text(name.trim()), sql.text(voice)])?
+    true
+}
+
+/// Voice prints as one, each with its seconds of speech as its weight. The length of the result is 1.
+priv fn blend(prints: Vec<(Vec<f32>, f64)>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for p in prints {
+        if out.is_empty() { out = Vec.filled<f32>(p.0.len(), 0.0) }
+        for i in 0..std.num.min(out.len(), p.0.len()) { out[i] = out[i] + p.0[i] * p.1.to_f32() }
+    }
+    let sum: f32 = 0.0
+    for x in out { sum = sum + x * x }
+    if sum > 0.0 { for i in 0..out.len() { out[i] = out[i] / std.f32.sqrt(sum) } }
+    out
+}
+
+/// Little-endian floats, as the Rust app stores them.
+priv fn bytes_of(print: Vec<f32>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4 * print.len())
+    for x in print { out.push_u32_le(x.to_bits()) }
+    out.into_vec()
+}
+
+priv fn sample_of(s: StoredSample) -> (Vec<f32>, f64) {
+    let print = Vec.with_capacity<f32>(s.print.len() / 4)
+    for i in 0..s.print.len() / 4 { print.push(std.f32.from_bits(std.bytes.load_u32_le(s.print, 4 * i))) }
+    (print, s.seconds)
+}
+
+/// Who says each line of a new transcript, going by when they spoke in the old one. A line that nobody
+/// fills for more than half, or two people do, gets no name.
+/// Port of `preserve_speaker_labels` in `audio/enhancement.rs`.
+pub fn carry_over(old: Vec<Line>, new: Vec<Line>) -> Vec<Line> {
+    new.map({ line =>
+        let (.Some(start), .Some(end)) = (line.audio_start_time, line.audio_end_time) else { return line.clone() }
+        // How long each speaker talks in this line, and the last of their old lines.
+        let shares: Vec<(f64, Line)> = []
+        for o in old {
+            let (.Some(a), .Some(b)) = (o.audio_start_time, o.audio_end_time) else { continue }
+            let shared = b.min(end) - a.max(start)
+            if o.speaker.is_empty() || shared <= 0.0 { continue }
+            let known = false
+            for i in 0..shares.len() { if shares[i].1.speaker == o.speaker { shares[i].0 = shares[i].0 + shared; known = true } }
+            if !known { shares.push((shared, o.clone())) }
+        }
+        let most = shares.filter({ s => 2.0 * s.0 > end - start })
+        if most.len() != 1 { return line.clone() }
+        Line { speaker: most[0].1.speaker.clone(), sure: most[0].1.sure, checked: most[0].1.checked, ..line.clone() }
+    })
+}

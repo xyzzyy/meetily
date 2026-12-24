@@ -1,0 +1,250 @@
+/// A recording's folder. It has the files the Rust app writes: `audio.mp4`, `metadata.json` and
+/// `transcripts.json`. Port of the folder handling in `audio/recording_saver.rs`.
+namespace meetily.record
+
+@derive(std.Json, Eq)
+pub struct Metadata {
+    pub version: str = "1.0"
+    pub meeting_id: Option<str> = .None
+    pub meeting_name: Option<str> = .None
+    pub created_at: str
+    pub completed_at: Option<str> = .None
+    pub duration_seconds: Option<f64> = .None
+    pub devices: Devices = Devices {}
+    pub audio_file: str = AUDIO
+    pub transcript_file: str = "transcripts.json"
+    pub sample_rate: u32 = 48000
+    /// "recording", "importing", "completed" or "error".
+    pub status: str = "recording"
+    /// "import" when the sound comes from a file.
+    pub source: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct Devices { pub microphone: Option<str> = .None, pub system_audio: Option<str> = .None }
+
+/// Replaces what file systems don't allow in names.
+pub fn safe_name(title: str) -> str {
+    let out = ""
+    for c in title.chars() {
+        let letter = std.text.from_scalar(c)
+        let control = c < 32 || (c >= 127 && c < 160)
+        out.push(if control || "/\\:*?\"<>|".contains(letter) { "_" } else { letter })
+    }
+    out.trim()
+}
+
+/// A recording that isn't finished. Its lock tells another copy of the app that it is still growing.
+pub struct Folder {
+    pub path: str
+    priv metadata: Metadata
+    priv lock: std.os.Fd
+}
+
+priv const LOCK: str = ".recording"
+
+/// Makes a new folder inside `base`. Two recordings never share one.
+pub fn Folder.create(base: str, title: str, move devices: Devices, with_audio: bool) -> Folder needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    new_folder(base, title, Metadata { created_at: "", devices: move devices, audio_file: if with_audio { AUDIO } else { "" } })?
+}
+
+/// Makes a new folder for the sound in `file`, which goes in as `audio` with the same ending.
+/// Until it is `imported`, it goes away when the app starts the next time.
+pub fn Folder.for_import(base: str, title: str, file: str) -> Folder needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let ending = std.text.ascii_lower_str(std.path.extension(file) ?? "")
+    new_folder(base, title, Metadata { created_at: "", audio_file: "audio.$ending", status: "importing", source: .Some("import") })?
+}
+
+pub fn Folder.audio(f: Folder) -> str { std.path.join(f.path, f.metadata.audio_file) }
+
+/// Marks an import complete.
+pub fn Folder.imported(move f: Folder, seconds: f64, lines: Vec<meetily.speech.Line>) -> Saved needs { std.sys.Fs, std.sys.Clock } {
+    let Folder { path, metadata, lock } = move f
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    metadata.status = "completed"
+    metadata.completed_at = .Some(now.clone())
+    metadata.duration_seconds = .Some(seconds)
+    let _ = try write_metadata(path, metadata)
+    let _ = try write_transcript(path, lines, now)
+    unlock(path, move lock)
+    Saved { folder: move path, title: metadata.meeting_name.clone() ?? "Recording", created_at: metadata.created_at.clone(), lines: lines.clone() }
+}
+
+/// What the Rust app may call the sound of a recording that says nothing about it.
+/// Port of `find_audio_file` in `audio/retranscription.rs`.
+priv const OLD_NAMES: [str; 10] = ["audio.mp4", "audio.m4a", "audio.wav", "audio.mp3", "audio.flac", "audio.ogg", "recording.mp4", "audio.mkv", "audio.webm", "audio.wma"]
+
+/// The sound of a finished recording or import, if it is still there.
+pub fn audio_in(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if read_metadata(folder) is .Some(m) {
+        if m.audio_file.is_empty() { return .None }
+        // A name, not a path that leads elsewhere.
+        if !m.audio_file.contains("/") && !m.audio_file.contains("\\") { names.push(m.audio_file.clone()) }
+    }
+    for n in OLD_NAMES { names.push(n.clone()) }
+    for name in names {
+        let path = std.path.join(folder, name)
+        if (try std.sys.Fs.exists(path)) is .Ok(true) { return .Some(path) }
+    }
+    .None
+}
+
+/// Replaces the transcript in a finished recording's folder.
+pub fn replace_transcript(folder: str, lines: Vec<meetily.speech.Line>) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try write_transcript(folder, lines, std.time.format_rfc3339(std.sys.Clock.wall()))
+}
+
+priv fn new_folder(base: str, title: str, move about: Metadata) -> Folder needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let now = std.sys.Clock.wall()
+    let name = "${safe_name(title)}_${std.time.format_civil(std.time.utc(now), "%Y-%m-%d_%H-%M")}"
+    try {
+        std.sys.Fs.make_dir_all(base)?
+        let path = std.path.join(base, name)
+        let n: u64 = 2
+        while std.sys.Fs.exists(path)? {
+            path = std.path.join(base, "$name ($n)")
+            n = n + 1
+        }
+        std.sys.Fs.make_dir_all(path)?
+        let metadata = Metadata { meeting_name: .Some(title.clone()), created_at: std.time.format_rfc3339(now), ..about }
+        write_metadata(path, metadata)?
+        let lock = take_lock(path)?
+        Folder { path: move path, metadata: move metadata, lock: move lock }
+    } catch { e => fail Problem { why: "Couldn't create the recording's folder: $e" } }
+}
+
+priv fn take_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open(std.path.join(path, LOCK), .ReadWriteCreate)?
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch { e => { std.sys.Fs.close_quiet(move lock); fail e } }
+    lock
+}
+
+priv fn unlock(path: str, move lock: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move lock)
+    let _ = try std.sys.Fs.remove(std.path.join(path, LOCK))
+}
+
+/// Removes a recording that never began.
+pub fn Folder.discard(move f: Folder) needs { std.sys.Fs } {
+    let Folder { path, lock, .. } = move f
+    std.sys.Fs.close_quiet(move lock)
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+/// Finishes the audio and marks the recording complete. The unfinished audio stays when that fails.
+pub fn Folder.complete(move f: Folder, seconds: Option<f64>, lines: Vec<meetily.speech.Line>) -> Saved needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
+    let Folder { path, metadata, lock } = move f
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let failure = try { if !metadata.audio_file.is_empty() { complete_audio(path)? }; "" } catch { Problem { why } => why }
+    metadata.status = if failure.is_empty() { "completed" } else { "error" }
+    metadata.completed_at = if failure.is_empty() { .Some(now.clone()) } else { .None }
+    metadata.duration_seconds = seconds
+    let _ = try write_metadata(path, metadata)
+    let _ = try write_transcript(path, lines, now)
+    unlock(path, move lock)
+    if !failure.is_empty() { fail Problem { why: "$failure The unfinished recording is in $path." } }
+    Saved { folder: move path, title: metadata.meeting_name.clone() ?? "Recording", created_at: metadata.created_at.clone(), lines: lines.clone() }
+}
+
+/// Finishes recordings that a crash or a power cut interrupted. Skips any that are still growing
+/// and any that already failed.
+pub fn recover(base: str) -> Vec<Saved> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let saved: Vec<Saved> = []
+    let entries = try { std.sys.Fs.list(base)? } catch { _ => return saved }
+    for entry in entries {
+        let path = std.path.join(base, entry.name)
+        if forget_import(path) { continue }
+        let silent = read_metadata(path) is .Some(m) && m.audio_file.is_empty()
+        if !silent && !((try std.sys.Fs.exists(std.path.join(path, PARTIAL))) is .Ok(true)) { continue }
+        let lock = try { take_lock(path)? } catch { _ => continue }
+        // Read under the lock: another copy of the app may have just finished it.
+        let found = read_metadata(path)
+        let unfinished = found is .Some(m) && m.status == "recording"
+        let .Some(metadata) = move found else { unlock(path, move lock); continue }
+        if !unfinished { unlock(path, move lock); continue }
+        let lines = read_transcript(path)
+        let folder = Folder { path: move path, metadata: move metadata, lock: move lock }
+        if (try folder.complete(.None, lines)) is .Ok(done) { saved.push(done.clone()) }
+    }
+    saved
+}
+
+/// Removes the folder of an import that never finished. The file that it was made from is still
+/// where it was. Returns whether it did.
+priv fn forget_import(path: str) -> bool needs { std.sys.Fs } {
+    let importing = read_metadata(path) is .Some(m) && m.status == "importing"
+    if !importing { return false }
+    let lock = try { take_lock(path)? } catch { _ => return true }
+    let still = read_metadata(path) is .Some(m) && m.status == "importing"
+    std.sys.Fs.close_quiet(move lock)
+    if still { let _ = try std.sys.Fs.remove_tree(path) }
+    still
+}
+
+priv fn write_metadata(folder: str, m: Metadata) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_json(std.path.join(folder, "metadata.json"), std.json.encode(m))?
+}
+
+/// `.None` when it is missing or damaged.
+priv fn read_metadata(folder: str) -> Option<Metadata> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(std.path.join(folder, "metadata.json"))? } catch { _ => return .None }
+    (try std.json.decode<Metadata>(text)).ok()
+}
+
+/// `transcripts.json`, as the Rust app writes it.
+@derive(std.Json)
+priv struct Transcript { version: str = "1.0", segments: Vec<Segment> = [], last_updated: str = "", total_segments: u64 = 0 }
+
+@derive(std.Json)
+priv struct Segment {
+    id: str = ""
+    text: str
+    audio_start_time: f64
+    audio_end_time: f64
+    duration: f64 = 0.0
+    display_time: str = ""
+    confidence: f64 = 1.0
+    sequence_id: u64 = 0
+    speaker: meetily.speech.Speaker = meetily.speech.Speaker {}
+}
+
+/// Saves the lines so far, so that a crash doesn't lose them.
+pub fn Folder.keep_lines(f: Folder, lines: Vec<meetily.speech.Line>) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try write_transcript(f.path, lines, std.time.format_rfc3339(std.sys.Clock.wall()))
+}
+
+priv fn write_transcript(folder: str, lines: Vec<meetily.speech.Line>, now: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let segments: Vec<Segment> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        segments.push(Segment {
+            id: "transcript-${i + 1}", text: line.text.clone(), audio_start_time: line.start, audio_end_time: line.end
+            duration: line.end - line.start, display_time: minutes(line.start), sequence_id: i + 1, speaker: line.by.clone()
+        })
+    }
+    let count = segments.len()
+    write_json(std.path.join(folder, "transcripts.json"), std.json.encode(Transcript { segments: move segments, last_updated: now.clone(), total_segments: count }))?
+}
+
+/// `[MM:SS]`.
+priv fn minutes(seconds: f64) -> str {
+    let s = seconds.to_u64()
+    "[${two(s / 60)}:${two(s % 60)}]"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The lines of a recording that a crash interrupted.
+priv fn read_transcript(folder: str) -> Vec<meetily.speech.Line> needs { std.sys.Fs } {
+    let lines: Vec<meetily.speech.Line> = []
+    let text = try { std.sys.Fs.read_text(std.path.join(folder, "transcripts.json"))? } catch { _ => return lines }
+    let .Ok(saved) = (try std.json.decode<Transcript>(text)) else { return lines }
+    for s in saved.segments { lines.push(meetily.speech.Line { text: s.text.clone(), start: s.audio_start_time, end: s.audio_end_time, by: s.speaker.clone() }) }
+    lines
+}
+
+priv fn write_json(path: str, json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pretty = try { std.json.format_pretty(json)? } catch { _ => json.clone() }
+    std.sys.Fs.write_atomic(path, pretty)?
+}

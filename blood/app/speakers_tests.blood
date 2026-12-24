@@ -1,0 +1,141 @@
+namespace meetily.app
+
+/// A voice print that has nothing in common with those of other numbers.
+fn sounds(i: u64) -> Vec<f32> {
+    let print = Vec.filled<f32>(meetily.voices.WIDTH, 0.0)
+    print[i] = 1.0
+    print
+}
+
+fn spoken_line(text: str, from: f64, to: f64, speaker: str) -> meetily.store.Line {
+    meetily.store.Line { transcript: text.clone(), audio_start_time: .Some(from), audio_end_time: .Some(to), speaker: speaker.clone(), sure: 0.9 }
+}
+
+/// A recording in `folder` of two people whom nobody has named, with the model for telling them apart.
+fn with_speakers(folder: str) -> State needs { sql.sqlite.Sqlite, std.sys.Fs, meetily.desktop.Desktop, Clipboard, meetily.record.Recording, meetily.files.Files, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Process, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+    std.sys.Fs.write(std.path.join(folder, "audio.mp4"), std.bytes.of_str("sound"))?
+    let s = sample()?
+    meetily.store.save(meetily.store.NewMeeting {
+        id: "c", title: "Call", created_at: "2026-12-03T09:00:00Z", folder_path: .Some(folder.clone())
+        lines: [spoken_line("Good morning", 0.0, 6.0, "speaker-1"), spoken_line("Hi", 7.0, 8.0, "speaker-2"), spoken_line("Shall we", 9.0, 15.0, "speaker-1"), spoken_line("Yes", 16.0, 17.0, "")]
+        named: [meetily.store.Named { id: "speaker-1", name: "Speaker 1" }, meetily.store.Named { id: "speaker-2", name: "Speaker 2" }]
+    })?
+    on(mut s, .Person(.Get))
+    on(mut s, .Tick)
+    on(mut s, .Search(ui.FieldChange { operation: .Select, selection: ui.FieldSelection {} }))
+    on(mut s, .Open("c"))
+    s
+}
+
+fn heard_from(person: str, prints: Vec<Vec<f32>>, seconds: f64) -> meetily.files.Status {
+    meetily.files.Status { heard: [meetily.files.Heard { meeting: "c", person: person.clone(), prints: prints.clone(), seconds }] }
+}
+
+fn names(s: State) -> Vec<str> { if s.open is .Some(o) { o.lines.map({ l => l.name.clone() }) } else { [] } }
+
+test "naming a speaker teaches their voice, and later meetings know them" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-voices")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let s = with_speakers(folder)?
+        assert s.tells_speakers() && names(s) == ["Speaker 1", "Speaker 2", "Speaker 1", ""]
+        on(mut s, .Person(.Meet("speaker-1")))
+        assert s.ask is .Person && s.cast.name.value == ""
+        on(mut s, .Person(.Save))
+        assert s.ask is .Person
+        s.cast.name.set(" Ann ")
+        on(mut s, .Person(.Save))
+        assert s.ask is .Nothing && s.problem == "" && names(s) == ["Ann", "Speaker 2", "Ann", ""]
+        assert ReadScript.file_orders() == "listen c speaker-1 2;"
+        ReadScript.finish(heard_from("speaker-1", [sounds(3)], 12.0))
+        on(mut s, .Tick)
+        assert s.cast.voices.len() == 1 && s.cast.voices[0].name == "Ann" && s.known()[0].print == sounds(3)
+        assert s.open is .Some(o) && o.people[0].voice == s.cast.voices[0].id
+        // Someone who says little keeps the name, but isn't remembered.
+        on(mut s, .Person(.Meet("speaker-2")))
+        s.cast.name.set("Bo")
+        on(mut s, .Person(.Save))
+        ReadScript.finish(heard_from("speaker-2", [sounds(4)], 1.0))
+        on(mut s, .Tick)
+        assert s.cast.voices.len() == 1 && s.notice.contains("Bo") && names(s)[1] == "Bo"
+        // Listening again finds Ann by her voice.
+        on(mut s, .Person(.Identify))
+        assert ReadScript.file_orders().ends_with("listen c  4;")
+        ReadScript.finish(heard_from("", [sounds(5), sounds(3), sounds(5), []], 0.0))
+        on(mut s, .Tick)
+        assert s.problem == "" && names(s) == ["Speaker 1", "Ann", "Speaker 1", "Speaker 1"]
+        // A voice can get another name and be forgotten.
+        let voice = s.cast.voices[0].id.clone()
+        on(mut s, .Person(.Voice(voice.clone())))
+        assert s.cast.name.value == "Ann"
+        s.cast.name.set("Anna")
+        on(mut s, .Person(.RenameVoice))
+        assert s.voice().is_none() && s.cast.voices[0].name == "Anna"
+        on(mut s, .Person(.Voice(voice)))
+        on(mut s, .Person(.Unlearn("c", "speaker-1")))
+        assert s.cast.voices.is_empty() && s.cast.voice == "" && s.problem == ""
+    }
+}
+
+test "lines are corrected and people joined" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-voices")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let s = with_speakers(folder)?
+        on(mut s, .Person(.Correct))
+        on(mut s, .Person(.Pick(3)))
+        on(mut s, .Person(.Pick(0)))
+        on(mut s, .Person(.Pick(0)))
+        assert s.cast.picked == .Some([3])
+        on(mut s, .Person(.Give("speaker-2")))
+        assert names(s) == ["Speaker 1", "Speaker 2", "Speaker 1", "Speaker 2"] && s.cast.picked == .Some([])
+        on(mut s, .Person(.Pick(2)))
+        on(mut s, .Ask(.Lines))
+        s.cast.name.set("Cy")
+        on(mut s, .Person(.New))
+        assert s.ask is .Nothing && names(s)[2] == "Cy"
+        on(mut s, .Person(.Pick(1)))
+        on(mut s, .Person(.Give(meetily.speech.SEVERAL.clone())))
+        assert names(s)[1] == "Multiple speakers" && s.open is .Some(o) && o.lines[1].color == ""
+        on(mut s, .Person(.Correct))
+        assert s.cast.picked.is_none()
+        // Nobody can take a color that is in use.
+        on(mut s, .Person(.Meet("speaker-1")))
+        on(mut s, .Person(.Color(meetily.store.COLORS[1].0.clone())))
+        assert s.problem.contains("color")
+        on(mut s, .Person(.Color(meetily.store.COLORS[7].0.clone())))
+        assert s.problem == "" && s.open is .Some(o) && o.lines[0].color == meetily.store.COLORS[7].0
+        on(mut s, .Person(.Same("speaker-2")))
+        assert s.ask is .Person && names(s)[0] == "Speaker 1"
+        on(mut s, .Person(.Save))
+        assert names(s)[0] == "Speaker 2" && s.ask is .Nothing
+        // A new transcript keeps who spoke when.
+        ReadScript.finish(meetily.files.Status { rewritten: [meetily.files.Rewritten { meeting: "c", folder: folder.clone(), lines: [meetily.speech.Line { text: "Good morning!", start: 0.5, end: 5.0 }, meetily.speech.Line { text: "Shall we?", start: 9.5, end: 14.0 }] }] })
+        on(mut s, .Tick)
+        assert names(s) == ["Speaker 2", "Cy"]
+    }
+}
+
+test "a recording shows who speaks" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        on(mut s, .Record)
+        Script.report(meetily.record.Status { phase: .Recording, lines: talkers() })
+        on(mut s, .Tick)
+        assert s.said.map({ l => l.name.clone() }) == ["Speaker 1", "Ann", "Multiple speakers", "Speaker 1"]
+        assert s.said[0].color == s.said[3].color && s.said[0].color != s.said[1].color && s.said[2].color == ""
+        Script.report(meetily.record.Status { saved: [meetily.record.Saved { folder: "/none", title: "Call", created_at: "2026-12-03T09:00:00Z", lines: talkers() }] })
+        on(mut s, .Tick)
+        assert s.open is .Some(o) && o.people.len() == 2 && o.people[1].voice == "voice-1" && names(s)[2] == "Multiple speakers"
+    }
+}
+
+fn talkers() -> Vec<meetily.speech.Line> {
+    let one = meetily.speech.Speaker { id: "speaker-1", name: "Speaker 1", sure: 1.0 }
+    [
+        meetily.speech.Line { text: "Let's go through the costs first.", start: 731.2, end: 733.9, by: one.clone() }
+        meetily.speech.Line { text: "They went up a little in November, mostly because of the new servers, but we expected that when we planned the year.", start: 735.0, end: 744.1, by: meetily.speech.Speaker { id: "voice-1", name: "Ann", sure: 0.8 } }
+        meetily.speech.Line { text: "Right, yes.", start: 744.6, end: 745.8, by: meetily.speech.several() }
+        meetily.speech.Line { text: "And next month?", start: 746.0, end: 747.2, by: one }
+    ]
+}

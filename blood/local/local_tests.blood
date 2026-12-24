@@ -1,0 +1,122 @@
+namespace meetily.local
+
+/// Where temporary files go.
+fn temporary() -> str needs { std.sys.Env } { if std.os.windows() { (std.sys.Env.var("TEMP") ?? "C:/tmp").replace("\\", "/") } else { "/tmp" } }
+
+/// A new folder that is gone afterwards.
+fn in_folder(name: str, body: |str| -> () from { body }) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = "${temporary()}/meetily-local-$name-${std.sys.Process.pid()}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    body(dir)
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+fn sh(script: str, dir: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["sh", "-c", script.clone(), "sh", dir.clone()])
+    cmd.stdout = .Capture
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if done is .Some(o) { o.stdout.trim() } else { "failed" }
+}
+
+/// A library with files to install, served from `dir` itself: a model, and an engine in an archive.
+fn supplies(dir: str) -> Library needs { std.sys.Process } {
+    let script = r#"
+cd "$1" && mkdir pack && printf '#!/bin/sh\necho engine\n' > pack/engine && chmod +x pack/engine
+tar -czf pack.tar.gz pack && head -c 3000000 /dev/zero | tr '\0' 'x' > model.bin
+for f in pack.tar.gz model.bin; do stat -c %s $f; sha256sum $f | cut -d' ' -f1; done"#
+    let facts: Vec<str> = []
+    for line in sh(script, dir).split("\n") { facts.push(line.clone()) }
+    let archive = Pinned { url: "file://$dir/pack.tar.gz", bytes: std.num.parse_u64(facts[0]) ?? 0, sha256: facts[1].clone() }
+    let file = Pinned { url: "file://$dir/model.bin", bytes: std.num.parse_u64(facts[2]) ?? 0, sha256: facts[3].clone() }
+    Library { root: "$dir/models", models: [Model { id: "tiny", name: "Tiny", about: "", file }], runtime: .Some(Runtime { version: "1", folder: "pack", program: "engine", archive }) }
+}
+
+fn pack(l: Library) -> Pinned { if l.runtime is .Some(r) { r.archive.clone() } else { Pinned { url: "", bytes: 0, sha256: "" } } }
+
+test "a model and the engine are downloaded, checked and unpacked" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        in_folder("install") { dir =>
+            let l = supplies(dir)
+            let m = l.models[0].clone()
+            let last: (u64, u64) = (0, 0)
+            let done: Option<()> = try l.install(m) { done, total => last = (done, total); true }
+            assert done.is_some()
+            assert last.1 == m.file.bytes + pack(l).bytes && last.0 <= last.1
+            assert sh("\"$1\"/runtime/engine", l.root) == "engine"
+            assert sh("cat \"$1\"/runtime/.version", l.root) == "1"
+            assert sh("cmp \"$1\"/model.bin \"$1\"/models/gguf/tiny.gguf && echo same", dir) == "same"
+            assert sh("ls -A \"$1\"", l.root) == "gguf\nruntime"
+        }
+    }
+}
+
+test "a model that the app runs itself comes without an engine" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        in_folder("alone") { dir =>
+            let l = Library { runtime: .None, format: "onnx", ..supplies(dir) }
+            let m = l.models[0].clone()
+            assert !l.has(m)
+            let done: Option<()> = try l.install(m) { _, _ => true }
+            assert done.is_some() && l.has(m)
+            assert sh("cd \"$1\" && find . -type f", l.root) == "./onnx/tiny.onnx"
+        }
+    }
+}
+
+test "a download goes on where it stopped" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        in_folder("resume") { dir =>
+            let l = supplies(dir)
+            let m = l.models[0].clone()
+            let _ = sh("mkdir -p \"$1\"/models/gguf && head -c 1000000 \"$1\"/model.bin > \"$1\"/models/gguf/tiny.gguf.part", dir)
+            let first: u64 = 0
+            let done: Option<()> = try l.install(m) { done, _ => if done >= pack(l).bytes && first == 0 { first = done }; true }
+            assert done.is_some()
+            assert first >= 1000000
+            assert sh("cmp \"$1\"/model.bin \"$1\"/models/gguf/tiny.gguf && echo same", dir) == "same"
+        }
+    }
+}
+
+test "a damaged download is thrown away" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        in_folder("damaged") { dir =>
+            let l = supplies(dir)
+            let m = l.models[0].clone()
+            let wrong = Model { id: "tiny", name: "", about: "", file: Pinned { url: m.file.url.clone(), bytes: m.file.bytes, sha256: pack(l).sha256 } }
+            let why = try { l.install(wrong) { _, _ => true }?; "" } catch { Problem { why } => why, Cancelled {} => "cancelled" }
+            assert why == "The download was damaged. Try again."
+            assert sh("ls -A \"$1\"/gguf", l.root) == ""
+        }
+    }
+}
+
+test "a download can be cancelled, and a missing file is reported" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        in_folder("cancel") { dir =>
+            let l = supplies(dir)
+            let m = l.models[0].clone()
+            let how = try { l.install(m) { _, _ => false }?; "done" } catch { Problem { why } => why, Cancelled {} => "cancelled" }
+            assert how == "cancelled"
+            let gone = Library { root: l.root.clone(), models: [], runtime: .Some(Runtime { version: "1", folder: "pack", program: "x", archive: Pinned { url: "file://$dir/nothing", bytes: 5, sha256: "" } }) }
+            let why = try { gone.install(m) { _, _ => true }?; "" } catch { Problem { why } => why, Cancelled {} => "cancelled" }
+            assert why.starts_with("The download failed: curl:")
+        }
+    }
+}
+
+test "a shelf keeps to models that are there" {
+    let s = Shelf { installed: ["a", "b"], model: "a" }
+    s.choose("c")
+    assert s.model == "a"
+    s.choose("b")
+    s.forget("b")
+    assert s.model == "a" && s.installed == ["a"]
+    assert !s.want("a") && s.want("b") && !s.want("c")
+    assert s.news().download is .Some(d) && d.model == "b"
+    s.problem = "No space"
+    assert s.news().problem == "No space" && s.news().problem == ""
+    s.forget("a")
+    assert s.model == ""
+}

@@ -1,0 +1,140 @@
+/// What the window does with files. The work itself is tested in `files`.
+namespace meetily.app
+
+/// Says what the thread for files would, and keeps the window's orders.
+service ReadScript {
+    fn finish(status: meetily.files.Status)
+    fn file_orders() -> str
+}
+
+struct ReadTape { status: meetily.files.Status = meetily.files.Status {}, orders: str = "" }
+
+fn new_read_tape() -> std.sync.Shared<std.sync.Mutex<ReadTape>> { std.sync.Shared.new_mutex<ReadTape>(ReadTape {}) }
+
+layer Reading: meetily.files.Files, ReadScript {
+    let tape: std.sync.Shared<std.sync.Mutex<ReadTape>> = new_read_tape()
+    fn order(o: meetily.files.Order) {
+        let word = match o {
+            .Choose => "choose;"
+            .Import(i) => "import ${i.path} as ${i.title} with ${i.ear.model} ${i.ear.language};"
+            .Again(a) => {
+                tape.with_mutex { mut t => t.status.work = .Some(meetily.files.Work { meeting: a.meeting.clone() }) }
+                "again ${a.meeting} ${a.folder};"
+            }
+            .Listen(l) => {
+                tape.with_mutex { mut t => t.status.work = .Some(meetily.files.Work { meeting: l.meeting.clone(), stage: .Voices }) }
+                "listen ${l.meeting} ${l.person} ${l.stretches.len()};"
+            }
+            .Cancel => "cancel;"
+            .Hold(yes) => if yes { "hold;" } else { "" }
+        }
+        tape.with_mutex { mut t => t.orders.push(word) }
+    }
+    fn news() -> meetily.files.Status { tape.with_mutex { mut t => meetily.files.take_news(mut t.status) } }
+    fn finish(status: meetily.files.Status) { tape.with_mutex { mut t => t.status = meetily.files.Status { work: status.work.clone(), chosen: status.chosen.clone(), problem: status.problem.clone(), imported: status.imported.clone(), rewritten: status.rewritten.clone(), heard: status.heard.clone() } } }
+    fn file_orders() -> str { tape.with_mutex { mut t => t.orders.clone() } }
+}
+
+test "a chosen file is imported under its own name and opens when it is done" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        on(mut s, .Ask(.Import))
+        on(mut s, .File(.Choose))
+        ReadScript.finish(meetily.files.Status { chosen: "/none/Call with Ann.v2.m4a" })
+        on(mut s, .Tick)
+        assert s.desk.path.value == "/none/Call with Ann.v2.m4a" && s.desk.name.value == "Call with Ann.v2"
+        on(mut s, .File(.Import))
+        assert s.problem.contains("/none/Call with Ann.v2.m4a") && s.ask is .Import
+        // A real file, although not one with sound.
+        let real = if (try std.sys.Fs.exists("app/app.blood")) is .Ok(true) { "app/app.blood" } else { "apps/meetily-app/app.blood" }
+        s.desk.path.set("\"$real\"")
+        on(mut s, .File(.Import))
+        assert s.problem.contains("isn't an audio file")
+        assert ReadScript.file_orders() == "choose;"
+        on(mut s, .Ask(.Nothing))
+        ReadScript.finish(meetily.files.Status { imported: [meetily.record.Saved { folder: "/recordings/y", title: "Call", created_at: "2026-12-03T09:00:00Z", lines: [meetily.speech.Line { text: "Hello Ann.", start: 1.0, end: 2.0 }], model: "whisper-base" }] })
+        on(mut s, .Tick)
+        assert s.open is .Some(o) && o.meeting.title == "Call" && o.lines[0].text == "Hello Ann." && s.notice == ""
+        assert meetily.store.preference(own_model(s.open_id() ?? ""))? == "whisper-base"
+        ReadScript.finish(meetily.files.Status { imported: [meetily.record.Saved { folder: "/recordings/z", title: "Birds", created_at: "2026-12-04T09:00:00Z" }] })
+        on(mut s, .Tick)
+        assert s.notice.contains("no speech") && s.shown.len() == 4
+    }
+}
+
+test "a meeting gets a new transcript, and the old one back" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        meetily.store.save(meetily.store.NewMeeting {
+            id: "c", title: "Call", created_at: "2026-12-03T09:00:00Z", folder_path: .Some("/none/c")
+            lines: [meetily.store.Line { transcript: "Old words", audio_start_time: .Some(5.0), audio_end_time: .Some(9.0) }, meetily.store.Line { transcript: "Lost words", audio_start_time: .Some(65.0), audio_end_time: .Some(69.0) }]
+        })?
+        on(mut s, .Search(ui.FieldChange { operation: .Select, selection: ui.FieldSelection {} }))
+        on(mut s, .Open("c"))
+        on(mut s, .File(.Again))
+        assert ReadScript.file_orders() == "again c /none/c;"
+        ReadScript.finish(meetily.files.Status { rewritten: [meetily.files.Rewritten { meeting: "c", folder: "/none/c", lines: [meetily.speech.Line { text: "New words", start: 5.5, end: 8.0 }], model: "parakeet-tdt-0.6b-v3-q8_0" }] })
+        on(mut s, .Tick)
+        assert s.problem == "" && s.notice.contains("[01:05]") && !s.notice.contains("[00:05]")
+        assert s.open is .Some(o) && o.lines.len() == 1 && o.lines[0].text == "New words" && o.earlier
+        on(mut s, .File(.Compare))
+        assert s.changes is .Some(c) && marked(c.before) == "<Old> words <Lost words>" && marked(c.now) == "<New> words" && c.before.model == "" && c.now.model == "parakeet-tdt-0.6b-v3-q8_0"
+        on(mut s, .File(.Swap))
+        assert s.changes.is_none() && meetily.store.preference(earlier_model("c"))? == "parakeet-tdt-0.6b-v3-q8_0"
+        assert s.notice == "" && s.open is .Some(old) && old.lines.len() == 2 && old.earlier
+        on(mut s, .File(.Swap))
+        assert s.open is .Some(new) && new.lines.len() == 1
+        // Elsewhere the comparison is gone.
+        on(mut s, .File(.Compare))
+        on(mut s, .File(.Compare))
+        assert s.changes.is_none()
+        on(mut s, .File(.Compare))
+        on(mut s, .Open("a"))
+        assert s.changes.is_none()
+        // One that was deleted meanwhile stays gone.
+        ReadScript.finish(meetily.files.Status { rewritten: [meetily.files.Rewritten { meeting: "zz", folder: "/none/z", lines: [] }] })
+        on(mut s, .Tick)
+        assert s.problem == ""
+    }
+}
+
+test "without a model the window says where to get one" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        on(mut s, .Model(.Speech, .Remove("cohere-transcribe-2-nano-q8_0")))
+        s.desk.path.set("a.wav")
+        on(mut s, .File(.Import))
+        assert s.ask is .Speech && s.problem == "Download a model first." && ReadScript.file_orders() == ""
+    }
+}
+
+test "names and paths are read as people write them" {
+    assert name_of("/music/Call with Ann.m4a") == "Call with Ann" && name_of("a") == "a" && name_of("") == ""
+    assert clean_path(" '/a b/c.wav' ") == "/a b/c.wav"
+    assert clean_path("file:///home/me/A%20b%C3%A9.wav") == "/home/me/A bé.wav"
+    if std.os.windows() { assert name_of("C:\\My music\\Ann.v2.m4a") == "Ann.v2" && clean_path("file:///C:/a%20b.wav") == "C:/a b.wav" }
+}
+
+fn at(start: f64, end: f64) -> meetily.store.Line { meetily.store.Line { transcript: "word$start", audio_start_time: .Some(start), audio_end_time: .Some(end) } }
+
+test "lost words are found, and small shifts are not" {
+    assert lost([at(0.0, 5.0)], [at(1.9, 3.1)]).is_empty()
+    assert lost([at(0.0, 20.0)], [at(0.1, 5.0), at(15.0, 20.0)]) == ["[00:07]"]
+    assert lost([at(0.0, 20.0)], [at(12.0, 20.0)]) == ["[00:00]"]
+    assert lost([at(30.0, 31.0)], []) == ["[00:30]"]
+    assert lost([meetily.store.Line { transcript: "…", audio_start_time: .Some(1.0), audio_end_time: .Some(9.0) }], []).is_empty()
+    let many: Vec<meetily.store.Line> = []
+    for i in 0..8u64 { many.push(at(i.to_f64() * 60.0, i.to_f64() * 60.0 + 5.0)) }
+    assert lost(many, []).len() == 6 && lost(many, [])[5] == "3 more"
+}
+
+fn says(words: str, start: f64, end: f64) -> meetily.store.Line { meetily.store.Line { transcript: words.clone(), audio_start_time: .Some(start), audio_end_time: .Some(end) } }
+
+test "words with the wrong times aren't lost" {
+    let old: Vec<meetily.store.Line> = [says("We should ask the Über team about it.", 20.0, 26.0)]
+    assert lost(old, [says("we should ask über team", 10.5, 11.0)]).is_empty()
+    assert lost(old, [says("we should ask über team", 0.5, 1.0)]) == ["[00:20]"]
+    assert lost(old, [says("team über the ask should", 10.5, 11.0)]) == ["[00:20]"]
+    // Only the second half is missing.
+    assert lost([says("one two three four five six seven eight nine ten", 0.0, 40.0)], [says("one two three four five", 0.0, 20.0)]) == ["[00:22]"]
+}

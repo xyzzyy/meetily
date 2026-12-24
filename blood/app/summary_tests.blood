@@ -1,0 +1,227 @@
+/// What the window does with reports. The writing thread's own tests are in `summarize`.
+namespace meetily.app
+
+/// Says what the writing thread would, and hands over the window's orders.
+service PenScript {
+    fn tell(status: meetily.summarize.Status)
+    fn requests() -> Vec<meetily.summarize.Request>
+    fn others() -> str
+}
+
+struct Pad { status: meetily.summarize.Status = meetily.summarize.Status {}, requests: Vec<meetily.summarize.Request> = [], others: str = "" }
+
+fn new_pad() -> std.sync.Shared<std.sync.Mutex<Pad>> { std.sync.Shared.new_mutex<Pad>(Pad {}) }
+
+layer Pen: meetily.summarize.Reports, PenScript {
+    let pad: std.sync.Shared<std.sync.Mutex<Pad>> = new_pad()
+    fn order(o: meetily.summarize.Order) {
+        pad.with_mutex { mut p =>
+            match o {
+                .Write(r) => {
+                    p.requests.push(r.clone())
+                    p.status.writing.push(meetily.summarize.Progress { meeting: r.meeting.clone() })
+                }
+                .Stop(id) => { p.others.push("stop $id;"); p.status.writing = [] }
+                .StopAll => p.others.push("stop all;")
+                .List(a) => p.others.push("list ${a.provider.id()} ${a.address} ${a.key};")
+                .Try(a) => p.others.push("try ${a.model};")
+                .Pull(a) => { p.others.push("pull ${a.model};"); p.status.pull = .Some(meetily.local.Download { model: a.model.clone(), done: 1, total: 4 }) }
+                .CancelPull => p.status.pull = .None
+                .Choose(id) => p.status.shelf.model = id.clone()
+                .Install(id) => p.status.shelf.download = .Some(meetily.local.Download { model: id.clone(), done: 300_000_000, total: 1_310_341_307 })
+                .CancelInstall => p.status.shelf.download = .None
+                .Remove(id) => p.others.push("remove $id;")
+            }
+        }
+    }
+    fn news() -> meetily.summarize.Status {
+        pad.with_mutex { mut p =>
+            meetily.summarize.Status {
+                shelf: p.status.shelf.news(), writing: p.status.writing.clone(), problem: std.mem.replace(mut p.status.problem, "")
+                done: std.mem.replace(mut p.status.done, []), listed: std.mem.replace(mut p.status.listed, .None), pull: p.status.pull.clone()
+            }
+        }
+    }
+    fn tell(status: meetily.summarize.Status) { let next = status.clone(); pad.with_mutex { mut p => p.status = next.clone() } }
+    fn requests() -> Vec<meetily.summarize.Request> { pad.with_mutex { mut p => p.requests.clone() } }
+    fn others() -> str { pad.with_mutex { mut p => p.others.clone() } }
+}
+
+fn with_model() -> meetily.summarize.Status { meetily.summarize.Status { shelf: meetily.local.Shelf { installed: ["qwen3.5:2b"], model: "qwen3.5:2b" } } }
+
+fn report_for(id: str, title: str) -> meetily.summarize.Outcome {
+    meetily.summarize.Outcome { meeting: id.clone(), text: "[00:00–00:02] Costs", model: "qwen3.5:2b", report: .Some(meetily.summarize.Report { title: .Some(title.clone()), saved: "{\"markdown\":\"**Summary**\\n\\nNew\"}" }) }
+}
+
+test "a report is ordered with the choices of the user, and shown when it is done" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        PenScript.tell(with_model())
+        let s = sample()?
+        on(mut s, .Open("a"))
+        on(mut s, .Summary(.Template("daily_standup")))
+        on(mut s, .Summary(.Language("de")))
+        s.writer.context.set("Ana leads")
+        assert !s.waits()
+        on(mut s, .Summary(.Write))
+        assert s.waits() && s.writer.progress("a").is_some() && s.writer.progress("b").is_none()
+        let r = PenScript.requests()[0].clone()
+        assert r.meeting == "a" && r.template.name == "Daily Standup" && r.language == .Some("de") && r.context == "Ana leads"
+        assert r.lines.len() == 1 && r.lines[0].start == .Some(75.4) && r.access == meetily.summarize.Access { model: "qwen3.5:2b" }
+        assert r.earlier.contains("Budget")
+
+        let done = with_model()
+        done.done = [report_for("a", "Better title")]
+        PenScript.tell(done)
+        on(mut s, .Tick)
+        assert !s.waits() && s.problem == ""
+        // The user named this one.
+        assert s.open is .Some(o) && o.meeting.title == "Budget review" && o.report.len() == 2
+        assert meetily.store.summary("a")? == .Some("**Summary**\n\nNew")
+        // The choices are still there the next time, and what the model should know was about this meeting.
+        on(mut s, .Open("b"))
+        assert s.writer.context.value == ""
+        let again = start("", "/recordings")
+        assert again.writer.template == "daily_standup" && again.writer.language == "de"
+    }
+}
+
+test "a report names a meeting that has no name yet" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        let _ = meetily.store.rename("a", "Meeting 23 Dec 2026, 14:05")?
+        on(mut s, .Search(ui.FieldChange { operation: .Select, selection: ui.FieldSelection {} }))
+        on(mut s, .Open("a"))
+        PenScript.tell(meetily.summarize.Status { done: [report_for("a", "Budget cuts"), report_for("gone", "Nothing")] })
+        on(mut s, .Tick)
+        assert s.problem == "" && s.open is .Some(o) && o.meeting.title == "Budget cuts"
+        assert s.shown[1].meeting.title == "Budget cuts"
+        assert is_default_title("Meeting 01 Jan 2026, 00:00") && !is_default_title("Meeting with Ana about food")
+    }
+}
+
+test "without a model the choice of one opens, and a failure keeps the report" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        on(mut s, .Open("a"))
+        on(mut s, .Summary(.Write))
+        assert PenScript.requests().is_empty() && s.ask is .Summary && s.writer.page is .Provider
+        PenScript.tell(meetily.summarize.Status { done: [meetily.summarize.Outcome { meeting: "a", problem: "Ollama refused." }] })
+        on(mut s, .Tick)
+        assert s.problem == "Couldn't summarize Budget review. Ollama refused."
+        assert s.open is .Some(o) && !o.report.is_empty() && meetily.store.summary("a")?.is_some()
+    }
+}
+
+test "stopping and deleting end the writing" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        PenScript.tell(with_model())
+        let s = sample()?
+        on(mut s, .Open("a"))
+        on(mut s, .Summary(.Write))
+        on(mut s, .Summary(.Stop))
+        assert s.writer.progress("a").is_none()
+        on(mut s, .Delete)
+        assert PenScript.others() == "stop a;stop a;"
+    }
+}
+
+test "each provider keeps its key and its model" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        on(mut s, .Ask(.Summary))
+        on(mut s, .Summary(.Page(.Provider)))
+        on(mut s, .Summary(.Provider(.Claude)))
+        s.writer.key.set(" k1 ")
+        s.writer.model.set("claude-x")
+        on(mut s, .Summary(.Provider(.Custom)))
+        // The key isn't shown again, or taken for the next provider's.
+        assert s.writer.key.value == "" && !s.writer.has_key() && s.writer.model.value == ""
+        s.writer.address.set("http://box/v1")
+        s.writer.key.set("k2")
+        on(mut s, .Summary(.Find))
+        assert s.writer.searching && s.waits() && PenScript.others() == "list custom-openai http://box/v1 k2;"
+        PenScript.tell(meetily.summarize.Status { listed: .Some(meetily.summarize.Listed { provider: .Custom, models: ["m1", "m2"] }) })
+        on(mut s, .Tick)
+        assert !s.waits() && s.writer.found == ["m1", "m2"]
+        on(mut s, .Summary(.Pick("m2")))
+        on(mut s, .Summary(.Page(.Overview)))
+        let again = start("", "/recordings")
+        assert again.writer.access() == meetily.summarize.Access { provider: .Custom, model: "m2", key: "k2", address: "http://box/v1" }
+        assert again.writer.model_title() == "Another service (OpenAI-compatible), m2"
+        on(mut again, .Summary(.Provider(.Claude)))
+        assert again.writer.access() == meetily.summarize.Access { provider: .Claude, model: "claude-x", key: "k1" }
+        on(mut again, .Summary(.ForgetKey))
+        assert meetily.store.summary_settings()?.claude_key == "" && again.problem == ""
+    }
+}
+
+test "a service gets its limits, and is tried" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        on(mut s, .Ask(.Summary))
+        on(mut s, .Summary(.Provider(.Custom)))
+        on(mut s, .Summary(.Page(.Provider)))
+        s.writer.model.set("m")
+        s.writer.temperature.set("3")
+        on(mut s, .Summary(.Page(.Overview)))
+        assert s.problem.contains("temperature") && s.writer.page is .Provider
+        s.writer.temperature.set("0,5")
+        s.writer.longest.set("900")
+        on(mut s, .Summary(.Try))
+        assert PenScript.others() == "try m;" && s.writer.searching && s.problem == ""
+        PenScript.tell(meetily.summarize.Status { listed: .Some(meetily.summarize.Listed { provider: .Custom, works: true }) })
+        on(mut s, .Tick)
+        assert s.writer.works && !s.waits() && s.problem == ""
+        let a = s.writer.access()
+        assert a.max_tokens == .Some(900) && a.temperature == .Some(0.5) && a.top_p.is_none()
+        on(mut s, .Summary(.Page(.Provider)))
+        assert s.writer.longest.value == "900" && s.writer.temperature.value == "0.5" && s.writer.top_p.value == ""
+        // The others have no such limits, so what is typed there doesn't hold them up.
+        on(mut s, .Summary(.Provider(.Ollama)))
+        on(mut s, .Summary(.Pull))
+        assert s.waits() && s.writer.now.pull.is_some() && PenScript.others().ends_with("pull gemma3:1b;")
+        PenScript.tell(meetily.summarize.Status { listed: .Some(meetily.summarize.Listed { provider: .Ollama, models: ["gemma3:1b"] }) })
+        on(mut s, .Tick)
+        assert s.writer.found == ["gemma3:1b"] && !s.waits()
+    }
+}
+
+test "a meeting can have a summary in its own language" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        PenScript.tell(with_model())
+        let s = sample()?
+        on(mut s, .Open("a"))
+        on(mut s, .Summary(.Language("de")))
+        on(mut s, .Summary(.Page(.OwnLanguage)))
+        on(mut s, .Summary(.Language("fr")))
+        assert s.writer.language == "de" && s.writer.own_language == "fr" && s.writer.page is .Overview
+        on(mut s, .Summary(.Write))
+        on(mut s, .Open("b"))
+        assert s.writer.own_language == ""
+        on(mut s, .Summary(.Write))
+        assert PenScript.requests()[0].language == .Some("fr") && PenScript.requests()[1].language == .Some("de")
+        on(mut s, .Open("a"))
+        on(mut s, .Delete)
+        assert meetily.store.preference(own_language("a"))? == ""
+    }
+}
+
+test "every recording is summarized when the user wants that" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        PenScript.tell(with_model())
+        let s = sample()?
+        let one = finished()
+        one.saved[0].lines = [meetily.speech.Line { text: "Hello", start: 0.0, end: 1.0 }]
+        Script.report(one)
+        on(mut s, .Tick)
+        assert PenScript.requests().is_empty()
+        on(mut s, .Summary(.Automatic))
+        Script.report(one)
+        on(mut s, .Tick)
+        assert PenScript.requests().len() == 1 && PenScript.requests()[0].lines.len() == 1
+        // There is nothing to summarize in this one.
+        Script.report(finished())
+        on(mut s, .Tick)
+        assert PenScript.requests().len() == 1
+    }
+}

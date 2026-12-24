@@ -1,0 +1,258 @@
+/// Writes reports beside the window, one after another.
+namespace meetily.summarize
+
+pub enum Order {
+    /// Write a report. A meeting that is already waiting for one keeps its place.
+    Write(Request)
+    /// Stop writing the report of this meeting. The one it had stays.
+    Stop(str)
+    StopAll
+    /// Find out which models a provider has.
+    List(Access)
+    /// Find out whether a service answers.
+    Try(Access)
+    /// Have Ollama download the model.
+    Pull(Access)
+    /// Stop that. Ollama goes on from there the next time.
+    CancelPull
+    Choose(str)
+    Install(str)
+    /// Stop the download. It goes on from there the next time.
+    CancelInstall
+    Remove(str)
+}
+
+/// How far a report is.
+@derive(Eq)
+pub struct Progress {
+    pub meeting: str
+    /// `.None` while it waits, and while the model loads.
+    pub step: Option<Step> = .None
+    /// The part of the report that is written.
+    pub text: str = ""
+}
+
+/// How writing a report ended.
+pub struct Outcome {
+    pub meeting: str
+    pub report: Option<Report> = .None
+    pub problem: str = ""
+    /// What the report was made from, and by whom.
+    pub text: str = ""
+    pub provider: Provider = .Local
+    pub model: str = ""
+}
+
+/// What a provider said: the models that it has, or that it `works`.
+pub struct Listed { pub provider: Provider, pub models: Vec<str> = [], pub works: bool = false, pub problem: str = "" }
+
+/// What the window shows about reports.
+pub struct Status {
+    pub shelf: meetily.local.Shelf = meetily.local.Shelf {}
+    /// The meetings that will get a report. The first is being written.
+    pub writing: Vec<Progress> = []
+    /// Handed over once, like the two below.
+    pub done: Vec<Outcome> = []
+    pub listed: Option<Listed> = .None
+    /// The model that Ollama is downloading.
+    pub pull: Option<meetily.local.Download> = .None
+    /// Why the last download failed.
+    pub problem: str = ""
+}
+
+/// The window's line to the writer of the reports.
+pub shareable service Reports {
+    fn order(o: Order)
+    fn news() -> Status
+}
+
+/// What the writing thread and the window share.
+pub struct Desk { priv writing: Vec<Ticket> = [], priv next: u64 = 1, priv done: Vec<Outcome> = [], priv listed: Option<Listed> = .None, priv pull: Option<meetily.local.Download> = .None }
+
+/// A number for each order, so that a stopped one isn't taken for a new one for the same meeting.
+priv struct Ticket { number: u64, progress: Progress }
+
+/// What is installed, and `model` in use if it is.
+pub fn open(l: meetily.local.Library, model: str) -> (std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Fs } {
+    (
+        std.sync.Shared.new_mutex<meetily.local.Shelf>(meetily.local.Shelf.open(l, model)),
+        std.sync.Shared.new_mutex<Desk>(Desk {}),
+    )
+}
+
+pub enum Job { Write(u64, Request), Remove(str) }
+
+/// Something short to ask a provider.
+pub enum Query { List(Access), Try(Access), Pull(Access) }
+
+pub layer Live(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<Job>, queries: std.sync.Channel<Query>, installs: std.sync.Channel<str>): Reports {
+    fn order(o: Order) { take_order(shelf, desk, jobs, queries, installs, o) }
+    fn news() -> Status { news_of(shelf, desk) }
+}
+
+priv fn news_of(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Status {
+    let shelf = shelf.with_mutex { mut s => s.news() }
+    desk.with_mutex { mut d =>
+        let writing: Vec<Progress> = []
+        for t in d.writing { writing.push(t.progress.clone()) }
+        Status { problem: shelf.problem.clone(), shelf: shelf.clone(), writing, done: std.mem.replace(mut d.done, []), listed: std.mem.replace(mut d.listed, .None), pull: d.pull.clone() }
+    }
+}
+
+priv fn take_order(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<Job>, queries: std.sync.Channel<Query>, installs: std.sync.Channel<str>, o: Order) {
+    match o {
+        .Write(r) => {
+            let number = desk.with_mutex { mut d => d.add(r.meeting) }
+            if number > 0 { let _ = jobs.send(.Write(number, r.clone())) }
+        }
+        .Stop(meeting) => desk.with_mutex { mut d => d.drop_meeting(meeting) }
+        .StopAll => desk.with_mutex { mut d => { d.writing = []; d.pull = .None } }
+        .List(a) => { let _ = queries.send(.List(a.clone())) }
+        .Try(a) => { let _ = queries.send(.Try(a.clone())) }
+        .Pull(a) => {
+            let free = desk.with_mutex { mut d =>
+                let free = d.pull.is_none()
+                if free { d.pull = .Some(meetily.local.Download { model: a.model.clone(), done: 0, total: 0 }) }
+                free
+            }
+            if free { let _ = queries.send(.Pull(a.clone())) }
+        }
+        .CancelPull => desk.with_mutex { mut d => d.pull = .None }
+        .Choose(id) => shelf.with_mutex { mut s => s.choose(id) }
+        .Install(id) => {
+            let free = shelf.with_mutex { mut s => s.want(id) }
+            if free { let _ = installs.send(id.clone()) }
+        }
+        .CancelInstall => shelf.with_mutex { mut s => s.cancel() }
+        .Remove(id) => {
+            shelf.with_mutex { mut s => s.forget(id) }
+            let _ = jobs.send(.Remove(id.clone()))
+        }
+    }
+}
+
+/// The number of the new ticket, or 0 when the meeting has one.
+priv fn Desk.add(mut d: Desk, meeting: str) -> u64 {
+    for t in d.writing { if t.progress.meeting == meeting { return 0 } }
+    let number = d.next
+    d.next = number + 1
+    d.writing.push(Ticket { number, progress: Progress { meeting: meeting.clone() } })
+    number
+}
+
+priv fn Desk.drop_meeting(mut d: Desk, meeting: str) {
+    let left: Vec<Ticket> = []
+    for t in move std.mem.replace(mut d.writing, []) { if t.progress.meeting != meeting { left.push(move t) } }
+    d.writing = move left
+}
+
+/// Notes how far it is. Returns whether to go on.
+priv fn Desk.update(mut d: Desk, number: u64, step: Option<Step>, text: str) -> bool {
+    for i in 0..d.writing.len() {
+        if d.writing[i].number == number {
+            d.writing[i].progress.step = step
+            d.writing[i].progress.text = text.clone()
+            return true
+        }
+    }
+    false
+}
+
+/// Notes how far the download is. Returns whether to go on.
+priv fn Desk.note(mut d: Desk, done: u64, total: u64) -> bool {
+    if move d.pull.take() is .Some(p) {
+        d.pull = .Some(meetily.local.Download { done, total, ..p })
+        true
+    } else { false }
+}
+
+priv fn pulling(desk: std.sync.Shared<std.sync.Mutex<Desk>>, done: u64, total: u64) -> bool { desk.with_mutex { mut d => d.note(done, total) } }
+
+priv fn no_pull(desk: std.sync.Shared<std.sync.Mutex<Desk>>) { desk.with_mutex { mut d => d.pull = .None } }
+
+priv fn tell(desk: std.sync.Shared<std.sync.Mutex<Desk>>, number: u64, step: Option<Step>, text: str) -> bool {
+    desk.with_mutex { mut d => d.update(number, step, text) }
+}
+
+/// Writes until `jobs` closes. A model on this computer only runs while there is a report to write.
+pub fn run(l: meetily.local.Library, jobs: std.sync.Channel<Job>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+    loop {
+        let job = try { jobs.recv()? } catch { _ => return }
+        match move job {
+            .Remove(id) => l.remove(id)
+            .Write(number, request) => {
+                if !tell(desk, number, .None, "") { continue }
+                let done = Outcome { meeting: request.meeting.clone(), text: transcript(request.lines), provider: request.access.provider, model: request.access.model.clone() }
+                try { done.report = .Some(write(l, desk, number, request)?) } catch {
+                    meetily.local.Problem { why } => done.problem = why.clone()
+                    meetily.local.Cancelled {} => continue
+                }
+                desk.with_mutex { mut d =>
+                    if d.update(number, .None, "") {
+                        d.drop_meeting(done.meeting)
+                        d.done.push(done.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Answers until `queries` closes. One of these runs beside another, because a download can take long.
+pub fn run_queries(queries: std.sync.Channel<Query>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+    loop {
+        let query = try { queries.recv()? } catch { _ => return }
+        let found = Listed { provider: .Ollama }
+        try {
+            match move query {
+                .List(a) => {
+                    found.provider = a.provider
+                    found.models = list_models(a)?
+                }
+                .Try(a) => {
+                    found.provider = a.provider
+                    check(a)?
+                    found.works = true
+                }
+                .Pull(a) => {
+                    defer no_pull(desk)
+                    pull(a) { done, total => pulling(desk, done, total) }?
+                    found.models = list_models(a)?
+                }
+            }
+        } catch {
+            meetily.local.Problem { why } => found.problem = why.clone()
+            meetily.local.Cancelled {} => continue
+        }
+        desk.with_mutex { mut d => d.listed = .Some(found.clone()) }
+    }
+}
+
+priv fn write(l: meetily.local.Library, desk: std.sync.Shared<std.sync.Mutex<Desk>>, number: u64, r: Request) -> Report needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    if !(r.access.provider is .Local) {
+        let context = context_of(r.access)
+        return provide { Asked(r.access.clone(), context, desk, number) } { write_report(r, context)? }
+    }
+    if l.model(r.access.model).is_none() { fail meetily.local.Problem { why: "Choose a model for summaries first." } }
+    let engine = meetily.local.Server.start(meetily.local.Launch {
+        program: l.engine_path(), key_name: "LLAMA_API_KEY", log: l.log_path()
+        args: ["-m", l.model_path(r.access.model), "-c", "$CONTEXT", "--parallel", "1", "--no-ui", "--cache-ram", "0"]
+    }) { => tell(desk, number, .None, "") }?
+    defer engine.stop()
+    let access = Access { provider: .Local, model: r.access.model.clone(), key: engine.key.clone(), address: "http://127.0.0.1:${engine.port}" }
+    provide { Asked(access, CONTEXT, desk, number) } { write_report(r, CONTEXT)? }
+}
+
+/// Asks the provider, and keeps the window up to date.
+priv layer Asked(access: Access, context: u64, desk: std.sync.Shared<std.sync.Mutex<Desk>>, number: u64): Model needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    fn ask(step: Step, system: str, question: str) -> str fails { meetily.local.Problem, meetily.local.Cancelled } {
+        ask_and_tell(access, context, desk, number, step, system, question)?
+    }
+}
+
+priv fn ask_and_tell(access: Access, context: u64, desk: std.sync.Shared<std.sync.Mutex<Desk>>, number: u64, step: Step, system: str, question: str) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    if !tell(desk, number, .Some(step), "") { fail meetily.local.Cancelled {} }
+    // Only the report itself is worth reading along.
+    let quiet = step is .Reading(_, _)
+    ask(access, system, question, context) { text => tell(desk, number, .Some(step), if quiet { "" } else { text }) }?
+}

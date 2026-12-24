@@ -1,0 +1,89 @@
+/// Tells which language a text is in.
+///
+/// The Rust app uses the `whatlang` crate for this. Whole transcripts and reports are long, so
+/// counting letters and the most common words is enough here.
+namespace meetily.summary
+
+/// Languages written in Latin letters, with short words that are common in them and rare elsewhere.
+priv const COMMON_WORDS: [(str, str); 18] = [
+    ("en", " the and of to is that it you we was for are this have with "),
+    ("de", " der die und das ist nicht ich ein eine wir sie zu mit auf den auch "),
+    ("es", " el que los las es por una con para lo pero como más se del muy "),
+    ("fr", " le les et est des que je vous une dans pas nous ce pour qui sur "),
+    ("pt", " que não os uma do da em um para é com mas você isso ao foi "),
+    ("it", " il che di è non per una sono la ma con del gli questo anche della "),
+    ("nl", " de het een van en ik dat niet is we te zijn voor maar ook naar "),
+    ("pl", " nie to się na że jest w z i do jak ale co tak już są "),
+    ("tr", " bir ve bu için da ne çok ama gibi daha var ben o değil mi olarak "),
+    ("vi", " là và của có không được cho một những người trong tôi các này với đã "),
+    ("id", " yang dan di itu ini untuk dengan tidak dari ada akan saya kita ke bisa juga "),
+    ("sv", " och att det är som en på jag inte med för vi har den av ett "),
+    ("cs", " je se na že to a v jsem ale jako tak už co pro by jsou "),
+    ("da", " og at det er jeg ikke en til af der på vi har noget meget hvad "),
+    ("fi", " ja on se ei että hän oli mutta niin kun ovat olen mitä tämä ole myös "),
+    ("hu", " a az és hogy nem is egy van ez de meg volt csak mint azt már "),
+    ("no", " og at det er jeg ikke en til av som på vi har noe mye hva "),
+    ("ro", " și nu în de la o cu este care să pe că un mai din sunt "),
+]
+
+/// Fewer words or letters than this say too little.
+priv const LEAST: u64 = 4
+
+/// The code of the language that most of `text` is in, or `.None` when it isn't clear.
+pub fn spoken_language(text: str) -> Option<str> {
+    let scripts: Vec<u64> = std.Vec.filled(SCRIPTS.len(), 0)
+    let latin: u64 = 0
+    let hits: Vec<u64> = std.Vec.filled(COMMON_WORDS.len(), 0)
+    let word: str = " "
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let letter = text[at..at + c.len]
+        at = at + c.len
+        if std.text.is_alphabetic(c.c) {
+            let code: u32 = c.c
+            let known = false
+            for i in 0..SCRIPTS.len() {
+                if code >= SCRIPTS[i].1 && code <= SCRIPTS[i].2 {
+                    scripts[i] = scripts[i] + 1
+                    known = true
+                }
+            }
+            if !known {
+                latin = latin + 1
+                word.push(letter)
+            }
+            if at < text.len() { continue }
+        }
+        if word.len() > 1 {
+            word.push(" ")
+            let lower = std.text.ascii_lower_str(word)
+            for i in 0..COMMON_WORDS.len() { if COMMON_WORDS[i].1.contains(lower) { hits[i] = hits[i] + 1 } }
+            word = " "
+        }
+    }
+    if other_script(scripts, latin, text) is .Some(code) { return .Some(code) }
+    let best: u64 = 0
+    for i in 1..hits.len() { if hits[i] > hits[best] { best = i } }
+    for i in 0..hits.len() { if i != best && hits[i] == hits[best] { return .None } }
+    if hits[best] < LEAST { .None } else { .Some(COMMON_WORDS[best].0.clone()) }
+}
+
+/// Letters that only some languages use, from and to. Japanese comes before Chinese, because it
+/// uses Chinese characters too.
+priv const SCRIPTS: [(str, u32, u32); 10] = [
+    ("ja", 0x3040, 0x30FF), ("ko", 0xAC00, 0xD7AF), ("zh", 0x4E00, 0x9FFF), ("ru", 0x0400, 0x04FF), ("ar", 0x0600, 0x06FF)
+    ("he", 0x0590, 0x05FF), ("hi", 0x0900, 0x097F), ("ta", 0x0B80, 0x0BFF), ("th", 0x0E00, 0x0E7F), ("el", 0x0370, 0x03FF)
+]
+
+priv fn other_script(scripts: [u64], latin: u64, text: str) -> Option<str> {
+    let all: u64 = 0
+    for n in scripts { all = all + n }
+    if all < LEAST || all < latin { return .None }
+    // Chinese has no kana at all, and Japanese always has some.
+    if scripts[0] * 10 > scripts[2] && scripts[0] > 0 { return .Some("ja") }
+    let best: u64 = 0
+    for i in 1..scripts.len() { if scripts[i] > scripts[best] { best = i } }
+    if SCRIPTS[best].0 == "ru" && (text.contains("і") || text.contains("ї") || text.contains("є")) { return .Some("uk") }
+    .Some(SCRIPTS[best].0.clone())
+}

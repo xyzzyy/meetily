@@ -1,0 +1,60 @@
+/// The user's choices. Port of the summary part of `database/repositories/setting.rs`.
+namespace meetily.store
+
+/// Who writes the summaries, by the names of the Rust app, and how to get in.
+@derive(sql.Row, Eq)
+pub struct SummarySettings {
+    pub provider: str = ""
+    pub model: str = ""
+    pub openai_key: str = ""
+    pub claude_key: str = ""
+    pub groq_key: str = ""
+    pub openrouter_key: str = ""
+    pub ollama_address: str = ""
+    /// A `Custom` as JSON.
+    pub custom: str = ""
+}
+
+/// A service with the same interface as OpenAI.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Custom {
+    pub endpoint: str = ""
+    pub api_key: Option<str> = .None
+    pub model: str = ""
+    pub max_tokens: Option<u64> = .None
+    pub temperature: Option<f64> = .None
+    pub top_p: Option<f64> = .None
+}
+
+/// Everything is empty until it is chosen.
+pub fn summary_settings() -> SummarySettings needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<SummarySettings>(
+        "SELECT provider, model, ifnull(openaiApiKey, '') AS openai_key, ifnull(anthropicApiKey, '') AS claude_key, ifnull(groqApiKey, '') AS groq_key, ifnull(openRouterApiKey, '') AS openrouter_key, ifnull(ollamaEndpoint, '') AS ollama_address, ifnull(customOpenAIConfig, '') AS custom FROM settings WHERE id = '1'",
+        [],
+    )?
+    if rows.is_empty() { SummarySettings {} } else { rows[0].clone() }
+}
+
+pub fn save_summary_settings(s: SummarySettings) needs { sql.Db } fails { sql.Error } {
+    // The Rust app wants a Whisper model in every row.
+    let _ = sql.exec(
+        "INSERT INTO settings (id, provider, model, whisperModel, openaiApiKey, anthropicApiKey, groqApiKey, openRouterApiKey, ollamaEndpoint, customOpenAIConfig) VALUES ('1', ?, ?, 'large-v3', nullif(?, ''), nullif(?, ''), nullif(?, ''), nullif(?, ''), nullif(?, ''), nullif(?, '')) ON CONFLICT(id) DO UPDATE SET provider = excluded.provider, model = excluded.model, openaiApiKey = excluded.openaiApiKey, anthropicApiKey = excluded.anthropicApiKey, groqApiKey = excluded.groqApiKey, openRouterApiKey = excluded.openRouterApiKey, ollamaEndpoint = excluded.ollamaEndpoint, customOpenAIConfig = excluded.customOpenAIConfig",
+        [sql.text(s.provider), sql.text(s.model), sql.text(s.openai_key), sql.text(s.claude_key), sql.text(s.groq_key), sql.text(s.openrouter_key), sql.text(s.ollama_address), sql.text(s.custom)],
+    )?
+}
+
+pub fn SummarySettings.service(s: SummarySettings) -> Custom { (try std.json.decode<Custom>(s.custom)).ok() ?? Custom {} }
+
+/// A choice by its name, or nothing.
+pub fn preference(name: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT value FROM preferences WHERE name = ?", [sql.text(name)])? ?? ""
+}
+
+pub fn forget(name: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM preferences WHERE name = ?", [sql.text(name)])?
+}
+
+pub fn prefer(name: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO preferences (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value", [sql.text(name), sql.text(value)])?
+}

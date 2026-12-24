@@ -1,0 +1,163 @@
+/// Draws the window.
+namespace meetily.view
+
+fn colors(look: ui.tokens.Theme) -> ui.Theme { if look is .Light { ui.Theme.light() } else { ui.Theme.dark() } }
+
+pub fn window(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let t = colors(look)
+    let root = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("panes", ui.Box { h: .Fill }) { mut v =>
+            sidebar(s, mut v)
+            ui.kit.divider_v(mut v, "edge", look)
+            v.col("main", ui.Box { h: .Fill }) { mut v =>
+                if !s.problem.is_empty() && !(s.ask is .General || s.ask is .Recordings || s.ask is .Speech || s.ask is .Summary || s.ask is .Import || s.ask is .Speakers || s.ask is .Person) {
+                    v.col("problem", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => ui.kit.callout(mut v, "text", .Danger, "", s.problem, look) }
+                }
+                if !s.notice.is_empty() { v.col("notice", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => ui.kit.callout(mut v, "text", if s.good { .Info } else { .Warn }, "", s.notice, look) } }
+                if s.open is .Some(o) { meeting(s, o, mut v) }
+                else if s.recording() { live(s, mut v) }
+                else if s.greets() { welcome(s, mut v) }
+                else if s.shown.is_empty() && s.search.value.is_empty() {
+                    ui.kit.empty_state(mut v, "none", "", "No meetings yet", "Press Record to start one, or import a recording.", "", look, .None)
+                } else {
+                    ui.kit.empty_state(mut v, "none", "", "Pick a meeting", "Its transcript and summary open here.", "", look, .None)
+                }
+            }
+        }
+        dialogs(s, mut v)
+    }
+}
+
+priv fn sidebar(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let t = colors(look)
+    let side = v.style(ui.Style { bg: .Some(t.surface) })
+    let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let row = ui.Style { radius: 6.0, pad: ui.Insets.xy(10.0, 8.0), hover_bg: .Some(t.border), clip_children: true }
+    let idle = v.style(row)
+    let chosen = v.style(ui.Style { bg: .Some(t.border), ..row })
+    let open_id = s.open_id() ?? ""
+    v.col("side", ui.Box { w: .Fixed(256.0), h: .Fill, gap: 8.0, style: side, pad: ui.Insets.all(12.0) }) { mut v =>
+        recording(look, s.live, s.open.is_some(), mut v)
+        ui.kit.field(mut v, "search", "Search meetings", s.search, look) { move c => meetily.app.Msg.Search(move c) }
+        v.scroll("list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            if s.shown.is_empty() && !s.search.value.is_empty() { v.text("none", "No matches", faint) }
+            for i in 0..s.shown.len() {
+                let hit = s.shown[i]
+                v.col(hit.meeting.id, ui.Box { gap: 2.0, style: if hit.meeting.id == open_id { chosen } else { idle } }) { mut v =>
+                    v.on_click(meetily.app.Msg.Open(hit.meeting.id.clone()))
+                    v.text_box("title", hit.meeting.title, .Fill, .Hug, name)
+                    if !hit.excerpt.is_empty() { v.text_box("excerpt", hit.excerpt, .Fill, .Fixed(32.0), faint) }
+                }
+            }
+        }
+        file_work(s, mut v)
+        transcription_button(s, mut v)
+    }
+}
+
+/// The Record button, or the recording that is running.
+priv fn recording(look: ui.tokens.Theme, live: meetily.record.Status, hidden: bool, mut v: ui.View<meetily.app.Msg>) {
+    if live.phase is .Idle {
+        ui.kit.button(mut v, "record", "Record", ui.kit.ButtonStyle { kind: .Primary, fill: true }, look, meetily.app.Msg.Record)
+        return
+    }
+    let t = colors(look)
+    let card = v.style(ui.Style { bg: .Some(t.bg), radius: 8.0, pad: ui.Insets.all(12.0), border_w: 1.0, border: .Some(t.border) })
+    let time = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_MONO), color: .Some(t.text) })
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let running = live.phase is .Recording || live.phase is .Paused
+    v.col("recording", ui.Box { gap: 10.0, style: card }) { mut v =>
+        v.row("now", ui.Box { align: .Center }) { mut v =>
+            v.text("time", meetily.app.elapsed(live.seconds), time)
+            v.space()
+            v.text("phase", match live.phase { .Starting => "Starting…", .Paused => "Paused", .Saving => if live.waiting > 0 { "Transcribing, ${live.waiting} left…" } else { "Saving…" }, _ => "Recording" }, faint)
+        }
+        source(look, mut v, "microphone", "Microphone", live.microphone)
+        source(look, mut v, "system", "System audio", live.system)
+        if !live.notice.is_empty() { ui.kit.callout(mut v, "notice", if live.warning { .Warn } else { .Info }, "", live.notice, look) }
+        v.row("orders", ui.Box { gap: 8.0 }) { mut v =>
+            let paused = live.phase is .Paused
+            ui.kit.button(mut v, "pause", if paused { "Resume" } else { "Pause" }, ui.kit.ButtonStyle { fill: true, disabled: !running }, look, if paused { meetily.app.Msg.Resume } else { meetily.app.Msg.Pause })
+            ui.kit.button(mut v, "stop", "Stop", ui.kit.ButtonStyle { kind: .Danger, fill: true, disabled: !running }, look, meetily.app.Msg.Stop)
+        }
+        if hidden { ui.kit.button(mut v, "live", "Show live transcript", ui.kit.ButtonStyle { fill: true }, look, meetily.app.Msg.ShowLive) }
+    }
+}
+
+/// What a source records from, and how loud it is.
+priv fn source(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>, key: str, name: str, m: meetily.record.Meter) {
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(colors(look).muted) })
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        v.text_box("device", if m.label.is_empty() { "$name: none" } else { "$name: ${m.label}" }, .Fill, .Hug, faint)
+        ui.kit.meter(mut v, "level", m.level, 0.95, 0.99, 206.0, look)
+    }
+}
+
+priv fn meeting(s: meetily.app.State, o: meetily.app.Open, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let t = colors(look)
+    let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    v.row("head", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 14.0) }) { mut v =>
+        v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+            v.text_box("title", o.meeting.title, .Fill, .Hug, title)
+            v.text("when", o.when, faint)
+        }
+        if o.meeting.folder_path.is_some() { ui.kit.button(mut v, "folder", "Show recording", ui.kit.ButtonStyle {}, look, meetily.app.Msg.ShowFolder) }
+        ui.kit.button(mut v, "rename", "Rename", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Ask(.Rename))
+        ui.kit.button(mut v, "delete", "Delete", ui.kit.ButtonStyle { kind: .Danger }, look, meetily.app.Msg.Ask(.Delete))
+    }
+    ui.kit.divider_h(mut v, "under", look)
+    if s.changes is .Some(c) {
+        changes(s, c, mut v)
+        return
+    }
+    v.row("split", ui.Box { h: .Fill }) { mut v =>
+        v.col("transcript", ui.Box { h: .Fill }) { mut v =>
+            if s.cast.picked is .Some(picked) { picking(s, picked, mut v) } else { transcript_orders(s, o, mut v) }
+            v.scroll(o.meeting.id, ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                if o.lines.is_empty() { v.text("none", "No transcript", faint) }
+                for i in 0..o.lines.len() { meeting_line(s, o, i, mut v) }
+            }
+        }
+        ui.kit.divider_v(mut v, "middle", look)
+        summary(s, o, mut v)
+    }
+}
+
+priv fn dialogs(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let t = colors(look)
+    let body = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    settings_dialogs(s, body, mut v)
+    transcription_dialog(s, mut v)
+    summary_dialog(s, mut v)
+    import_dialog(s, body, mut v)
+    speaker_dialogs(s, body, mut v)
+    ui.kit.dialog(mut v, "rename", s.ask is .Rename, "Rename meeting", look, meetily.app.Msg.Ask(.Nothing)) { mut v =>
+        ui.kit.field(mut v, "title", "Title", s.title, look) { move c => meetily.app.Msg.Title(move c) }
+        choices(look, mut v, "Save", .Primary, std.text.trim(s.title.value).is_empty(), .Rename)
+    }
+    ui.kit.dialog(mut v, "leave", s.ask is .Leave, "Stop recording?", look, meetily.app.Msg.Ask(.Nothing)) { mut v =>
+        v.text_box("sure", "A recording is running. Closing Meetily ends it. It is saved with its transcript first.", .Fill, .Hug, body)
+        choices(look, mut v, "Stop and close", .Danger, false, .Leave)
+    }
+    ui.kit.dialog(mut v, "delete", s.ask is .Delete, "Delete meeting", look, meetily.app.Msg.Ask(.Nothing)) { mut v =>
+        let recorded = s.open is .Some(o) && o.meeting.folder_path.is_some()
+        v.text_box("sure", "Are you sure you want to delete this meeting? This action cannot be undone.${if recorded { " The audio stays in its folder." } else { "" }}", .Fill, .Hug, body)
+        choices(look, mut v, "Delete", .Danger, false, .Delete)
+    }
+    drop_dialog(s, body, mut v)
+}
+
+priv fn choices(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>, label: str, kind: ui.kit.ButtonKind, disabled: bool, move msg: meetily.app.Msg) {
+    v.row("choices", ui.Box { gap: 8.0 }) { mut v =>
+        v.space()
+        ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Ask(.Nothing))
+        ui.kit.button(mut v, "go", label, ui.kit.ButtonStyle { kind, disabled }, look, move msg)
+    }
+}

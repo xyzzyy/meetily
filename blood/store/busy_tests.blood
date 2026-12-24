@@ -1,0 +1,29 @@
+namespace meetily.store
+
+/// Another program that reads the file all the time, until `.on` is gone.
+const READER: str = "sqlite3 \"$$1\" \"INSERT INTO preferences VALUES ('a', 'b')\"; (while [ -e \"$$1.on\" ]; do sqlite3 \"$$1\" 'SELECT count(*) FROM meetings'; done) >/dev/null 2>&1 </dev/null &"
+
+test "changes are kept while another program reads the database" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        // Needs the program of the real SQLite, which locks files its own way.
+        let there: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(["sqlite3", "--version"]))
+        if there.is_none() { return }
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-busy")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let path = std.path.join(folder, "m.sqlite")
+        let said = Line { transcript: "Hi", audio_start_time: .Some(1.0), audio_end_time: .Some(2.0), speaker: "s1", sure: 1.0 }
+        provide { sql.sqlite.Open(path, .{}) } {
+            prepare()?
+            save(NewMeeting { id: "m", title: "Mine", created_at: "2026-01-02T09:00:00Z", lines: [said.clone()] })?
+        }
+        std.sys.Fs.write(std.path.join(folder, "m.sqlite.on"), [])?
+        let _ = std.sys.Process.run(std.sys.argv_command(["sh", "-c", READER.clone(), "sh", path.clone()]))?
+        provide { sql.sqlite.Open(path, .{}) } {
+            prepare()?
+            let _ = transcript("m")?
+            std.sys.Clock.sleep(std.time.millis(500))
+            assert save_speakers("m", [said], [Named { id: "s1", name: "Ann" }])?
+            assert people("m")?.len() == 1
+        }
+    }
+}

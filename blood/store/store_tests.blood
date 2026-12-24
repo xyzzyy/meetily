@@ -1,0 +1,122 @@
+namespace meetily.store
+
+fn line(text: str, at: f64) -> Line {
+    Line { transcript: text.clone(), audio_start_time: .Some(at), audio_end_time: .Some(at + 2.0) }
+}
+
+fn sample() needs { sql.Db } fails { sql.Error } {
+    prepare()?
+    save(NewMeeting {
+        id: "a", title: "Budget review", created_at: "2026-12-01T09:00:00Z"
+        lines: [line("Second thing", 5.0), line("Costs rose 10% in Q3", 1.0)]
+        markdown: .Some("# Budget\n\n\"Quoted\" and a \\ backslash")
+    })?
+    save(NewMeeting { id: "b", title: "Standup", created_at: "2026-12-02T09:00:00Z", folder_path: .Some("/recordings/b"), lines: [line("Nothing blocked", 0.0)] })?
+}
+
+test "meetings come newest first and lines in spoken order" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sample()?
+        let all = meetings()?
+        assert all.len() == 2 && all[0].id == "b" && all[1].title == "Budget review"
+        assert all[0].folder_path == .Some("/recordings/b") && all[1].folder_path == .None
+        let lines = transcript("a")?
+        assert lines.len() == 2 && lines[0].transcript == "Costs rose 10% in Q3" && lines[0].audio_end_time == .Some(3.0)
+    }
+}
+
+test "a summary survives JSON, and an absent or unreadable one is none" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sample()?
+        assert summary("a")? == .Some("# Budget\n\n\"Quoted\" and a \\ backslash")
+        assert summary("b")? == .None
+        let _ = sql.exec("UPDATE summary_processes SET result = 'not json'", [])?
+        assert summary("a")? == .None
+    }
+}
+
+test "search ignores case, reads wildcards literally and finds titles" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sample()?
+        let hits = search("  10% IN ")?
+        assert hits.len() == 1 && hits[0].meeting.id == "a" && hits[0].excerpt == "Costs rose 10% in Q3"
+        assert search("1_%")?.is_empty() && search("   ")?.is_empty()
+        let titled = search("STAND")?
+        assert titled.len() == 1 && titled[0].excerpt == ""
+    }
+}
+
+test "an excerpt starts on a whole word, or else a whole character" {
+    assert excerpt("one two three four five six seven budget", "budget") == "…four five six seven budget"
+    let cut = excerpt("ééééééééééééééééééééééééébudget", "budget")
+    assert cut.starts_with("…é") && cut.ends_with("budget")
+}
+
+test "rename and delete report a missing meeting, and delete leaves the others" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sample()?
+        assert rename("a", "Q3 budget")? && !rename("zz", "x")?
+        assert meetings()?[1].title == "Q3 budget"
+        assert delete("a")? && !delete("a")?
+        assert transcript("a")?.is_empty() && summary("a")? == .None && transcript("b")?.len() == 1
+    }
+}
+
+test "preparing twice keeps the data" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sample()?
+        prepare()?
+        assert meetings()?.len() == 2
+    }
+}
+
+test "a new report replaces the old one, and a deleted meeting gets none" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sample()?
+        assert summary_json("b")? == ""
+        assert save_summary("b", "{\"markdown\":\"One\"}", "text", ("ollama", "m"))?
+        assert save_summary("b", "{\"markdown\":\"Two\",\"english\":null}", "text 2", ("claude", "n"))?
+        assert summary("b")? == .Some("Two") && summary_json("b")?.contains("english")
+        assert sql.scalar_opt<str>("SELECT model || model_name || transcript_text FROM transcript_chunks", [])? == .Some("claudentext 2")
+        assert !save_summary("zz", "{}", "", ("", ""))?
+        assert sql.scalar_opt<i64>("SELECT count(*) FROM summary_processes", [])? == .Some(2)
+        let _ = sql.exec("UPDATE summary_processes SET result = NULL", [])?
+        assert summary("b")? == .None
+    }
+}
+
+test "settings are remembered, and the ones we don't know stay" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare()?
+        assert summary_settings()? == SummarySettings {}
+        let s = SummarySettings { provider: "claude", model: "c", claude_key: "k", custom: "{\"endpoint\":\"http://x\",\"apiKey\":\"y\",\"model\":\"z\",\"maxTokens\":9,\"temperature\":null}" }
+        save_summary_settings(s)?
+        let _ = sql.exec("UPDATE settings SET whisperModel = 'small', geminiApiKey = 'g'", [])?
+        s.model = "d"
+        save_summary_settings(s)?
+        assert summary_settings()? == s
+        assert s.service() == Custom { endpoint: "http://x", api_key: .Some("y"), model: "z", max_tokens: .Some(9) }
+        assert sql.scalar_opt<str>("SELECT whisperModel || geminiApiKey FROM settings", [])? == .Some("smallg")
+        assert preference("a")? == ""
+        prefer("a", "1")?
+        prefer("a", "2")?
+        assert preference("a")? == "2"
+    }
+}
+
+test "a new transcript can be undone, and the undo too" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        prepare()?
+        save(NewMeeting { id: "m", title: "A", created_at: "2026-12-01T09:30:00Z", lines: [line("Old \"one\"", 0.0), line("two", 3.0)] })?
+        assert !swap_transcript("m")? && earlier_transcript("m")?.is_none()
+        assert replace_transcript("m", [line("New", 0.5)], [])?
+        assert transcript("m")? == [line("New", 0.5)]
+        assert earlier_transcript("m")? == .Some([line("Old \"one\"", 0.0), line("two", 3.0)])
+        assert search("new")?.len() == 1 && search("two")?.is_empty()
+        assert swap_transcript("m")?
+        assert transcript("m")?.len() == 2
+        assert swap_transcript("m")? && transcript("m")? == [line("New", 0.5)]
+        assert !replace_transcript("gone", [], [])?
+        assert delete("m")? && earlier_transcript("m")?.is_none()
+    }
+}

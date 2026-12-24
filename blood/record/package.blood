@@ -1,0 +1,24 @@
+/// Records meetings: capture, mixing, saving, handing speech over to be transcribed, and finishing
+/// what a crash left behind.
+Package {
+    name: "meetily.record"
+    version: "0.1.0"
+    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "meetily" }
+        Dep { name: "meetily.speech", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["meetily_sound_*"]
+        linux: Link {
+            c_sources: ["sound_linux.c"]
+            c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
+            libs: ["pulse"]
+        }
+        windows: Link {
+            c_sources: ["sound_windows.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            libs: ["ole32"]
+        }
+    }
+}

@@ -1,0 +1,39 @@
+/// Tells speakers apart beside the transcript.
+namespace meetily.transcribe
+
+/// The model that makes voice prints, in `root`: WeSpeaker's CAM++, trained on VoxCeleb, under the
+/// Apache 2.0 license. The same file that the Rust app pins.
+pub fn voice_library(root: str) -> meetily.local.Library {
+    meetily.local.Library {
+        root: root.clone(), format: "onnx"
+        // It runs in the app itself.
+        runtime: .None
+        models: [meetily.local.Model {
+            id: VOICES, name: "Speaker recognition"
+            about: "Tells voices apart, on this computer."
+            file: meetily.local.Pinned {
+                // The name of the release is misspelled.
+                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_CAM%2B%2B.onnx"
+                bytes: 29_281_675
+                sha256: "00eddc01af58afef93d870df1138e41711619b4b7c1c505b48106ee003daa833"
+            }
+        }]
+    }
+}
+
+/// The id of that model.
+pub const VOICES: str = "campp"
+
+/// Everyone in one recording, and the network that knows them by their voice.
+pub struct Ear { priv listener: meetily.voices.Listener, priv people: meetily.voices.People }
+
+/// `None` when the model isn't there or is damaged.
+pub fn Ear.open(l: meetily.local.Library, voices: Vec<meetily.voices.Known>) -> Option<Ear> needs { std.sys.Fs } {
+    try { .Some(Ear { listener: meetily.voices.Listener.load(l.model_path(VOICES))?, people: meetily.voices.People.new(voices) }) } catch { _ => .None }
+}
+
+/// The voice print of a piece, or nothing when it doesn't say who speaks.
+pub fn Ear.print(e: Ear, piece: meetily.speech.Speech) -> Vec<f32> { if meetily.voices.needs_print(piece.from, piece.samples.len()) { e.listener.print(piece.samples) } else { [] } }
+
+/// Who says a piece, going by its print. The pieces come in order.
+pub fn Ear.who(mut e: Ear, piece: meetily.speech.Speech, print: Vec<f32>) -> meetily.speech.Speaker { e.people.who(piece.from, print) }

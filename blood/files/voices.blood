@@ -1,0 +1,61 @@
+/// Works out how people sound in a finished recording.
+namespace meetily.files
+
+/// The most speech of one person that goes into their voice print, in samples: 30 s.
+priv const PERSON: u64 = 30 * meetily.speech.RATE
+
+/// Enough to keep most processors busy, without a minute of sound in memory for each of many.
+priv const TOGETHER: u64 = 8
+
+priv fn listen(l: meetily.local.Library, a: Listen, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Heard needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let .Some(path) = meetily.record.audio_in(a.folder) else { fail meetily.local.Problem { why: "The recording's sound is gone from ${a.folder}." } }
+    let listener = try { meetily.voices.Listener.load(l.model_path(meetily.transcribe.VOICES))? } catch { _ => fail meetily.local.Problem { why: "Couldn't read the model for speaker recognition. Delete it in the settings and download it again." } }
+    let sound = Sound.open(path)?
+    let heard = try { hear(listener, mut sound, a, desk)? } catch {
+        meetily.local.Problem { why } => { sound.abort(); fail meetily.local.Problem { why } }
+        meetily.local.Cancelled {} => { sound.abort(); fail meetily.local.Cancelled {} }
+    }
+    // Often nothing after the last stretch is of interest.
+    sound.abort()
+    heard
+}
+
+priv fn hear(l: meetily.voices.Listener, mut sound: Sound, a: Listen, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Heard needs { std.sys.Clock, std.tasks.Tasks } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let prints: Vec<Vec<f32>> = []
+    // Stretches whose prints are worked out together.
+    let batch: Vec<Vec<f32>> = []
+    let person: Vec<f32> = []
+    // What has been read and may still be needed, and the position of its first sample.
+    let waiting: Vec<f32> = []
+    let at: u64 = 0
+    let over = false
+    for i in 0..a.stretches.len() {
+        wait_for_recording(desk)?
+        tell(desk, .Voices, i.to_f32() / a.stretches.len().to_f32())
+        let start = position(a.stretches[i].0)
+        let end = std.num.max(start, position(a.stretches[i].1))
+        while !over && at + waiting.len() < end {
+            if start > at {
+                let gone = std.num.min(start - at, waiting.len())
+                waiting.drop_front(gone)
+                at = at + gone
+            }
+            let more = sound.read()?
+            over = more.is_empty()
+            waiting.append_move(move more)
+        }
+        let from = std.num.clamp(start, at, at + waiting.len()) - at
+        let to = std.num.clamp(end, at + from, at + waiting.len()) - at
+        if a.person.is_empty() {
+            batch.push(if to - from < meetily.voices.ENOUGH { [] } else { waiting[from..to].to_vec() })
+            if batch.len() == TOGETHER || i + 1 == a.stretches.len() { prints.append_move(std.tasks.par_map(std.mem.replace(mut batch, [])) { b => if b.is_empty() { [] } else { l.print(b) } }) }
+        } else {
+            person.append_move(waiting[from..std.num.min(to, from + PERSON - person.len())].to_vec())
+            if person.len() == PERSON { break }
+        }
+    }
+    if !a.person.is_empty() { prints.push(l.print(person)) }
+    Heard { meeting: a.meeting.clone(), person: a.person.clone(), prints, seconds: person.len().to_f64() / meetily.speech.RATE.to_f64() }
+}
+
+priv fn position(seconds: f64) -> u64 { (seconds.max(0.0) * meetily.speech.RATE.to_f64()).to_u64() }

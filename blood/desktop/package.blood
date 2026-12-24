@@ -1,0 +1,18 @@
+/// The app's place on the desktop: its icon in the tray, notifications, the theme, and files that are dropped on its window.
+Package {
+    name: "meetily.desktop"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["meetily_desktop_*"]
+        linux: Link {
+            c_sources: ["desktop_linux.c", "drop_linux.c"]
+            c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
+            libs: ["systemd", "xcb"]
+        }
+        windows: Link {
+            c_sources: ["desktop_windows.c", "drop_windows.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            libs: ["user32", "gdi32", "shell32", "advapi32", "ole32", "uuid", "dxgi", "dxguid"]
+        }
+    }
+}

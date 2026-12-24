@@ -1,0 +1,1 @@
+`speech.s16` is a sentence (1272-135031-0021) from [LibriSpeech](https://www.openslr.org/12) by Vassil Panayotov and others, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), converted to raw 16 kHz samples and shortened to 5 s. `likelihood.f32` is what ONNX Runtime makes of it with the same network.

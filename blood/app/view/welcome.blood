@@ -1,0 +1,61 @@
+/// Draws what someone sees who starts the app for the first time.
+namespace meetily.view
+
+priv fn welcome(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let t = colors(look)
+    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let faint = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    v.scroll("welcome", ui.Box { h: .Fill, gap: 24.0, pad: ui.Insets.all(48.0) }) { mut v =>
+        v.col("head", ui.Box { gap: 6.0 }) { mut v =>
+            v.text("title", "Welcome to Meetily", title)
+            v.text_box("about", "It records your meetings, writes down who says what and summarizes it. All of that happens on this computer, with models that you download once.", .Fill, .Hug, faint)
+        }
+        let speech = meetily.transcribe.models()[0].clone()
+        first_model(look, "speech", "Write down what is said", "Needed for transcripts.", s.speech.shelf, speech.id, speech.file.bytes, .Model(.Speech, .Get(speech.id.clone())), .Model(.Speech, .Cancel), mut v)
+        for m in meetily.summarize.library("").models {
+            if m.id == s.best { first_model(look, "summary", "Summarize", "Or choose a service like Claude or Ollama in the settings.", s.writer.now.shelf, m.id, m.file.bytes, .Model(.Summary, .Get(m.id.clone())), .Model(.Summary, .Cancel), mut v) }
+        }
+        let voices = meetily.transcribe.voice_library("").models[0].clone()
+        first_model(look, "voices", "Tell speakers apart", "Recognizes people whom you have named.", s.speech.voices, voices.id, voices.file.bytes, .Person(.Get), .Person(.Cancel), mut v)
+        if !s.old.is_empty() {
+            first_step(look, "old", "Bring over your meetings", "Copies meetings, summaries, speakers and settings from the earlier Meetily, which keeps its own.", mut v) { mut v =>
+                ui.kit.button(mut v, "go", "Bring over", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Welcome(.Bring))
+            }
+        }
+        v.row("end", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("later", "Downloads go on in the background. Everything is in the settings too.", .Fill, .Hug, faint)
+            ui.kit.button(mut v, "others", "Other models", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Ask(.Speech))
+            ui.kit.button(mut v, "done", "Start", ui.kit.ButtonStyle { kind: .Primary }, look, meetily.app.Msg.Welcome(.Done))
+        }
+    }
+}
+
+/// Something to do, with its button at the end.
+priv fn first_step(look: ui.tokens.Theme, key: str, name: str, about: str, mut v: ui.View<meetily.app.Msg>, order: |mut ui.View<meetily.app.Msg>| -> ()) {
+    let t = colors(look)
+    let title = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    v.row(key, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("name", name, title)
+            v.text_box("about", about, .Fill, .Hug, faint)
+        }
+        order(mut v)
+    }
+}
+
+priv fn first_model(look: ui.tokens.Theme, key: str, name: str, about: str, shelf: meetily.local.Shelf, id: str, bytes: u64, get: meetily.app.Msg, cancel: meetily.app.Msg, mut v: ui.View<meetily.app.Msg>) {
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(colors(look).muted) })
+    v.col("$key step", ui.Box { gap: 6.0 }) { mut v =>
+        first_step(look, key, name, about, mut v) { mut v =>
+            if shelf.download.is_some() { ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, look, cancel.clone()) }
+            else if shelf.installed.is_empty() { ui.kit.button(mut v, "get", "Download ${meetily.app.size(bytes)}", if key == "speech" { ui.kit.ButtonStyle { kind: .Primary } } else { ui.kit.ButtonStyle {} }, look, get.clone()) }
+            else { ui.kit.badge(mut v, "ready", "Ready", .Ok, look) }
+        }
+        if shelf.download is .Some(d) {
+            ui.kit.progress_bar(mut v, "progress", meetily.app.part_done(d), 0.0, look)
+            v.text("bytes", if d.total == 0 { "Starting…" } else if d.done == d.total { "Checking…" } else { "${meetily.app.size(d.done)} of ${meetily.app.size(d.total)}" }, faint)
+        }
+    }
+}

@@ -1,0 +1,164 @@
+/// Models and their engine on disk.
+namespace meetily.local
+
+/// A file on the internet that never changes.
+pub struct Pinned { pub url: str, pub bytes: u64, pub sha256: str }
+
+pub struct Model {
+    pub id: str
+    pub name: str
+    /// What sets it apart, for choosing one.
+    pub about: str
+    pub file: Pinned
+}
+
+/// An engine, packed in an archive with everything inside `folder`, or with everything loose.
+pub struct Runtime { pub version: str, pub folder: str, pub program: str, pub archive: Pinned }
+
+/// Why something failed, in words for the user.
+@derive(Eq)
+pub struct Problem { pub why: str }
+
+/// The user stopped it.
+@derive(Eq)
+pub struct Cancelled {}
+
+/// A folder for `models`, and for the engine that runs them, unless the app does that itself.
+/// `format` is what the names of the models end with.
+pub struct Library { pub root: str, pub runtime: Option<Runtime>, pub models: Vec<Model>, pub format: str = "gguf" }
+
+pub fn Library.model(l: Library, id: str) -> Option<Model> {
+    for m in l.models { if m.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+pub fn Library.model_path(l: Library, id: str) -> str { std.path.join(std.path.join(l.root, l.format), "${id.replace(":", "-")}.${l.format}") }
+pub fn Library.engine_path(l: Library) -> str { std.path.join(std.path.join(l.root, "runtime"), if l.runtime is .Some(r) { r.program.clone() } else { "" }) }
+pub fn Library.log_path(l: Library) -> str { std.path.join(l.root, "server.log") }
+priv fn Library.version_path(l: Library) -> str { std.path.join(std.path.join(l.root, "runtime"), ".version") }
+
+/// A program that comes with Windows. The one on the path may be another that can do less.
+pub fn system_tool(name: str) -> str needs { std.sys.Env } {
+    if !std.os.windows() { return name.clone() }
+    "${(std.sys.Env.var("SystemRoot") ?? "C:\\Windows").replace("\\", "/")}/System32/$name.exe"
+}
+
+/// Files only get their name once they are whole, so the right size means a good file.
+pub fn Library.has(l: Library, m: Model) -> bool needs { std.sys.Fs } {
+    size_of(l.model_path(m.id)) == m.file.bytes && l.has_engine()
+}
+
+priv fn Library.has_engine(l: Library) -> bool needs { std.sys.Fs } {
+    let .Some(runtime) = l.runtime else { return true }
+    let version = try { std.sys.Fs.read_text(l.version_path())? } catch { _ => "" }
+    version == runtime.version && size_of(l.engine_path()) > 0
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { _ => 0 }
+}
+
+pub fn Library.remove(l: Library, id: str) needs { std.sys.Fs } {
+    let path = l.model_path(id)
+    let _ = try std.sys.Fs.remove(path)
+    let _ = try std.sys.Fs.remove("$path.part")
+}
+
+/// Downloads what `m` needs and isn't there yet. `report` hears how many bytes of all are done,
+/// and returns false to stop. What was downloaded so far is kept for the next try.
+pub fn Library.install(l: Library, m: Model, report: |u64, u64| -> bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem, Cancelled } {
+    let missing: Option<Runtime> = if l.has_engine() { .None } else { l.runtime.clone() }
+    let engine = if missing is .Some(r) { r.archive.bytes } else { 0 }
+    let total = engine + m.file.bytes
+    try { std.sys.Fs.make_dir_all(std.path.join(l.root, l.format))? } catch { e => fail Problem { why: "Couldn't create the folder for models: $e" } }
+    if missing is .Some(runtime) {
+        let archive = std.path.join(l.root, "runtime.pack")
+        fetch(runtime.archive, archive, { done => report(done, total) })?
+        l.unpack(runtime, archive)?
+    }
+    let path = l.model_path(m.id)
+    if size_of(path) != m.file.bytes { fetch(m.file, path, { done => report(engine + done, total) })? }
+}
+
+priv fn Library.unpack(l: Library, runtime: Runtime, archive: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let staging = std.path.join(l.root, "runtime-staging")
+    let target = std.path.join(l.root, "runtime")
+    let _ = try std.sys.Fs.remove_tree(staging)
+    let tar: Option<std.sys.Output> = try {
+        std.sys.Fs.make_dir_all(staging)?
+        let cmd = std.sys.argv_command([system_tool("tar"), if std.os.windows() { "-xf" } else { "-xzf" }, archive.clone(), "-C", staging.clone()])
+        if !std.os.windows() { cmd.args.push("--no-same-owner") }
+        cmd.stderr = .Capture
+        std.sys.Process.run(cmd)?
+    }
+    let _ = try std.sys.Fs.remove(archive)
+    match tar {
+        .None => fail Problem { why: "Couldn't start tar, which unpacks the engine. Is it installed?" }
+        .Some(done) => if !(done.status is .Code { code: 0 }) { fail Problem { why: "Couldn't unpack the engine: ${done.stderr.trim()}" } }
+    }
+    let ready = if runtime.folder.is_empty() { staging.clone() } else { std.path.join(staging, runtime.folder) }
+    try {
+        std.sys.Fs.write_atomic(std.path.join(ready, ".version"), runtime.version)?
+        let _ = try std.sys.Fs.remove_tree(target)
+        std.sys.Fs.rename(ready, target)?
+    } catch { e => fail Problem { why: "Couldn't set up the engine: $e" } }
+    let _ = try std.sys.Fs.remove_tree(staging)
+}
+
+/// Downloads a file, goes on where an earlier try stopped, and gives it its name once it is checked.
+///
+/// This runs `curl`, because Blood's own TLS isn't audited yet.
+priv fn fetch(p: Pinned, path: str, report: |u64| -> bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem, Cancelled } {
+    let part = "$path.part"
+    if size_of(part) > p.bytes { let _ = try std.sys.Fs.remove(part) }
+    if size_of(part) < p.bytes { download(p, part, report)? }
+    if size_of(part) != p.bytes || hash(part)? != p.sha256 {
+        let _ = try std.sys.Fs.remove(part)
+        fail Problem { why: "The download was damaged. Try again." }
+    }
+    try { std.sys.Fs.rename(part, path)? } catch { e => fail Problem { why: "Couldn't save the download: $e" } }
+}
+
+priv fn download(p: Pinned, part: str, report: |u64| -> bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem, Cancelled } {
+    let cmd = std.sys.argv_command([
+        system_tool("curl"), "--fail", "--location", "--silent", "--show-error", "--connect-timeout", "30"
+        // A connection that has stalled for a minute won't come back.
+        "--speed-limit", "1", "--speed-time", "60", "--continue-at", "-", "--output", part.clone(), p.url.clone()
+    ])
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let curl = try { std.sys.spawn_io(cmd, options)? } catch { e => fail Problem { why: "Couldn't start curl, which downloads the models. Is it installed? $e" } }
+    loop {
+        if !report(size_of(part)) {
+            curl.abort()
+            fail Cancelled {}
+        }
+        // Until it ends, or it is time for the next report.
+        let ended = try { curl.wait_within(200_000_000)?.is_some() } catch { _ => true }
+        if ended { break }
+    }
+    let done = try { curl.close()? } catch { e => fail Problem { why: "The download failed: $e" } }
+    if !(done.status is .Code { code: 0 }) { fail Problem { why: "The download failed: ${done.stderr.trim()}" } }
+}
+
+priv const HASH_BLOCK: u64 = 1 << 20
+
+priv fn hash(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let size = std.sys.Fs.size(file)?
+        let sha = std.crypto.Sha256.new()
+        let block = std.bytes.Bytes.with_capacity(HASH_BLOCK)
+        let at: u64 = 0
+        while at < size {
+            block.clear()
+            let n = std.sys.Fs.read_at(file, at, HASH_BLOCK, mut block)?
+            if n == 0 { break }
+            sha.update(block)
+            at = at + n
+        }
+        let out: Vec<u8> = []
+        for byte in sha.finish() { out.push_hex(byte.to_u64(), 2, .Lower) }
+        out.into_str()?
+    } catch { _ => fail Problem { why: "Couldn't check the download." } }
+}

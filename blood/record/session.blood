@@ -1,0 +1,344 @@
+/// Runs recordings on a thread of its own and takes orders from the window.
+/// Port of `audio/recording_manager.rs` and the Linux device recovery in `audio/recording_commands.rs`.
+namespace meetily.record
+
+pub enum Command {
+    Start(Plan)
+    /// Look which devices there are. Does nothing while recording.
+    Devices
+    Pause
+    Resume
+    Stop
+}
+
+/// What to record.
+@derive(Eq)
+pub struct Plan {
+    pub title: str
+    /// The names of the devices, or empty for the default ones.
+    pub microphone: str = ""
+    pub system: str = ""
+    /// Without this only the transcript is kept.
+    pub save_audio: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Idle, Starting, Recording, Paused, Saving }
+
+/// What the window shows. The recording thread keeps it up to date.
+pub struct Status {
+    pub phase: Phase = .Idle
+    pub seconds: f64 = 0.0
+    /// New lines of the transcript, and how many pieces of speech are still to become one.
+    pub lines: Vec<meetily.speech.Line> = []
+    pub waiting: u64 = 0
+    pub microphone: Meter = Meter {}
+    pub system: Meter = Meter {}
+    /// News about the devices, and whether it is bad.
+    pub notice: str = ""
+    pub warning: bool = false
+    /// Why the last recording failed or was cut short.
+    pub problem: str = ""
+    /// What there is to record, once somebody asked.
+    pub microphones: Vec<Device> = []
+    pub speakers: Vec<Device> = []
+    /// Finished recordings to add to the meetings.
+    pub saved: Vec<Saved> = []
+}
+
+/// One source's device and how loud it is now. `label` is empty when nothing is being recorded.
+@derive(Eq)
+pub struct Meter { pub label: str = "", pub level: f32 = 0.0 }
+
+@derive(Eq)
+pub struct Saved {
+    pub folder: str
+    pub title: str
+    pub created_at: str
+    pub lines: Vec<meetily.speech.Line> = []
+    /// The model that wrote the lines, where that is known.
+    pub model: str = ""
+}
+
+/// The window's line to the recording thread.
+pub shareable service Recording {
+    fn order(command: Command)
+    /// The recording now. Each line, each problem and each finished recording is handed over once.
+    fn news() -> Status
+}
+
+pub layer Recording.Live(commands: std.sync.Channel<Command>, status: std.sync.Shared<std.sync.Mutex<Status>>): Recording {
+    fn order(command: Command) {
+        // Set before the thread wakes, so the window never takes a new recording for a finished one.
+        if command is .Start(_) { status.with_mutex { mut s => s.phase = .Starting } }
+        let _ = commands.send(command.clone())
+    }
+    fn news() -> Status { status.with_mutex { mut s => take_news(mut s) } }
+}
+
+/// A copy that takes the lines, the problem and the finished recordings with it.
+pub fn take_news(mut s: Status) -> Status {
+    Status {
+        phase: s.phase, seconds: s.seconds, microphone: s.microphone.clone(), system: s.system.clone()
+        notice: s.notice.clone(), warning: s.warning
+        microphones: s.microphones.clone(), speakers: s.speakers.clone()
+        lines: std.mem.replace(mut s.lines, []), waiting: s.waiting
+        problem: std.mem.replace(mut s.problem, "")
+        saved: std.mem.replace(mut s.saved, [])
+    }
+}
+
+/// How often to look for a device to replace a lost one. The server says when the default changes.
+priv const DEVICE_CHECK_NS: u64 = 2_000_000_000
+/// With nothing to record for this long, the recording stops and is saved.
+priv const GIVE_UP_NS: u64 = 10_000_000_000
+/// Failed attempts to follow a new default before staying with a device that still works.
+priv const MAX_TRIES: u64 = 3
+/// How long the last sound takes to arrive: two deliveries.
+priv const TAIL_NS: u64 = 100_000_000
+
+/// Records into `base` until `commands` closes. A recording that is running then is saved first.
+pub fn run(base: str, commands: std.sync.Channel<Command>, status: std.sync.Shared<std.sync.Mutex<Status>>) needs { Capture, meetily.speech.Silero, meetily.speech.Transcriber, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    loop {
+        let command = try { commands.recv()? } catch { _ => return }
+        if command is .Devices { list_devices(status) }
+        if move command is .Start(plan) {
+            status.with_mutex { mut s => s = Status { phase: .Starting, saved: std.mem.replace(mut s.saved, []), microphones: s.microphones.clone(), speakers: s.speakers.clone() } }
+            let problem = try { record(base, plan, commands, status)?; "" } catch { Problem { why } => why }
+            status.with_mutex { mut s =>
+                s.phase = .Idle
+                if !problem.is_empty() { s.problem = problem.clone() }
+            }
+        }
+    }
+}
+
+priv fn list_devices(status: std.sync.Shared<std.sync.Mutex<Status>>) needs { Capture } {
+    let server = try { Server.open()? } catch { _ => return }
+    let microphones = (try server.devices(.Microphone)).ok()
+    let speakers = (try server.devices(.System)).ok()
+    server.close()
+    status.with_mutex { mut s =>
+        s.microphones = microphones.clone() ?? []
+        s.speakers = speakers.clone() ?? []
+    }
+}
+
+/// One source: its device, and the stream while it works.
+priv linear struct Role {
+    source: meetily.audio.Source
+    /// The device that the user chose, or empty.
+    chosen: str
+    stream: Option<Stream> = .None
+    device: Option<Device> = .None
+    level: f32 = 0.0
+    tries: u64 = 0
+}
+
+priv fn Role.close(move r: Role) needs { Capture } {
+    let Role { stream, .. } = move r
+    if move stream is .Some(s) { s.close() }
+}
+
+/// Moves what has arrived onto the timeline, or drops it while paused. Returns false when the
+/// device has just gone away.
+priv fn Role.read(mut r: Role, mut t: Timeline, mut out: Sink, paused: bool) -> bool needs { Capture, meetily.speech.Transcriber, std.sys.Process } fails { Problem } {
+    r.level = r.level * 0.9
+    loop {
+        let channels: u64 = 0
+        let got = if r.stream is .Some(s) { channels = s.channels; try s.read() } else { return true }
+        match move got {
+            .Ok(.Some(chunk)) => {
+                if paused { continue }
+                r.level = std.num.max(r.level, level(chunk.samples))
+                t.add(r.source, channels, chunk)
+                write_ready(mut t, mut out, false)?
+            }
+            .Ok(.None) => return true,
+            .Err(_) => {
+                if move r.stream.take() is .Some(s) { s.close() }
+                r.level = 0.0
+                return false
+            }
+        }
+    }
+}
+
+/// Moves to the device to record when it isn't the one in use. Returns whether it moved.
+priv fn Role.follow(mut r: Role, server: Server, mut t: Timeline, mut out: Sink, paused: bool) -> bool needs { Capture, meetily.speech.Transcriber, std.sys.Clock, std.sys.Process } fails { Lost, Problem } {
+    let .Some(wanted) = server.wanted(r.source, r.chosen)? else { return false }
+    let working = r.stream.is_some()
+    if working && (r.device == .Some(wanted.clone()) || r.tries >= MAX_TRIES) { return false }
+    let opened = try Stream.open(wanted, r.source)
+    if move opened is .Ok(next) {
+        // The old device records until the new one is ready.
+        std.sys.Clock.sleep(std.time.nanos(TAIL_NS))
+        let read = try r.read(mut t, mut out, paused)
+        if move std.mem.replace(mut r.stream, .Some(move next)) is .Some(old) { old.close() }
+        if r.source is .Microphone { t.new_microphone() }
+        r.device = .Some(move wanted)
+        r.tries = 0
+        let _ = read?
+        true
+    } else {
+        r.tries = r.tries + 1
+        false
+    }
+}
+
+priv fn Role.meter(r: Role) -> Meter {
+    if r.stream.is_some() && r.device is .Some(d) { Meter { label: d.label.clone(), level: r.level } } else { Meter {} }
+}
+
+/// Where the sound goes: into the audio file, and what is said in it on to be transcribed.
+priv struct Sink { file: Option<Encoder>, samples: u64 = 0, listener: meetily.speech.Listener }
+
+priv fn write_ready(mut t: Timeline, mut out: Sink, flush: bool) needs { meetily.speech.Transcriber, std.sys.Process } fails { Problem } {
+    while t.next(flush) is .Some(pair) {
+        if move out.file.take() is .Some(file) {
+            let written = try file.write(meetily.audio.mix(pair.microphone, pair.system))
+            if move std.mem.replace(mut out.file, .Some(move file)) is .Some(none) { none.finish()? }
+            written?
+        }
+        out.samples = out.samples + pair.microphone.len()
+        let microphone = meetily.audio.resample_to_16k(pair.microphone, SAMPLE_RATE)
+        for piece in out.listener.push(microphone, meetily.audio.resample_to_16k(pair.system, SAMPLE_RATE)) { meetily.speech.Transcriber.send(piece) }
+    }
+}
+
+/// Opens the device to record for a source, if there is one.
+priv fn open_role(server: Server, source: meetily.audio.Source, move chosen: str) -> Role needs { Capture } {
+    let .Ok(.Some(device)) = (try server.wanted(source, chosen)) else { return Role { source, chosen } }
+    let opened = try Stream.open(device, source)
+    if move opened is .Ok(stream) { Role { source, chosen, stream: .Some(move stream), device: .Some(move device) } } else { Role { source, chosen } }
+}
+
+priv fn record(base: str, plan: Plan, commands: std.sync.Channel<Command>, status: std.sync.Shared<std.sync.Mutex<Status>>) needs { Capture, meetily.speech.Silero, meetily.speech.Transcriber, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let start_ns = std.sys.Clock.now()
+    let server = try { Server.open()? } catch { _ => fail Problem { why: if std.os.windows() { "Couldn't reach the Windows audio service." } else { "Couldn't reach the sound server. Is PipeWire or PulseAudio running?" } } }
+    let mic = open_role(server, .Microphone, plan.microphone.clone())
+    let system = open_role(server, .System, plan.system.clone())
+    let t = Timeline.new(start_ns)
+    let result = try record_from(mut t, mut server, mut mic, mut system, base, plan, commands, status)
+    mic.close()
+    system.close()
+    server.close()
+    result?
+}
+
+priv fn record_from(mut t: Timeline, mut server: Server, mut mic: Role, mut system: Role, base: str, plan: Plan, commands: std.sync.Channel<Command>, status: std.sync.Shared<std.sync.Mutex<Status>>) needs { Capture, meetily.speech.Silero, meetily.speech.Transcriber, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    if mic.stream.is_none() && system.stream.is_none() { fail Problem { why: "Found nothing to record: no microphone and no speakers." } }
+    let folder = Folder.create(base, plan.title, Devices { microphone: mic.label(), system_audio: system.label() }, plan.save_audio)?
+    let begun = try open_file(folder.path, plan.save_audio)
+    let .Ok(file) = move begun else {
+        folder.discard()
+        fail Problem { why: "Couldn't start FFmpeg, which saves the recording. Is it installed?" }
+    }
+    let out = Sink { file: move file, listener: meetily.speech.Listener.new() }
+    let lines: Vec<meetily.speech.Line> = []
+    meetily.speech.Transcriber.begin()
+    if mic.stream.is_none() { notify(status, "No microphone found. Recording system audio only.", true) } else { mic.missing(status, "microphone") }
+    if system.stream.is_none() { notify(status, "No speakers found. Recording the microphone only.", true) } else { system.missing(status, "speakers") }
+
+    // A failed write ends the recording, but what was saved before it is kept.
+    let failure = try { capture(mut server, mut mic, mut system, mut t, mut out, folder, mut lines, commands, status)?; "" } catch { Problem { why } => why }
+    status.with_mutex { mut s => s.phase = .Saving }
+    let Sink { file, samples, listener } = move out
+    let seconds = samples.to_f64() / SAMPLE_RATE.to_f64()
+    let closing = try { if move file is .Some(f) { f.finish()? }; "" } catch { Problem { why } => why }
+    if failure.is_empty() { failure = move closing }
+    // The audio is safe. What is still being transcribed may take a moment.
+    for piece in listener.finish() { meetily.speech.Transcriber.send(piece) }
+    while collect(folder, mut lines, status) > 0 { std.sys.Clock.sleep(std.time.millis(20)) }
+    meetily.speech.Transcriber.end()
+    let saved = folder.complete(.Some(seconds), lines)?
+    status.with_mutex { mut s =>
+        s.saved.push(saved.clone())
+        s.problem = failure.clone()
+    }
+}
+
+priv fn open_file(folder: str, wanted: bool) -> Option<Encoder> needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if wanted { .Some(Encoder.start(folder)?) } else { .None }
+}
+
+/// Takes the lines that are ready. Returns how many pieces are still to come.
+priv fn collect(folder: Folder, mut lines: Vec<meetily.speech.Line>, status: std.sync.Shared<std.sync.Mutex<Status>>) -> u64 needs { meetily.speech.Transcriber, std.sys.Clock, std.sys.Fs } {
+    let written = meetily.speech.Transcriber.collect()
+    if !written.lines.is_empty() {
+        lines.append_cloned(written.lines)
+        folder.keep_lines(lines)
+    }
+    status.with_mutex { mut s =>
+        s.waiting = written.waiting
+        s.lines.append_cloned(written.lines)
+    }
+    written.waiting
+}
+
+/// Says so when another device than the chosen one is recorded.
+priv fn Role.missing(r: Role, status: std.sync.Shared<std.sync.Mutex<Status>>, what: str) {
+    if r.device is .Some(d) && !r.chosen.is_empty() && d.name != r.chosen { notify(status, "The $what you chose can't be found. Recording ${d.label} instead.", true) }
+}
+
+priv fn Role.label(r: Role) -> Option<str> { if r.device is .Some(d) { .Some(d.label.clone()) } else { .None } }
+
+/// The recording itself, from the first sample until the user stops it.
+priv fn capture(mut server: Server, mut mic: Role, mut system: Role, mut t: Timeline, mut out: Sink, folder: Folder, mut lines: Vec<meetily.speech.Line>, commands: std.sync.Channel<Command>, status: std.sync.Shared<std.sync.Mutex<Status>>) needs { Capture, meetily.speech.Transcriber, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let paused_at: Option<u64> = .None
+    let checked = std.sys.Clock.now()
+    let heard = checked
+    let end: Option<u64> = .None
+    while end.is_none() || std.sys.Clock.now() < (end ?? 0) {
+        let paused = paused_at.is_some()
+        if !mic.read(mut t, mut out, paused)? { notify(status, "Microphone disconnected. Looking for another one.", true) }
+        if !system.read(mut t, mut out, paused)? { notify(status, "System audio disconnected. Looking for another device.", true) }
+        let now = std.sys.Clock.now()
+        if mic.stream.is_some() || system.stream.is_some() { heard = now }
+        if now - heard >= GIVE_UP_NS { fail Problem { why: "The microphone and speakers were lost, so the recording was stopped and saved." } }
+        if server.changed() || now - checked >= DEVICE_CHECK_NS {
+            checked = now
+            let news = ""
+            let reached = try {
+                if mic.follow(server, mut t, mut out, paused)? { news.push("Microphone switched to ${mic.meter().label}. ") }
+                if system.follow(server, mut t, mut out, paused)? { news.push("System audio switched to ${system.meter().label}.") }
+                true
+            } catch { Lost {} => false, Problem { why } => fail Problem { why } }
+            if !news.is_empty() { notify(status, std.text.trim(news), false) }
+            if !reached { reopen(mut server) }
+        }
+        match commands.try_recv() {
+            .Ok(.Pause) => { if !paused { paused_at = .Some(now) } }
+            .Ok(.Resume) => {
+                if paused_at is .Some(since) { t.paused_ns = t.paused_ns + (now - since) }
+                paused_at = .None
+            }
+            // Read on until the last sound before this has arrived.
+            .Ok(.Stop) | .Err(.Closed) => { if end.is_none() { end = .Some(if paused { now } else { now + TAIL_NS }) } }
+            .Ok(.Start(_)) | .Ok(.Devices) | .Err(.Empty) => {}
+        }
+        let _ = collect(folder, mut lines, status)
+        let elapsed = (paused_at ?? now) - t.start_ns - t.paused_ns
+        status.with_mutex { mut s =>
+            s.phase = if paused_at.is_some() { .Paused } else { .Recording }
+            s.seconds = elapsed.to_f64() / 1.0e9
+            s.microphone = mic.meter()
+            s.system = system.meter()
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    write_ready(mut t, mut out, true)?
+}
+
+priv fn notify(status: std.sync.Shared<std.sync.Mutex<Status>>, text: str, warning: bool) {
+    status.with_mutex { mut s =>
+        s.notice = text.clone()
+        s.warning = warning
+    }
+}
+
+/// Replaces a server connection that broke. Keeps the broken one when the server is still away.
+priv fn reopen(mut server: Server) needs { Capture } {
+    let opened = try Server.open()
+    if move opened is .Ok(next) { std.mem.replace(mut server, move next).close() }
+}

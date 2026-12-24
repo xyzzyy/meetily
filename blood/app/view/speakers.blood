@@ -1,0 +1,208 @@
+/// Draws who speaks: the names in a transcript, and the dialogs about them.
+namespace meetily.view
+
+/// A speaker's color. The dark theme gets a lighter one, which is as easy to read there.
+priv fn speaker_ink(look: ui.tokens.Theme, color: str) -> ui.Color {
+    let t = colors(look)
+    if color.len() != 7 { return t.muted }
+    let rgb: u32 = 0
+    for c in color[1..7].chars() { rgb = rgb * 16 + if c >= 97 { c - 87 } else if c >= 65 { c - 55 } else { c - 48 } }
+    if look is .Light { return ui.Color.from_rgb(rgb, 1.0) }
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] { let part = rgb >> shift & 255; out = out << 8 | (part + (255 - part) * 9 / 20) }
+    ui.Color.from_rgb(out, 1.0)
+}
+
+/// The name over a line. Pressing it opens what can be done about it.
+priv fn speaker_name(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>, line: meetily.app.Spoken, act: Option<meetily.app.PersonAct>) {
+    let name = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(speaker_ink(look, line.color)) })
+    v.text("name", line.name, name)
+    if act is .Some(act) { v.on_click(meetily.app.Msg.Person(act.clone())) }
+}
+
+/// A line of the open meeting. The name is shown when it isn't the one of the line before.
+priv fn meeting_line(s: meetily.app.State, o: meetily.app.Open, i: u64, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let line = o.lines[i]
+    let named = !line.name.is_empty() && (i == 0 || o.lines[i - 1].speaker != line.speaker)
+    if s.cast.picked is .Some(picked) {
+        v.row_ix(i, ui.Box { gap: 6.0 }) { mut v =>
+            v.col("pick", ui.Box { w: .Fixed(24.0) }) { mut v => ui.kit.checkbox(mut v, "box", "", if picked.contains(i) { .Checked } else { .Unchecked }, .Person(.Pick(i)), look) }
+            v.col("line", ui.Box {}) { mut v =>
+                v.on_click(meetily.app.Msg.Person(.Pick(i)))
+                spoken(look, mut v, 0, line, o.pointed == .Some(i), named, .None)
+            }
+        }
+        return
+    }
+    let act: meetily.app.PersonAct = if line.color.is_empty() { .Correct } else { .Meet(line.speaker.clone()) }
+    spoken(look, mut v, i, line, o.pointed == .Some(i), named, .Some(move act))
+}
+
+/// What to do with the picked lines, in place of the transcript's buttons.
+priv fn picking(s: meetily.app.State, picked: Vec<u64>, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(colors(look).muted) })
+    v.row("picking", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+        v.text_box("count", if picked.is_empty() { "Pick the lines to correct" } else if picked.len() == 1 { "1 line picked" } else { "${picked.len()} lines picked" }, .Fill, .Hug, faint)
+        ui.kit.button(mut v, "who", "Who says them?", ui.kit.ButtonStyle { kind: .Primary, disabled: picked.is_empty() }, look, meetily.app.Msg.Ask(.Lines))
+        ui.kit.button(mut v, "done", "Done", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Person(.Correct))
+    }
+    ui.kit.divider_h(mut v, "under", look)
+}
+
+priv fn speaker_dialogs(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    ui.kit.dialog(mut v, "speakers", s.ask is .Speakers, "Settings", look, meetily.app.Msg.Ask(.Nothing)) { mut v =>
+        tabs(s, .Speakers, mut v)
+        page(s, .Speakers, words, mut v)
+        done(look, mut v)
+    }
+    ui.kit.dialog(mut v, "people", s.ask is .People, "Speakers", look, meetily.app.Msg.Ask(.Nothing)) { mut v => people(s, words, mut v) }
+    ui.kit.dialog(mut v, "person", s.ask is .Person, "Who is this?", look, meetily.app.Msg.Ask(.Nothing)) { mut v => person(s, words, mut v) }
+    ui.kit.dialog(mut v, "lines", s.ask is .Lines, "Who says these lines?", look, meetily.app.Msg.Ask(.Nothing)) { mut v => givers(s, words, mut v) }
+}
+
+/// Everyone in the open meeting, and how to find out who speaks.
+priv fn people(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let .Some(o) = s.open else { return }
+    if o.people.is_empty() { v.text_box("none", "Nobody is named in this meeting yet.", .Fill, .Hug, words) }
+    v.scroll("list", ui.Box { h: .Fixed(std.num.min(o.people.len(), 8).to_f32() * 36.0), gap: 4.0 }) { mut v =>
+        for p in o.people {
+            v.row(p.id, ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+                let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(speaker_ink(look, p.color)) })
+                v.text_box("name", p.name, .Fill, .Hug, name)
+                v.text("lines", if p.lines == 1 { "1 line" } else { "${p.lines} lines" }, words)
+                ui.kit.button(mut v, "change", "Change", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Person(.Meet(p.id.clone())))
+            }
+        }
+    }
+    if o.meeting.folder_path.is_some() {
+        v.text_box("about", if o.people.is_empty() { "Meetily can listen to the recording and tell the voices apart." } else { "Listening again replaces all names and corrections in this meeting." }, .Fill, .Hug, words)
+    }
+    v.row("orders", ui.Box { gap: 8.0 }) { mut v =>
+        if o.meeting.folder_path.is_some() { ui.kit.button(mut v, "identify", "Tell speakers apart", ui.kit.ButtonStyle { disabled: s.desk.now.work.is_some() || o.lines.is_empty() }, look, meetily.app.Msg.Person(.Identify)) }
+        ui.kit.button(mut v, "correct", "Correct lines", ui.kit.ButtonStyle { disabled: o.lines.is_empty() }, look, meetily.app.Msg.Person(.Correct))
+        v.space()
+        ui.kit.button(mut v, "close", "Done", ui.kit.ButtonStyle { kind: .Primary }, look, meetily.app.Msg.Ask(.Nothing))
+    }
+}
+
+/// The name, the color, and who else it could be.
+priv fn person(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let .Some(o) = s.open else { return }
+    let .Some(p) = s.person() else { return }
+    if !s.problem.is_empty() { ui.kit.callout(mut v, "problem", .Danger, "", s.problem, look) }
+    v.text_box("about", if s.has_voices() && o.meeting.folder_path.is_some() { "${p.name} says ${p.lines} of the lines. With a name, Meetily remembers the voice and recognizes it in later meetings. Voices stay on this computer." } else { "${p.name} says ${p.lines} of the lines." }, .Fill, .Hug, words)
+    ui.kit.field(mut v, "name", p.name, s.cast.name, look) { move c => meetily.app.Msg.Person(.Name(move c)) }
+    voices_to_pick(s, mut v)
+    if o.people.len() > 1 {
+        v.text("same_label", "Or the same person as", words)
+        v.scroll("same", ui.Box { h: .Fixed(std.num.min(o.people.len() - 1, 4).to_f32() * 34.0), gap: 2.0 }) { mut v =>
+            for other in o.people { if other.id != p.id { ui.kit.button(mut v, other.id, other.name, ui.kit.ButtonStyle { fill: true, kind: if s.cast.same == other.id { .Primary } else { .Secondary } }, look, meetily.app.Msg.Person(.Same(other.id.clone()))) } }
+        }
+    }
+    v.text("color_label", "Color", words)
+    for row in 0..2 {
+        v.row("colors$row", ui.Box { gap: 8.0 }) { mut v =>
+            for i in 8 * row..8 * row + 8 { swatch(look, meetily.store.COLORS[i], p.color == meetily.store.COLORS[i].0, mut v) }
+        }
+    }
+    choices(look, mut v, if s.cast.same.is_empty() { "Save" } else { "Join them" }, .Primary, s.cast.name.value.trim().is_empty() && s.cast.same.is_empty(), .Person(.Save))
+}
+
+/// Remembered voices that go with what is typed.
+priv fn voices_to_pick(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let typed = std.text.ascii_lower_str(s.cast.name.value.trim())
+    let shown: u64 = 0
+    v.row("known", ui.Box { gap: 6.0 }) { mut v =>
+        for voice in s.cast.voices {
+            let name = std.text.ascii_lower_str(voice.name)
+            if shown == 4 || name == typed || !name.contains(typed) { continue }
+            shown = shown + 1
+            ui.kit.button(mut v, voice.id, voice.name, ui.kit.ButtonStyle { size: .Sm }, look, meetily.app.Msg.Person(.Known(voice.name.clone())))
+        }
+    }
+}
+
+priv fn swatch(look: ui.tokens.Theme, color: (str, str), chosen: bool, mut v: ui.View<meetily.app.Msg>) {
+    let t = colors(look)
+    let style = v.style(ui.Style { bg: .Some(speaker_ink(look, color.0)), radius: 6.0, border_w: if chosen { 3.0 } else { 0.0 }, border: .Some(t.text) })
+    v.button_box(color.0, "", .Fixed(32.0), .Fixed(24.0), style, meetily.app.Msg.Person(.Color(color.0.clone())))
+    v.describe(0, color.1)
+}
+
+/// Who the picked lines could belong to.
+priv fn givers(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let .Some(o) = s.open else { return }
+    v.scroll("people", ui.Box { h: .Fixed(std.num.min(o.people.len() + 2, 7).to_f32() * 34.0), gap: 2.0 }) { mut v =>
+        for p in o.people { ui.kit.button(mut v, p.id, p.name, ui.kit.ButtonStyle { fill: true }, look, meetily.app.Msg.Person(.Give(p.id.clone()))) }
+        for other in [meetily.speech.several(), meetily.speech.unknown()] { ui.kit.button(mut v, other.id, other.name, ui.kit.ButtonStyle { fill: true }, look, meetily.app.Msg.Person(.Give(other.id.clone()))) }
+    }
+    v.text("new_label", "Or somebody else", words)
+    ui.kit.field(mut v, "name", "Name", s.cast.name, look) { move c => meetily.app.Msg.Person(.Name(move c)) }
+    choices(look, mut v, "Add", .Primary, s.cast.name.value.trim().is_empty(), .Person(.New))
+}
+
+/// The settings about speakers.
+priv fn speakers_page(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    if s.voice() is .Some(voice) {
+        voice_page(s, voice, words, mut v)
+        return
+    }
+    v.text_box("about", "Meetily can tell the voices in a meeting apart, and recognize people whom you have named. It does that on this computer.", .Fill, .Hug, words)
+    let shelf = s.speech.voices
+    if shelf.download is .Some(d) {
+        ui.kit.progress_bar(mut v, "progress", meetily.app.part_done(d), 0.0, look)
+        v.row("coming", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("bytes", if d.total == 0 { "Starting…" } else { "${meetily.app.size(d.done)} of ${meetily.app.size(d.total)}" }, .Fill, .Hug, words)
+            ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Person(.Cancel))
+        }
+    } else if !s.has_voices() {
+        v.row("get", ui.Box {}) { mut v => ui.kit.button(mut v, "go", "Download ${meetily.app.size(meetily.transcribe.voice_library("").models[0].file.bytes)}", ui.kit.ButtonStyle { kind: .Primary }, look, meetily.app.Msg.Person(.Get)) }
+    } else {
+        ui.kit.switch(mut v, "on", "Tell speakers apart", s.cast.on, meetily.app.Msg.Person(.Enable), look)
+        if s.cast.on { ui.kit.switch(mut v, "live", "Show the names during a recording", s.cast.show, meetily.app.Msg.Person(.Show), look) }
+        v.row("model", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("here", "The model for this is downloaded.", .Fill, .Hug, words)
+            ui.kit.button(mut v, "remove", "Delete", ui.kit.ButtonStyle { disabled: s.recording() }, look, meetily.app.Msg.Person(.Remove))
+        }
+    }
+    v.text("voices_label", "Remembered voices", words)
+    if s.cast.voices.is_empty() { v.text_box("none", "Give a speaker in a recorded meeting a name to remember their voice.", .Fill, .Hug, words) }
+    for voice in s.cast.voices {
+        v.row(voice.id, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("name", voice.name, .Fill, .Hug, words)
+            v.text("learned", "${voice.seconds().to_u64()} s of speech", words)
+            ui.kit.button(mut v, "change", "Change", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Person(.Voice(voice.id.clone())))
+        }
+    }
+}
+
+/// One remembered voice: its name and what it was learned from.
+priv fn voice_page(s: meetily.app.State, voice: meetily.store.Voice, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    v.text("name_label", "Name", words)
+    v.row("rename", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.col("typed", ui.Box {}) { mut v => ui.kit.field(mut v, "name", voice.name, s.cast.name, look) { move c => meetily.app.Msg.Person(.Name(move c)) } }
+        ui.kit.button(mut v, "save", "Rename", ui.kit.ButtonStyle { disabled: s.cast.name.value.trim().is_empty() }, look, meetily.app.Msg.Person(.RenameVoice))
+    }
+    v.text("samples_label", "Learned from", words)
+    for sample in voice.samples {
+        v.row("${sample.meeting_id} ${sample.speaker}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("title", if sample.meeting_id.is_empty() { "The earlier Meetily" } else if sample.title.is_empty() { "A meeting that is deleted" } else { sample.title }, .Fill, .Hug, words)
+            v.text("seconds", "${sample.seconds.to_u64()} s", words)
+            ui.kit.button(mut v, "forget", "Forget", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Person(.Unlearn(sample.meeting_id.clone(), sample.speaker.clone())))
+        }
+    }
+    v.text_box("last", "Without anything to go by, the voice is forgotten. Names in your meetings stay.", .Fill, .Hug, words)
+    v.row("leave", ui.Box { gap: 8.0 }) { mut v =>
+        ui.kit.button(mut v, "back", "Back", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Person(.Voice("")))
+        ui.kit.button(mut v, "forget", "Forget this voice", ui.kit.ButtonStyle { kind: .Danger }, look, meetily.app.Msg.Person(.ForgetVoice))
+    }
+}

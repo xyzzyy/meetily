@@ -1,0 +1,55 @@
+namespace meetily.app
+
+test "someone new is greeted once, with models that fit the computer" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        assert best_writer(8 * 1024 * 1024) == "qwen3.5:2b" && best_writer(16 * 1024 * 1024) == "qwen3.5:4b" && best_writer(0) == "qwen3.5:2b"
+        meetily.store.prepare()?
+        // Someone with a model isn't new.
+        assert !start("", "/recordings").welcome
+        meetily.transcribe.Models.order(.Remove("cohere-transcribe-2-nano-q8_0"))
+        let s = start("", "/recordings")
+        assert s.greets() && s.old == "" && !s.best.is_empty()
+        // A recording is more important than a greeting.
+        on(mut s, .Record)
+        assert !s.greets()
+        on(mut s, .Stop)
+        on(mut s, .Welcome(.Done))
+        assert !s.greets() && !start("", "/recordings").welcome
+    }
+}
+
+test "what the earlier app has comes over from the first screen" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-first")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let old = std.path.join(folder, "com.meetily.ai")
+        std.sys.Fs.make_dir_all(old)?
+        std.sys.Fs.make_dir_all(std.path.join(folder, "new"))?
+        std.sys.Fs.make_dir_all(std.path.join(folder, "Meetily/templates"))?
+        std.sys.Fs.write(std.path.join(folder, "Meetily/templates/mine.json"), std.bytes.of_str(r#"{"name":"Mine","description":"My own","sections":[{"title":"Summary","instruction":"Say it","format":"paragraph"}]}"#))?
+        provide { sql.sqlite.Open(std.path.join(old, meetily.store.OLD_MEETINGS), .{}) } {
+            sql.exec_script(r#"
+CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, folder_path TEXT);
+CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, transcript TEXT NOT NULL, timestamp TEXT NOT NULL, audio_start_time REAL, audio_end_time REAL);
+CREATE TABLE summary_processes (meeting_id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT, result TEXT);
+CREATE TABLE settings (id TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, whisperModel TEXT NOT NULL, openaiApiKey TEXT, anthropicApiKey TEXT, openRouterApiKey TEXT, groqApiKey TEXT, ollamaEndpoint TEXT, customOpenAIConfig TEXT, geminiApiKey TEXT);
+INSERT INTO meetings VALUES ('m1', 'Old one', '2026-01-01T09:00:00Z', '2026-01-01T09:00:00Z', NULL);
+INSERT INTO transcripts VALUES ('t1', 'm1', 'First', 'x', 1.0, 2.0);
+"#)?
+        }
+        provide { sql.sqlite.Memory } {
+            meetily.store.prepare()?
+            meetily.transcribe.Models.order(.Remove("cohere-transcribe-2-nano-q8_0"))
+            let templates = std.path.join(folder, "new/templates")
+            let s = start(templates, std.path.join(folder, "new/recordings"), old)
+            assert s.greets() && s.old == old
+            on(mut s, .Welcome(.Bring))
+            assert s.problem == "" && s.notice == "Brought over 1 meeting and 0 remembered voices."
+            assert s.shown.len() == 1 && s.writer.templates.any({ t => t.1.name == "Mine" })
+            on(mut s, .Welcome(.Bring))
+            assert s.notice == "There is nothing new to bring over." && s.shown.len() == 1
+            on(mut s, .Open("m1"))
+            assert !s.greets()
+        }
+    }
+}

@@ -1,0 +1,141 @@
+/// Asks CrispASR for the text of speech.
+namespace meetily.transcribe
+
+/// A running engine with a model loaded.
+pub struct Engine { pub model: str, priv server: meetily.local.Server }
+
+pub enum Failure {
+    /// The engine answered, but wouldn't transcribe this piece.
+    Refused(str)
+    /// The engine is gone or stuck. Start another one.
+    Broken(str)
+}
+
+/// Shorter sound than this holds no word: 0.1 s.
+pub const SHORTEST: u64 = 1600
+
+/// `wanted` is asked while the model loads, and returns false to give up.
+pub fn Engine.start(l: meetily.local.Library, id: str, wanted: || -> bool) -> Engine needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let launch = meetily.local.Launch {
+        program: l.engine_path(), key_name: "CRISPASR_API_KEYS", log: l.log_path()
+        args: arguments(l, id)
+        // One thread in OpenBLAS: more of them only wait for each other. The engine still uses several cores.
+        env: ["OPENBLAS_NUM_THREADS=1"]
+    }
+    let server = try { meetily.local.Server.start(launch, wanted)? } catch {
+        meetily.local.Cancelled {} => fail meetily.local.Cancelled {}
+        meetily.local.Problem { why } => {
+            // A driver may be too old for it. The processor always works.
+            if !(l.runtime is .Some(r) && r.version.ends_with(ON_CARD)) { fail meetily.local.Problem { why } }
+            launch.args.push("--no-gpu")
+            meetily.local.Server.start(launch, wanted)?
+        }
+    }
+    Engine { model: id.clone(), server: move server }
+}
+
+pub fn Engine.stop(move e: Engine) needs { std.sys.Process } {
+    let Engine { server, .. } = move e
+    server.stop()
+}
+
+priv fn arguments(l: meetily.local.Library, id: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let args: Vec<str> = ["--server", "--backend", family(id).backend(), "-m", l.model_path(id), "--lid-backend", "off", "--no-warmup"]
+    // Whisper is slow enough to need more than the usual 4 threads. It also likes to describe noises.
+    if family(id) is .Whisper { args.append_move(["-t", "${threads()}", "--suppress-nst"]) }
+    args
+}
+
+/// Half of the processors, so that the recording and the window have the rest. From 4 to 8.
+priv fn threads() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let all = 0u64
+    let said: Option<u64> = try { std.text.parse_u64(std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "")? }
+    if said is .Some(n) { all = n }
+    for line in (try { std.sys.Fs.read_text("/proc/cpuinfo")? } catch { _ => "" }).split("\n") { if line.starts_with("processor") { all = all + 1 } }
+    std.num.clamp(all / 2, 4, 8)
+}
+
+/// The text of a piece of speech, 16 kHz mono and at most 300 s long. `language` is a code from `LANGUAGES`.
+pub fn Engine.transcribe(e: Engine, samples: [f32], language: str) -> str needs { http.Client } fails { Failure } {
+    let seconds = samples.len() / meetily.speech.RATE
+    let form = Upload.new("meetily-sound-to-transcribe")
+    form.field("response_format", "json")
+    let heard = heard_as(e.model, language)
+    form.field("language", if heard == TO_ENGLISH { ANY } else { heard })
+    if heard == TO_ENGLISH { form.field("translate", "true") }
+    form.file("file", "audio.wav", "audio/wav", wav(samples))
+    let kind = form.content_type()
+    let answer = try {
+        let request = http.ClientRequest.post("http://127.0.0.1:${e.server.port}/v1/audio/transcriptions")
+            .with_header("Content-Type", kind)?.with_bearer(e.server.key)?
+            .with_bytes_body(form.finish()).with_timeout(meetily.local.patience(300_000 + 4000 * seconds))
+        http.Client.execute(request)?
+    } catch { _ => fail Failure.Broken("The transcription engine stopped answering.") }
+    let body = try { answer.text()? } catch { _ => "" }
+    if answer.is_ok() && text_in(body) is .Some(text) { return if family(e.model) is .Whisper { clean(text) } else { text } }
+    fail Failure.Refused(error_in(body) ?? "The transcription engine answered with status ${answer.status}.")
+}
+
+@derive(std.Json)
+priv struct TextReply { text: str }
+@derive(std.Json)
+priv struct ErrorReply { error: ErrorDetails }
+@derive(std.Json)
+priv struct ErrorDetails { message: str }
+@derive(std.Json)
+priv struct PlainError { error: str }
+
+priv fn text_in(body: str) -> Option<str> {
+    if (try std.json.decode<TextReply>(body)) is .Ok(reply) { .Some(reply.text.trim()) } else { .None }
+}
+
+priv fn error_in(body: str) -> Option<str> {
+    if (try std.json.decode<ErrorReply>(body)) is .Ok(reply) { return .Some(reply.error.message.clone()) }
+    if (try std.json.decode<PlainError>(body)) is .Ok(reply) { .Some(reply.error.clone()) } else { .None }
+}
+
+/// 16 kHz mono sound as a WAV file with 16-bit samples.
+pub fn wav(samples: [f32]) -> Vec<u8> {
+    let size = (samples.len() * 2).to_u32()
+    let out = Vec.with_capacity<u8>(44 + samples.len() * 2)
+    out.push_str("RIFF")
+    out.push_u32_le(36 + size)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(16000)
+    out.push_u32_le(32000)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    for x in samples {
+        let level = (std.f32.clamp(x, -1.0, 1.0) * 32767.0).to_i32()
+        out.push_u16_le((if level < 0 { level + 65536 } else { level }).to_u16())
+    }
+    out
+}
+
+/// A form for uploading files (`multipart/form-data`).
+struct Upload { boundary: str, body: Vec<u8> }
+
+/// `boundary` must not occur in the files, and has at most 70 characters.
+fn Upload.new(boundary: str) -> Upload { Upload { boundary: boundary.clone(), body: [] } }
+fn Upload.content_type(f: Upload) -> str { "multipart/form-data; boundary=${f.boundary}" }
+
+fn Upload.field(mut f: Upload, name: str, value: str) {
+    f.body.push_str("--${f.boundary}\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n")
+}
+
+fn Upload.file(mut f: Upload, name: str, file: str, kind: str, bytes: [u8]) {
+    f.body.push_str("--${f.boundary}\r\nContent-Disposition: form-data; name=\"$name\"; filename=\"$file\"\r\nContent-Type: $kind\r\n\r\n")
+    f.body.push_bytes(bytes)
+    f.body.push_str("\r\n")
+}
+
+fn Upload.finish(move f: Upload) -> Vec<u8> {
+    let Upload { boundary, body } = move f
+    body.push_str("--$boundary--\r\n")
+    body
+}

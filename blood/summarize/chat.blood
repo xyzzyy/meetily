@@ -1,0 +1,354 @@
+/// Asks a model one question. Port of `summary/llm_client.rs`, except that replies come in pieces
+/// as they are written, so that they can be shown and stopped at any time.
+namespace meetily.summarize
+
+/// Who writes the reports.
+@derive(Copy, Eq)
+pub enum Provider { Local, Ollama, OpenAi, Claude, Groq, OpenRouter, Custom }
+
+/// By the name that the database knows them by, and the one that users do.
+pub const PROVIDERS: [(Provider, str, str); 7] = [
+    (.Local, "builtin-ai", "This computer"), (.Ollama, "ollama", "Ollama"), (.OpenAi, "openai", "OpenAI")
+    (.Claude, "claude", "Claude"), (.Groq, "groq", "Groq"), (.OpenRouter, "openrouter", "OpenRouter")
+    (.Custom, "custom-openai", "Another service (OpenAI-compatible)")
+]
+
+pub fn Provider.id(p: Provider) -> str {
+    for known in PROVIDERS { if known.0 == p { return known.1.clone() } }
+    ""
+}
+
+pub fn Provider.name(p: Provider) -> str {
+    for known in PROVIDERS { if known.0 == p { return known.2.clone() } }
+    ""
+}
+
+pub fn provider(id: str) -> Provider {
+    for known in PROVIDERS { if known.1 == id { return known.0 } }
+    .Local
+}
+
+/// Whether what is said in a meeting leaves this computer for good.
+pub fn Provider.is_remote(p: Provider) -> bool { !(p is .Local || p is .Ollama) }
+
+/// What it takes to use a provider.
+@derive(Eq)
+pub struct Access {
+    pub provider: Provider = .Local
+    pub model: str = ""
+    pub key: str = ""
+    /// Where it is, for the ones that can be anywhere.
+    pub address: str = ""
+    pub max_tokens: Option<u64> = .None
+    pub temperature: Option<f64> = .None
+    pub top_p: Option<f64> = .None
+}
+
+/// The most that Claude may write, which it needs to be told.
+priv const CLAUDE_MAX_TOKENS: u64 = 16000
+
+/// The address without the last part, which depends on what is asked.
+priv fn Access.base(a: Access) -> str {
+    match a.provider {
+        .OpenAi => "https://api.openai.com/v1"
+        .Claude => "https://api.anthropic.com/v1"
+        .Groq => "https://api.groq.com/openai/v1"
+        .OpenRouter => "https://openrouter.ai/api/v1"
+        .Ollama => if a.address.is_empty() { "http://localhost:11434" } else { without_slash(a.address) }
+        .Local | .Custom => without_slash(a.address)
+    }
+}
+
+priv fn without_slash(address: str) -> str {
+    let text: view str = address.trim()
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end = end - 1 }
+    text[0..end].clone()
+}
+
+/// The header that lets us in, or nothing.
+priv fn Access.pass(a: Access) -> str {
+    if a.key.is_empty() { "" } else if a.provider is .Claude { "x-api-key: ${a.key}" } else { "Authorization: Bearer ${a.key}" }
+}
+
+/// Where to ask, and what. `context` is how many tokens the question and the reply take together.
+priv fn Access.question(a: Access, system: str, user: str, context: u64) -> (str, str) {
+    let messages = "[{\"role\":\"system\",\"content\":${std.json.encode(system)}},{\"role\":\"user\",\"content\":${std.json.encode(user)}}]"
+    let model = std.json.encode(a.model)
+    match a.provider {
+        .Local => {
+            let r = recipe(a.model)
+            let sampling = std.json.encode(r.sampling)
+            ("${a.base()}/completion", "{\"prompt\":${std.json.encode(r.prompt(system, user))},\"n_predict\":$REPLY,\"stop\":[${std.json.encode(r.stop)}],\"stream\":true,${sampling[1..sampling.len()]}")
+        }
+        .Claude => (
+            "${a.base()}/messages",
+            "{\"model\":$model,\"max_tokens\":$CLAUDE_MAX_TOKENS,\"stream\":true,\"system\":${std.json.encode(system)},\"messages\":[{\"role\":\"user\",\"content\":${std.json.encode(user)}}]}",
+        )
+        // Its own way of asking, because the common one can't set the context, and by default Ollama
+        // quietly forgets the start of a long meeting.
+        .Ollama => ("${a.base()}/api/chat", "{\"model\":$model,\"messages\":$messages,\"stream\":true,\"think\":false,\"options\":{\"num_ctx\":$context}}")
+        _ => {
+            let limits = ""
+            if a.max_tokens is .Some(n) { limits.push(",\"max_tokens\":$n") }
+            if a.temperature is .Some(x) { limits.push(",\"temperature\":$x") }
+            if a.top_p is .Some(x) { limits.push(",\"top_p\":$x") }
+            ("${a.base()}/chat/completions", "{\"model\":$model,\"messages\":$messages,\"stream\":true$limits}")
+        }
+    }
+}
+
+/// The most tokens a model on this computer may write in one go.
+pub const REPLY: u64 = 4096
+
+/// The model's reply. `heard` gets it as far as it is, over and over, and returns false to stop.
+pub fn ask(a: Access, system: str, user: str, context: u64, heard: |str| -> bool) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let (url, body) = a.question(system, user, context)
+    let reply = Reply { provider: a.provider }
+    fetch(a, url, body) { piece =>
+        reply.take(piece)
+        heard(reply.text)
+    }?
+    reply.finish()
+    if !reply.problem.is_empty() { fail meetily.local.Problem { why: "${a.provider.name()} stopped: ${reply.problem}" } }
+    if reply.cut { fail meetily.local.Problem { why: "The reply was too long for the model. Try another model or a shorter template." } }
+    reply.text
+}
+
+/// Whether the service answers in a way that we understand. Port of `api_test_custom_openai_connection`.
+pub fn check(a: Access) needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let small = Access { max_tokens: .Some(5), ..a.clone() }
+    let (url, body) = small.question("Be brief.", "Hi", 0)
+    let reply = Reply { provider: a.provider }
+    fetch(small, url, body) { piece => reply.take(piece); true }?
+    reply.finish()
+    if !reply.problem.is_empty() { fail meetily.local.Problem { why: "The service says: ${reply.problem}" } }
+    if !reply.known { fail meetily.local.Problem { why: "There is something at this address, but it doesn't answer like OpenAI does." } }
+}
+
+/// Has Ollama download a model. `watch` hears how many bytes there are of how many, and returns
+/// false to stop. Port of `pull_ollama_model`.
+pub fn pull(a: Access, watch: |u64, u64| -> bool) needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let rest: Vec<u8> = []
+    let done: u64 = 0
+    let total: u64 = 0
+    let problem = ""
+    fetch(a, "${a.base()}/api/pull", "{\"name\":${std.json.encode(a.model)},\"stream\":true}") { piece =>
+        rest.push_bytes(piece)
+        loop {
+            let end = std.bytes.find_byte(rest, 0, rest.len(), '\n')
+            if end >= rest.len() { break }
+            let line: Vec<u8> = []
+            line.push_bytes(rest[0..end])
+            if (try std.json.decode<Pulled>(std.sys.decode_utf8_lossy(line))) is .Ok(p) {
+                // Each file of the model counts from the start. The first one is nearly all of it.
+                if p.total is .Some(t) && t >= total {
+                    done = p.completed ?? 0
+                    total = t
+                }
+                if p.error is .Some(why) { problem = why.clone() }
+            }
+            rest.drop_front(end + 1)
+        }
+        watch(done, total)
+    }?
+    if !problem.is_empty() { fail meetily.local.Problem { why: "Ollama couldn't download ${a.model}: $problem" } }
+}
+
+@derive(std.Json)
+priv struct Pulled { completed: Option<u64> = .None, total: Option<u64> = .None, error: Option<str> = .None }
+
+/// The names of the models that a provider has, sorted.
+pub fn list_models(a: Access) -> Vec<str> needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { meetily.local.Problem } {
+    let url = match a.provider { .Ollama => "${a.base()}/api/tags", .Claude => "${a.base()}/models?limit=1000", _ => "${a.base()}/models" }
+    let bytes: Vec<u8> = []
+    try {
+        fetch(a, url, "") { piece => bytes.push_bytes(piece); true }?
+    } catch { meetily.local.Problem { why } => fail meetily.local.Problem { why }, meetily.local.Cancelled {} => {} }
+    let text = std.sys.decode_utf8_lossy(bytes)
+    let names: Vec<str> = []
+    if (try std.json.decode<Listing>(text)) is .Ok(all) {
+        for m in all.data { names.push(m.id.clone()) }
+        for m in all.models { names.push(m.name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+@derive(std.Json)
+priv struct Listing { data: Vec<ById> = [], models: Vec<ByName> = [] }
+@derive(std.Json)
+priv struct ById { id: str }
+@derive(std.Json)
+priv struct ByName { name: str }
+
+/// What the services on the internet can handle at the least.
+priv const REMOTE_CONTEXT: u64 = 128_000
+
+/// How many tokens the model can handle at once. More than `CONTEXT` takes a lot of memory.
+pub fn context_of(a: Access) -> u64 needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if a.provider is .Local { return CONTEXT }
+    if !(a.provider is .Ollama) { return REMOTE_CONTEXT }
+    let bytes: Vec<u8> = []
+    try {
+        fetch(a, "${a.base()}/api/show", "{\"model\":${std.json.encode(a.model)}}") { piece => bytes.push_bytes(piece); true }?
+    } catch { meetily.local.Problem { .. } => return OLLAMA_CONTEXT, meetily.local.Cancelled {} => return OLLAMA_CONTEXT }
+    // The name starts with the kind of model, as in "llama.context_length".
+    let text = std.sys.decode_utf8_lossy(bytes)
+    let mark = ".context_length\":"
+    let at = try { text.find(mark)? + mark.len() } catch { std.NotFound { .. } => return OLLAMA_CONTEXT }
+    let number: u64 = 0
+    let raw: [u8] = text
+    while at < raw.len() && (raw[at] == ' ' || raw[at] >= '0' && raw[at] <= '9') {
+        if raw[at] != ' ' && number < 100_000_000 { number = number * 10 + (raw[at] - '0').to_u64() }
+        at = at + 1
+    }
+    if number == 0 { OLLAMA_CONTEXT } else { std.num.min(number, CONTEXT) }
+}
+
+/// For a model that doesn't say.
+priv const OLLAMA_CONTEXT: u64 = 4096
+
+/// Puts the pieces of a reply together. Each provider wraps them in its own JSON, one per line.
+struct Reply {
+    provider: Provider
+    text: str = ""
+    /// What the provider says went wrong.
+    problem: str = ""
+    /// Whether any of it was a reply as we know them.
+    known: bool = false
+    /// Whether it had to stop before the end.
+    cut: bool = false
+    /// The start of a line that isn't whole yet.
+    rest: Vec<u8> = []
+}
+
+fn Reply.take(mut r: Reply, bytes: [u8]) {
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+        r.rest.push_bytes(bytes[from..end])
+        if end >= bytes.len() { break }
+        r.finish()
+        from = end + 1
+    }
+}
+
+/// Reads the line that is waiting.
+fn Reply.finish(mut r: Reply) {
+    let bytes = std.mem.replace(mut r.rest, [])
+    let line = std.sys.decode_utf8_lossy(bytes)
+    let json: view str = if line.starts_with("data:") { line[5..line.len()].trim() } else { line.trim() }
+    if !json.starts_with("{") { return }
+    let .Ok(p) = try std.json.decode<Part>(json) else { return }
+    if p.error is .Some(e) { r.problem = e.message.clone() }
+    if p.content is .Some(text) { r.text.push(text) }
+    if p.message is .Some(m) && m.content is .Some(text) { r.text.push(text) }
+    if p.delta is .Some(d) {
+        if d.text is .Some(text) { r.text.push(text) }
+        if d.stop_reason == .Some("max_tokens") { r.cut = true }
+    }
+    for c in p.choices {
+        r.known = true
+        if c.delta is .Some(d) && d.content is .Some(text) { r.text.push(text) }
+        if c.finish_reason == .Some("length") { r.cut = true }
+    }
+    if p.stop_type == .Some("limit") || p.done_reason == .Some("length") { r.cut = true }
+}
+
+/// Everything that any of the providers puts in a line.
+@derive(std.Json)
+priv struct Part {
+    // This computer
+    content: Option<str> = .None
+    stop_type: Option<str> = .None
+    // Ollama
+    message: Option<Said> = .None
+    done_reason: Option<str> = .None
+    // Claude
+    delta: Option<Said> = .None
+    // The others
+    choices: Vec<Choice> = []
+    error: Option<Fault> = .None
+}
+@derive(std.Json)
+priv struct Said { content: Option<str> = .None, text: Option<str> = .None, stop_reason: Option<str> = .None }
+@derive(std.Json)
+priv struct Choice { delta: Option<Said> = .None, finish_reason: Option<str> = .None }
+@derive(std.Json)
+priv struct Fault { message: str = "" }
+
+/// Passes the header with the key and the question through standard input, so that neither shows up
+/// in the list of processes or on disk.
+priv const CURL: str = r#"
+read -r pass
+exec 3<&0
+printf 'header = "%s"\n' "$pass" | curl "$@"
+"#
+
+/// Sends `body`, or only asks when it is empty. `take` gets the answer piece by piece and returns
+/// false to stop.
+///
+/// This runs `curl`, because Blood's own TLS isn't audited yet.
+priv fn fetch(a: Access, url: str, body: str, take: |[u8]| -> bool) needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    if a.base().is_empty() { fail meetily.local.Problem { why: "Enter the address of the service first." } }
+    let words: Vec<str> = if std.os.windows() { [meetily.local.system_tool("curl")] } else { ["sh", "-c", CURL, "sh"] }
+    words.append_move([
+        "--url", url.clone(), "--config", "-", "--silent", "--show-error", "--no-buffer", "--fail", "--connect-timeout", "20", "--max-time", "1800"
+        "--header", "Content-Type: application/json", "--header", "anthropic-version: 2023-06-01"
+    ])
+    if !body.is_empty() && !std.os.windows() { words.append_move(["--data-binary", "@/dev/fd/3"]) }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let curl = try { std.sys.spawn_io(std.sys.argv_command(words), options)? } catch { e => fail meetily.local.Problem { why: "Couldn't start curl, which talks to ${a.provider.name()}. Is it installed? $e" } }
+    // A line break or a quote would let a key add its own settings.
+    let pass = a.pass().replace("\\", "").replace("\"", "").replace("\n", "").replace("\r", "")
+    let _ = try curl.write_all(if std.os.windows() { "header = \"$pass\"\n${in_config(body)}" } else { "$pass\n$body" })
+    curl.close_stdin()
+    let piece = std.bytes.Bytes.with_capacity(1 << 16)
+    loop {
+        piece.clear()
+        let more = try { curl.read_stdout_within(mut piece, 100_000_000)? > 0 } catch { e => if e.kind is .TimedOut { true } else { false } }
+        if !take(piece) {
+            curl.abort()
+            fail meetily.local.Cancelled {}
+        }
+        if !more { break }
+    }
+    let done = try { curl.close()? } catch { e => fail meetily.local.Problem { why: "${a.provider.name()} didn't answer: $e" } }
+    if !(done.status is .Code { code: 0 }) { fail meetily.local.Problem { why: refusal(a.provider.name(), done.stderr.trim()) } }
+}
+
+/// The question as lines of a settings file for curl, which glues them together again. A line may be
+/// 10 MB long, and one that starts with @ names a file.
+fn in_config(body: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + LINE, body.len())
+        while end < body.len() && (body.byte(end) == '@' || (body.byte(end) & 0xC0) == 0x80) { end = end + 1 }
+        let line = body[at..end].clone().replace("\\", "\\\\").replace("\"", "\\\"")
+        out.push("json = \"$line\"\n")
+        at = end
+    }
+    out
+}
+
+priv const LINE: u64 = 1 << 16
+
+/// What an error of curl means to the user.
+fn refusal(who: str, said: str) -> str {
+    let meaning = [
+        ("error: 400", "$who can't use this request. Check the model in the settings.")
+        ("error: 401", "$who refused the API key. Check it in the settings.")
+        ("error: 403", "$who refused the API key. Check it in the settings.")
+        ("error: 404", "$who doesn't know this model or address.")
+        ("error: 413", "This meeting is too long for $who.")
+        ("error: 429", "$who says you've reached a limit. Try again later, or check your plan.")
+        ("error: 5", "$who has trouble right now. Try again later.")
+        ("timed out", "$who took too long to answer. Try again.")
+        ("Failed to connect", "Couldn't reach $who. Is it running?")
+        ("Could not resolve", "Couldn't reach $who. Are you online?")
+    ]
+    for m in meaning { if said.contains(m.0) { return m.1.clone() } }
+    "$who didn't answer: $said"
+}

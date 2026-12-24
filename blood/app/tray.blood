@@ -1,0 +1,91 @@
+/// The icon in the tray, what the app says on the desktop, and files from it. Port of `tray.rs`.
+namespace meetily.app
+
+/// The lines of the tray's menu that do something.
+priv const START: i32 = 1
+priv const PAUSE: i32 = 2
+priv const RESUME: i32 = 3
+priv const STOP: i32 = 4
+priv const SHOW: i32 = 5
+priv const SETTINGS: i32 = 6
+priv const QUIT: i32 = 7
+/// One that only says what is going on, and the lines between the others.
+priv const NEWS: i32 = 8
+priv const LINE: i32 = 9
+
+pub fn tray_menu(phase: meetily.record.Phase) -> Vec<meetily.desktop.Item> {
+    let items: Vec<meetily.desktop.Item> = []
+    match phase {
+        .Idle => items.push(.{ id: START, label: "Start recording" })
+        .Starting => items.push(.{ id: NEWS, label: "Starting…", enabled: false })
+        .Recording => items.push(.{ id: PAUSE, label: "Pause recording" })
+        .Paused => items.push(.{ id: RESUME, label: "Resume recording" })
+        .Saving => items.push(.{ id: NEWS, label: "Saving…", enabled: false })
+    }
+    if phase is .Recording || phase is .Paused { items.push(.{ id: STOP, label: "Stop recording" }) }
+    items.push(.{ id: LINE })
+    items.push(.{ id: SHOW, label: "Open Meetily" })
+    items.push(.{ id: SETTINGS, label: "Settings" })
+    items.push(.{ id: LINE + 1 })
+    items.push(.{ id: QUIT, label: "Quit" })
+    items
+}
+
+/// Does what the desktop asks for. Returns whether it asked for something.
+priv fn hear(mut s: State) -> bool needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let heard = catch_files(mut s)
+    while meetily.desktop.Desktop.next() is .Some(event) {
+        heard = true
+        match event {
+            .Clicked => bring(mut s)
+            .Changed => {
+                s.dark = meetily.desktop.Desktop.dark() ?? true
+                s.tray = meetily.desktop.Desktop.tray()
+                // Nothing else would bring the window back.
+                if !s.tray { s.hidden = false }
+            }
+            .Chosen(line) => {
+                if line != PAUSE && line != RESUME && (line != QUIT || s.recording()) { bring(mut s) }
+                if line == START {
+                    s.ask = .Nothing
+                    on(mut s, .Record)
+                }
+                if line == PAUSE { on(mut s, .Pause) }
+                if line == RESUME { on(mut s, .Resume) }
+                if line == STOP { on(mut s, .Stop) }
+                if line == SETTINGS { on(mut s, .Ask(.General)) }
+                if line == QUIT { on(mut s, .Leave) }
+            }
+        }
+    }
+    heard
+}
+
+/// Files that the user drags over the window. Returns whether something has happened.
+priv fn catch_files(mut s: State) -> bool needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let caught = false
+    while move meetily.desktop.Desktop.drag() is .Some(what) {
+        caught = true
+        s.dragging = what is .Over
+        if move what is .Dropped(paths) { on(mut s, .File(.Dropped(move paths))) }
+    }
+    caught
+}
+
+/// Puts the window in front of the others.
+priv fn bring(mut s: State) {
+    if s.hidden { s.hidden = false } else if !s.focused { s.reopen = true }
+}
+
+/// Tells the desktop about a recording that has started or ended, and keeps the tray's menu right.
+priv fn announce(mut s: State) needs { meetily.desktop.Desktop } {
+    let phase = s.live.phase
+    if s.told == .Some(phase) { return }
+    let before = s.told ?? .Idle
+    s.told = .Some(phase)
+    meetily.desktop.Desktop.menu(tray_menu(phase), phase is .Recording)
+    if !s.choices.notify { return }
+    if phase is .Recording && before is .Starting { meetily.desktop.Desktop.notify("Meetily", "Recording started for meeting: ${s.recorded}") }
+    if !(phase is .Idle) || before is .Idle { return }
+    if !s.live.problem.is_empty() { meetily.desktop.Desktop.notify("Meetily", s.live.problem) } else if !(before is .Starting) { meetily.desktop.Desktop.notify("Meetily", "The recording has stopped and is saved.") }
+}

@@ -1,0 +1,18 @@
+/// Changes a copy of a real database, for another SQLite to check afterwards: MEETILY_DB=file.
+namespace meetily.store
+
+test "change a database on disk" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let path = std.sys.Env.var("MEETILY_DB") ?? ""
+        if path.is_empty() { return }
+        provide { sql.sqlite.Open(path, .{}) } {
+            prepare()?
+            let before = meetings()?.len()
+            assert delete(meetings()?[0].id)?
+            assert rename(meetings()?[0].id, "Renamed é")?
+            let lines = Vec.from_fn(3000) { i => Line { transcript: "line $i", audio_start_time: .Some(i.to_f64()), audio_end_time: .None } }
+            save(NewMeeting { id: "meeting-new", title: "New", created_at: "2027-01-01T00:00:00Z", lines: move lines, markdown: .Some("# Hi\n\"x\"") })?
+            assert meetings()?.len() == before && transcript("meeting-new")?.len() == 3000
+        }
+    }
+}

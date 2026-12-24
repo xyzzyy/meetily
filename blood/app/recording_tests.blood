@@ -1,0 +1,121 @@
+/// What the window does with a recording. The recording thread's own tests are in `record`.
+namespace meetily.app
+
+/// Says what the recording thread would, and keeps the window's orders.
+service Script {
+    fn report(status: meetily.record.Status)
+    fn orders() -> str
+}
+
+struct Tape { status: meetily.record.Status = meetily.record.Status {}, orders: str = "" }
+
+fn new_tape() -> std.sync.Shared<std.sync.Mutex<Tape>> { std.sync.Shared.new_mutex<Tape>(Tape {}) }
+
+layer Scripted: meetily.record.Recording, Script {
+    let tape: std.sync.Shared<std.sync.Mutex<Tape>> = new_tape()
+    fn order(command: meetily.record.Command) {
+        let word = match command {
+            .Start(p) => { tape.with_mutex { mut t => t.status.phase = .Starting }; "start ${p.title}${if p.save_audio { "" } else { " silent" }}${if p.microphone.is_empty() { "" } else { " ${p.microphone}" }};" }
+            .Devices => ""
+            .Pause => "pause;"
+            .Resume => "resume;"
+            .Stop => "stop;"
+        }
+        tape.with_mutex { mut t => t.orders.push(word) }
+    }
+    fn news() -> meetily.record.Status { tape.with_mutex { mut t => meetily.record.take_news(mut t.status) } }
+    fn report(status: meetily.record.Status) { let next = status.clone(); tape.with_mutex { mut t => t.status = next.clone() } }
+    fn orders() -> str { tape.with_mutex { mut t => t.orders.clone() } }
+}
+
+/// Transcription without models. Remembers what it was asked for.
+layer Quiet: meetily.transcribe.Models {
+    let status: std.sync.Shared<std.sync.Mutex<meetily.transcribe.Status>> = new_models()
+    fn order(o: meetily.transcribe.Order) {
+        status.with_mutex { mut s =>
+            match o {
+                .Model(id) => s.shelf.model = id.clone()
+                .Language(code) => s.language = code.clone()
+                .Install(id) => s.shelf.download = .Some(meetily.local.Download { model: id.clone(), done: 200_000_000, total: 550_352_383 })
+                .Cancel => s.shelf.download = .None
+                .Remove(_) => { s.shelf.installed = []; s.shelf.model = "" }
+                .Speakers(_, _) => {}
+                .InstallVoices => { s.voices.installed = [meetily.transcribe.VOICES.clone()] }
+                .CancelVoices => {}
+                .RemoveVoices => s.voices.installed = []
+            }
+        }
+    }
+    fn news() -> meetily.transcribe.Status {
+        status.with_mutex { mut s => meetily.transcribe.Status { shelf: s.shelf.news(), voices: s.voices.news(), language: s.language.clone() } }
+    }
+}
+
+fn new_models() -> std.sync.Shared<std.sync.Mutex<meetily.transcribe.Status>> {
+    std.sync.Shared.new_mutex<meetily.transcribe.Status>(meetily.transcribe.Status { shelf: meetily.local.Shelf { installed: ["cohere-transcribe-2-nano-q8_0"], model: "cohere-transcribe-2-nano-q8_0" } })
+}
+
+fn finished() -> meetily.record.Status {
+    meetily.record.Status { saved: [meetily.record.Saved { folder: "/recordings/x", title: "Meeting 1", created_at: "2026-12-03T09:00:00Z" }] }
+}
+
+test "one press starts one recording, and the window watches it until it ends" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        assert !s.recording()
+        on(mut s, .Record)
+        on(mut s, .Record)
+        assert s.recording() && Script.orders() == "start Meeting 01 Jan 1970, 00:00;"
+        on(mut s, .Pause)
+        on(mut s, .Resume)
+        on(mut s, .Stop)
+        assert Script.orders().ends_with("pause;resume;stop;")
+        Script.report(finished())
+        on(mut s, .Tick)
+        assert !s.recording() && s.problem == "" && s.shown.len() == 3
+        assert s.open is .Some(o) && o.meeting.title == "Meeting 1" && o.meeting.folder_path == .Some("/recordings/x")
+        on(mut s, .Tick)
+        assert s.shown.len() == 3
+    }
+}
+
+test "a finished recording doesn't change what an open dialog is about" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        on(mut s, .Open("a"))
+        on(mut s, .Ask(.Delete))
+        Script.report(finished())
+        on(mut s, .Tick)
+        assert s.open_id() == .Some("a") && s.shown.len() == 3
+    }
+}
+
+test "news keeps the message about the last problem, and a new problem replaces it" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        s.problem = "Before"
+        on(mut s, .Tick)
+        assert s.problem == "Before"
+        Script.report(meetily.record.Status { problem: "No microphone" })
+        on(mut s, .Tick)
+        assert s.problem == "No microphone"
+    }
+}
+
+test "a recording that can't be listed says where it is, and a missing folder says so" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        Script.report(finished())
+        on(mut s, .Tick)
+        on(mut s, .ShowFolder)
+        assert s.problem == "The recording's folder is gone: /recordings/x"
+        let _ = sql.exec("DROP TABLE meetings", [])?
+        Script.report(finished())
+        on(mut s, .Tick)
+        assert s.problem.contains("/recordings/x, but")
+    }
+}
+
+test "time shows hours only when there are any" {
+    assert elapsed(0.0) == "00:00" && elapsed(309.9) == "05:09" && elapsed(3909.0) == "1:05:09"
+}

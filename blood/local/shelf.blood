@@ -1,0 +1,85 @@
+/// Which models of one kind are here, in use and on their way.
+namespace meetily.local
+
+pub struct Shelf {
+    /// The models on disk, by id.
+    pub installed: Vec<str> = []
+    /// The model in use. Empty when there is none.
+    pub model: str = ""
+    pub download: Option<Download> = .None
+    /// Why the last download failed.
+    pub problem: str = ""
+    pub cancelled: bool = false
+}
+
+@derive(Eq)
+pub struct Download { pub model: str, pub done: u64, pub total: u64 }
+
+pub fn Shelf.open(l: Library, model: str) -> Shelf needs { std.sys.Fs } {
+    let installed: Vec<str> = []
+    for m in l.models { if l.has(m) { installed.push(m.id.clone()) } }
+    let shelf = Shelf { installed: move installed, model: model.clone() }
+    shelf.settle()
+    shelf
+}
+
+/// Falls back to a model that is there.
+priv fn Shelf.settle(mut s: Shelf) {
+    if !s.installed.contains(s.model) { s.model = if s.installed.is_empty() { "" } else { s.installed[0].clone() } }
+}
+
+pub fn Shelf.choose(mut s: Shelf, id: str) { if s.installed.contains(id) { s.model = id.clone() } }
+
+/// Returns whether to start downloading it.
+pub fn Shelf.want(mut s: Shelf, id: str) -> bool {
+    if s.download.is_some() || s.installed.contains(id) { return false }
+    s.cancelled = false
+    s.download = .Some(Download { model: id.clone(), done: 0, total: 0 })
+    true
+}
+
+/// Stops the download. It goes on from there the next time.
+pub fn Shelf.cancel(mut s: Shelf) { s.cancelled = true }
+
+pub fn Shelf.forget(mut s: Shelf, id: str) {
+    let left: Vec<str> = []
+    for other in s.installed { if other != id { left.push(other.clone()) } }
+    s.installed = move left
+    s.settle()
+}
+
+/// How things are now. The problem is handed over once.
+pub fn Shelf.news(mut s: Shelf) -> Shelf {
+    Shelf {
+        installed: s.installed.clone(), model: s.model.clone(), download: s.download.clone()
+        problem: std.mem.replace(mut s.problem, "")
+    }
+}
+
+/// Downloads models, one after another, until `wanted` closes. `then` runs after each.
+pub fn fill(l: Library, wanted: std.sync.Channel<str>, shelf: std.sync.Shared<std.sync.Mutex<Shelf>>, then: || -> ()) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    loop {
+        let id = try { wanted.recv()? } catch { _ => return }
+        let .Some(m) = l.model(id) else { continue }
+        let problem = try {
+            l.install(m, { done, total => report(shelf, id, done, total) })?
+            ""
+        } catch { Problem { why } => why, Cancelled {} => "" }
+        let installed = l.has(m)
+        shelf.with_mutex { mut s =>
+            s.download = .None
+            s.problem = problem.clone()
+            if installed && !s.installed.contains(id) { s.installed.push(id.clone()) }
+            s.settle()
+        }
+        then()
+    }
+}
+
+/// Returns whether to go on.
+priv fn report(shelf: std.sync.Shared<std.sync.Mutex<Shelf>>, id: str, done: u64, total: u64) -> bool {
+    shelf.with_mutex { mut s =>
+        s.download = .Some(Download { model: id.clone(), done, total })
+        !s.cancelled
+    }
+}

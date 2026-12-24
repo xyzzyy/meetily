@@ -1,0 +1,112 @@
+/// The editor for summaries, without a window.
+namespace meetily.app
+
+/// A clipboard for tests.
+layer Pocket: Clipboard {
+    let held: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    fn put(text: str) -> bool { held.with_mutex { mut h => h = text.clone() }; true }
+    fn take() -> str { held.with_mutex { mut h => h.clone() } }
+}
+
+fn ten(c: str) -> f32 { let _ = c; 10.0 }
+
+fn hit(mut e: Editor, width: f32, k: ui.KeyIn, mods: ui.Mods) needs { Clipboard } {
+    if key(e, arrange(e.text, width, ten), k, mods) is .Some(act) { edit(mut e, act) }
+}
+
+fn plain() -> ui.Mods { ui.Mods {} }
+
+fn held() -> ui.Mods { ui.Mods { cmd: true } }
+
+test "lines break at spaces, and words that are too long break anywhere" {
+    let text = "one two three\nabcdefghijkl é"
+    let l = arrange(text, 80.0, ten)
+    let rows: Vec<str> = []
+    for r in l.rows { rows.push(text[r.0..r.1].clone()) }
+    assert std.text.join(rows, "|") == "one two |three|abcdefgh|ijkl é"
+    assert l.x(8) == 0.0 && l.x(13) == 50.0 && l.x(14) == 0.0 && l.x(text.len()) == 60.0
+    assert l.row(7) == 0 && l.row(8) == 1 && l.row(13) == 1 && l.row(14) == 2
+    // A click past the end of a broken line stays on that line.
+    assert l.at(text, 0, 500.0) == 7 && l.at(text, 1, 500.0) == 13 && l.at(text, 1, 14.0) == 9 && l.at(text, 1, 16.0) == 10
+    assert arrange("", 80.0, ten).rows.len() == 1
+}
+
+test "keys move the caret and change the text" {
+    provide { Pocket, Panel } {
+        let e = Editor.new("one two three\nfour")
+        hit(mut e, 80.0, .End, plain())
+        assert e.at.caret == 7
+        hit(mut e, 80.0, .Down, plain())
+        assert e.at.caret == 13
+        hit(mut e, 80.0, .Down, plain())
+        // The line is shorter, but the caret remembers how far right it was.
+        assert e.at.caret == 18
+        hit(mut e, 80.0, .Up, plain())
+        assert e.at.caret == 13
+        hit(mut e, 80.0, .Home, plain())
+        assert e.at.caret == 8
+        hit(mut e, 80.0, .Right, ui.Mods { cmd: true, shift: true })
+        assert e.selected().trim() == "three"
+        hit(mut e, 80.0, .Char { ch: 'x' }, held())
+        assert e.text.starts_with("one two ") && !e.text.contains("three")
+        hit(mut e, 80.0, .Home, held())
+        hit(mut e, 80.0, .Char { ch: 'v' }, held())
+        assert e.text.starts_with("three")
+        hit(mut e, 80.0, .Char { ch: 'z' }, held())
+        hit(mut e, 80.0, .Char { ch: 'z' }, held())
+        assert e.text == "one two three\nfour"
+        hit(mut e, 80.0, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+        assert !e.text.contains("three")
+        assert key(e, arrange(e.text, 80.0, ten), .Escape, plain()).is_none()
+    }
+}
+
+test "typing is undone a word at a time" {
+    provide { Pocket, Panel } {
+        let e = Editor.new("")
+        for c in ["H", "i", " ", "y", "o", "u"] { edit(mut e, .Type(c.clone())) }
+        assert e.text == "Hi you"
+        edit(mut e, .Undo)
+        assert e.text == "Hi"
+        edit(mut e, .Undo)
+        assert e.text == ""
+        edit(mut e, .Redo)
+        edit(mut e, .Redo)
+        assert e.text == "Hi you" && e.at.caret == 6
+        edit(mut e, .Undo)
+        edit(mut e, .Type("!"))
+        edit(mut e, .Redo)
+        assert e.text == "Hi!"
+    }
+}
+
+test "Enter goes on with a list, and marks go around words" {
+    provide { Pocket, Panel } {
+        let e = Editor.new("- one")
+        edit(mut e, .Select { at: caret(5) })
+        edit(mut e, .Enter)
+        edit(mut e, .Type("two"))
+        edit(mut e, .Enter)
+        edit(mut e, .Enter)
+        assert e.text == "- one\n- two\n"
+        edit(mut e, .Type("9. [x] a"))
+        e = Editor.new("  9. a")
+        edit(mut e, .Select { at: caret(6) })
+        edit(mut e, .Enter)
+        assert e.text == "  9. a\n  10. "
+        e = Editor.new("- [x] a")
+        edit(mut e, .Select { at: caret(7) })
+        edit(mut e, .Enter)
+        assert e.text == "- [x] a\n- [ ] "
+        e = Editor.new("a word")
+        edit(mut e, .Select { at: ui.doc.Selection { anchor: 2, caret: 6 } })
+        edit(mut e, .Around("**"))
+        assert e.text == "a **word**" && e.selected() == "word"
+        edit(mut e, .Around("**"))
+        assert e.text == "a word" && e.selected() == "word"
+        e = Editor.new("2024 was good")
+        edit(mut e, .Select { at: caret(13) })
+        edit(mut e, .Enter)
+        assert e.text == "2024 was good\n"
+    }
+}

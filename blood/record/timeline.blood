@@ -1,0 +1,56 @@
+/// Turns what the two devices deliver into one recording.
+/// Port of `AudioCapture` and the mixing half of `AudioPipeline` in `audio/pipeline.rs`.
+namespace meetily.record
+
+pub struct Timeline {
+    priv buffer: meetily.audio.AlignedBuffer
+    priv rumble: meetily.audio.HighPassFilter
+    priv loudness: meetily.audio.LoudnessNormalizer
+    /// Monotonic time the recording began.
+    pub start_ns: u64
+    /// Time spent paused so far. The recording skips it.
+    pub paused_ns: u64 = 0
+}
+
+pub fn Timeline.new(start_ns: u64) -> Timeline {
+    Timeline {
+        buffer: meetily.audio.AlignedBuffer.new(SAMPLE_RATE)
+        rumble: meetily.audio.HighPassFilter.new(SAMPLE_RATE, 80.0)
+        loudness: meetily.audio.LoudnessNormalizer.new(SAMPLE_RATE)
+        start_ns
+    }
+}
+
+/// Forgets the last microphone's loudness. Call when another one takes over.
+pub fn Timeline.new_microphone(mut t: Timeline) {
+    t.rumble.reset()
+    t.loudness = meetily.audio.LoudnessNormalizer.new(SAMPLE_RATE)
+}
+
+pub fn Timeline.add(mut t: Timeline, source: meetily.audio.Source, channels: u64, chunk: Chunk) {
+    let position = samples_in(std.num.max(chunk.start_ns, t.start_ns) - t.start_ns) + chunk.first_frame
+    let skipped = samples_in(t.paused_ns)
+    let at = if position > skipped { position - skipped } else { 0 }
+    let mono = if channels > 1 { meetily.audio.to_mono(chunk.samples, channels) } else { chunk.samples.clone() }
+    if source is .Microphone {
+        // Rumble goes first so loudness doesn't count it. System sound stays as it is.
+        mono = t.rumble.process(mono)
+        mono = t.loudness.process(mono)
+    }
+    t.buffer.add(source, mono, at)
+}
+
+/// The next stretch of the recording, once both sources have reached it. `flush` doesn't wait.
+pub fn Timeline.next(mut t: Timeline, flush: bool) -> Option<meetily.audio.SourcePair> { t.buffer.next_window(flush) }
+
+priv fn samples_in(ns: u64) -> u64 { ns * 48 / 1_000_000 }
+
+/// How loud samples are, for a meter: 0 is silence (-60 dB or less) and 1 is full scale.
+pub fn level(samples: [f32]) -> f32 {
+    if samples.len() == 0 { return 0.0 }
+    let sum: f32 = 0.0
+    for x in samples { sum = sum + x * x }
+    let mean = sum / samples.len().to_f32()
+    if mean <= 0.000001 { return 0.0 }
+    std.num.min(1.0f32, 1.0 + 10.0 * std.f32.log10(mean) / 60.0)
+}

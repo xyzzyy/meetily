@@ -1,0 +1,89 @@
+/// The window's side of a recording.
+namespace meetily.app
+
+/// How often the window asks the other threads for news. Each time it is drawn again, which
+/// takes about 20 ms with a transcript of 1500 lines open.
+pub const TICK_MS: i64 = 200
+
+pub fn State.recording(s: State) -> bool { !(s.live.phase is .Idle) }
+
+/// Whether the window must keep asking for news.
+pub fn State.waits(s: State) -> bool { s.recording() || s.speech.shelf.download.is_some() || s.speech.voices.download.is_some() || s.writer.busy() || s.desk.now.work.is_some() || !s.desk.next.is_empty() || s.ask is .Recordings }
+
+priv fn begin(mut s: State) needs { meetily.record.Recording, std.sys.Clock } {
+    if s.recording() { return }
+    s.recorded = default_title()
+    meetily.record.Recording.order(.Start(meetily.record.Plan {
+        title: s.recorded.clone(), save_audio: s.choices.save_audio
+        microphone: if s.choices.microphone is .Some(d) { d.name.clone() } else { "" }
+        system: if s.choices.speakers is .Some(d) { d.name.clone() } else { "" }
+    }))
+    if s.choices.remind { s.notice = "Tell the others that you are recording. In many places the law asks for it." }
+    s.live = meetily.record.Recording.news()
+    s.said = []
+    s.cast.seen = []
+    s.open = .None
+}
+
+/// `Meeting 23 Dec 2026, 14:05`, in local time.
+priv fn default_title() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let at = try { std.time.local(now)? } catch { _ => std.time.utc(now) }
+    std.time.format_civil(at, "Meeting %d %b %Y, %H:%M")
+}
+
+/// A finished recording becomes a meeting and opens, unless a dialog is asking about the meeting
+/// that is open now.
+priv fn listen(mut s: State) needs { meetily.record.Recording, meetily.summarize.Reports, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    s.live = meetily.record.Recording.news()
+    for line in std.mem.replace(mut s.live.lines, []) { let new = just_said(mut s, line); s.said.push(move new) }
+    // The tray can stop a recording while the window asks whether to.
+    if !s.recording() && s.ask is .Leave { s.ask = .Nothing }
+    if !s.live.problem.is_empty() { s.problem = s.live.problem.clone() }
+    for done in std.mem.replace(mut s.live.saved, []) {
+        arrive(mut s, meetily.record.Saved { model: s.speech.shelf.model.clone(), ..done.clone() }, s.choices.again_always && s.speech.shelf.installed.contains(s.second_model()) && !done.lines.is_empty() && meetily.record.audio_in(done.folder).is_some())
+    }
+}
+
+/// Puts a new meeting in the list and opens it. With `again` a better transcript is on its way.
+priv fn arrive(mut s: State, done: meetily.record.Saved, again: bool) needs { meetily.summarize.Reports, sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        let id = keep(done)?
+        s.search.set("")
+        refresh(mut s)?
+        if s.ask is .Nothing && s.editing.is_none() { open(mut s, id)? }
+        if again { s.desk.next.push(Next { meeting: id.clone(), folder: done.folder.clone(), person: "" }) }
+        if s.writer.automatic && s.writer.ready() && !done.lines.is_empty() { if again { s.desk.to_summarize.push(id.clone()) } else { write(s, id)? } }
+    } catch { _ => s.problem = not_listed(done) }
+}
+
+/// Adds a finished recording to the meetings. Returns the meeting's id.
+pub fn keep(done: meetily.record.Saved) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let id = "meeting-${std.Uuid.v4()?}"
+    meetily.store.save(meetily.store.NewMeeting { id: id.clone(), title: done.title.clone(), created_at: done.created_at.clone(), folder_path: .Some(done.folder.clone()), lines: to_store(done.lines), named: named_in(done.lines) })?
+    if !done.model.is_empty() && !done.lines.is_empty() { meetily.store.prefer(own_model(id), done.model)? }
+    id
+}
+
+pub fn not_listed(done: meetily.record.Saved) -> str { "The recording is saved in ${done.folder}, but it couldn't be added to your meetings." }
+
+/// Shows a recording's folder in the file manager. Returns what went wrong, if anything.
+priv fn show_folder(path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !((try std.sys.Fs.exists(path)) is .Ok(true)) { return "The recording's folder is gone: $path" }
+    if hand_over(if std.os.windows() { path.replace("/", "\\") } else { path.clone() }) { "" } else { "Couldn't open the file manager. The recording is in $path" }
+}
+
+/// Opens a folder or a web page with the program that the user has for it.
+priv fn hand_over(what: str) -> bool needs { std.sys.Process } {
+    if std.os.windows() {
+        // Explorer takes a comma for the end of a name that has no quotes.
+        let explorer = std.sys.command("explorer")
+        explorer.raw_win_args = .Some("\"$what\"")
+        let shown: Option<std.sys.Output> = try std.sys.Process.run_status(explorer)
+        return shown.is_some()
+    }
+    // In the background, because some desktops keep `xdg-open` running until the folder is closed.
+    let script = r#"command -v xdg-open >/dev/null || exit 1; xdg-open "$1" >/dev/null 2>&1 &"#
+    let shown: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(["sh", "-c", script, "sh", what.clone()]))
+    shown.is_some()
+}

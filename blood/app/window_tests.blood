@@ -1,0 +1,293 @@
+/// Draws every screen into a hidden window. To time a database instead and save the pictures:
+/// MEETILY_DB=file MEETILY_PICTURES=folder app/linux.sh CHECKOUT measure
+namespace meetily.app
+
+const SAMPLES: u64 = 100
+
+struct Hidden { scene: ui.Scene<Msg>, window: ui.Window }
+
+fn hidden() -> Hidden needs { ui.WindowHost } {
+    let h = Hidden { scene: ui.Scene.open<Msg>(1024, 1100.0, 720.0), window: ui.Window.open(1100.0, 720.0, "Meetily", .Dark, .Headless {}) }
+    h.scene.prefer(.Instant)
+    h
+}
+
+/// A full redraw, waiting for the picture.
+fn frame(s: State, mut h: Hidden) needs { ui.WindowHost } {
+    let _ = h.window.set_theme(s.look())
+    h.scene.pending = .Rebuild(.Msg)
+    let kind = h.scene.step_host_with(s, mut h.window, meetily.view.window)
+    let _ = h.window.flush_offscreen(h.scene.slab.v.decl.bytes.view_of(), kind, false)
+}
+
+fn shot(s: State, mut h: Hidden, folder: str, name: str) needs { ui.WindowHost } {
+    for _ in 0..3 { frame(s, mut h) }
+    if !folder.is_empty() { assert h.window.screenshot("$folder/${name}.png") }
+}
+
+/// The open meeting, with a summary that mentions times.
+fn with_times(move open: Option<Open>) -> Option<Open> {
+    let .Some(o) = move open else { return .None }
+    let markdown = "# Costs\n\nThe costs went up a little, mostly because of the new servers. [00:12] Everybody expected that. [01:05-01:30]\n\n## Next steps\n\n- Ask for a better price [02:10], [03:15], [10:00], [12:40]\n- Look at it again in January\n"
+    .Some(Open { report: meetily.view.read_markdown(markdown), markdown, ..o })
+}
+
+/// The people in the open meeting, and the voice of one of them.
+fn speaker_screens(mut s: State, id: str, folder: str, mut h: Hidden) needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.transcribe.Models, meetily.summarize.Reports, ui.WindowHost, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { sql.Error } {
+    let open = s.open.take()
+    s.welcome = true
+    s.old = "/home/me/.local/share/com.meetily.ai"
+    shot(s, mut h, folder, "welcome")
+    s.welcome = false
+    s.open = move open
+    on(mut s, .Ask(.Speakers))
+    shot(s, mut h, folder, "speakers_get")
+    on(mut s, .Person(.Get))
+    on(mut s, .Tick)
+    let lines = meetily.store.transcript(id)?
+    let print = Vec.filled<f32>(meetily.voices.WIDTH, 0.1)
+    meetily.store.learn("voice-1", "Ann", id, "speaker-1", print, 42.0)?
+    meetily.store.learn("voice-1", "Ann", "gone", "speaker-3", print, 12.0)?
+    meetily.store.learn("voice-2", "Bo", id, "speaker-2", print, 9.0)?
+    let who = [("speaker-1", "Ann"), ("speaker-1", "Ann"), ("speaker-2", "Speaker 2"), ("speaker-3", "Speaker 3"), ("several", "")]
+    let named: Vec<meetily.store.Named> = []
+    for i in [0u64, 2, 3] { named.push(meetily.store.Named { id: who[i].0.clone(), name: who[i].1.clone() }) }
+    let by: Vec<meetily.store.Line> = []
+    for i in 0..lines.len() { by.push(meetily.store.Line { speaker: who[i % 5].0.clone(), ..lines[i].clone() }) }
+    assert meetily.store.save_speakers(id, by, named)?
+    on(mut s, .Person(.Enable))
+    on(mut s, .Person(.Enable))
+    shot(s, mut h, folder, "speakers")
+    on(mut s, .Person(.Voice("voice-1")))
+    shot(s, mut h, folder, "voice")
+    on(mut s, .Person(.Voice("")))
+    on(mut s, .Ask(.Nothing))
+    on(mut s, .Open(id.clone()))
+    shot(s, mut h, folder, "named")
+    on(mut s, .Ask(.People))
+    shot(s, mut h, folder, "people")
+    on(mut s, .Person(.Meet("speaker-1")))
+    shot(s, mut h, folder, "person")
+    on(mut s, .Ask(.Nothing))
+    on(mut s, .Person(.Correct))
+    on(mut s, .Person(.Pick(0)))
+    shot(s, mut h, folder, "correcting")
+    on(mut s, .Ask(.Lines))
+    shot(s, mut h, folder, "givers")
+    on(mut s, .Ask(.Nothing))
+    on(mut s, .Person(.Correct))
+    // As it was, for the next measurement.
+    assert meetily.store.save_speakers(id, lines, [])?
+    meetily.store.forget_voice("voice-1")?
+    meetily.store.forget_voice("voice-2")?
+    on(mut s, .Open(id.clone()))
+    assert s.problem == ""
+}
+
+fn screens(mut s: State, id: str, words: str, folder: str, mut h: Hidden) needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.transcribe.Models, Script, PenScript, ReadScript, meetily.summarize.Reports, ui.WindowHost, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { sql.Error } {
+    shot(s, mut h, folder, "home")
+    on(mut s, .Open(id.clone()))
+    shot(s, mut h, folder, "meeting")
+    speaker_screens(mut s, id, folder, mut h)?
+    s.open = with_times(move s.open.take())
+    on(mut s, .Jump(65))
+    s.copied = .Some(.Transcript)
+    shot(s, mut h, folder, "times")
+    on(mut s, .Report(.Edit))
+    on(mut s, .Edit(.Focus(true)))
+    on(mut s, .Edit(.Select { at: ui.doc.Selection { anchor: 40, caret: 190 } }))
+    shot(s, mut h, folder, "editing")
+    on(mut s, .Report(.Discard))
+    on(mut s, .Ask(.Rename))
+    shot(s, mut h, folder, "rename")
+    on(mut s, .Ask(.Delete))
+    shot(s, mut h, folder, "delete")
+    on(mut s, .Ask(.Again))
+    shot(s, mut h, folder, "again")
+    on(mut s, .Ask(.Import))
+    s.desk.path.set("/home/me/Music/Call with Ann.m4a")
+    s.desk.name.set("Call with Ann")
+    shot(s, mut h, folder, "import")
+    on(mut s, .Ask(.Nothing))
+    ReadScript.finish(meetily.files.Status { work: .Some(meetily.files.Work { title: "Call with Ann", stage: .Listening, done: 0.42 }) })
+    on(mut s, .Tick)
+    s.notice = "The new transcript has no words at [01:05], where the old one had some. “Compare” shows both, and can bring the old one back."
+    shot(s, mut h, folder, "importing")
+    ReadScript.finish(meetily.files.Status {})
+    on(mut s, .Tick)
+    s.notice = ""
+    let changes = compare("The costs went up a little. We should ask for a better price, and look at it again in January.", "The costs went up by a third. We should ask them for a better price, and look at it again in January.")
+    changes.now.model = "cohere-transcribe-2-nano-q8_0"
+    s.changes = .Some(move changes)
+    shot(s, mut h, folder, "comparing")
+    s.changes = .None
+    on(mut s, .Ask(.General))
+    shot(s, mut h, folder, "general")
+    let mic = meetily.record.Device { name: "usb", label: "USB Microphone" }
+    let speakers = meetily.record.Device { name: "hdmi", label: "HDMI Audio" }
+    Script.report(meetily.record.Status { microphones: [meetily.record.Device { name: "desk", label: "Built-in Audio Analog Stereo" }, mic.clone()], speakers: [meetily.record.Device { name: "out", label: "Built-in Audio Analog Stereo" }] })
+    on(mut s, .Ask(.Recordings))
+    on(mut s, .Choose(.Theme(.Light)))
+    on(mut s, .Choose(.Microphone(.Some(move mic))))
+    on(mut s, .Choose(.Speakers(.Some(move speakers))))
+    on(mut s, .Tick)
+    shot(s, mut h, folder, "devices")
+    on(mut s, .Ask(.Nothing))
+    shot(s, mut h, folder, "light")
+    on(mut s, .Choose(.Theme(.System)))
+    on(mut s, .Ask(.Summary))
+    shot(s, mut h, folder, "summary")
+    on(mut s, .Summary(.Page(.Provider)))
+    on(mut s, .Model(.Summary, .Get("qwen3.5:2b")))
+    shot(s, mut h, folder, "summary_models")
+    on(mut s, .Summary(.Provider(.Ollama)))
+    shot(s, mut h, folder, "summary_ollama")
+    on(mut s, .Summary(.Provider(.Claude)))
+    shot(s, mut h, folder, "summary_claude")
+    on(mut s, .Summary(.Provider(.Custom)))
+    s.writer.address.set("http://box/v1")
+    s.writer.model.set("m2")
+    s.writer.works = true
+    shot(s, mut h, folder, "summary_custom")
+    on(mut s, .Summary(.Page(.Template)))
+    shot(s, mut h, folder, "summary_templates")
+    on(mut s, .Summary(.Page(.Language)))
+    shot(s, mut h, folder, "summary_languages")
+    on(mut s, .Ask(.Nothing))
+    on(mut s, .Summary(.Provider(.Local)))
+    PenScript.tell(meetily.summarize.Status {
+        shelf: with_model().shelf
+        writing: [meetily.summarize.Progress { meeting: id.clone(), step: .Some(.Writing), text: "# Costs\n\n**Summary**\n\nThe costs went up a little, mostly because of the" }]
+    })
+    on(mut s, .Tick)
+    shot(s, mut h, folder, "writing")
+    PenScript.tell(meetily.summarize.Status {})
+    on(mut s, .Tick)
+    s.search.set(words)
+    on(mut s, .Search(ui.FieldChange { operation: .Select, selection: ui.FieldSelection {} }))
+    shot(s, mut h, folder, "search")
+    assert s.problem == "" && !s.shown.is_empty()
+    on(mut s, .Record)
+    Script.report(meetily.record.Status {
+        phase: .Recording, seconds: 754.0
+        microphone: meetily.record.Meter { label: "USB Microphone", level: 0.7 }, system: meetily.record.Meter { label: "Built-in Audio Analog Stereo", level: 0.4 }
+    })
+    on(mut s, .Tick)
+    assert s.open.is_none()
+    shot(s, mut h, folder, "listening")
+    Script.report(meetily.record.Status {
+        phase: .Recording, seconds: 754.0, waiting: 1
+        lines: talkers()
+        microphone: meetily.record.Meter { label: "USB Microphone", level: 0.7 }, system: meetily.record.Meter { label: "Built-in Audio Analog Stereo", level: 0.4 }
+    })
+    on(mut s, .Tick)
+    shot(s, mut h, folder, "recording")
+    on(mut s, .Ask(.Speech))
+    shot(s, mut h, folder, "transcription")
+    on(mut s, .Model(.Speech, .Get("cohere-transcribe-2-q5_k")))
+    on(mut s, .Languages)
+    shot(s, mut h, folder, "languages")
+    on(mut s, .Languages)
+    on(mut s, .Family(2))
+    shot(s, mut h, folder, "whisper")
+    on(mut s, .Ask(.Nothing))
+    Script.report(meetily.record.Status {
+        phase: .Paused, seconds: 755.0, notice: "Microphone disconnected. Looking for another one.", warning: true
+        system: meetily.record.Meter { label: "Built-in Audio Analog Stereo", level: 0.0 }
+    })
+    on(mut s, .Tick)
+    shot(s, mut h, folder, "paused")
+    on(mut s, .Leave)
+    shot(s, mut h, folder, "leave")
+}
+
+test "every screen draws" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        if ui.host_capabilities().is_empty() { return }
+        let s = sample()?
+        let h = hidden()
+        defer h.window.close()
+        screens(mut s, "a", "costs", "", mut h)?
+    }
+}
+
+fn median(times: Vec<u64>) -> str {
+    let all = times.clone()
+    all.sort()
+    "median ${all[SAMPLES / 2] / 1000} us, p95 ${all[SAMPLES * 95 / 100] / 1000} us"
+}
+
+test "measure a database" {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let path = std.sys.Env.var("MEETILY_DB") ?? ""
+        if path.is_empty() { return }
+        let folder = std.sys.Env.var("MEETILY_PICTURES") ?? ""
+        let words = "faster search"
+        provide { sql.sqlite.Open(path, .{}) } {
+            meetily.store.prepare()?
+            let id = meetily.store.meetings()?[0].id.clone()
+            let (list, load, search, build, scroll, draw): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [], [], [])
+            for _ in 0..SAMPLES {
+                let a = std.perf.now_ns()
+                let _ = meetily.store.meetings()?
+                let b = std.perf.now_ns()
+                let _ = meetily.store.transcript(id)?
+                let c = std.perf.now_ns()
+                let _ = meetily.store.search(words)?
+                list.push(b - a)
+                load.push(c - b)
+                search.push(std.perf.now_ns() - c)
+            }
+            let s = start("", "/recordings")
+            let h = hidden()
+            defer h.window.close()
+            assert h.window.is_open()
+            on(mut s, .Open(id.clone()))
+            frame(s, mut h)
+            for _ in 0..SAMPLES {
+                h.scene.pending = .Rebuild(.Msg)
+                let a = std.perf.now_ns()
+                let kind = h.scene.step_host_with(s, mut h.window, meetily.view.window)
+                let b = std.perf.now_ns()
+                let _ = h.window.flush_offscreen(h.scene.slab.v.decl.bytes.view_of(), kind, false)
+                build.push(b - a)
+                draw.push(std.perf.now_ns() - b)
+            }
+            for _ in 0..SAMPLES {
+                let a = std.perf.now_ns()
+                h.scene.input_with(mut s, .Wheel { x: 400.0, y: 400.0, dy: 40.0 }, meetily.view.window) { mut s, move msg, move cmds => on(mut s, move msg); move cmds }
+                let kind = h.scene.step_host_with(s, mut h.window, meetily.view.window)
+                scroll.push(std.perf.now_ns() - a)
+                let _ = h.window.flush_offscreen(h.scene.slab.v.decl.bytes.view_of(), kind, false)
+            }
+            if !folder.is_empty() { assert h.window.screenshot("$folder/scrolled.png") }
+            std.sys.Stdio.eprintln("list meetings: ${median(list)}")
+            std.sys.Stdio.eprintln("load transcript, ${meetily.store.transcript(id)?.len()} lines: ${median(load)}")
+            std.sys.Stdio.eprintln("search transcripts: ${median(search)}")
+            std.sys.Stdio.eprintln("rebuild the window with it open: ${median(build)}")
+            std.sys.Stdio.eprintln("scroll it: ${median(scroll)}")
+            std.sys.Stdio.eprintln("render that frame: ${median(draw)}")
+            // Its transcript beside one with every tenth word missing.
+            let now = flowing(meetily.store.transcript(id)?)
+            let before = ""
+            let n: u64 = 0
+            for word in now.split(" ") { n += 1; if n % 10 > 0 { before.push(word); before.push(" ") } }
+            let a = std.perf.now_ns()
+            s.changes = .Some(compare(before, now))
+            std.sys.Stdio.eprintln("compare $n words: ${(std.perf.now_ns() - a) / 1000} us")
+            build = []
+            for _ in 0..SAMPLES {
+                h.scene.pending = .Rebuild(.Msg)
+                let a = std.perf.now_ns()
+                let kind = h.scene.step_host_with(s, mut h.window, meetily.view.window)
+                build.push(std.perf.now_ns() - a)
+                let _ = h.window.flush_offscreen(h.scene.slab.v.decl.bytes.view_of(), kind, false)
+            }
+            std.sys.Stdio.eprintln("rebuild the window with both: ${median(build)}")
+            shot(s, mut h, folder, "changes")
+            s.changes = .None
+            s.open = .None
+            screens(mut s, id, words, folder, mut h)?
+        }
+    }
+}
