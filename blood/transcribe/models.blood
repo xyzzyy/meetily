@@ -1,10 +1,11 @@
-/// Models that turn speech into text, and CrispASR, the engine that runs all of them. The engine,
-/// Cohere's and Whisper's files are the ones that the Rust app pins. It runs Parakeet and FUN-ASR
-/// with engines of their own, so those come from other conversions of the same models here.
+/// Models that turn speech into text, and CrispASR, the engine that runs all of them but Nemotron.
+/// The engine, Cohere's and Whisper's files are the ones that the Rust app pins. It runs Parakeet
+/// and FUN-ASR with engines of their own, so those come from other conversions of the same models
+/// here. Nemotron, on macOS only, runs in NVIDIA's NeMo-Speech.cpp with the files the Rust app pins.
 namespace meetily.transcribe
 
 /// Everything in `root`. With `graphics`, the engine runs on the graphics card.
-pub fn library(root: str, graphics: bool) -> meetily.local.Library { meetily.local.Library { root: root.clone(), runtime: .Some(if std.os.windows() { windows_runtime(graphics) } else { runtime() }), models: models() } }
+pub fn library(root: str, graphics: bool) -> meetily.local.Library { meetily.local.Library { root: root.clone(), runtime: .Some(if std.os.windows() { windows_runtime(graphics) } else if std.os.macos() { mac_runtime() } else { runtime() }), models: models() } }
 
 /// What the version of an engine for graphics cards ends with.
 const ON_CARD: str = "-vulkan"
@@ -23,6 +24,20 @@ priv fn windows_runtime(graphics: bool) -> meetily.local.Runtime {
     }
 }
 
+/// For Apple Silicon. It runs on the graphics through Metal.
+priv fn mac_runtime() -> meetily.local.Runtime {
+    meetily.local.Runtime {
+        version: "0.8.59"
+        folder: "crispasr-macos-arm64"
+        program: "crispasr"
+        archive: meetily.local.Pinned {
+            url: "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.59/crispasr-macos-arm64.tar.gz"
+            bytes: 19_361_740
+            sha256: "ca9f6356d01b288672d8ab2c7ecedbd8b7e87f2ed03ea31ed1aed735652dba08"
+        }
+    }
+}
+
 priv fn runtime() -> meetily.local.Runtime {
     meetily.local.Runtime {
         version: "0.8.59"
@@ -36,7 +51,53 @@ priv fn runtime() -> meetily.local.Runtime {
     }
 }
 
+/// NVIDIA's NeMo-Speech.cpp v0.3.0 for Metal, its first release that runs Nemotron 3.5 Transcribe.
+priv fn nemo_runtime() -> meetily.local.Runtime {
+    meetily.local.Runtime {
+        version: "0.3.0"
+        folder: "nemo-speech-0.3.0-macos-aarch64-metal"
+        program: "bin/nemo-speech"
+        place: "nemo-speech"
+        archive: meetily.local.Pinned {
+            url: "https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.0/nemo-speech-0.3.0-macos-aarch64-metal.tar.gz"
+            bytes: 7_239_335
+            sha256: "2b972ed8b5dba07492212acf8cb75cbf34ecb141198ffa1997febe84b7c4d9ed"
+        }
+    }
+}
+
+/// Nemotron 3.5 Transcribe 30B-A4B in AtomicChat's conversion, at the revision that the Rust app pins.
+/// Both decoders use one encoder, which also holds the speaker branch and the timestamp head. The
+/// decoder names the encoder, so both keep their names. The weights are under NVIDIA's OpenMDW 1.1.
+priv fn nemotron() -> Vec<meetily.local.Model> {
+    let at = "https://huggingface.co/AtomicChat/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF/resolve/dbd06c5cad7a2f33c8e06be2fb3ef814dbd9aa59"
+    let encoder = meetily.local.Pinned { url: "$at/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-Encoder-F16.gguf", bytes: 1_670_410_080, sha256: "4221029c8a565c4a80c507ffa760c716e595acf663f9f4273ce69910050e7ba2" }
+    let q2 = "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-AD-Q2_0_M.gguf"
+    let iq4 = "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-AD-IQ4_NL.gguf"
+    [
+        meetily.local.Model {
+            id: "nemotron-3.5-transcribe-q2_0_m", name: "Nemotron 3.5 Transcribe"
+            about: "Very accurate, in 40 languages. Needs 24 GB of memory or more."
+            file: meetily.local.Pinned { url: "$at/$q2", bytes: 13_572_208_800, sha256: "764dc3aedbc800a96346e188d74f56fc4d0932299e4771df1bc2e1c952ceed81" }
+            with: [encoder.clone()], saved_as: q2.clone(), runtime: .Some(nemo_runtime())
+        }
+        meetily.local.Model {
+            id: "nemotron-3.5-transcribe-iq4_nl", name: "Nemotron 3.5 Transcribe, high precision"
+            about: "Very accurate, in 40 languages. Needs 32 GB of memory or more."
+            file: meetily.local.Pinned { url: "$at/$iq4", bytes: 19_678_656_672, sha256: "0c47d4ab6c783e7606ec03714b354fab0b2052027a7ea1991e7e2d3009c345ad" }
+            with: [encoder.clone()], saved_as: iq4.clone(), runtime: .Some(nemo_runtime())
+        }
+    ]
+}
+
+/// All models for this system.
 pub fn models() -> Vec<meetily.local.Model> {
+    let all = crisp_models()
+    if std.os.macos() { all.append_move(nemotron()) }
+    all
+}
+
+priv fn crisp_models() -> Vec<meetily.local.Model> {
     let nano = "https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/e6ea048e799a67d0d41085ccb48d72f34a6aaecb"
     let full = "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/22225efed010d41d55c7b6e188111088fab07be4"
     let parakeet3 = "https://huggingface.co/cstr/parakeet-tdt-0.6b-v3-GGUF/resolve/dff69b0e675921ffd5a6133f5fbe2aac690d3ec3"
@@ -149,11 +210,17 @@ pub fn models() -> Vec<meetily.local.Model> {
 
 /// Models that work alike.
 @derive(Eq)
-pub enum Family { Cohere, Parakeet, Whisper, FunAsr }
+pub enum Family { Cohere, Parakeet, Whisper, FunAsr, Nemotron }
 
-pub const FAMILIES: [(Family, str); 4] = [(.Cohere, "Cohere"), (.Parakeet, "Parakeet"), (.Whisper, "Whisper"), (.FunAsr, "FUN-ASR")]
+/// The families on this system, with their names.
+pub fn families() -> Vec<(Family, str)> {
+    let all: Vec<(Family, str)> = [(.Cohere, "Cohere"), (.Parakeet, "Parakeet"), (.Whisper, "Whisper"), (.FunAsr, "FUN-ASR")]
+    if std.os.macos() { all.push((.Nemotron, "Nemotron")) }
+    all
+}
 
 pub fn family(model: str) -> Family {
+    if model.starts_with("nemotron-") { return .Nemotron }
     if model.starts_with("whisper-") { return .Whisper }
     if model.starts_with("parakeet-") { return .Parakeet }
     if model.starts_with("funasr-") { .FunAsr } else { .Cohere }
@@ -161,7 +228,7 @@ pub fn family(model: str) -> Family {
 
 /// What the engine calls it.
 fn Family.backend(f: Family) -> str {
-    match f { .Cohere => "cohere_v2", .Parakeet => "parakeet", .Whisper => "whisper", .FunAsr => "funasr" }
+    match f { .Cohere => "cohere_v2", .Parakeet => "parakeet", .Whisper => "whisper", .FunAsr => "funasr", .Nemotron => "nemotron" }
 }
 
 /// Lets the model decide which language it hears.
@@ -179,6 +246,7 @@ pub fn speaks(model: str, code: str) -> bool {
         .Parakeet => false
         .Whisper => known
         .FunAsr => code == "en" || code == "ja" || code == "zh"
+        .Nemotron => NEMOTRON.any({ c => c == code })
     }
 }
 
@@ -186,6 +254,12 @@ pub fn speaks(model: str, code: str) -> bool {
 pub fn heard_as(model: str, code: str) -> str { if speaks(model, code) { code.clone() } else { ANY } }
 
 priv const COHERE: [str; 14] = ["ar", "zh", "nl", "en", "fr", "de", "el", "it", "ja", "ko", "pl", "pt", "es", "vi"]
+
+/// The codes in NeMo-Speech.cpp v0.3.0 `salm_policy.cpp::language_names` that `LANGUAGES` has.
+priv const NEMOTRON: [str; 41] = [
+    "en", "ar", "zh", "fr", "de", "hi", "it", "ja", "es", "ko", "pt", "ru", "th", "hy", "nn", "no", "bg", "hr", "cs", "da", "nl"
+    "et", "fi", "el", "he", "hu", "id", "lv", "lt", "mt", "ta", "bn", "pl", "ro", "sk", "sl", "sv", "tr", "tl", "uk", "vi"
+]
 
 /// What can be spoken, by code and name.
 pub const LANGUAGES: [(str, str); 46] = [

@@ -25,8 +25,8 @@ pub fn show(move start: State, window: std.sync.Shared<std.sync.Mutex<u64>>) -> 
     // The tray keeps the app alive without a window.
     r.set_quit_policy(.Explicit)
     // Windows has nothing like `Shell.fd` to wait for the desktop with. So the loop looks for news
-    // from the desktop itself, whenever it wakes.
-    r.set_idle_wait_ms(DESKTOP_MS)
+    // from the desktop itself, whenever it wakes. On a Mac the desktop wakes the loop when it has news.
+    r.set_idle_wait_ms(if std.os.macos() { MAC_DESKTOP_MS } else { DESKTOP_MS })
     let s = move start
     let _ = hear(mut s)
     announce(mut s)
@@ -77,6 +77,8 @@ pub fn show(move start: State, window: std.sync.Shared<std.sync.Mutex<u64>>) -> 
 
 /// How long the desktop may wait for an answer.
 priv const DESKTOP_MS: u64 = 50
+/// The same on a Mac, where it matters only if a wake from the desktop goes missing.
+priv const MAC_DESKTOP_MS: u64 = 1000
 
 priv fn windows(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if s.waits() { sh.every("news", std.time.millis(TICK_MS), .Tick) }

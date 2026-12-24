@@ -7,6 +7,7 @@ Package {
     ffi: Ffi {
         symbols: ["meetily_silero_*"]
         linux: Link { c_sources: ["silero.c"], c_flags: ["-std=gnu2x", "-Wall", "-Wextra"], libs: [] }
+        macos: Link { c_sources: ["silero.c"], c_flags: ["-std=c23", "-Wall", "-Wextra"], libs: [] }
         windows: Link { c_sources: ["silero.c"], c_flags: ["-std=c23", "-Wall", "-Wextra"], libs: [] }
     }
 }

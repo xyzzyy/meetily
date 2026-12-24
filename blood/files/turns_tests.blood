@@ -1,0 +1,42 @@
+namespace meetily.files
+
+priv fn word(text: str, start: f64, end: f64) -> meetily.transcribe.Word { meetily.transcribe.Word { text: text.clone(), start, end } }
+
+test "turns become windows, and overlaps windows of their own" {
+    let w = windows([("a", 0.0, 4.0), ("b", 3.0, 6.0), ("a", 6.0, 8.0), ("bad", 9.0, 9.0)])
+    assert w.len() == 4
+    assert w[0] == Window { start: 0.0, end: 3.0, speaker: "a", candidates: ["a"] }
+    assert w[1].speaker.is_empty() && w[1].candidates == ["a", "b"] && w[1].key() == "overlap:a,b"
+    assert w[2] == Window { start: 4.0, end: 6.0, speaker: "b", candidates: ["b"] }
+    assert w[3].speaker == "a" && w[3].end == 8.0
+    assert windows([]).is_empty()
+}
+
+test "a word belongs to the window that it overlaps most" {
+    let w = windows([("a", 0.0, 2.0), ("b", 2.0, 5.0)])
+    assert key_at(w, 1.5, 2.2) == "a"
+    assert key_at(w, 1.9, 2.5) == "b"
+    assert key_at(w, 5.5, 6.0) == "b"
+    assert key_at(w, 6.5, 7.0) == ""
+}
+
+test "a line is divided where the speaker changes" {
+    let w = windows([("a", 0.0, 2.0), ("b", 2.0, 9.0)])
+    let words: Vec<meetily.transcribe.Word> = [word(" Yes", 0.2, 0.5), word(" I", 0.6, 0.7), word(" agree", 0.8, 1.5), word(" but", 2.1, 2.3), word(" not", 2.4, 2.6), word(" now.", 2.7, 3.0), word(" Later", 3.2, 3.6)]
+    let r = rows(words, w, LIMITS)
+    assert r.len() == 3
+    assert r[0] == Row { text: "Yes I agree", start: 0.2, end: 1.5, key: "a" }
+    assert r[1] == Row { text: "but not now.", start: 2.1, end: 3.0, key: "b" }
+    assert r[2].text == "Later"
+    assert speakers_in(r) == ["a", "b"]
+}
+
+test "a line also ends at a long pause, and when it grows too long" {
+    let w = windows([("a", 0.0, 60.0)])
+    let paused = rows([word(" one", 0.0, 0.5), word(" two", 0.8, 1.0), word(" three", 2.0, 2.4)], w, LIMITS)
+    assert paused.len() == 2 && paused[0].text == "one two"
+    assert rows([word(" one", 0.0, 0.5), word(" two", 0.8, 1.0), word(" three", 2.0, 2.4)], w, NEMOTRON_LIMITS).len() == 1
+    let long: Vec<meetily.transcribe.Word> = []
+    for i in 0u64..20 { long.push(word(" go", i.to_f64() * 0.5, i.to_f64() * 0.5 + 0.4)) }
+    assert rows(long, w, LIMITS).len() == 2
+}

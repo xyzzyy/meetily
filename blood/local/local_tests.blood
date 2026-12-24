@@ -24,7 +24,7 @@ fn supplies(dir: str) -> Library needs { std.sys.Process } {
     let script = r#"
 cd "$1" && mkdir pack && printf '#!/bin/sh\necho engine\n' > pack/engine && chmod +x pack/engine
 tar -czf pack.tar.gz pack && head -c 3000000 /dev/zero | tr '\0' 'x' > model.bin
-for f in pack.tar.gz model.bin; do stat -c %s $f; sha256sum $f | cut -d' ' -f1; done"#
+for f in pack.tar.gz model.bin; do wc -c < $f | tr -d ' '; { sha256sum $f 2>/dev/null || shasum -a 256 $f; } | cut -d' ' -f1; done"#
     let facts: Vec<str> = []
     for line in sh(script, dir).split("\n") { facts.push(line.clone()) }
     let archive = Pinned { url: "file://$dir/pack.tar.gz", bytes: std.num.parse_u64(facts[0]) ?? 0, sha256: facts[1].clone() }
@@ -119,4 +119,43 @@ test "a shelf keeps to models that are there" {
     assert s.news().problem == "No space" && s.news().problem == ""
     s.forget("a")
     assert s.model == ""
+}
+
+/// Two models with an engine of their own that share a file, as Nemotron's decoders share the encoder.
+fn sharing(dir: str) -> Library needs { std.sys.Process } {
+    let l = supplies(dir)
+    let script = r#"
+cd "$1" && head -c 2000 /dev/zero | tr '\0' 'y' > shared.bin && head -c 1000 /dev/zero | tr '\0' 'z' > second.bin
+for f in shared.bin second.bin; do { sha256sum $f 2>/dev/null || shasum -a 256 $f; } | cut -d' ' -f1; done"#
+    let facts: Vec<str> = []
+    for line in sh(script, dir).split("\n") { facts.push(line.clone()) }
+    let shared = Pinned { url: "file://$dir/shared.bin", bytes: 2000, sha256: facts[0].clone() }
+    let own = Runtime { place: "other", ..l.runtime.clone() ?? Runtime { version: "", folder: "", program: "", archive: Pinned { url: "", bytes: 0, sha256: "" } } }
+    let first = Model { with: [shared.clone()], saved_as: "First Name.gguf", runtime: .Some(own.clone()), ..l.models[0].clone() }
+    let second = Model { id: "second", name: "Second", about: "", file: Pinned { url: "file://$dir/second.bin", bytes: 1000, sha256: facts[1].clone() }, with: [shared.clone()], runtime: .Some(own.clone()) }
+    Library { models: [first, second], runtime: .None, ..l }
+}
+
+test "models can share files and have an engine of their own" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        in_folder("sharing") { dir =>
+            let l = sharing(dir)
+            let first = l.models[0].clone()
+            let second = l.models[1].clone()
+            assert first.bytes() == first.file.bytes + 2000
+            let last: (u64, u64) = (0, 0)
+            let done: Option<()> = try l.install(first) { done, total => last = (done, total); true }
+            assert done.is_some() && l.has(first) && !l.has(second)
+            assert last.1 == first.bytes() + pack(supplies(dir)).bytes
+            assert l.engine_of(first.id) == "${l.root}/other/engine" && sh("\"$1\"/other/engine", l.root) == "engine"
+            assert sh("cd \"$1\" && ls gguf", l.root) == "First Name.gguf\nshared.bin"
+            let again: Option<()> = try l.install(second) { _, _ => true }
+            assert again.is_some() && l.has(second)
+            // The shared file and the engine stay for the other model.
+            l.remove(first.id)
+            assert !l.has(first) && l.has(second)
+            l.remove(second.id)
+            assert sh("ls -A \"$1\"; ls -A \"$1\"/gguf", l.root) == "gguf"
+        }
+    }
 }

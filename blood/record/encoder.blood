@@ -23,8 +23,14 @@ pub struct Encoder {
 /// The FFmpeg that came with the app, or else the one that is installed.
 pub fn ffmpeg_path() -> str needs { std.sys.Fs, std.sys.Process } {
     let own = try { std.path.join(std.path.parent(std.sys.Process.self_path()?.replace("\\", "/")) ?? ".", if std.os.windows() { "ffmpeg.exe" } else { "ffmpeg" }) } catch { _ => "" }
-    if !own.is_empty() && (try std.sys.Fs.exists(own)) is .Ok(true) { own } else { "ffmpeg" }
+    if !own.is_empty() && (try std.sys.Fs.exists(own)) is .Ok(true) { return own }
+    // An app that is opened in the Finder has only the system's folders on its path.
+    if std.os.macos() { for installed in MAC_FFMPEG { if (try std.sys.Fs.exists(installed)) is .Ok(true) { return installed.clone() } } }
+    "ffmpeg"
 }
+
+/// Where Homebrew and MacPorts put it.
+priv const MAC_FFMPEG: [str; 3] = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg"]
 
 priv fn ffmpeg(args: [str]) -> std.sys.Command needs { std.sys.Fs, std.sys.Process } {
     let cmd = std.sys.command(ffmpeg_path())

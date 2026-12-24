@@ -12,6 +12,31 @@ test "the pinned files are complete" {
     assert library("", false).model("whisper").is_none()
 }
 
+test "Nemotron is there on macOS only, with a shared encoder and an engine of its own" {
+    let ids: Vec<str> = []
+    for m in models() { if family(m.id) is .Nemotron { ids.push(m.id.clone()) } }
+    assert ids.len() == (if std.os.macos() { 2 } else { 0 })
+    assert families().any({ f => f.0 is .Nemotron }) == std.os.macos()
+    if !std.os.macos() { return }
+    let l = library("/m", false)
+    for id in ids {
+        let .Some(m) = l.model(id) else { assert false; return }
+        assert m.with.len() == 1 && m.with[0].url.ends_with("/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-Encoder-F16.gguf")
+        assert l.model_path(id).starts_with("/m/gguf/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-AD-")
+        assert l.engine_of(id) == "/m/nemo-speech/bin/nemo-speech"
+    }
+    assert l.engine_of("cohere-transcribe-2-q5_k") == "/m/runtime/crispasr"
+}
+
+test "Nemotron hears the languages of NeMo-Speech.cpp" {
+    let n = "nemotron-3.5-transcribe-q2_0_m"
+    assert heard_as(n, "de") == "de" && heard_as(n, "nn") == "nn" && heard_as(n, "tl") == "tl"
+    assert heard_as(n, "ca") == ANY && heard_as(n, TO_ENGLISH) == ANY
+    let count: u64 = 0
+    for l in LANGUAGES { if l.0 != ANY && speaks(n, l.0) { count = count + 1 } }
+    assert count == 41
+}
+
 test "a model only hears languages that it knows" {
     assert family("whisper-base") is .Whisper && family("parakeet-tdt-0.6b-v2-q8_0") is .Parakeet
     assert family("funasr-nano-2512-q4_k") is .FunAsr && family("cohere-transcribe-2-q5_k") is .Cohere
@@ -68,6 +93,42 @@ fn words(line: str) -> Vec<str> {
 
 /// Transcribes with the real engine: MEETILY_MODELS is a folder with models, MEETILY_SOUND a file
 /// of 16 kHz floats, and MEETILY_PIECES says where the speech is, as printed by the tests of `speech`.
+test "Whisper gets half of the processors, from 4 to 8" {
+    provide { std.sys.Host } {
+        let n = threads()
+        assert n >= 4 && n <= 8
+        if std.os.macos() {
+            let cmd = std.sys.argv_command(["/usr/sbin/sysctl", "-n", "hw.logicalcpu"])
+            cmd.stdout = .Capture
+            let all = std.text.parse_u64(std.sys.Process.run(cmd)?.stdout.trim())?
+            assert n == std.num.clamp(all / 2, 4, 8)
+        }
+    }
+}
+
+test "timed words make up the text again" {
+    let words: Vec<TimedWord> = [TimedWord { word: "Hello,", start: 0.0, end: 0.4 }, TimedWord { word: "world.", start: 0.5, end: 0.9 }, TimedWord { word: "Bye", start: 1.2, end: 1.5 }]
+    let out = spaced("Hello, world. Bye", words)
+    assert out.len() == 3
+    assert out[0].text == "Hello, " && out[1].text == "world. " && out[2].text == "Bye"
+    assert out[2].start == 1.2
+    let joined = spaced("Other words", words)
+    assert joined.len() == 3 && joined[1].text == " world."
+    assert spaced("", []).is_empty()
+}
+
+test "Nemotron hears at most a minute at a time, cut where it is quiet" {
+    let samples: Vec<f32> = []
+    for i in 0u64..(150 * 16000) { samples.push(if i >= 50 * 16000 && i < 50 * 16000 + 960 { 0.0 } else { 0.5 }) }
+    let ranges = request_ranges(samples, 60 * 16000)
+    assert ranges.len() == 4 && ranges[1].1 == ranges[1].0 + 30 * 16000
+    assert ranges[0].0 == 0 && ranges[0].1 >= 50 * 16000 && ranges[0].1 + 480 <= 50 * 16000 + 960
+    let at: u64 = 0
+    for r in ranges { assert r.0 == at && r.1 - r.0 <= 60 * 16000; at = r.1 }
+    assert at == samples.len()
+    assert request_ranges(samples[0..16000], 60 * 16000).len() == 1
+}
+
 test "live: transcribe a recording" {
     provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks } {
         let root = std.sys.Env.var("MEETILY_MODELS") ?? ""
@@ -94,6 +155,7 @@ test "live: transcribe a recording" {
                 let worker = fork { run(l, voice_library("$root/speakers"), jobs, shelf, desk) }
                 provide { Live(shelf, desk, jobs, installs, voice_shelf, voice_installs) } {
                     Models.order(.Model(std.sys.Env.var("MEETILY_MODEL") ?? models()[0].id.clone()))
+                    if std.sys.Env.var("MEETILY_LANGUAGE") is .Some(code) { Models.order(.Language(code.clone())) }
                     let began = std.sys.Clock.now()
                     meetily.speech.Transcriber.begin()
                     for piece in pieces { meetily.speech.Transcriber.send(piece) }
@@ -116,5 +178,27 @@ test "live: transcribe a recording" {
         voice_shelf.release_mutex()
         desk.release_mutex()
         shelf.release_mutex()
+    }
+}
+
+/// Downloads a model, with its engine and the files it shares, into MEETILY_MODELS: MEETILY_INSTALL is its id.
+test "live: install a model" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("MEETILY_MODELS") ?? ""
+        let id = std.sys.Env.var("MEETILY_INSTALL") ?? ""
+        if root.is_empty() || id.is_empty() { return }
+        let l = library(root, false)
+        let .Some(m) = l.model(id) else { assert false; return }
+        let began = std.sys.Clock.now()
+        let shown: u64 = 0
+        let done: Option<()> = try l.install(m) { done, total =>
+            if done >= shown + 200_000_000 || done == total {
+                shown = done
+                std.sys.Stdio.eprintln("got $done of $total after ${(std.sys.Clock.now() - began) / 1000000} ms")
+            }
+            true
+        }
+        assert done.is_some() && l.has(m)
+        std.sys.Stdio.eprintln("installed in ${(std.sys.Clock.now() - began) / 1000000} ms")
     }
 }

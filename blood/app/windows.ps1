@@ -24,7 +24,7 @@ Add-Type -Namespace Meetily -Name Resource -MemberDefinition @'
 [DllImport("kernel32", SetLastError = true)] public static extern bool UpdateResourceW(IntPtr update, IntPtr type, IntPtr name, ushort language, byte[] data, int size);
 [DllImport("kernel32", SetLastError = true)] public static extern bool EndUpdateResourceW(IntPtr update, bool discard);
 '@
-$ico = [IO.File]::ReadAllBytes((Resolve-Path "$PSScriptRoot\..\..\frontend\src-tauri\icons\icon.ico"))
+$ico = [IO.File]::ReadAllBytes((Resolve-Path "$PSScriptRoot\icons\icon.ico"))
 $count = [BitConverter]::ToUInt16($ico, 4)
 $list = [Collections.Generic.List[byte]]::new([byte[]]$ico[0..5])
 $update = [Meetily.Resource]::BeginUpdateResourceW($program, $false)
@@ -60,7 +60,7 @@ if ($Installer) {
     $setup = Join-Path (Split-Path $from) "meetily-blood-$version-setup.exe"
     $list = New-TemporaryFile
     Get-ChildItem $from -File | ForEach-Object { "Delete `"`$INSTDIR\$($_.Name)`"" } | Set-Content -Encoding utf8 $list
-    $icon = (Resolve-Path "$PSScriptRoot\..\..\frontend\src-tauri\icons\icon.ico").Path
+    $icon = (Resolve-Path "$PSScriptRoot\icons\icon.ico").Path
     makensis /V2 "/DFROM=$from" "/DOUT=$setup" "/DVERSION=$version" "/DICON=$icon" "/DLIST=$list" "$PSScriptRoot\windows.nsi"
     $code = $LASTEXITCODE
     Remove-Item $list

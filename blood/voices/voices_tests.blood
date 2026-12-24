@@ -77,3 +77,13 @@ test "a file that isn't the network is refused" {
     assert (try read_weights([0x3a, 0x05, 0x01])) is .Err(_)
     assert (try read_weights([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])) is .Err(_)
 }
+
+test "every turn is its own speaker, unless it is a remembered voice" {
+    let p = People.new([known("Ann", along(0, 1.0))])
+    // Alike, but the speaker program says that they are two people.
+    assert p.name(along(1, 1.0)).id == "speaker-1"
+    assert p.name(along(1, 0.95)).id == "speaker-2"
+    assert p.name(along(0, 0.98)).name == "Ann"
+    let none = p.name([])
+    assert none.name == "Speaker 3" && none.sure == 0.0
+}

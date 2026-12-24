@@ -190,6 +190,10 @@ fn screens(mut s: State, id: str, words: str, folder: str, mut h: Hidden) needs 
     on(mut s, .Languages)
     on(mut s, .Family(2))
     shot(s, mut h, folder, "whisper")
+    if std.os.macos() {
+        on(mut s, .Family(4))
+        shot(s, mut h, folder, "nemotron")
+    }
     on(mut s, .Ask(.Nothing))
     Script.report(meetily.record.Status {
         phase: .Paused, seconds: 755.0, notice: "Microphone disconnected. Looking for another one.", warning: true

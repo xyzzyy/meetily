@@ -1,0 +1,213 @@
+/// Who speaks when in a finished recording, as the shipped app finds it on a Mac. Its speaker
+/// program, which runs FluidAudio's offline diarizer, gives the turns. Every word then goes to the
+/// turn that it overlaps most, and a line ends where the speaker changes.
+/// Port of `rebuild_windows` and `speaker_key` in `diarization/finalize.rs`, and of
+/// `group_words_with_separator` in `audio/enhancement.rs`.
+namespace meetily.files
+
+/// A stretch in which the same people speak, in seconds. `speaker` is empty when several speak.
+@derive(Eq)
+pub struct Window { pub start: f64, pub end: f64, pub speaker: str = "", pub candidates: Vec<str> = [] }
+
+/// The key of who speaks in a window: the speaker, or `overlap:` and all who speak at once.
+pub fn Window.key(w: Window) -> str { if w.speaker.is_empty() { "overlap:${std.text.join(w.candidates, ",")}" } else { w.speaker.clone() } }
+
+/// A line of a transcript and the key of its speaker. The key is empty when no turn covers it.
+@derive(Eq)
+pub struct Row { pub text: str, pub start: f64, pub end: f64, pub key: str = "" }
+
+/// Where the speaker program is: next to the app, or where MEETILY_SPEAKER_PROGRAM says. Empty when
+/// there is none, as on Windows and Linux.
+pub fn speaker_program() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !std.os.macos() { return "" }
+    let own = try { std.path.join(std.path.parent(std.sys.Process.self_path()?) ?? ".", PROGRAM) } catch { _ => "" }
+    let path = std.sys.Env.var("MEETILY_SPEAKER_PROGRAM") ?? own
+    if !path.is_empty() && (try std.sys.Fs.exists(path)) is .Ok(true) { path } else { "" }
+}
+
+priv const PROGRAM: str = "meetily-diarization"
+
+@derive(std.Json)
+priv struct Request { model: str, action: str, meetingId: str, modelCachePath: str, sources: Vec<Source> }
+@derive(std.Json)
+priv struct Source { kind: str, path: str }
+@derive(std.Json)
+priv struct Reply { ok: bool = false, intervals: Vec<Interval> = [], error: str = "" }
+@derive(std.Json)
+priv struct Interval { speakerId: str, start: f64, end: f64 }
+
+/// The turns in the sound at `audio`, in order. Nothing when the program isn't there, fails or hears
+/// nobody, so that the transcript gets its speakers in the usual way. `models` is where the program
+/// keeps its models, which it downloads the first time.
+pub fn turns_in(program: str, models: str, audio: str, wanted: || -> bool) -> Vec<Window> needs { std.sys.Process } fails { meetily.local.Cancelled } {
+    if program.is_empty() { return [] }
+    let request = std.json.encode(Request { model: "wespeaker", action: "process", meetingId: "meetily", modelCachePath: models.clone(), sources: [Source { kind: "mixed", path: audio.clone() }] })
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(std.sys.argv_command([program.clone()]), options)? } catch { _ => return [] }
+    if !((try child.write_all(request)) is .Ok(_)) {
+        child.abort()
+        return []
+    }
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    loop {
+        if !wanted() {
+            child.abort()
+            fail meetily.local.Cancelled {}
+        }
+        let got = try { child.read_stdout_within(mut out, WAIT_NS)? } catch { _ => 0 }
+        if got == 0 && !((try child.try_wait()) is .Ok(.None)) { break }
+    }
+    // What is left after the program ended.
+    while (try { child.read_stdout_within(mut out, WAIT_NS)? } catch { _ => 0 }) > 0 {}
+    let ended = try { child.close()? }
+    if !(ended is .Ok(done) && done.status is .Code { code: 0 }) { return [] }
+    let .Ok(text) = try out.to_str() else { return [] }
+    let .Ok(reply) = try std.json.decode<Reply>(text.trim()) else { return [] }
+    if !reply.ok { return [] }
+    let turns: Vec<(str, f64, f64)> = []
+    for i in reply.intervals { turns.push((i.speakerId.clone(), i.start, i.end)) }
+    windows(turns)
+}
+
+/// How long to wait for the program before asking whether it is still wanted.
+priv const WAIT_NS: u64 = 200_000_000
+
+/// Port of `rebuild_windows`: the turns cut where any of them begins or ends, and the pieces with the
+/// same people put together again. Turns are a speaker, a start and an end.
+pub fn windows(turns: Vec<(str, f64, f64)>) -> Vec<Window> {
+    let valid: Vec<(str, f64, f64)> = []
+    for t in turns { if std.f64.is_finite(t.1) && std.f64.is_finite(t.2) && t.2 > t.1 { valid.push(t.clone()) } }
+    let edges: Vec<f64> = []
+    for t in valid { edges.push(t.1); edges.push(t.2) }
+    edges.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let bounds: Vec<f64> = []
+    for e in edges { if bounds.is_empty() || std.f64.abs(e - bounds[bounds.len() - 1]) >= 0.000001 { bounds.push(e) } }
+    let out: Vec<Window> = []
+    for i in 1..std.num.max(bounds.len(), 1) {
+        let (start, end) = (bounds[i - 1], bounds[i])
+        let middle = (start + end) / 2.0
+        let who: Vec<str> = []
+        for t in valid { if t.1 <= middle && t.2 > middle && !who.contains(t.0) { who.push(t.0.clone()) } }
+        if who.is_empty() { continue }
+        who.sort()
+        let w = Window { start, end, speaker: if who.len() == 1 { who[0].clone() } else { "" }, candidates: who.clone() }
+        let last = out.len()
+        if last > 0 && out[last - 1].speaker == w.speaker && out[last - 1].candidates == w.candidates && out[last - 1].end >= start - 0.000001 {
+            out[last - 1].end = end
+        } else { out.push(w) }
+    }
+    out
+}
+
+/// Port of `speaker_key`: who speaks in the window that overlaps the time most. Empty when none does
+/// and none is near.
+pub fn key_at(windows: Vec<Window>, start: f64, end: f64) -> str {
+    let best = ""
+    let most = 0.0
+    for w in windows {
+        let overlap = std.f64.min(end, w.end) - std.f64.max(start, w.start)
+        if overlap <= 0.0 { continue }
+        let key = w.key()
+        if overlap > most || (overlap == most && key > best) {
+            most = overlap
+            best = key
+        }
+    }
+    if !best.is_empty() { return best }
+    // Unlike the shipped app, a word in a short gap between turns goes to the nearest one, so that it
+    // isn't a line of its own without a speaker.
+    let nearest = NEAR
+    for w in windows {
+        let apart = std.f64.max(w.start - end, start - w.end)
+        if apart < nearest {
+            nearest = apart
+            best = w.key()
+        }
+    }
+    best
+}
+
+/// How far a turn may be from a word that no turn covers, in seconds.
+priv const NEAR: f64 = 1.0
+
+/// How long a pause and a line may be before the line ends, in seconds, as in the shipped app.
+/// Nemotron writes whole sentences and pauses within them more.
+pub struct Limits { pub pause: f64, pub longest: f64 }
+pub const LIMITS: Limits = Limits { pause: 0.6, longest: 6.0 }
+pub const NEMOTRON_LIMITS: Limits = Limits { pause: 1.2, longest: 15.0 }
+
+/// Port of `group_words_with_separator`: lines that end where the speaker changes, at a pause, when
+/// they grow too long, and at the end of a sentence. The words have their spaces already.
+pub fn rows(words: Vec<meetily.transcribe.Word>, windows: Vec<Window>, limits: Limits) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let current = ""
+    for w in words {
+        let key = key_at(windows, w.start, w.end)
+        let last = out.len()
+        let split = last == 0 || key != current || w.start - out[last - 1].end > limits.pause || w.end - out[last - 1].start > limits.longest || ends_sentence(out[last - 1].text)
+        if split {
+            out.push(Row { text: w.text.clone(), start: w.start, end: w.end, key: key.clone() })
+        } else {
+            out[last - 1].text = "${out[last - 1].text}${w.text}"
+            out[last - 1].end = std.f64.max(out[last - 1].end, w.end)
+        }
+        current = key
+    }
+    for i in 0..out.len() { out[i].text = out[i].text.trim().clone() }
+    let kept: Vec<Row> = []
+    for r in out { if !r.text.is_empty() { kept.push(r.clone()) } }
+    kept
+}
+
+priv fn ends_sentence(text: str) -> bool {
+    let t = text.trim()
+    t.ends_with(".") || t.ends_with("!") || t.ends_with("?") || t.ends_with("。") || t.ends_with("！") || t.ends_with("？")
+}
+
+/// The keys of the turns of one speaker each, in the order in which they first speak.
+pub fn speakers_in(rows: Vec<Row>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for r in rows { if !r.key.is_empty() && !r.key.starts_with("overlap:") && !keys.contains(r.key) { keys.push(r.key.clone()) } }
+    keys
+}
+
+/// The most of one speaker's turns that goes into their voice print, in samples: 30 s.
+priv const ONE_PERSON: u64 = 30 * meetily.speech.RATE
+
+/// Up to 30 s of what each of `keys` says alone, from the sound at `path`.
+pub fn alone(path: str, windows: Vec<Window>, keys: Vec<str>, wanted: || -> bool) -> Vec<Vec<f32>> needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let sound = Sound.open(path)?
+    let said = try { gather(mut sound, windows, keys, wanted)? } catch {
+        meetily.local.Problem { why } => { sound.abort(); fail meetily.local.Problem { why } }
+        meetily.local.Cancelled {} => { sound.abort(); fail meetily.local.Cancelled {} }
+    }
+    sound.abort()
+    said
+}
+
+priv fn gather(mut sound: Sound, windows: Vec<Window>, keys: Vec<str>, wanted: || -> bool) -> Vec<Vec<f32>> fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let said: Vec<Vec<f32>> = []
+    for _ in keys { said.push([]) }
+    let at: u64 = 0
+    let next: u64 = 0
+    loop {
+        if !wanted() { fail meetily.local.Cancelled {} }
+        let samples = sound.read()?
+        if samples.is_empty() || next == windows.len() { return said }
+        let end = at + samples.len()
+        while next < windows.len() && position(windows[next].end) <= at { next = next + 1 }
+        let i = next
+        while i < windows.len() && position(windows[i].start) < end {
+            let w = windows[i]
+            i = i + 1
+            if w.speaker.is_empty() { continue }
+            let .Some(k) = keys.find_index({ key => key == w.speaker }) else { continue }
+            let room = ONE_PERSON - std.num.min(said[k].len(), ONE_PERSON)
+            let from = std.num.max(position(w.start), at) - at
+            let to = std.num.min(std.num.min(position(w.end), end) - at, from + room)
+            if to > from { said[k].append_move(samples[from..to].to_vec()) }
+        }
+        at = end
+    }
+}

@@ -30,6 +30,9 @@ pub fn window(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
     }
 }
 
+/// The height of the title bar of a window on macOS, which shows what is under it.
+priv const TITLE_BAR: f32 = 40.0
+
 priv fn sidebar(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
     let look = s.look()
     let t = colors(look)
@@ -40,8 +43,9 @@ priv fn sidebar(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
     let idle = v.style(row)
     let chosen = v.style(ui.Style { bg: .Some(t.border), ..row })
     let open_id = s.open_id() ?? ""
-    v.col("side", ui.Box { w: .Fixed(256.0), h: .Fill, gap: 8.0, style: side, pad: ui.Insets.all(12.0) }) { mut v =>
-        recording(look, s.live, s.open.is_some(), mut v)
+    // On macOS the window's buttons are drawn over its top left corner.
+    let pad = ui.Insets { top: if std.os.macos() { TITLE_BAR } else { 12.0 }, ..ui.Insets.all(12.0) }
+    v.col("side", ui.Box { w: .Fixed(256.0), h: .Fill, gap: 8.0, style: side, pad }) { mut v =>
         ui.kit.field(mut v, "search", "Search meetings", s.search, look) { move c => meetily.app.Msg.Search(move c) }
         v.scroll("list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
             if s.shown.is_empty() && !s.search.value.is_empty() { v.text("none", "No matches", faint) }
@@ -54,6 +58,8 @@ priv fn sidebar(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
                 }
             }
         }
+        // The Record button is at the bottom, above Import and Settings, as in the earlier Meetily.
+        recording(look, s.live, s.open.is_some(), mut v)
         file_work(s, mut v)
         transcription_button(s, mut v)
     }

@@ -10,10 +10,25 @@ pub struct Model {
     /// What sets it apart, for choosing one.
     pub about: str
     pub file: Pinned
+    /// Files that it needs beside its own, which other models may share. They keep the name at
+    /// the end of their address.
+    pub with: Vec<Pinned> = []
+    /// What its file is called, when the engine needs that name. Empty: the id.
+    pub saved_as: str = ""
+    /// The engine that runs it, when that isn't the library's.
+    pub runtime: Option<Runtime> = .None
+}
+
+/// All that a model downloads, without its engine.
+pub fn Model.bytes(m: Model) -> u64 {
+    let all = m.file.bytes
+    for p in m.with { all = all + p.bytes }
+    all
 }
 
 /// An engine, packed in an archive with everything inside `folder`, or with everything loose.
-pub struct Runtime { pub version: str, pub folder: str, pub program: str, pub archive: Pinned }
+/// It is unpacked into `place` in the library.
+pub struct Runtime { pub version: str, pub folder: str, pub program: str, pub archive: Pinned, pub place: str = "runtime" }
 
 /// Why something failed, in words for the user.
 @derive(Eq)
@@ -32,10 +47,28 @@ pub fn Library.model(l: Library, id: str) -> Option<Model> {
     .None
 }
 
-pub fn Library.model_path(l: Library, id: str) -> str { std.path.join(std.path.join(l.root, l.format), "${id.replace(":", "-")}.${l.format}") }
-pub fn Library.engine_path(l: Library) -> str { std.path.join(std.path.join(l.root, "runtime"), if l.runtime is .Some(r) { r.program.clone() } else { "" }) }
+pub fn Library.model_path(l: Library, id: str) -> str {
+    let named = if l.model(id) is .Some(m) { m.saved_as.clone() } else { "" }
+    std.path.join(std.path.join(l.root, l.format), if named.is_empty() { "${id.replace(":", "-")}.${l.format}" } else { named })
+}
+
+/// Where a file that models share is.
+pub fn Library.shared_path(l: Library, p: Pinned) -> str { std.path.join(std.path.join(l.root, l.format), p.url[(p.url.rfind("/") ?? 0) + 1..].clone()) }
+
+/// The engine of the library.
+pub fn Library.engine_path(l: Library) -> str { l.program(l.runtime) }
+/// The engine that runs the model with this id.
+pub fn Library.engine_of(l: Library, id: str) -> str { l.program(l.runtime_of(id)) }
 pub fn Library.log_path(l: Library) -> str { std.path.join(l.root, "server.log") }
-priv fn Library.version_path(l: Library) -> str { std.path.join(std.path.join(l.root, "runtime"), ".version") }
+
+priv fn Library.runtime_of(l: Library, id: str) -> Option<Runtime> {
+    if l.model(id) is .Some(m) && m.runtime is .Some(r) { .Some(r.clone()) } else { l.runtime.clone() }
+}
+priv fn Library.program(l: Library, r: Option<Runtime>) -> str {
+    let (place, program) = if r is .Some(r) { (r.place.clone(), r.program.clone()) } else { ("runtime", "") }
+    std.path.join(std.path.join(l.root, place), program)
+}
+priv fn Library.version_path(l: Library, r: Runtime) -> str { std.path.join(std.path.join(l.root, r.place), ".version") }
 
 /// A program that comes with Windows. The one on the path may be another that can do less.
 pub fn system_tool(name: str) -> str needs { std.sys.Env } {
@@ -45,44 +78,67 @@ pub fn system_tool(name: str) -> str needs { std.sys.Env } {
 
 /// Files only get their name once they are whole, so the right size means a good file.
 pub fn Library.has(l: Library, m: Model) -> bool needs { std.sys.Fs } {
-    size_of(l.model_path(m.id)) == m.file.bytes && l.has_engine()
+    for p in m.with { if size_of(l.shared_path(p)) != p.bytes { return false } }
+    size_of(l.model_path(m.id)) == m.file.bytes && l.has_engine(l.runtime_of(m.id))
 }
 
-priv fn Library.has_engine(l: Library) -> bool needs { std.sys.Fs } {
-    let .Some(runtime) = l.runtime else { return true }
-    let version = try { std.sys.Fs.read_text(l.version_path())? } catch { _ => "" }
-    version == runtime.version && size_of(l.engine_path()) > 0
+priv fn Library.has_engine(l: Library, r: Option<Runtime>) -> bool needs { std.sys.Fs } {
+    let .Some(runtime) = r else { return true }
+    let version = try { std.sys.Fs.read_text(l.version_path(runtime))? } catch { _ => "" }
+    version == runtime.version && size_of(l.program(.Some(runtime.clone()))) > 0
 }
 
 priv fn size_of(path: str) -> u64 needs { std.sys.Fs } {
     try { std.sys.Fs.stat(path)?.len } catch { _ => 0 }
 }
 
+/// Removes the model, and what it shares with others when no other is here or on its way.
 pub fn Library.remove(l: Library, id: str) needs { std.sys.Fs } {
     let path = l.model_path(id)
     let _ = try std.sys.Fs.remove(path)
     let _ = try std.sys.Fs.remove("$path.part")
+    let .Some(m) = l.model(id) else { return }
+    let others: Vec<Model> = []
+    for other in l.models {
+        let there = size_of(l.model_path(other.id)) > 0 || size_of("${l.model_path(other.id)}.part") > 0
+        if other.id != id && there { others.push(other.clone()) }
+    }
+    for p in m.with {
+        if others.any({ o => o.with.any({ q => q.url == p.url }) }) { continue }
+        let _ = try std.sys.Fs.remove(l.shared_path(p))
+        let _ = try std.sys.Fs.remove("${l.shared_path(p)}.part")
+    }
+    if m.runtime is .Some(r) && !others.any({ o => o.runtime is .Some(q) && q.place == r.place }) {
+        let _ = try std.sys.Fs.remove_tree(std.path.join(l.root, r.place))
+    }
 }
 
 /// Downloads what `m` needs and isn't there yet. `report` hears how many bytes of all are done,
 /// and returns false to stop. What was downloaded so far is kept for the next try.
 pub fn Library.install(l: Library, m: Model, report: |u64, u64| -> bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem, Cancelled } {
-    let missing: Option<Runtime> = if l.has_engine() { .None } else { l.runtime.clone() }
+    let wanted = l.runtime_of(m.id)
+    let missing: Option<Runtime> = if l.has_engine(wanted) { .None } else { wanted }
     let engine = if missing is .Some(r) { r.archive.bytes } else { 0 }
-    let total = engine + m.file.bytes
+    let total = engine + m.bytes()
     try { std.sys.Fs.make_dir_all(std.path.join(l.root, l.format))? } catch { e => fail Problem { why: "Couldn't create the folder for models: $e" } }
     if missing is .Some(runtime) {
-        let archive = std.path.join(l.root, "runtime.pack")
+        let archive = std.path.join(l.root, "${runtime.place}.pack")
         fetch(runtime.archive, archive, { done => report(done, total) })?
         l.unpack(runtime, archive)?
     }
+    let done = engine
+    for p in m.with {
+        let path = l.shared_path(p)
+        if size_of(path) != p.bytes { fetch(p, path, { got => report(done + got, total) })? }
+        done = done + p.bytes
+    }
     let path = l.model_path(m.id)
-    if size_of(path) != m.file.bytes { fetch(m.file, path, { done => report(engine + done, total) })? }
+    if size_of(path) != m.file.bytes { fetch(m.file, path, { got => report(done + got, total) })? }
 }
 
 priv fn Library.unpack(l: Library, runtime: Runtime, archive: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
-    let staging = std.path.join(l.root, "runtime-staging")
-    let target = std.path.join(l.root, "runtime")
+    let staging = std.path.join(l.root, "${runtime.place}-staging")
+    let target = std.path.join(l.root, runtime.place)
     let _ = try std.sys.Fs.remove_tree(staging)
     let tar: Option<std.sys.Output> = try {
         std.sys.Fs.make_dir_all(staging)?

@@ -25,11 +25,11 @@ pub struct People {
     priv strangers: u64 = 0
 }
 
-priv struct Person { id: str, name: str, print: Vec<f32>, heard: u64 }
+priv struct Person { id: str, name: str, print: Vec<f32>, heard: u64, remembered: bool = false }
 
 pub fn People.new(voices: Vec<Known>) -> People {
     let known: Vec<Person> = []
-    for v in voices { if v.print.len() == WIDTH { known.push(Person { id: v.id.clone(), name: v.name.clone(), print: v.print.clone(), heard: 0 }) } }
+    for v in voices { if v.print.len() == WIDTH { known.push(Person { id: v.id.clone(), name: v.name.clone(), print: v.print.clone(), heard: 0, remembered: true }) } }
     People { known }
 }
 
@@ -59,6 +59,31 @@ pub fn People.recognize(mut p: People, print: Vec<f32>) -> meetily.speech.Speake
     let name = "Speaker ${p.strangers}"
     p.known.push(Person { id: "speaker-${p.strangers}", name: name.clone(), print: print.clone(), heard: 1 })
     meetily.speech.Speaker { id: "speaker-${p.strangers}", name, sure: 1.0 }
+}
+
+/// Who speaks in a turn that is known to be one person, and nobody else's: a remembered voice, or the
+/// next stranger. A turn without a print is a stranger.
+pub fn People.name(mut p: People, print: Vec<f32>) -> meetily.speech.Speaker {
+    let saved: Option<u64> = .None
+    let first: f32 = -1.0
+    let second: f32 = -1.0
+    if print.len() == WIDTH {
+        for i in 0..p.known.len() {
+            if !p.known[i].remembered { continue }
+            let like = dot(p.known[i].print, print)
+            if like > first {
+                second = first
+                first = like
+                saved = .Some(i)
+            } else { second = std.num.max(second, like) }
+        }
+    }
+    if saved is .Some(i) && first >= SURE && first - second >= MARGIN { return p.hear(i, print, first) }
+    if p.strangers == MOST { return meetily.speech.unknown() }
+    p.strangers = p.strangers + 1
+    let name = "Speaker ${p.strangers}"
+    p.known.push(Person { id: "speaker-${p.strangers}", name: name.clone(), print: print.clone(), heard: 1 })
+    meetily.speech.Speaker { id: "speaker-${p.strangers}", name, sure: if print.len() == WIDTH { 1.0 } else { 0.0 } }
 }
 
 /// Adds a print to a person's average.

@@ -13,7 +13,7 @@ pub struct State {
     pub speech: meetily.transcribe.Status = meetily.transcribe.Status {}
     /// Whether the list of languages is open.
     pub languages: bool = false
-    /// Which of `meetily.transcribe.FAMILIES` the list of models shows.
+    /// Which of `meetily.transcribe.families()` the list of models shows.
     pub family: u64 = 0
     pub writer: Writer = Writer {}
     pub desk: Desk = Desk {}
@@ -135,7 +135,7 @@ pub enum Msg {
     /// The language that is spoken, by its code.
     Spoken(str)
     Languages
-    /// Show other models for transcription, by the place in `meetily.transcribe.FAMILIES`.
+    /// Show other models for transcription, by the place in `meetily.transcribe.families()`.
     Family(u64)
     Summary(Summarize)
     File(FileAct)

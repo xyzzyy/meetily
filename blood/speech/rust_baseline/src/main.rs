@@ -1,14 +1,17 @@
 //! Runs the shipped speech detection over a file of 16 kHz floats and prints the pieces it finds.
 //! cargo run --release -- SOUND [silent]
-#[path = "../../../../frontend/src-tauri/src/audio/source_gate.rs"]
+// Copies of `frontend/src-tauri/src/audio/source_gate.rs` and `vad.rs` from the Rust app at 355c78d3,
+// unchanged, so that this builds without the app.
+#[path = "shipped/source_gate.rs"]
 mod source_gate;
-#[path = "../../../../frontend/src-tauri/src/audio/vad.rs"]
+#[path = "shipped/vad.rs"]
 mod vad;
 
 pub(crate) fn ensure_onnx_runtime_available() -> anyhow::Result<()> { Ok(()) }
 
+/// Resident memory in MB, on Linux. Other systems say 0.
 fn memory_mb() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else { return 0 };
     let line = status.lines().find(|l| l.starts_with("VmRSS")).unwrap();
     line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() / 1024
 }

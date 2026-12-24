@@ -19,6 +19,7 @@ priv fn file_work(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
             .Copying => "Copying the file…"
             .Waiting => "Waiting for the recording to end…"
             .Voices => "${(w.done * 100.0).to_u64()}% heard"
+            .Speakers => "Finding out who speaks when…"
             .Listening => "${(w.done * 100.0).to_u64()}% transcribed"
             _ => "Getting the model ready…"
         }, .Fill, .Hug, faint)

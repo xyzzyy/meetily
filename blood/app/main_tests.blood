@@ -1,0 +1,16 @@
+namespace meetily.app
+
+test "only a database is opened as one" {
+    provide { std.sys.SystemFs } {
+        assert asked([]) is .Default
+        assert asked(["--help"]) is .Help
+        assert asked(["-h"]) is .Help
+        assert asked(["-psn_0_12345"]) is .Default
+        assert asked(["--verbose"]) is .Wrong(_)
+        assert asked(["a.sqlite", "b.sqlite"]) is .Wrong(_)
+        assert asked(["/"]) is .Wrong(_)
+        assert asked(["/no/such/folder/notes"]) is .Wrong(_)
+        assert asked(["/no/such/folder/meetings.sqlite"]) is .Open(_)
+        assert asked(["/no/such/folder/meetings.db"]) is .Open(_)
+    }
+}

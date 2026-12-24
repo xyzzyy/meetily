@@ -50,6 +50,7 @@ pub fn listener(id: str) -> str {
 }
 
 priv fn family_of(model: str) -> u64 {
-    for i in 0..meetily.transcribe.FAMILIES.len() { if meetily.transcribe.FAMILIES[i].0 == meetily.transcribe.family(model) { return i } }
+    let all = meetily.transcribe.families()
+    for i in 0..all.len() { if all[i].0 == meetily.transcribe.family(model) { return i } }
     0
 }

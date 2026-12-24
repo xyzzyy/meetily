@@ -9,6 +9,11 @@ Package {
             c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
             libs: ["systemd", "xcb"]
         }
+        macos: Link {
+            c_sources: ["desktop_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "Foundation", "Metal", "UserNotifications"]
+        }
         windows: Link {
             c_sources: ["desktop_windows.c", "drop_windows.c"]
             c_flags: ["-std=c23", "-Wall", "-Wextra"]

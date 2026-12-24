@@ -6,7 +6,7 @@
 # app is removed.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-icons="$here/../../frontend/src-tauri/icons"
+icons="$here/icons"
 version="$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' "$here/app.blood")"
 program="$(realpath "$1")"
 mkdir -p "$2"
@@ -40,7 +40,7 @@ END
 for size in 32 128 256 512; do
     install -Dm 644 "$icons/icon_${size}x$size.png" "$root/usr/share/icons/hicolor/${size}x$size/apps/meetily-blood.png"
 done
-install -Dm 644 "$here/../../LICENSE.md" "$root/usr/share/doc/meetily-blood/copyright"
+install -Dm 644 "$here/../LICENSE.md" "$root/usr/share/doc/meetily-blood/copyright"
 
 mkdir "$work/debian" "$root/DEBIAN"
 echo "Source: meetily-blood" > "$work/debian/control"

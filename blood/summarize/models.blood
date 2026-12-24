@@ -26,7 +26,8 @@ pub fn library(root: str) -> meetily.local.Library {
     let gemma_1b = "https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/116f76234503685a98f572982177b11d44ec8ff1"
     meetily.local.Library {
         root: root.clone()
-        // Both use a graphics card through Vulkan when there is one, and the processor when there isn't.
+        // Windows and Linux use a graphics card through Vulkan when there is one, and the processor
+        // when there isn't. macOS uses the graphics of Apple Silicon through Metal.
         runtime: .Some(if std.os.windows() { meetily.local.Runtime {
             version: "b13681"
             folder: ""
@@ -35,6 +36,15 @@ pub fn library(root: str) -> meetily.local.Library {
                 url: "https://github.com/ggml-org/llama.cpp/releases/download/b13681/llama-b13681-bin-win-vulkan-x64.zip"
                 bytes: 31_161_222
                 sha256: "72d6a5738ddfbd59f6682d13efef675646c78dc7bbb926c0a061e8a4b92b5351"
+            }
+        } } else if std.os.macos() { meetily.local.Runtime {
+            version: "b13681"
+            folder: "llama-b13681"
+            program: "llama-server"
+            archive: meetily.local.Pinned {
+                url: "https://github.com/ggml-org/llama.cpp/releases/download/b13681/llama-b13681-bin-macos-arm64.tar.gz"
+                bytes: 17_906_490
+                sha256: "7394369cf68fb72757fe7308c6a0546b1f764e6f152010f68e0888e8ee02f1fd"
             }
         } } else { meetily.local.Runtime {
             version: "b13681"

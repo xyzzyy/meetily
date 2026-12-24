@@ -15,6 +15,11 @@ Package {
             c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
             libs: ["pulse"]
         }
+        macos: Link {
+            c_sources: ["sound_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AudioToolbox", "CoreAudio", "Foundation"]
+        }
         windows: Link {
             c_sources: ["sound_windows.c"]
             c_flags: ["-std=c23", "-Wall", "-Wextra"]

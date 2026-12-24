@@ -215,7 +215,7 @@ priv fn open_role(server: Server, source: meetily.audio.Source, move chosen: str
 
 priv fn record(base: str, plan: Plan, commands: std.sync.Channel<Command>, status: std.sync.Shared<std.sync.Mutex<Status>>) needs { Capture, meetily.speech.Silero, meetily.speech.Transcriber, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
     let start_ns = std.sys.Clock.now()
-    let server = try { Server.open()? } catch { _ => fail Problem { why: if std.os.windows() { "Couldn't reach the Windows audio service." } else { "Couldn't reach the sound server. Is PipeWire or PulseAudio running?" } } }
+    let server = try { Server.open()? } catch { _ => fail Problem { why: if std.os.windows() { "Couldn't reach the Windows audio service." } else if std.os.macos() { "Couldn't reach Core Audio." } else { "Couldn't reach the sound server. Is PipeWire or PulseAudio running?" } } }
     let mic = open_role(server, .Microphone, plan.microphone.clone())
     let system = open_role(server, .System, plan.system.clone())
     let t = Timeline.new(start_ns)

@@ -17,8 +17,11 @@ rm -rf "$out/core/bench/rust_baseline"
   cd bench/rust_baseline
   # As the app ships: the default release profile for any x86-64 CPU.
   CARGO_TARGET_DIR="$out/shipped" cargo build --release --quiet
-  # Blood targets x86-64-v3 by default, so this gives Rust the same instructions.
-  CARGO_TARGET_DIR="$out/v3" RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --quiet
+  # Blood targets x86-64-v3 by default, so this gives Rust the same instructions. On Apple Silicon
+  # both target the M1.
+  cpu=x86-64-v3
+  if [ "$(uname -sm)" = "Darwin arm64" ]; then cpu=apple-m1; fi
+  CARGO_TARGET_DIR="$out/v3" RUSTFLAGS="-C target-cpu=$cpu" cargo build --release --quiet
 ) 2> >(grep -v '^warning' >&2 || true)
 
 : > "$out/results.tsv"

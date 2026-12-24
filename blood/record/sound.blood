@@ -1,4 +1,5 @@
-/// Sound from PulseAudio or PipeWire over `sound_linux.c`, and from Windows over `sound_windows.c`.
+/// Sound from PulseAudio or PipeWire over `sound_linux.c`, from Windows over `sound_windows.c`, and
+/// from Core Audio over `sound_mac.m`.
 /// Port of `audio/capture/`.
 namespace meetily.record
 

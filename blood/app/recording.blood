@@ -82,6 +82,10 @@ priv fn hand_over(what: str) -> bool needs { std.sys.Process } {
         let shown: Option<std.sys.Output> = try std.sys.Process.run_status(explorer)
         return shown.is_some()
     }
+    if std.os.macos() {
+        let opened: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(["/usr/bin/open", what.clone()]))
+        return opened is .Some(done) && done.status is .Code { code: 0 }
+    }
     // In the background, because some desktops keep `xdg-open` running until the folder is closed.
     let script = r#"command -v xdg-open >/dev/null || exit 1; xdg-open "$1" >/dev/null 2>&1 &"#
     let shown: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(["sh", "-c", script, "sh", what.clone()]))

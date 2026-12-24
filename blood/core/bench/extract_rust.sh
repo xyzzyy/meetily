@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Copies the Rust functions the Blood port replaces into rust_baseline/src/shipped.rs, unchanged,
-# so the benchmark always times what the app really ships. Run from anywhere.
+# so the benchmark always times what the app really ships: extract_rust.sh RUST_SRC, where RUST_SRC
+# is `frontend/src-tauri/src` of the Rust app. Run from anywhere. The benchmark itself needs only
+# the copy.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-src="$here/../../../frontend/src-tauri/src"
+src="$(cd "${1:?Name the src folder of the Rust app.}" && pwd)"
 out="$here/rust_baseline/src/shipped.rs"
 
 # from FILE START_TEXT: print from the first line containing START_TEXT through the first

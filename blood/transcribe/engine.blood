@@ -1,4 +1,4 @@
-/// Asks CrispASR for the text of speech.
+/// Asks CrispASR, or NeMo-Speech.cpp for Nemotron, for the text of speech.
 namespace meetily.transcribe
 
 /// A running engine with a model loaded.
@@ -16,11 +16,13 @@ pub const SHORTEST: u64 = 1600
 
 /// `wanted` is asked while the model loads, and returns false to give up.
 pub fn Engine.start(l: meetily.local.Library, id: str, wanted: || -> bool) -> Engine needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { meetily.local.Problem, meetily.local.Cancelled } {
-    let launch = meetily.local.Launch {
-        program: l.engine_path(), key_name: "CRISPASR_API_KEYS", log: l.log_path()
-        args: arguments(l, id)
-        // One thread in OpenBLAS: more of them only wait for each other. The engine still uses several cores.
-        env: ["OPENBLAS_NUM_THREADS=1"]
+    let launch = if family(id) is .Nemotron { nemotron_launch(l, id) } else {
+        meetily.local.Launch {
+            program: l.engine_of(id), key_name: "CRISPASR_API_KEYS", log: l.log_path()
+            args: arguments(l, id)
+            // One thread in OpenBLAS: more of them only wait for each other. The engine still uses several cores.
+            env: ["OPENBLAS_NUM_THREADS=1"]
+        }
     }
     let server = try { meetily.local.Server.start(launch, wanted)? } catch {
         meetily.local.Cancelled {} => fail meetily.local.Cancelled {}
@@ -39,7 +41,25 @@ pub fn Engine.stop(move e: Engine) needs { std.sys.Process } {
     server.stop()
 }
 
-priv fn arguments(l: meetily.local.Library, id: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+/// NeMo-Speech.cpp with the settings of the Rust app: one decode slot, a context of 2048 tokens,
+/// which a minute of sound fits in, decoder batches of 256 and encoder batches of two. An encoder
+/// batch of one caused a Metal resource error in its tests.
+priv fn nemotron_launch(l: meetily.local.Library, id: str) -> meetily.local.Launch {
+    meetily.local.Launch {
+        program: l.engine_of(id), key_name: "NEMO_SPEECH_HTTP_API_KEY", log: l.log_path()
+        args: [
+            "serve", "--asr-model", l.model_path(id), "--no-ui", "--asr.model.name", "nemotron"
+            "--asr.salm.max_sequences", "1", "--asr.salm.n_ctx_per_sequence", "2048", "--asr.salm.max_context", "2048"
+            "--asr.salm.n_batch", "256", "--asr.salm.encoder_max_batch", "2"
+            "--threads", "8", "--read-timeout", "600", "--write-timeout", "600"
+        ]
+        ready: "/ready"
+        // It reads up to 21 GB from the disk.
+        load_ns: 900_000_000_000
+    }
+}
+
+priv fn arguments(l: meetily.local.Library, id: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args: Vec<str> = ["--server", "--backend", family(id).backend(), "-m", l.model_path(id), "--lid-backend", "off", "--no-warmup"]
     // Whisper is slow enough to need more than the usual 4 threads. It also likes to describe noises.
     if family(id) is .Whisper { args.append_move(["-t", "${threads()}", "--suppress-nst"]) }
@@ -47,19 +67,51 @@ priv fn arguments(l: meetily.local.Library, id: str) -> Vec<str> needs { std.sys
 }
 
 /// Half of the processors, so that the recording and the window have the rest. From 4 to 8.
-priv fn threads() -> u64 needs { std.sys.Env, std.sys.Fs } {
+priv fn threads() -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let all = 0u64
     let said: Option<u64> = try { std.text.parse_u64(std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "")? }
     if said is .Some(n) { all = n }
     for line in (try { std.sys.Fs.read_text("/proc/cpuinfo")? } catch { _ => "" }).split("\n") { if line.starts_with("processor") { all = all + 1 } }
+    if std.os.macos() {
+        let cmd = std.sys.argv_command(["/usr/sbin/sysctl", "-n", "hw.logicalcpu"])
+        cmd.stdout = .Capture
+        let asked: Option<u64> = try { std.text.parse_u64(std.sys.Process.run(cmd)?.stdout.trim())? }
+        if asked is .Some(n) { all = n }
+    }
     std.num.clamp(all / 2, 4, 8)
 }
 
 /// The text of a piece of speech, 16 kHz mono and at most 300 s long. `language` is a code from `LANGUAGES`.
 pub fn Engine.transcribe(e: Engine, samples: [f32], language: str) -> str needs { http.Client } fails { Failure } {
+    if family(e.model) is .Nemotron { return e.nemotron(samples, language, false)?.0 }
+    let body = e.ask_crisp(samples, language, "json")?
+    if text_in(body) is .Some(text) { return if family(e.model) is .Whisper { clean(text) } else { text } }
+    fail Failure.Refused("The transcription engine gave no text.")
+}
+
+/// A word of a transcript, with its times in seconds from the start of the sound.
+@derive(Eq)
+pub struct Word { pub text: str, pub start: f64, pub end: f64 }
+
+/// The text of a piece, and its words with their times. Together the words are the text, with its
+/// spaces and punctuation. There are no words when the engine gave no times.
+pub fn Engine.transcribe_words(e: Engine, samples: [f32], language: str) -> (str, Vec<Word>) needs { http.Client } fails { Failure } {
+    if family(e.model) is .Nemotron { return e.nemotron(samples, language, true)? }
+    let body = e.ask_crisp(samples, language, "verbose_json")?
+    let .Ok(reply) = try std.json.decode<VerboseReply>(body) else { fail Failure.Refused("The transcription engine gave no text.") }
+    let text = reply.text.trim()
+    // What Whisper makes up has no place in the transcript, and its words would be wrong then.
+    if family(e.model) is .Whisper && clean(text) != text { return (clean(text), []) }
+    let words: Vec<TimedWord> = []
+    for segment in reply.segments { words.append_cloned(segment.words) }
+    (text.clone(), spaced(text, words))
+}
+
+/// Asks CrispASR, and returns its answer.
+priv fn Engine.ask_crisp(e: Engine, samples: [f32], language: str, format: str) -> str needs { http.Client } fails { Failure } {
     let seconds = samples.len() / meetily.speech.RATE
     let form = Upload.new("meetily-sound-to-transcribe")
-    form.field("response_format", "json")
+    form.field("response_format", format)
     let heard = heard_as(e.model, language)
     form.field("language", if heard == TO_ENGLISH { ANY } else { heard })
     if heard == TO_ENGLISH { form.field("translate", "true") }
@@ -72,9 +124,93 @@ pub fn Engine.transcribe(e: Engine, samples: [f32], language: str) -> str needs 
         http.Client.execute(request)?
     } catch { _ => fail Failure.Broken("The transcription engine stopped answering.") }
     let body = try { answer.text()? } catch { _ => "" }
-    if answer.is_ok() && text_in(body) is .Some(text) { return if family(e.model) is .Whisper { clean(text) } else { text } }
+    if answer.is_ok() { return body }
     fail Failure.Refused(error_in(body) ?? "The transcription engine answered with status ${answer.status}.")
 }
+
+/// Nemotron hears sound in a chat message. Without a language it detects it.
+/// Nemotron makes up text on long requests, so it hears at most a minute at a time, as in the
+/// shipped app. The words keep their times from the start of `samples`.
+priv fn Engine.nemotron(e: Engine, samples: [f32], language: str, timed: bool) -> (str, Vec<Word>) needs { http.Client } fails { Failure } {
+    let text = ""
+    let words: Vec<Word> = []
+    for range in request_ranges(samples, NEMOTRON_SAMPLES) {
+        let (said, heard) = e.ask_nemotron(samples[range.0..range.1], language, timed)?
+        if said.is_empty() { continue }
+        let offset = range.0.to_f64() / meetily.speech.RATE.to_f64()
+        let gap = if text.is_empty() || text.ends_with(" ") { "" } else { " " }
+        text = "$text$gap$said"
+        for i in 0..heard.len() {
+            let w = heard[i].clone()
+            words.push(Word { text: if i == 0 { "$gap${w.text}" } else { w.text.clone() }, start: offset + w.start, end: offset + w.end })
+        }
+    }
+    (text, words)
+}
+
+priv const NEMOTRON_SAMPLES: u64 = 60 * meetily.speech.RATE
+/// One 30 ms frame, in which to look for a quiet place to cut.
+priv const FRAME: u64 = 480
+/// What a cut must leave at least.
+priv const MIN_PIECE: u64 = meetily.speech.RATE
+
+/// Port of `request_ranges` in `funasr_provider.rs`: pieces of at most `max` samples that cover all
+/// of `samples`, cut at the quietest frame in the back half of each.
+pub fn request_ranges(samples: [f32], max: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while samples.len() - start > max {
+        let window_end = std.num.min(start + max, samples.len() - MIN_PIECE)
+        let window_start = std.num.min(start + max / 2, window_end)
+        let last = std.num.max(if window_end > FRAME { window_end - FRAME } else { 0 }, window_start + 1)
+        let cut = window_end
+        let quietest = 0.0f32
+        let at = window_start
+        let first = true
+        while at < last {
+            let energy = 0.0f32
+            for i in at..std.num.min(at + FRAME, samples.len()) { energy = energy + samples[i] * samples[i] }
+            if first || energy < quietest { quietest = energy; cut = at; first = false }
+            at = at + FRAME
+        }
+        out.push((start, cut))
+        start = cut
+    }
+    out.push((start, samples.len()))
+    out
+}
+
+priv fn Engine.ask_nemotron(e: Engine, samples: [f32], language: str, timed: bool) -> (str, Vec<Word>) needs { http.Client } fails { Failure } {
+    let seconds = samples.len() / meetily.speech.RATE
+    let heard = heard_as(e.model, language)
+    let hint = if heard == ANY { "" } else { ",\"language\":\"$heard\"" }
+    let sound = std.enc.base64_str(wav(samples), .Standard)
+    let body = "{\"model\":\"nemotron\",\"word_timestamps\":$timed,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"$sound\",\"format\":\"wav\"}}]}]$hint}"
+    let answer = try {
+        let request = http.ClientRequest.post("http://127.0.0.1:${e.server.port}/v1/chat/completions")
+            .with_bearer(e.server.key)?.with_json_body(body).with_timeout(meetily.local.patience(600_000 + 2000 * seconds))
+        http.Client.execute(request)?
+    } catch { _ => fail Failure.Broken("The transcription engine stopped answering.") }
+    let text = try { answer.text()? } catch { _ => "" }
+    if answer.is_ok() && (try std.json.decode<ChatReply>(text)) is .Ok(reply) && !reply.choices.is_empty() {
+        let said = reply.choices[0].message.content.trim()
+        return (said.clone(), if timed { spaced(said, reply.transcription.words) } else { [] })
+    }
+    fail Failure.Refused(error_in(text) ?? "The transcription engine answered with status ${answer.status}.")
+}
+
+@derive(std.Json)
+priv struct ChatReply { choices: Vec<Choice>, transcription: Timed = Timed {} }
+@derive(std.Json)
+priv struct Timed { words: Vec<TimedWord> = [] }
+@derive(std.Json)
+priv struct VerboseReply { text: str, segments: Vec<Timed> = [] }
+@derive(std.Json)
+pub struct TimedWord { pub word: str, pub start: f64, pub end: f64 }
+@derive(std.Json)
+priv struct Choice { message: ChatMessage }
+@derive(std.Json)
+priv struct ChatMessage { content: str }
 
 @derive(std.Json)
 priv struct TextReply { text: str }
@@ -138,4 +274,39 @@ fn Upload.finish(move f: Upload) -> Vec<u8> {
     let Upload { boundary, body } = move f
     body.push_str("--$boundary--\r\n")
     body
+}
+
+/// How many letters and digits `s` has. The engines leave spaces and some punctuation out of their
+/// words, and Chinese and Japanese have no spaces.
+priv fn letters_in(s: str) -> u64 {
+    let n: u64 = 0
+    for c in std.text.chars(s) { if std.text.is_alphanumeric(c) { n = n + 1 } }
+    n
+}
+
+/// The words with the text's own spelling between them, so that they make up the text again. When
+/// their letters don't match the text's, they join with spaces.
+pub fn spaced(text: str, words: Vec<TimedWord>) -> Vec<Word> {
+    let letters: Vec<u64> = []
+    for p in std.text.char_indices(text) { if std.text.is_alphanumeric(p.1) { letters.push(p.0) } }
+    let kept: Vec<TimedWord> = []
+    let total: u64 = 0
+    for w in words {
+        let n = letters_in(w.word)
+        if n > 0 && w.end >= w.start { kept.push(w.clone()); total = total + n }
+    }
+    let out: Vec<Word> = []
+    if total != letters.len() || kept.is_empty() {
+        for i in 0..kept.len() { out.push(Word { text: if i == 0 { kept[i].word.clone() } else { " ${kept[i].word}" }, start: kept[i].start, end: kept[i].end }) }
+        return out
+    }
+    let count: u64 = 0
+    let from: u64 = 0
+    for i in 0..kept.len() {
+        count = count + letters_in(kept[i].word)
+        let to = if i + 1 == kept.len() { text.len() } else { letters[count] }
+        out.push(Word { text: text[from..to].clone(), start: kept[i].start, end: kept[i].end })
+        from = to
+    }
+    out
 }

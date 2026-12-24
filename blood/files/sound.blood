@@ -98,7 +98,8 @@ pub fn copy(from: str, to: str, wanted: || -> bool) needs { std.sys.Fs, std.sys.
     if std.os.windows() { return copy_pieces(from, to, wanted)? }
     // A copy on the same disk takes no time where the file system allows that.
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
-    let cp = try { std.sys.spawn_io(std.sys.argv_command(["cp", "--reflink=auto", "--", from.clone(), to.clone()]), options)? } catch { e => fail meetily.local.Problem { why: "Couldn't copy the file: $e" } }
+    // `-c` on macOS falls back to an ordinary copy where the disk can't clone.
+    let cp = try { std.sys.spawn_io(std.sys.argv_command(["cp", if std.os.macos() { "-c" } else { "--reflink=auto" }, "--", from.clone(), to.clone()]), options)? } catch { e => fail meetily.local.Problem { why: "Couldn't copy the file: $e" } }
     loop {
         let ended = try { cp.wait_within(100_000_000)?.is_some() } catch { _ => true }
         if ended { break }

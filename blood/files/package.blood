@@ -15,6 +15,7 @@ Package {
     ffi: Ffi {
         symbols: ["meetily_files_*"]
         linux: Link { c_sources: ["choose.c"], c_flags: ["-std=gnu11", "-Wall", "-Wextra"], libs: [] }
+        macos: Link { c_sources: ["choose_mac.m"], c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["AppKit", "UniformTypeIdentifiers"] }
         windows: Link { c_sources: ["choose.c"], c_flags: ["-std=c23", "-Wall", "-Wextra"], libs: ["ole32", "user32", "uuid"] }
     }
 }

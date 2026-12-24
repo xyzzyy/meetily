@@ -15,10 +15,14 @@ pub struct Launch {
     pub key_name: str
     /// Where its messages go.
     pub log: str
+    /// What answers when the model is loaded.
+    pub ready: str = "/health"
+    /// How long the model may take to load.
+    pub load_ns: u64 = LOAD_NS
 }
 
-/// How long a model may take to load.
-priv const LOAD_NS: u64 = 300_000_000_000
+/// How long a model usually may take to load: 5 minutes.
+pub const LOAD_NS: u64 = 300_000_000_000
 
 /// Starts the engine and kills it when standard input closes, which also happens when the app
 /// crashes. The key comes in that way too, so other programs can't read it from the list of processes.
@@ -51,14 +55,14 @@ pub fn Server.start(l: Launch, wanted: || -> bool) -> Server needs { std.sys.Env
     let told = std.os.windows() || (try process.write_all("$key\n")) is .Ok(_)
     let server = Server { process: move process, port, key }
     let began = std.sys.Clock.now()
-    while told && std.sys.Clock.now() - began < LOAD_NS {
+    while told && std.sys.Clock.now() - began < l.load_ns {
         let ended = try { server.process.wait_within(50_000_000)?.is_some() } catch { _ => true }
         if ended { break }
         if !wanted() {
             server.stop()
             fail Cancelled {}
         }
-        let answer = try http.Client.execute(http.ClientRequest.get("http://127.0.0.1:$port/health").with_timeout(patience(5000)))
+        let answer = try http.Client.execute(http.ClientRequest.get("http://127.0.0.1:$port${l.ready}").with_timeout(patience(5000)))
         if answer is .Ok(reply) && reply.is_ok() { return server }
     }
     server.stop()
