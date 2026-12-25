@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
@@ -11,7 +11,6 @@ import { storageService } from '@/services/storageService';
 import { indexedDBService } from '@/services/indexedDBService';
 import type { Transcript } from '@/types';
 import type { RecordingStoppedPayload } from '@/services/recordingService';
-import { transcriptService } from '@/services/transcriptService';
 import {
   applyPinnedSummaryLanguageToMeeting,
   detectAndCacheSummaryLanguage,
@@ -61,42 +60,16 @@ function mergeTranscripts(base: Transcript[], updates: Transcript[]): Transcript
   );
 }
 
-type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
-
 interface UseRecordingStopReturn {
   handleRecordingStop: (callApi: boolean) => Promise<void>;
-  isStopping: boolean;
-  isProcessingTranscript: boolean;
-  isSavingTranscript: boolean;
-  summaryStatus: SummaryStatus;
   setIsStopping: (value: boolean) => void;
 }
 
-/**
- * Custom hook for managing recording stop lifecycle.
- * Handles the complex stop sequence: transcription wait → buffer flush → SQLite save → navigation.
- *
- * Features:
- * - Transcription completion polling (60s max, 500ms interval)
- * - Transcript buffer flush coordination
- * - SQLite meeting save with folder_path from sessionStorage
- * - Auto-navigation to meeting details
- * - Toast notifications for success/error
- * - Window exposure for Rust callbacks
- */
 export function useRecordingStop(
   setIsRecording: (value: boolean) => void,
   setIsRecordingDisabled: (value: boolean) => void
 ): UseRecordingStopReturn {
-  // USE global state instead
-  const recordingState = useRecordingState();
-  const {
-    status,
-    setStatus,
-    isStopping,
-    isProcessing: isProcessingTranscript,
-    isSaving: isSavingTranscript
-  } = recordingState;
+  const { setStatus } = useRecordingState();
 
   const {
     transcriptsRef,
@@ -110,8 +83,6 @@ export function useRecordingStop(
   const {
     refetchMeetings,
     setCurrentMeeting,
-    setMeetings,
-    meetings,
     setIsMeetingActive,
   } = useSidebar();
 
@@ -125,9 +96,6 @@ export function useRecordingStop(
   const stopRequestedRef = useRef(false);
   const isMountedRef = useRef(true);
   const disposeListenersRef = useRef<(() => void) | null>(null);
-
-  // Promise to track recording-stopped event data (fixes race condition with recording-stop-complete)
-  const recordingStoppedDataRef = useRef<Promise<void> | null>(null);
 
   // Keep event subscriptions mounted while callbacks change between renders.
   const eventHandlersRef = useRef({ flushBuffer, setIsRecording, setIsRecordingDisabled, setIsMeetingActive, setStatus });
@@ -161,7 +129,6 @@ export function useRecordingStop(
       }
       toast.dismiss('recording-transcript-incomplete');
       toast.dismiss('recording-save-failed');
-      recordingStoppedDataRef.current = null;
       sessionStorage.removeItem('last_recording_folder_path');
       sessionStorage.removeItem('last_recording_meeting_name');
     }).then(retainUnlistener).catch(error => {
@@ -170,51 +137,44 @@ export function useRecordingStop(
 
     const setupRecordingStoppedListener = async () => {
       try {
-        console.log('Setting up recording-stopped listener for navigation...');
-        const unlisten = await listen<RecordingStoppedPayload>('recording-stopped', async (event) => {
-          // Create promise that resolves when sessionStorage is set (prevents race condition)
-          recordingStoppedDataRef.current = (async () => {
-            const { folder_path, meeting_name, save_error, transcript_warning, save_token } = event.payload;
-            stopSessionRef.current.saveToken = save_token;
-            stopSessionRef.current.saveError = save_error ?? null;
-            stopSessionRef.current.transcriptWarning = transcript_warning ?? null;
-            stopSessionRef.current.folderPath = folder_path ?? null;
-            stopSessionRef.current.meetingName = meeting_name ?? null;
-            if (transcript_warning && isMountedRef.current) {
-              toast.warning('Transcript may be incomplete', {
-                id: 'recording-transcript-incomplete',
-                description: transcript_warning,
-                duration: 20000,
-              });
-            } else if (!transcript_warning) {
-              toast.dismiss('recording-transcript-incomplete');
-            }
-            if (save_error && isMountedRef.current) {
-              const { flushBuffer, setIsRecording, setIsRecordingDisabled, setIsMeetingActive, setStatus } = eventHandlersRef.current;
-              flushBuffer();
-              setIsRecording(false);
-              setIsRecordingDisabled(false);
-              setIsMeetingActive(false);
-              setStatus(RecordingStatus.ERROR, save_error);
-              toast.error('Recording save failed', {
-                id: 'recording-save-failed',
-                description: save_error,
-                duration: 20000,
-              });
-            }
+        const unlisten = await listen<RecordingStoppedPayload>('recording-stopped', (event) => {
+          const { folder_path, meeting_name, save_error, transcript_warning, save_token } = event.payload;
+          stopSessionRef.current.saveToken = save_token;
+          stopSessionRef.current.saveError = save_error ?? null;
+          stopSessionRef.current.transcriptWarning = transcript_warning ?? null;
+          stopSessionRef.current.folderPath = folder_path ?? null;
+          stopSessionRef.current.meetingName = meeting_name ?? null;
+          if (transcript_warning && isMountedRef.current) {
+            toast.warning('Transcript may be incomplete', {
+              id: 'recording-transcript-incomplete',
+              description: transcript_warning,
+              duration: 20000,
+            });
+          } else if (!transcript_warning) {
+            toast.dismiss('recording-transcript-incomplete');
+          }
+          if (save_error && isMountedRef.current) {
+            const { flushBuffer, setIsRecording, setIsRecordingDisabled, setIsMeetingActive, setStatus } = eventHandlersRef.current;
+            flushBuffer();
+            setIsRecording(false);
+            setIsRecordingDisabled(false);
+            setIsMeetingActive(false);
+            setStatus(RecordingStatus.ERROR);
+            toast.error('Recording save failed', {
+              id: 'recording-save-failed',
+              description: save_error,
+              duration: 20000,
+            });
+          }
 
-            // Store folder_path and meeting_name for later use in handleRecordingStop
-            if (folder_path) {
-              sessionStorage.setItem('last_recording_folder_path', folder_path);
-            }
-            if (meeting_name) {
-              sessionStorage.setItem('last_recording_meeting_name', meeting_name);
-            }
-          })();
-
+          if (folder_path) {
+            sessionStorage.setItem('last_recording_folder_path', folder_path);
+          }
+          if (meeting_name) {
+            sessionStorage.setItem('last_recording_meeting_name', meeting_name);
+          }
         });
         retainUnlistener(unlisten);
-        console.log('Recording stopped listener setup complete');
       } catch (error) {
         console.error('Failed to setup recording stopped listener:', error);
       }
@@ -235,7 +195,6 @@ export function useRecordingStop(
     };
   }, []);
 
-  // Main recording stop handler
   const handleRecordingStop = useCallback(async (isCallApi: boolean) => {
     // Keep this recording's data while a later recording takes over the UI.
     const stopSession = stopSessionRef.current;
@@ -247,18 +206,14 @@ export function useRecordingStop(
     const initialFolderPath = sessionStorage.getItem('last_recording_folder_path');
     const initialMeetingName = sessionStorage.getItem('last_recording_meeting_name');
     stopInProgressRef.current = stopSession;
-    let unlistenComplete: (() => void) | undefined;
     let savedToSQLite = false;
     let stopFailed = false;
     try {
-      if (recordingStoppedDataRef.current) await recordingStoppedDataRef.current;
-
       if (isCurrent() && isMountedRef.current) {
         setStatus(RecordingStatus.STOPPING);
         setIsRecording(false);
         setIsRecordingDisabled(true);
       }
-      const stopStartTime = Date.now();
 
       // Keep the transcript recovery copy after a failed file save.
       if (stopSession.saveError) {
@@ -266,84 +221,11 @@ export function useRecordingStop(
         if (isCurrent()) setIsMeetingActive(false);
         throw new Error(stopSession.saveError);
       }
-      console.log('Post-stop processing (new implementation)...', {
-        stop_initiated_at: new Date(stopStartTime).toISOString(),
-        current_transcript_count: transcriptsRef.current.length
-      });
 
-      // Note: stop_recording is already called by RecordingControls.stopRecordingAction
-      // This function only handles post-stop processing (transcription wait, API call, navigation)
-      console.log('Recording already stopped by RecordingControls, processing transcription...');
-
-      // Wait for transcription to complete
-      if (isCurrent()) setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Waiting for transcription...');
-      console.log('Waiting for transcription to complete...');
-
-      const MAX_WAIT_TIME = 60000; // 60 seconds maximum wait (increased for longer processing)
-      const POLL_INTERVAL = 500; // Check every 500ms
-      let elapsedTime = 0;
-      let transcriptionComplete = false;
-
-      // Listen for transcription-complete event
-      unlistenComplete = await listen('transcription-complete', () => {
-        console.log('Received transcription-complete event');
-        transcriptionComplete = true;
-      });
-
-      // Poll for transcription status. A newer recording means Rust already drained this one.
-      while (isCurrent() && elapsedTime < MAX_WAIT_TIME && !transcriptionComplete) {
-        try {
-          const status = await transcriptService.getTranscriptionStatus();
-          if (!isCurrent()) break;
-          console.log('Transcription status:', status);
-
-          // Check if transcription is complete
-          if (!status.is_processing && status.chunks_in_queue === 0) {
-            console.log('Transcription complete - no active processing and no chunks in queue');
-            transcriptionComplete = true;
-            break;
-          }
-
-          // If no activity for more than 8 seconds and no chunks in queue, consider it done (increased from 5s to 8s)
-          if (status.last_activity_ms > 8000 && status.chunks_in_queue === 0) {
-            console.log('Transcription likely complete - no recent activity and empty queue');
-            transcriptionComplete = true;
-            break;
-          }
-
-          // Update user with current status
-          if (status.chunks_in_queue > 0) {
-            console.log(`Processing ${status.chunks_in_queue} remaining audio chunks...`);
-            setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, `Processing ${status.chunks_in_queue} remaining chunks...`);
-          }
-
-          // Wait before next check
-          await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL));
-          if (!isCurrent()) break;
-          elapsedTime += POLL_INTERVAL;
-        } catch (error) {
-          console.error('Error checking transcription status:', error);
-          break;
-        }
-      }
-
-      // Clean up listener
-      console.log('🧹 CLEANUP: Cleaning up transcription-complete listener');
-      unlistenComplete();
-      unlistenComplete = undefined;
-
-      if (!transcriptionComplete && elapsedTime >= MAX_WAIT_TIME) {
-        console.warn('⏰ Transcription wait timeout reached after', elapsedTime, 'ms');
-      } else if (isCurrent()) {
-        console.log('✅ Transcription completed after', elapsedTime, 'ms');
-        // Wait longer for any late transcript segments (increased from 1s to 4s)
-        console.log('⏳ Waiting for late transcript segments...');
-        await new Promise(resolve => setTimeout(resolve, 4000));
-      }
-
-      // Refresh only this recording's UI buffer. A new recording has its own data.
+      // Rust stop_recording already awaits the transcription worker before emitting
+      // recording-stopped, so only flush the UI buffer and let React commit state.
       if (isCurrent()) {
-        setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Flushing transcript buffer...');
+        setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS);
         flushBuffer();
         await new Promise(resolve => setTimeout(resolve, 500));
         if (isCurrent()) stopSession.transcripts = mergeTranscripts(stopSession.transcripts ?? [], transcriptsRef.current);
@@ -353,12 +235,8 @@ export function useRecordingStop(
         throw new Error(stopSession.saveError);
       }
 
-      // Save to SQLite
-      // NOTE: enabled to save COMPLETE transcripts after frontend receives all updates
-      // This ensures user sees all transcripts streaming in before database save
-      if (isCallApi && (transcriptionComplete || !isCurrent())) {
-
-        if (isCurrent()) setStatus(RecordingStatus.SAVING, 'Saving meeting to database...');
+      if (isCallApi) {
+        if (isCurrent()) setStatus(RecordingStatus.SAVING);
 
         // IndexedDB can hold final segments that were still in the UI buffer when
         // the next recording started. Read only this recording's recovery ID.
@@ -380,14 +258,6 @@ export function useRecordingStop(
 
         const folderPath = stopSession.folderPath ?? initialFolderPath;
         const savedMeetingName = stopSession.meetingName ?? initialMeetingName;
-
-        console.log('💾 Saving COMPLETE transcripts to database...', {
-          transcript_count: freshTranscripts.length,
-          meeting_name: savedMeetingName || meetingTitle,
-          folder_path: folderPath,
-          sample_text: freshTranscripts.length > 0 ? freshTranscripts[0].text.substring(0, 50) + '...' : 'none',
-          last_transcript: freshTranscripts.length > 0 ? freshTranscripts[freshTranscripts.length - 1].text.substring(0, 30) + '...' : 'none',
-        });
 
         try {
           const responseData = await storageService.saveMeeting(
@@ -431,10 +301,6 @@ export function useRecordingStop(
             }
           }
 
-          console.log('✅ Successfully saved COMPLETE meeting with ID:', meetingId);
-          console.log('   Transcripts:', freshTranscripts.length);
-          console.log('   folder_path:', folderPath);
-
           void (async () => {
             try {
               // Enhancement also assigns speakers. Do not run both jobs on this meeting.
@@ -455,7 +321,6 @@ export function useRecordingStop(
           // Only the current mounted page may change shared UI or navigation.
           if (!isCurrent() || !isMountedRef.current) return;
 
-          // Clean up session storage
           sessionStorage.removeItem('last_recording_folder_path');
           sessionStorage.removeItem('last_recording_meeting_name');
 
@@ -467,7 +332,6 @@ export function useRecordingStop(
                 id: meetingId,
                 title: meetingData.title
               });
-              console.log('✅ Current meeting set:', meetingData.title);
             }
           } catch (error) {
             if (!isCurrent() || !isMountedRef.current) return;
@@ -475,7 +339,6 @@ export function useRecordingStop(
             setCurrentMeeting({ id: meetingId, title: savedMeetingName || meetingTitle || 'New Meeting' });
           }
 
-          // Mark as completed
           setStatus(RecordingStatus.COMPLETED);
 
           // Keep the transcript warning visible after the meeting is saved.
@@ -490,7 +353,6 @@ export function useRecordingStop(
             duration: stopSession.transcriptWarning ? 20000 : 10000,
           });
 
-          // Auto-navigate after a short delay with source parameter
           pendingNavigationRef.current = stopSession;
           setTimeout(() => {
             try {
@@ -500,8 +362,6 @@ export function useRecordingStop(
                 router.push(`/meeting-details?id=${meetingId}&source=recording`);
               }
               clearTranscripts();
-
-              // Reset to IDLE after navigation
               setStatus(RecordingStatus.IDLE);
             } finally {
               if (pendingNavigationRef.current === stopSession) pendingNavigationRef.current = null;
@@ -525,37 +385,30 @@ export function useRecordingStop(
             });
             return;
           }
-          setStatus(RecordingStatus.ERROR, saveErrorMessage);
+          setStatus(RecordingStatus.ERROR);
           toast.error('Failed to save meeting', {
             description: saveErrorMessage
           });
           throw saveError;
         }
       } else if (isCurrent()) {
-        // No save needed, go back to IDLE.
         setStatus(RecordingStatus.IDLE);
       }
 
       if (!isCurrent()) return;
       setIsMeetingActive(false);
-      // isRecording already set to false at function start
       if (isMountedRef.current) setIsRecordingDisabled(false);
     } catch (error) {
       stopFailed = true;
       console.error('Error in handleRecordingStop:', error);
       if (!isCurrent()) return;
-      const errorMessage = error instanceof Error
-        ? error.message
-        : String(error || 'Unknown error');
-      setStatus(RecordingStatus.ERROR, errorMessage);
-      // isRecording already set to false at function start
+      setStatus(RecordingStatus.ERROR);
       if (isMountedRef.current) setIsRecordingDisabled(false);
     } finally {
       // Release only this stop's token, after SQLite save or reported failure.
       if (stopSession.saveToken) {
         await completeRecordingSave(stopSession.saveToken, savedToSQLite && !stopFailed);
       }
-      unlistenComplete?.();
       // Navigation can unmount the page while the shared recording state lives on.
       if (!isMountedRef.current && isCurrent() && savedToSQLite) {
         clearTranscripts();
@@ -582,38 +435,12 @@ export function useRecordingStop(
     currentMeetingId,
     refetchMeetings,
     setCurrentMeeting,
-    setMeetings,
-    meetings,
     setIsMeetingActive,
     router,
   ]);
 
-  // Expose handleRecordingStop function to window for Rust callbacks
-  const handleRecordingStopRef = useRef(handleRecordingStop);
-  useEffect(() => {
-    handleRecordingStopRef.current = handleRecordingStop;
-  });
-
-  useEffect(() => {
-    (window as any).handleRecordingStop = (callApi: boolean = true) => {
-      handleRecordingStopRef.current(callApi);
-    };
-
-    // Cleanup on unmount
-    return () => {
-      delete (window as any).handleRecordingStop;
-    };
-  }, []);
-
-  // Derive summaryStatus from RecordingStatus for backward compatibility
-  const summaryStatus: SummaryStatus = status === RecordingStatus.PROCESSING_TRANSCRIPTS ? 'processing' : 'idle';
-
   return {
     handleRecordingStop,
-    isStopping,
-    isProcessingTranscript,
-    isSavingTranscript,
-    summaryStatus,
     setIsStopping: (value: boolean) => {
       stopRequestedRef.current = value;
       if (value) {

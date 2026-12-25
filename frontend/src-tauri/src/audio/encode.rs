@@ -1,20 +1,11 @@
 use anyhow::Context;
-use super::ffmpeg::find_ffmpeg_path; // Correct path to encode module
-use super::AudioDevice;
+use super::ffmpeg::find_ffmpeg_path;
 use std::io::Write;
-use std::sync::Arc;
 use std::{
     path::PathBuf,
     process::{Command, Stdio},
 };
 use log::{debug, error};
-
-pub struct AudioInput {
-    pub data: Arc<Vec<f32>>,
-    pub sample_rate: u32,
-    pub channels: u16,
-    pub device: Arc<AudioDevice>,
-}
 
 /// Encode mono or multichannel PCM samples as AAC in an MP4 file. Return
 /// process and write errors, and wait for the encoder before returning.
@@ -54,11 +45,11 @@ pub fn encode_single_audio(
             "-c:a",
             "aac",
             "-b:a",
-            "192k", // Increased from 64k for better audio quality (especially for speech)
+            "192k",
             "-profile:a",
             "aac_low", // Use AAC-LC profile for better compatibility
             "-movflags",
-            "+faststart", // Optimize for web streaming
+            "+faststart",
             "-f",
             "mp4",
             output_path.to_str().unwrap(),
@@ -105,16 +96,13 @@ fn run_encoder(mut command: Command, data: &[u8]) -> anyhow::Result<()> {
         Ok::<_, anyhow::Error>((output.context("Failed to wait for FFmpeg")?, write_result))
     })?;
     let status = output.status;
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     debug!("FFmpeg process exited with status: {}", status);
-    debug!("FFmpeg stdout: {}", stdout);
     debug!("FFmpeg stderr: {}", stderr);
 
     if !status.success() {
         error!("FFmpeg process failed with status: {}", status);
-        error!("FFmpeg stderr: {}", stderr);
         return Err(anyhow::anyhow!(
             "FFmpeg process failed with status: {}: {}",
             status,

@@ -1,6 +1,6 @@
 use super::defaults;
-use super::types::Template;
-use std::path::PathBuf;
+use super::types::{Template, TemplateInfo};
+use std::path::{Path, PathBuf};
 use log::{debug, info, warn};
 use once_cell::sync::Lazy;
 use std::sync::RwLock;
@@ -21,59 +21,29 @@ pub fn set_bundled_templates_dir(path: PathBuf) {
 /// Returns the platform-specific application data directory for custom templates:
 /// - macOS: ~/Library/Application Support/Meetily/templates/
 /// - Windows: %APPDATA%\Meetily\templates\
-/// - Linux: ~/.config/Meetily/templates/
+/// - Linux: ~/.local/share/Meetily/templates/
 fn get_custom_templates_dir() -> Option<PathBuf> {
-    let mut path = dirs::data_dir()?;
-    path.push("Meetily");
-    path.push("templates");
-    Some(path)
+    Some(dirs::data_dir()?.join("Meetily").join("templates"))
 }
 
-/// Load a template from the bundled resources directory
-///
-/// # Arguments
-/// * `template_id` - Template identifier (without .json extension)
-///
-/// # Returns
-/// The template JSON content if found, None otherwise
-fn load_bundled_template(template_id: &str) -> Option<String> {
-    let bundled_dir = BUNDLED_TEMPLATES_DIR.read().ok()?.clone()?;
-    let template_path = bundled_dir.join(format!("{}.json", template_id));
+/// Template directories, highest priority first
+fn template_dirs() -> Vec<PathBuf> {
+    let bundled = BUNDLED_TEMPLATES_DIR
+        .read()
+        .ok()
+        .and_then(|dir| dir.clone());
+    get_custom_templates_dir().into_iter().chain(bundled).collect()
+}
 
-    debug!("Checking for bundled template at: {:?}", template_path);
-
-    match std::fs::read_to_string(&template_path) {
+fn read_template(dir: &Path, template_id: &str) -> Option<String> {
+    let path = dir.join(format!("{}.json", template_id));
+    match std::fs::read_to_string(&path) {
         Ok(content) => {
-            info!("Loaded bundled template '{}' from {:?}", template_id, template_path);
+            info!("Loaded template '{}' from {:?}", template_id, path);
             Some(content)
         }
         Err(e) => {
-            debug!("No bundled template '{}' found: {}", template_id, e);
-            None
-        }
-    }
-}
-
-/// Load a template from the user's custom templates directory
-///
-/// # Arguments
-/// * `template_id` - Template identifier (without .json extension)
-///
-/// # Returns
-/// The template JSON content if found, None otherwise
-fn load_custom_template(template_id: &str) -> Option<String> {
-    let custom_dir = get_custom_templates_dir()?;
-    let template_path = custom_dir.join(format!("{}.json", template_id));
-
-    debug!("Checking for custom template at: {:?}", template_path);
-
-    match std::fs::read_to_string(&template_path) {
-        Ok(content) => {
-            info!("Loaded custom template '{}' from {:?}", template_id, template_path);
-            Some(content)
-        }
-        Err(e) => {
-            debug!("No custom template '{}' found: {}", template_id, e);
+            debug!("No template at {:?}: {}", path, e);
             None
         }
     }
@@ -86,44 +56,22 @@ fn load_custom_template(template_id: &str) -> Option<String> {
 /// 2. Check bundled resources directory (app templates)
 /// 3. Fall back to built-in embedded templates
 /// 4. Return error if not found in any location
-///
-/// # Arguments
-/// * `template_id` - Template identifier (e.g., "daily_standup", "standard_meeting")
-///
-/// # Returns
-/// Parsed and validated Template struct
 pub fn get_template(template_id: &str) -> Result<Template, String> {
-    info!("Loading template: {}", template_id);
+    let json_content = template_dirs()
+        .iter()
+        .find_map(|dir| read_template(dir, template_id))
+        .or_else(|| defaults::get_builtin_template(template_id).map(str::to_string))
+        .ok_or_else(|| {
+            format!(
+                "Template '{}' not found. Available templates: {}",
+                template_id,
+                list_template_ids().join(", ")
+            )
+        })?;
 
-    // Try custom template first, then bundled, then built-in
-    let json_content = if let Some(custom_content) = load_custom_template(template_id) {
-        debug!("Using custom template for '{}'", template_id);
-        custom_content
-    } else if let Some(bundled_content) = load_bundled_template(template_id) {
-        debug!("Using bundled template for '{}'", template_id);
-        bundled_content
-    } else if let Some(builtin_content) = defaults::get_builtin_template(template_id) {
-        debug!("Using built-in template for '{}'", template_id);
-        builtin_content.to_string()
-    } else {
-        return Err(format!(
-            "Template '{}' not found. Available templates: {}",
-            template_id,
-            list_template_ids().join(", ")
-        ));
-    };
-
-    // Parse and validate
     validate_and_parse_template(&json_content)
 }
 
-/// Validate and parse template JSON
-///
-/// # Arguments
-/// * `json_content` - Raw JSON string
-///
-/// # Returns
-/// Parsed and validated Template struct
 pub fn validate_and_parse_template(json_content: &str) -> Result<Template, String> {
     let template: Template = serde_json::from_str(json_content)
         .map_err(|e| format!("Failed to parse template JSON: {}", e))?;
@@ -133,88 +81,43 @@ pub fn validate_and_parse_template(json_content: &str) -> Result<Template, Strin
     Ok(template)
 }
 
-/// List all available template identifiers
-///
-/// Returns a combined list of:
-/// - Built-in template IDs
-/// - Bundled template IDs (from app resources)
-/// - Custom template IDs (from user's data directory)
+/// List the identifiers of all built-in, bundled, and custom templates
 pub fn list_template_ids() -> Vec<String> {
-    let mut ids: Vec<String> = defaults::list_builtin_template_ids()
-        .into_iter()
-        .map(|s| s.to_string())
+    let mut ids: Vec<String> = defaults::BUILTIN_TEMPLATES
+        .iter()
+        .map(|(id, _)| id.to_string())
         .collect();
 
-    // Add bundled templates if directory is set
-    if let Ok(bundled_dir_lock) = BUNDLED_TEMPLATES_DIR.read() {
-        if let Some(bundled_dir) = bundled_dir_lock.as_ref() {
-            if bundled_dir.exists() {
-                match std::fs::read_dir(bundled_dir) {
-                    Ok(entries) => {
-                        for entry in entries.flatten() {
-                            if let Some(filename) = entry.file_name().to_str() {
-                                if filename.ends_with(".json") {
-                                    let id = filename.trim_end_matches(".json").to_string();
-                                    if !ids.contains(&id) {
-                                        ids.push(id);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!("Failed to read bundled templates directory: {}", e);
-                    }
-                }
-            }
-        }
-    }
-
-    // Add custom templates if directory exists
-    if let Some(custom_dir) = get_custom_templates_dir() {
-        if custom_dir.exists() {
-            match std::fs::read_dir(&custom_dir) {
-                Ok(entries) => {
-                    for entry in entries.flatten() {
-                        if let Some(filename) = entry.file_name().to_str() {
-                            if filename.ends_with(".json") {
-                                let id = filename.trim_end_matches(".json").to_string();
-                                if !ids.contains(&id) {
-                                    ids.push(id);
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!("Failed to read custom templates directory: {}", e);
-                }
-            }
+    for dir in template_dirs().iter().filter(|dir| dir.exists()) {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => ids.extend(entries.flatten().filter_map(|entry| {
+                Some(entry.file_name().to_str()?.strip_suffix(".json")?.to_string())
+            })),
+            Err(e) => warn!("Failed to read templates directory {:?}: {}", dir, e),
         }
     }
 
     ids.sort();
+    ids.dedup();
     ids
 }
 
-/// List all available templates with their metadata
-///
-/// Returns a list of (id, name, description) tuples
-pub fn list_templates() -> Vec<(String, String, String)> {
-    let mut templates = Vec::new();
-
-    for id in list_template_ids() {
-        match get_template(&id) {
-            Ok(template) => {
-                templates.push((id, template.name, template.description));
-            }
+/// List all available templates with their metadata. Invalid templates are left out.
+pub fn list_templates() -> Vec<TemplateInfo> {
+    list_template_ids()
+        .into_iter()
+        .filter_map(|id| match get_template(&id) {
+            Ok(template) => Some(TemplateInfo {
+                id,
+                name: template.name,
+                description: template.description,
+            }),
             Err(e) => {
                 warn!("Failed to load template '{}': {}", id, e);
+                None
             }
-        }
-    }
-
-    templates
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -248,5 +151,19 @@ mod tests {
     fn test_validate_invalid_json() {
         let result = validate_and_parse_template("invalid json");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn the_first_directory_with_a_template_wins() {
+        let (custom, bundled) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(bundled.path().join("a.json"), "bundled").unwrap();
+        let read = || {
+            [custom.path(), bundled.path()]
+                .into_iter()
+                .find_map(|dir| read_template(dir, "a"))
+        };
+        assert_eq!(read().as_deref(), Some("bundled"));
+        std::fs::write(custom.path().join("a.json"), "custom").unwrap();
+        assert_eq!(read().as_deref(), Some("custom"));
     }
 }

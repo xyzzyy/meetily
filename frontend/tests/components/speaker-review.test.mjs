@@ -1,56 +1,27 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { createFakeHooks, extractUseStateNames, loadTsModule, nodes, settle, text } from '../helpers/load-ts-module.mjs';
 
-const require = createRequire(import.meta.url);
-const ts = require(process.env.TYPESCRIPT_PATH || 'typescript');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const sourcePath = path.join(root, 'src/components/MeetingDetails/TranscriptPanel.tsx');
-const source = fs.readFileSync(sourcePath, 'utf8');
-const ast = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const stateNames = [];
-function visit(node) {
-  if (ts.isVariableDeclaration(node) && ts.isArrayBindingPattern(node.name)
-      && node.initializer && ts.isCallExpression(node.initializer)
-      && node.initializer.expression.getText(ast) === 'useState') {
-    stateNames.push(node.name.elements[0].name.getText(ast));
-  }
-  ts.forEachChild(node, visit);
-}
-visit(ast);
+const stateNames = extractUseStateNames(sourcePath, 'TranscriptPanel.tsx');
 
 function makePanel(overrides = {}, command = async () => undefined, extraProps = {}) {
-  let cursor = 0;
-  const states = new Map(Object.entries(overrides));
   const settings = { enabled: false, mode: 'live_plus_post_call',
     postCallRefinementEnabled: true, ...overrides.diarizationSettings };
-  const effects = [];
   const calls = [];
   const notices = [];
   const listeners = new Map();
   const opened = [];
-  const mutationRef = { current: false };
+  const fakeHooks = createFakeHooks(stateNames, overrides);
   const jsx = (type, props) => ({ type, props: props || {} });
-  const hooks = {
-    useState(initial) {
-      const key = stateNames[cursor++];
-      if (!states.has(key)) states.set(key, initial);
-      return [states.get(key), value => states.set(key,
-        typeof value === 'function' ? value(states.get(key)) : value)];
-    },
-    useRef: () => mutationRef,
-    useMemo: fn => fn(),
-    useCallback: fn => fn,
-    useEffect: fn => { effects.push(fn); },
-  };
   const mockRequire = name => {
-    if (name === 'react') return hooks;
+    if (name === 'react') return fakeHooks.hooks;
     if (name === '@/contexts/ConfigContext') return { useConfig: () => ({
       diarizationSettings: settings, isLoadingDiarizationSettings: false,
       betaFeatures: { importAndRetranscribe: true },
+      showConfidenceIndicator: true,
     }) };
     if (name === '@/contexts/EnhancementRunContext') return { useEnhancementRun: () => ({
       run: overrides.enhancementRun ?? null,
@@ -70,72 +41,48 @@ function makePanel(overrides = {}, command = async () => undefined, extraProps =
     }) };
     return new Proxy({}, { get: (_, key) => String(key) });
   };
-  const compiled = ts.transpileModule(source, { compilerOptions: {
-    module: ts.ModuleKind.CommonJS,
-    target: ts.ScriptTarget.ES2020,
-    jsx: ts.JsxEmit.ReactJSX,
-  }, reportDiagnostics: true });
-  assert.equal(compiled.diagnostics.length, 0);
-  const module = { exports: {} };
-  vm.runInNewContext(compiled.outputText, {
-    exports: module.exports, module, require: mockRequire, console, Set, Date,
-  });
+  const { TranscriptPanel } = loadTsModule(sourcePath, mockRequire, { console, Set, Date });
   const props = {
-    meetingId: 'meeting', meetingFolderPath: '/retained-audio', isRecording: false,
-    transcripts: [{ id: 'r1', text: 'Example', audio_start_time: 0 }],
+    meetingId: 'meeting', meetingFolderPath: '/retained-audio',
+    segments: [{ id: 'r1', text: 'Example', timestamp: 0 }],
     customPrompt: '', onPromptChange() {}, onCopyTranscript() {}, onOpenMeetingFolder() {},
     ...extraProps,
   };
-  const render = () => { cursor = 0; effects.length = 0; return module.exports.TranscriptPanel(props); };
-  return { states, effects, calls, notices, settings, render, listeners, opened };
-}
-function nodes(node) {
-  if (!node || typeof node !== 'object') return [];
-  if (Array.isArray(node)) return node.flatMap(nodes);
-  return [node, ...nodes(node.props?.children)];
-}
-function text(node) {
-  if (Array.isArray(node)) return node.map(text).join('');
-  if (node === null || node === undefined || typeof node === 'boolean') return '';
-  if (typeof node !== 'object') return String(node);
-  return text(node.props?.children);
+  const render = () => { fakeHooks.reset(); return TranscriptPanel(props); };
+  return { states: fakeHooks.states, effects: fakeHooks.effects, calls, notices, settings, render, listeners, opened };
 }
 function button(tree, label) {
   const found = nodes(tree).find(node => node.type === 'Button' && text(node) === label);
   assert.ok(found, `Missing button: ${label}`);
   return found;
 }
-async function settle() { for (let i = 0; i < 15; i++) await Promise.resolve(); }
 const alice = { speakerId: 'alice', speakerLabel: 'Alice', segmentCount: 1 };
 
 const attribute = tree => nodes(tree).find(node => node.type === 'SpeakerAttributeButton');
 
 // Publication refreshes both the speakers and the saved status, including Undo.
 {
-  let savedStatus = { currentStatus: 'final', method: 'post-call', qualityFlags: ['new'] };
+  let savedStatus = { currentStatus: 'final', method: 'post-call' };
   let savedSpeakers = [alice];
-  let refetches = 0;
   const panel = makePanel({}, async name => name === 'get_meeting_diarization_status'
-    ? savedStatus : name === 'get_meeting_speakers' ? savedSpeakers : [], {
-    onRefetchTranscripts: () => { refetches++; },
-  });
+    ? savedStatus : name === 'get_meeting_speakers' ? savedSpeakers : []);
   panel.render();
   for (const effect of panel.effects) effect();
   await settle();
   const handler = panel.listeners.get('diarization-progress');
   handler({ payload: { meetingId: 'another-meeting', status: 'completed', progress: 100 } });
-  assert.equal(refetches, 0);
+  await settle();
+  assert.equal(panel.states.get('diarizationStatus'), savedStatus);
   handler({ payload: { meetingId: 'meeting', status: 'completed', progress: 100 } });
   await settle();
   assert.equal(panel.states.get('diarizationStatus'), savedStatus);
   assert.equal(panel.states.get('speakers'), savedSpeakers);
-  savedStatus = { currentStatus: 'provisional', method: 'live', qualityFlags: ['restored'] };
+  savedStatus = { currentStatus: 'provisional', method: 'live' };
   savedSpeakers = [{ speakerId: 'restored', speakerLabel: 'Original', segmentCount: 1 }];
   handler({ payload: { meetingId: 'meeting', status: 'completed', progress: 100 } });
   await settle();
   assert.equal(panel.states.get('diarizationStatus'), savedStatus);
   assert.equal(panel.states.get('speakers'), savedSpeakers);
-  assert.equal(refetches, 2);
 }
 
 // Attributing shows pending state, prevents duplicate commands, and permits a
@@ -162,7 +109,7 @@ const attribute = tree => nodes(tree).find(node => node.type === 'SpeakerAttribu
 }
 // Picking a remembered voice sends its id, relabels the speaker, and reloads voices.
 {
-  const madior = { id: 'profile-1', name: 'Scrum Master Madior', modelVersion: 'v1', sampleCount: 3, speechSeconds: 30 };
+  const madior = { id: 'profile-1', name: 'Scrum Master Madior', speechSeconds: 30, recordingCount: 1 };
   const panel = makePanel({ speakers: [alice], speakerProfiles: [madior] }, async name => name === 'attribute_speaker'
     ? { profileId: madior.id, name: madior.name, outcome: 'added' } : []);
   assert.deepEqual(attribute(panel.render()).props.profiles, [madior]);
@@ -178,7 +125,7 @@ const attribute = tree => nodes(tree).find(node => node.type === 'SpeakerAttribu
 // Overlap-only and unlabelled transcripts must keep a route back to correction.
 for (const overlap of [true, false]) {
   const panel = makePanel({}, async () => [], {
-    transcripts: [{ id: 'r1', text: 'Example', audio_start_time: 0, is_overlap: overlap,
+    segments: [{ id: 'r1', text: 'Example', timestamp: 0, is_overlap: overlap,
       speaker_id: null, speaker_label: overlap ? 'Multiple speakers' : null }],
   });
   button(panel.render(), 'Correct rows').props.onClick();
@@ -241,7 +188,6 @@ for (const currentStatus of ['processing', 'preparing_models', 'rebuilding_windo
   panel.settings.enabled = false;
   assert.equal(nodes(panel.render()).some(node => node.type === 'Button'
     && text(node) === 'Identify speakers'), false);
-  assert.equal(panel.calls.some(call => call.name === 'get_diarization_settings'), false);
 }
 {
   const panel = makePanel({ diarizationSettings: { enabled: true }, diarizationStatus: { currentStatus: 'completed', progress: 100 } });
@@ -250,7 +196,7 @@ for (const currentStatus of ['processing', 'preparing_models', 'rebuilding_windo
   assert.equal(text(completed).includes('100% complete'), false);
   button(completed, 'Run again').props.onClick();
   await settle();
-  assert.ok(panel.calls.some(call => call.name === 'retry_final_diarization'));
+  assert.ok(panel.calls.some(call => call.name === 'start_final_diarization'));
 }
 {
   const panel = makePanel({ speakers: [alice], diarizationStatus: { currentStatus: 'recovery_required', progress: 100, failureReason: 'Recovery failed' } });
@@ -286,7 +232,7 @@ for (const currentStatus of ['processing', 'preparing_models', 'rebuilding_windo
 {
   const blueAlice = { ...alice, speakerColor: '#2563eb' };
   const panel = makePanel({ speakers: [blueAlice] }, async () => [], {
-    transcripts: [{ id: 'r1', text: 'Example', speaker_id: 'alice', speaker_color: '#2563eb' }],
+    segments: [{ id: 'r1', text: 'Example', timestamp: 0, speaker_id: 'alice', speaker_color: '#2563eb' }],
   });
   const picker = tree => nodes(tree).find(node => node.type === 'SpeakerColorPicker');
   assert.equal(await picker(panel.render()).props.onChange('#be185d'), true);
@@ -305,7 +251,6 @@ for (const currentStatus of ['processing', 'preparing_models', 'rebuilding_windo
   assert.equal(panel.states.get('speakers')[0].speakerColor, '#2563eb');
   assert.equal(panel.states.get('savingSpeakerId'), null);
 }
-console.log('Speaker review controls: all checks passed');
 
 // A speaker summary is confirmed only when every row is confirmed. Use the
 // full-meeting counts, including rows that are outside the loaded transcript page.
@@ -326,12 +271,12 @@ console.log('Speaker review controls: all checks passed');
   const message = 'Speaker analysis did not cover enough of the existing transcript';
   const panel = makePanel({ diarizationSettings: { enabled: true },
     diarizationStatus: { currentStatus: 'completed', progress: 100 } }, async name => {
-    if (name === 'retry_final_diarization') throw new Error(message);
+    if (name === 'start_final_diarization') throw new Error(message);
     return [];
   });
   button(panel.render(), 'Run again').props.onClick();
   await settle();
-  assert.deepEqual(panel.calls.map(call => call.name), ['retry_final_diarization']);
+  assert.deepEqual(panel.calls.map(call => call.name), ['start_final_diarization']);
   assert.equal(panel.opened.length, 0);
   assert.ok(text(panel.render()).includes('The saved transcript and labels were kept.'));
   button(panel.render(), 'Enhance').props.onClick();
@@ -374,4 +319,3 @@ for (const currentStatus of ['none', 'completed', 'failed']) {
   assert.equal(nodes(tree).some(node => node.props.role === 'progressbar'), false);
   assert.equal(attribute(tree).props.disabled, false);
 }
-console.log('Enhancement meter checks passed');

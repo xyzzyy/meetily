@@ -1,6 +1,7 @@
 'use client';
 
 import { useRef, useEffect } from 'react';
+import { Pencil, Trash2 } from 'lucide-react';
 
 interface EditableTitleProps {
   title: string;
@@ -21,13 +22,6 @@ export const EditableTitle: React.FC<EditableTitleProps> = ({
 }) => {
   const titleInputRef = useRef<HTMLTextAreaElement>(null);
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') {
-      onFinishEditing();
-    }
-  };
-
-  // Auto-resize textarea height based on content
   useEffect(() => {
     if (titleInputRef.current && isEditing) {
       titleInputRef.current.style.height = 'auto';
@@ -64,46 +58,20 @@ export const EditableTitle: React.FC<EditableTitleProps> = ({
         {title}
       </h1>
       <div className="flex space-x-1">
-        <button 
+        <button
           onClick={onStartEditing}
           className="opacity-0 group-hover:opacity-100 transition-opacity duration-200 p-1 hover:bg-gray-100 dark:hover:bg-ink-800 rounded"
           title="Edit section title"
         >
-          <svg 
-            xmlns="http://www.w3.org/2000/svg" 
-            width="16" 
-            height="16" 
-            viewBox="0 0 24 24" 
-            fill="none" 
-            stroke="currentColor" 
-            strokeWidth="2" 
-            strokeLinecap="round" 
-            strokeLinejoin="round"
-          >
-            <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" />
-          </svg>
+          <Pencil size={16} />
         </button>
         {onDelete && (
-          <button 
+          <button
             onClick={onDelete}
             className="opacity-0 group-hover:opacity-100 transition-opacity duration-200 p-1 hover:bg-gray-100 dark:hover:bg-ink-800 rounded text-red-600 dark:text-red-400"
             title="Delete section"
           >
-            <svg 
-              xmlns="http://www.w3.org/2000/svg" 
-              width="16" 
-              height="16" 
-              viewBox="0 0 24 24" 
-              fill="none" 
-              stroke="currentColor" 
-              strokeWidth="2" 
-              strokeLinecap="round" 
-              strokeLinejoin="round"
-            >
-              <path d="M3 6h18" />
-              <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
-              <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
-            </svg>
+            <Trash2 size={16} />
           </button>
         )}
       </div>

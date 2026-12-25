@@ -19,7 +19,6 @@ export function SummaryUpdaterButtonGroup({
 }: SummaryUpdaterButtonGroupProps) {
   return (
     <ButtonGroup>
-      {/* Save button */}
       <Button
         variant="outline"
         size="sm"
@@ -41,7 +40,6 @@ export function SummaryUpdaterButtonGroup({
         )}
       </Button>
 
-      {/* Copy button */}
       <Button
         variant="outline"
         size="sm"
@@ -52,7 +50,6 @@ export function SummaryUpdaterButtonGroup({
         <Copy />
         <span className="hidden @[40rem]:inline">Copy</span>
       </Button>
-
     </ButtonGroup>
   );
 }

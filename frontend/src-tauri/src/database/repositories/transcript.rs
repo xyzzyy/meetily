@@ -1,7 +1,7 @@
 use crate::api::{TranscriptSearchResult, TranscriptSegment};
 use chrono::Utc;
-use sqlx::{Connection, Error as SqlxError, SqlitePool};
-use log::{error, info};
+use futures_util::TryStreamExt;
+use sqlx::{Error as SqlxError, SqlitePool};
 use uuid::Uuid;
 
 pub struct TranscriptsRepository;
@@ -18,13 +18,10 @@ impl TranscriptsRepository {
     ) -> Result<String, SqlxError> {
         let meeting_id = format!("meeting-{}", Uuid::new_v4());
 
-        let mut conn = pool.acquire().await?;
-        let mut transaction = conn.begin().await?;
-
         let now = Utc::now();
+        let mut transaction = pool.begin().await?;
 
-        // 1. Create the new meeting
-        let result = sqlx::query(
+        sqlx::query(
             "INSERT INTO meetings (id, title, created_at, updated_at, folder_path) VALUES (?, ?, ?, ?, ?)",
         )
         .bind(&meeting_id)
@@ -33,24 +30,14 @@ impl TranscriptsRepository {
         .bind(now)
         .bind(&folder_path)
         .execute(&mut *transaction)
-        .await;
+        .await?;
 
-        if let Err(e) = result {
-            error!("Failed to create meeting with id: {}", meeting_id);
-            transaction.rollback().await?;
-            return Err(e);
-        }
-
-        info!("Successfully created meeting with id: {}", meeting_id);
-
-        // 2. Save each transcript segment with audio timing fields
         for segment in transcripts {
-            let transcript_id = format!("transcript-{}", Uuid::new_v4());
-            let result = sqlx::query(
+            sqlx::query(
                 "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
                  VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
-            .bind(&transcript_id)
+            .bind(format!("transcript-{}", Uuid::new_v4()))
             .bind(&meeting_id)
             .bind(&segment.text)
             .bind(&segment.timestamp)
@@ -58,24 +45,10 @@ impl TranscriptsRepository {
             .bind(segment.audio_end_time)
             .bind(segment.duration)
             .execute(&mut *transaction)
-            .await;
-
-            if let Err(e) = result {
-                error!("Failed to save transcript segment for meeting {}", meeting_id);
-                transaction.rollback().await?;
-                return Err(e);
-            }
+            .await?;
         }
 
-        info!(
-            "Successfully saved {} transcript segments for meeting {}",
-            transcripts.len(),
-            meeting_id
-        );
-
-        // Commit the transaction
         transaction.commit().await?;
-
         Ok(meeting_id)
     }
 
@@ -89,86 +62,80 @@ impl TranscriptsRepository {
             return Ok(Vec::new());
         }
 
-        let search_query = format!("%{}%", query.to_lowercase());
+        let folded_query: String = query.chars().flat_map(fold_case).collect();
 
-        let rows = sqlx::query_as::<_, (String, String, String, String)>(
+        // SQLite only folds ASCII letters. It can preselect rows for an ASCII
+        // query; any other query is matched below.
+        let mut rows = sqlx::query_as::<_, (String, String, String, String)>(
             "SELECT m.id, m.title, t.transcript, t.timestamp
              FROM meetings m
              JOIN transcripts t ON m.id = t.meeting_id
-             WHERE LOWER(t.transcript) LIKE ?",
+             WHERE ? OR instr(LOWER(t.transcript), ?) > 0",
         )
-        .bind(&search_query)
-        .fetch_all(pool)
-        .await?;
+        .bind(!folded_query.is_ascii())
+        .bind(&folded_query)
+        .fetch(pool);
 
-        let results = rows
-            .into_iter()
-            .map(|(id, title, transcript, timestamp)| {
-                let match_context = Self::get_match_context(&transcript, query);
-                TranscriptSearchResult {
+        let mut results = Vec::new();
+        while let Some((id, title, transcript, timestamp)) = rows.try_next().await? {
+            if let Some(match_context) = Self::get_match_context(&transcript, &folded_query) {
+                results.push(TranscriptSearchResult {
                     id,
                     title,
                     match_context,
                     timestamp,
-                }
-            })
-            .collect();
-
+                });
+            }
+        }
         Ok(results)
     }
 
-    /// Helper function to extract a snippet of text around the first match of a query.
-    fn get_match_context(transcript: &str, query: &str) -> String {
+    /// The text around the first match of a case-folded query, or None without one.
+    fn get_match_context(transcript: &str, folded_query: &str) -> Option<String> {
         const CONTEXT_BYTES: usize = 100;
 
-        match find_case_insensitive(transcript, &query.to_lowercase()) {
-            Some((match_start, match_end)) => {
-                let start_index = floor_char_boundary(
-                    transcript,
-                    match_start.saturating_sub(CONTEXT_BYTES),
-                );
-                let end_index = ceil_char_boundary(
-                    transcript,
-                    (match_end + CONTEXT_BYTES).min(transcript.len()),
-                );
+        let (match_start, match_end) = find_case_insensitive(transcript, folded_query)?;
+        let start_index =
+            floor_char_boundary(transcript, match_start.saturating_sub(CONTEXT_BYTES));
+        let end_index =
+            ceil_char_boundary(transcript, (match_end + CONTEXT_BYTES).min(transcript.len()));
 
-                let mut context = String::new();
-                if start_index > 0 {
-                    context.push_str("...");
-                }
-                context.push_str(&transcript[start_index..end_index]);
-                if end_index < transcript.len() {
-                    context.push_str("...");
-                }
-                context
-            }
-            None => transcript.chars().take(200).collect(), // Fallback to the start of the transcript
+        let mut context = String::new();
+        if start_index > 0 {
+            context.push_str("...");
         }
+        context.push_str(&transcript[start_index..end_index]);
+        if end_index < transcript.len() {
+            context.push_str("...");
+        }
+        Some(context)
     }
 }
 
-/// Byte range of the first case-insensitive match of `query_lower` in `text`.
+/// Lowercase one character for matching. `str::to_lowercase` picks a different
+/// sigma at the end of a Greek word, so both forms fold to the same letter here.
+fn fold_case(character: char) -> impl Iterator<Item = char> {
+    character
+        .to_lowercase()
+        .map(|lower| if lower == 'ς' { 'σ' } else { lower })
+}
+
+/// Byte range of the first match of `folded_query` in `text`, ignoring case.
 /// Searching the original text keeps the offsets valid where lowercasing changes
 /// a character's length (for example the Turkish capital dotted I).
-fn find_case_insensitive(text: &str, query_lower: &str) -> Option<(usize, usize)> {
-    if query_lower.is_empty() {
-        return Some((0, 0));
-    }
-    for (start, _) in text.char_indices() {
-        let mut lowered = String::new();
-        let mut end = start;
+fn find_case_insensitive(text: &str, folded_query: &str) -> Option<(usize, usize)> {
+    text.char_indices().find_map(|(start, _)| {
+        let mut wanted = folded_query.chars().peekable();
         for (offset, character) in text[start..].char_indices() {
-            lowered.extend(character.to_lowercase());
-            end = start + offset + character.len_utf8();
-            if lowered.len() >= query_lower.len() {
-                break;
+            if wanted.peek().is_none() {
+                return Some((start, start + offset));
+            }
+            if fold_case(character).any(|folded| wanted.next() != Some(folded)) {
+                return None;
             }
         }
-        if lowered == query_lower {
-            return Some((start, end));
-        }
-    }
-    None
+        wanted.peek().is_none().then_some((start, text.len()))
+    })
 }
 
 /// Largest character boundary at or below `index`.
@@ -205,7 +172,7 @@ mod tests {
             }
             let after = "y luego revisamos también el próximo año con el equipo completo ".repeat(3);
             let text = format!("{before}presupuesto {after}");
-            let context = TranscriptsRepository::get_match_context(&text, "presupuesto");
+            let context = TranscriptsRepository::get_match_context(&text, "presupuesto").unwrap();
             assert!(context.contains("presupuesto"), "prefix {prefix}: {context}");
         }
     }
@@ -213,21 +180,71 @@ mod tests {
     #[test]
     fn match_context_is_case_insensitive_and_keeps_surrounding_text() {
         let context = TranscriptsRepository::get_match_context("Hola, el PRESUPUESTO es claro.", "presupuesto");
-        assert_eq!(context, "Hola, el PRESUPUESTO es claro.");
+        assert_eq!(context.as_deref(), Some("Hola, el PRESUPUESTO es claro."));
     }
 
     #[test]
     fn match_context_handles_characters_whose_lowercase_is_longer() {
         // The dotted capital I lowercases to two characters, shifting byte offsets.
         let text = format!("{} budget review {}", "İ".repeat(80), "x".repeat(150));
-        let context = TranscriptsRepository::get_match_context(&text, "budget");
+        let context = TranscriptsRepository::get_match_context(&text, "budget").unwrap();
         assert!(context.contains("budget"));
     }
 
     #[test]
-    fn match_context_falls_back_to_the_start_without_a_match() {
-        let text = "é".repeat(300);
-        assert_eq!(TranscriptsRepository::get_match_context(&text, "zzz").chars().count(), 200);
+    fn text_without_the_query_has_no_match_context() {
+        assert_eq!(TranscriptsRepository::get_match_context(&"é".repeat(300), "zzz"), None);
+        // The text ends part way through the query.
+        assert_eq!(TranscriptsRepository::get_match_context("bud", "budget"), None);
+    }
+
+    #[tokio::test]
+    async fn search_ignores_case_in_every_script_and_treats_wildcards_as_text() {
+        let pool = migrated_test_pool().await;
+        for text in [
+            "Éric prendra la parole",
+            "Встреча в Москве",
+            "Ο ΟΔΥΣΣΕΥΣ μίλησε",
+            "Growth was 100% this year",
+            "Growth was 1000 units",
+            "Rename user_id today",
+            "Rename userXid today",
+            "ERIC speaks next",
+        ] {
+            let segment = TranscriptSegment {
+                id: String::new(),
+                text: text.to_string(),
+                timestamp: "00:01".to_string(),
+                audio_start_time: None,
+                audio_end_time: None,
+                duration: None,
+                speaker_id: None,
+                speaker_label: None,
+                speaker_profile_id: None,
+                speaker_source: None,
+                speaker_color: None,
+                is_overlap: None,
+                candidate_speaker_ids: None,
+                diarization_status: None,
+                diarization_method: None,
+                diarization_confidence: None,
+            };
+            TranscriptsRepository::save_transcript(&pool, text, &[segment], None).await.unwrap();
+        }
+        for (query, expected) in [
+            ("éric", "Éric prendra la parole"),
+            ("ÉRIC", "Éric prendra la parole"),
+            ("eric", "ERIC speaks next"),
+            ("МОСКВЕ", "Встреча в Москве"),
+            ("οδυσσευς", "Ο ΟΔΥΣΣΕΥΣ μίλησε"),
+            ("ΟΔΥΣΣΕΥΣ", "Ο ΟΔΥΣΣΕΥΣ μίλησε"),
+            ("100%", "Growth was 100% this year"),
+            ("user_id", "Rename user_id today"),
+        ] {
+            let results = TranscriptsRepository::search_transcripts(&pool, query).await.unwrap();
+            let titles: Vec<_> = results.iter().map(|result| result.title.as_str()).collect();
+            assert_eq!(titles, [expected], "query {query}");
+        }
     }
 
     async fn migrated_test_pool() -> SqlitePool {

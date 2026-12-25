@@ -12,3 +12,11 @@ test('Nemotron offers runtime language hints and labels Auto as no hint', () => 
   expect(languagesForProvider('funasr', LANGUAGES).map(l => l.code)).toEqual(['auto', 'en', 'zh', 'ja']);
   expect(languagesForProvider('localWhisper', LANGUAGES)).toBe(LANGUAGES);
 });
+
+test('Cohere Transcribe 2 offers its 14 supported languages plus native Auto Detect', () => {
+  const choices = languagesForProvider('cohere', LANGUAGES);
+  expect(choices.find(l => l.code === 'auto')?.name).toBe('Auto Detect (Original Language)');
+  expect(choices.map(l => l.code).sort()).toEqual([
+    'ar', 'auto', 'de', 'el', 'en', 'es', 'fr', 'it', 'ja', 'ko', 'nl', 'pl', 'pt', 'vi', 'zh',
+  ]);
+});

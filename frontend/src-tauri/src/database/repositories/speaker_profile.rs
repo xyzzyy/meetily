@@ -1,5 +1,3 @@
-// database/repositories/speaker_profile.rs
-//
 // CRUD for persistent voice profiles (speaker identification).
 // Embeddings are stored as f32 little-endian BLOBs.
 
@@ -27,6 +25,19 @@ pub struct SpeakerProfile {
     pub model_version: String,
     pub sample_count: i64,
     pub speech_seconds: f64,
+}
+
+impl From<SpeakerProfileRow> for SpeakerProfile {
+    fn from(row: SpeakerProfileRow) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            embedding: blob_to_embedding(&row.embedding),
+            model_version: row.model_version,
+            sample_count: row.sample_count,
+            speech_seconds: row.speech_seconds,
+        }
+    }
 }
 
 pub fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
@@ -63,6 +74,7 @@ pub fn blend_embeddings(
 
 /// Where a voice sample came from, so the same meeting speaker is never added
 /// to a profile twice.
+#[derive(Clone, Copy)]
 pub struct SampleSource<'a> {
     pub meeting_id: &'a str,
     pub speaker_id: &'a str,
@@ -98,17 +110,7 @@ impl SpeakerProfilesRepository {
         .fetch_all(pool)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| SpeakerProfile {
-                id: r.id,
-                name: r.name,
-                embedding: blob_to_embedding(&r.embedding),
-                model_version: r.model_version,
-                sample_count: r.sample_count,
-                speech_seconds: r.speech_seconds,
-            })
-            .collect())
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 
     /// Create a profile from one meeting speaker's voice and record that sample.
@@ -347,14 +349,7 @@ impl SpeakerProfilesRepository {
         .fetch_all(&mut *transaction)
         .await?;
         let outcome = if remaining.is_empty() {
-            for statement in [
-                "DELETE FROM speaker_profile_samples WHERE profile_id = ?",
-                "UPDATE transcript_speakers SET speaker_profile_id = NULL WHERE speaker_profile_id = ?",
-                "UPDATE speaker_segments SET speaker_profile_id = NULL WHERE speaker_profile_id = ?",
-                "DELETE FROM speaker_profiles WHERE id = ?",
-            ] {
-                sqlx::query(statement).bind(profile_id).execute(&mut *transaction).await?;
-            }
+            Self::forget(&mut transaction, profile_id).await?;
             SampleRemoval::Forgotten
         } else {
             let mut embedding: Vec<f32> = Vec::new();
@@ -386,6 +381,30 @@ impl SpeakerProfilesRepository {
         };
         transaction.commit().await?;
         Ok(outcome)
+    }
+
+    /// Take a meeting speaker's voice out of every remembered voice except
+    /// `keep_profile`, after the speaker was attributed to someone else.
+    /// Contributions that can't be separated from a blend stay where they are.
+    pub async fn remove_other_samples(
+        pool: &SqlitePool,
+        keep_profile: Option<&str>,
+        source: SampleSource<'_>,
+    ) -> Result<(), SqlxError> {
+        let others: Vec<String> = sqlx::query_scalar(
+            "SELECT profile_id FROM speaker_profile_samples
+             WHERE meeting_id = ? AND speaker_id = ? AND embedding IS NOT NULL
+               AND profile_id IS NOT ?",
+        )
+        .bind(source.meeting_id)
+        .bind(source.speaker_id)
+        .bind(keep_profile)
+        .fetch_all(pool)
+        .await?;
+        for profile_id in others {
+            Self::remove_sample(pool, &profile_id, source).await?;
+        }
+        Ok(())
     }
 
     /// Find a remembered voice by name, ignoring case and surrounding spaces.
@@ -493,18 +512,25 @@ impl SpeakerProfilesRepository {
     }
 
     pub async fn delete(pool: &SqlitePool, id: &str) -> Result<(), SqlxError> {
-        // Speakers keep their names but are no longer linked to the voice,
-        // matching what removing a voice's last recording does.
         let mut transaction = pool.begin().await?;
+        Self::forget(&mut transaction, id).await?;
+        transaction.commit().await
+    }
+
+    /// Delete a voice and its samples. Meeting speakers keep their names but are
+    /// no longer linked to the voice.
+    async fn forget(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: &str,
+    ) -> Result<(), SqlxError> {
         for statement in [
             "DELETE FROM speaker_profile_samples WHERE profile_id = ?",
             "UPDATE transcript_speakers SET speaker_profile_id = NULL WHERE speaker_profile_id = ?",
             "UPDATE speaker_segments SET speaker_profile_id = NULL WHERE speaker_profile_id = ?",
             "DELETE FROM speaker_profiles WHERE id = ?",
         ] {
-            sqlx::query(statement).bind(id).execute(&mut *transaction).await?;
+            sqlx::query(statement).bind(id).execute(&mut **transaction).await?;
         }
-        transaction.commit().await?;
         Ok(())
     }
 
@@ -517,20 +543,14 @@ impl SpeakerProfilesRepository {
         .fetch_optional(pool)
         .await?;
 
-        Ok(row.map(|row| SpeakerProfile {
-            id: row.id,
-            name: row.name,
-            embedding: blob_to_embedding(&row.embedding),
-            model_version: row.model_version,
-            sample_count: row.sample_count,
-            speech_seconds: row.speech_seconds,
-        }))
+        Ok(row.map(Into::into))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::speaker_store::memory_pool;
 
     #[test]
     fn blob_roundtrip() {
@@ -549,19 +569,9 @@ mod tests {
         assert!((blended[0] / blended[1] - 3.0).abs() < 1e-5);
     }
 
-    async fn speaker_store() -> SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
-        pool
-    }
-
     #[tokio::test]
     async fn adding_a_sample_grows_the_profile_once_per_meeting_speaker() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let source = || SampleSource { meeting_id: "meeting-1", speaker_id: "speaker-a" };
         let id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Alice", &[1.0, 0.0], "v1", 2, 20.0, source(),
@@ -589,7 +599,7 @@ mod tests {
 
     #[tokio::test]
     async fn samples_from_another_speaker_model_are_rejected() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Alice", &[1.0, 0.0], "v1", 1, 10.0,
             SampleSource { meeting_id: "m1", speaker_id: "s1" },
@@ -606,7 +616,7 @@ mod tests {
 
     #[tokio::test]
     async fn names_match_ignoring_case_and_spacing() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         SpeakerProfilesRepository::create_from_sample(
             &pool, "Scrum Master Madior", &[1.0, 0.0], "v1", 1, 10.0,
             SampleSource { meeting_id: "m1", speaker_id: "s1" },
@@ -623,7 +633,7 @@ mod tests {
     #[tokio::test]
     async fn rename_rejects_another_voices_name_without_changing_either_voice() {
         for model_version in ["v1", "v2"] {
-            let pool = speaker_store().await;
+            let pool = memory_pool().await;
             let alice = SpeakerProfilesRepository::create_from_sample(
                 &pool, "  Élodie  ", &[1.0, 0.0], "v1", 2, 20.0,
                 SampleSource { meeting_id: "m1", speaker_id: "S1" },
@@ -654,7 +664,7 @@ mod tests {
 
     #[tokio::test]
     async fn rename_allows_a_new_name_and_changes_to_its_own_case() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Élodie", &[1.0, 0.0], "v1", 2, 20.0,
             SampleSource { meeting_id: "m1", speaker_id: "S1" },
@@ -671,7 +681,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_names_merge_into_one_voice_with_all_their_data() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let first = SpeakerProfilesRepository::create_from_sample(
             &pool, "Scrum Master Madior", &[1.0, 0.0], "v1", 7, 30.0,
             SampleSource { meeting_id: "m1", speaker_id: "S1" },
@@ -747,7 +757,7 @@ mod tests {
 
     #[tokio::test]
     async fn removing_a_sample_rebuilds_the_voice_from_the_rest() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Alice", &[1.0, 0.0], "v1", 2, 20.0,
             SampleSource { meeting_id: "m1", speaker_id: "S1" },
@@ -789,8 +799,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reattributing_a_speaker_takes_their_voice_out_of_the_wrong_person() {
+        let pool = memory_pool().await;
+        let speaker = SampleSource { meeting_id: "m1", speaker_id: "S1" };
+        let bob = SpeakerProfilesRepository::create_from_sample(
+            &pool, "Bob", &[1.0, 0.0], "v1", 2, 20.0,
+            SampleSource { meeting_id: "m2", speaker_id: "S2" },
+        )
+        .await
+        .unwrap();
+        SpeakerProfilesRepository::add_sample(&pool, &bob, &[0.0, 1.0], "v1", 3, 10.0, speaker)
+            .await
+            .unwrap();
+        let alice = SpeakerProfilesRepository::create_from_sample(
+            &pool, "Alice", &[0.0, 1.0], "v1", 3, 10.0, speaker,
+        )
+        .await
+        .unwrap();
+        link(&pool, "t1", "m1", "S1", &alice).await;
+
+        SpeakerProfilesRepository::remove_other_samples(&pool, Some(&alice), speaker).await.unwrap();
+        let restored = SpeakerProfilesRepository::get(&pool, &bob).await.unwrap().unwrap();
+        assert_eq!(restored.embedding, vec![1.0, 0.0]);
+        assert_eq!(restored.speech_seconds, 20.0);
+        assert_eq!(SpeakerProfilesRepository::list_samples(&pool, &alice).await.unwrap().len(), 1);
+        assert_eq!(linked_profile(&pool, "t1").await.as_deref(), Some(alice.as_str()));
+
+        // Attributed without a remembered voice: no voice keeps the sample.
+        SpeakerProfilesRepository::remove_other_samples(&pool, None, speaker).await.unwrap();
+        assert!(SpeakerProfilesRepository::get(&pool, &alice).await.unwrap().is_none());
+        assert!(SpeakerProfilesRepository::get(&pool, &bob).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn forgetting_a_voice_unlinks_its_speakers_but_keeps_their_names() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Alice", &[1.0, 0.0], "v1", 2, 20.0,
             SampleSource { meeting_id: "m1", speaker_id: "S1" },
@@ -810,7 +853,7 @@ mod tests {
 
     #[tokio::test]
     async fn removing_the_last_sample_forgets_the_voice() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Alice", &[1.0, 0.0], "v1", 2, 20.0,
             SampleSource { meeting_id: "m1", speaker_id: "S1" },

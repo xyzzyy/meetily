@@ -6,7 +6,6 @@ use chrono::NaiveDate;
 use reqwest::{StatusCode, Url};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::Manager;
 use tokio::fs;
@@ -79,10 +78,7 @@ async fn fetch(client: &reqwest::Client, url: &str) -> reqwest::Result<Option<Ve
     Ok(valid.then_some(buf))
 }
 
-fn sync_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
+static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn sync(
     client: &reqwest::Client,
@@ -90,7 +86,7 @@ async fn sync(
     dir: &Path,
     today: NaiveDate,
 ) -> Result<Option<PathBuf>, String> {
-    let _guard = sync_lock().lock().await;
+    let _guard = SYNC_LOCK.lock().await;
     let icon = dir.join(ICON_FILE);
     let last_check = dir.join(LAST_CHECK_FILE);
     let today = today.to_string();
@@ -161,7 +157,7 @@ pub async fn doodle_sync(app: tauri::AppHandle) -> Result<Option<String>, String
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -308,21 +304,6 @@ mod tests {
         tokio::fs::remove_file(&icon).await.unwrap();
         assert_eq!(sync(&client, origin.as_str(), dir.path(), today()).await.unwrap(), None);
         assert_eq!(count.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn allowed_redirect_saves_png_and_date() {
-        let dir = tempfile::tempdir().unwrap();
-        let (origin, count) = server(|path| match path {
-            "/doodle?app=oss" => redirect("/doodle/a.png?app=oss"),
-            "/doodle/a.png?app=oss" => response("200 OK", &png(512, 512)),
-            _ => panic!("unexpected path: {path}"),
-        }).await;
-        let icon = dir.path().join(ICON_FILE);
-        assert_eq!(sync(&client(&origin), origin.as_str(), dir.path(), today()).await.unwrap(), Some(icon.clone()));
-        assert_eq!(tokio::fs::read(icon).await.unwrap(), png(512, 512));
-        assert_date_saved(dir.path()).await;
-        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

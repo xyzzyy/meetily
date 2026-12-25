@@ -7,14 +7,9 @@ use crate::{
     database::{
         models::{SpeakerModel, Transcript},
         repositories::diarization::{
-            diarization_status_to_database_value, DiarizationRepository, MeetingSpeaker,
-            TranscriptCorrectionWindow, TranscriptSpeakerMetadata,
+            DiarizationRepository, MeetingSpeaker, TranscriptCorrectionWindow,
         },
         repositories::speaker_profile::{SampleRemoval, SampleSource, SpeakerProfilesRepository},
-    },
-    diarization::{
-        alignment::assign_speaker_to_transcript,
-        types::{DiarizationStatus, SpeakerSegment, TranscriptWindow},
     },
     state::AppState,
 };
@@ -46,12 +41,8 @@ pub struct DiarizationModelStatus {
     pub installed_models: Vec<SpeakerModel>,
     pub downloading: bool,
     pub embedding_installed: bool,
-    pub offline_installed: bool,
     /// Whether post-call refinement can run on this machine.
     pub refinement_supported: bool,
-    pub filename: String,
-    pub version: String,
-    pub size_bytes: u64,
 }
 
 #[tauri::command]
@@ -79,11 +70,7 @@ pub async fn get_diarization_model_status<R: Runtime>(
         // only where post-call refinement can run.
         installed: embedding_installed && (offline_installed || !refinement_supported),
         embedding_installed,
-        offline_installed,
         refinement_supported,
-        filename: crate::diarization::models::EMBEDDING_MODEL_FILENAME.to_string(),
-        version: crate::diarization::models::EMBEDDING_MODEL_VERSION.to_string(),
-        size_bytes: crate::diarization::models::EMBEDDING_MODEL_SIZE,
     })
 }
 
@@ -128,17 +115,7 @@ pub async fn delete_diarization_model<R: Runtime>(app: AppHandle<R>) -> Result<(
 pub async fn start_final_diarization<R: Runtime>(
     app: AppHandle<R>,
     request: StartFinalDiarizationRequest,
-) -> Result<super::finalize::FinalDiarizationResult, String> {
-    super::finalize::run(app, request)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-pub async fn retry_final_diarization<R: Runtime>(
-    app: AppHandle<R>,
-    request: StartFinalDiarizationRequest,
-) -> Result<super::finalize::FinalDiarizationResult, String> {
+) -> Result<(), String> {
     super::finalize::run(app, request)
         .await
         .map_err(|error| error.to_string())
@@ -158,9 +135,6 @@ pub struct MeetingDiarizationStatusDto {
     pub progress: i64,
     pub method: Option<String>,
     pub failure_reason: Option<String>,
-    pub quality_flags: Option<String>,
-    pub assigned_coverage: Option<f64>,
-    pub transcription_success_rate: Option<f64>,
 }
 
 #[tauri::command]
@@ -169,8 +143,7 @@ pub async fn get_meeting_diarization_status(
     meeting_id: String,
 ) -> Result<Option<MeetingDiarizationStatusDto>, String> {
     sqlx::query_as::<_, MeetingDiarizationStatusDto>(
-        "SELECT meeting_id, current_status, progress, method, failure_reason,
-                quality_flags, assigned_coverage, transcription_success_rate
+        "SELECT meeting_id, current_status, progress, method, failure_reason
          FROM meeting_diarization_status WHERE meeting_id = ?",
     )
     .bind(meeting_id)
@@ -188,8 +161,6 @@ pub struct DiarizationSettingsDto {
     pub mode: String,
     pub show_provisional_labels: bool,
     pub post_call_refinement_enabled: bool,
-    pub overlap_handling: String,
-    pub speaker_review_enabled: bool,
 }
 
 #[tauri::command]
@@ -206,8 +177,6 @@ pub async fn get_diarization_settings(
         mode: settings.mode,
         show_provisional_labels: settings.show_provisional_labels != 0,
         post_call_refinement_enabled: settings.post_call_refinement_enabled != 0,
-        overlap_handling: settings.overlap_handling,
-        speaker_review_enabled: settings.speaker_review_enabled != 0,
     })
 }
 
@@ -230,8 +199,6 @@ pub async fn save_diarization_settings(
         &settings.mode,
         settings.show_provisional_labels,
         settings.post_call_refinement_enabled,
-        &settings.overlap_handling,
-        settings.speaker_review_enabled,
         settings.model,
     )
     .await
@@ -248,19 +215,6 @@ pub async fn get_meeting_speakers(
     }
 
     DiarizationRepository::get_meeting_speakers(state.speaker_store.pool(), &meeting_id)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-pub async fn get_transcript_speaker_metadata(
-    state: State<'_, AppState>,
-    transcript_ids: Vec<String>,
-) -> Result<Vec<TranscriptSpeakerMetadata>, String> {
-    if transcript_ids.len() > 2_000 {
-        return Err("At most 2,000 transcript IDs may be requested at once".to_string());
-    }
-    DiarizationRepository::get_transcript_metadata(state.speaker_store.pool(), &transcript_ids)
         .await
         .map_err(|error| error.to_string())
 }
@@ -311,51 +265,6 @@ pub async fn set_speaker_color(
     if updated == 0 {
         return Err("Speaker not found for meeting".into());
     }
-    Ok(())
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RenameSpeakerRequest {
-    pub meeting_id: String,
-    pub speaker_id: String,
-    pub label: String,
-}
-
-#[tauri::command]
-pub async fn rename_speaker(
-    state: State<'_, AppState>,
-    request: RenameSpeakerRequest,
-) -> Result<(), String> {
-    let _edit = super::operations::try_meeting_edit(&request.meeting_id)?;
-    let RenameSpeakerRequest {
-        meeting_id,
-        speaker_id,
-        label,
-    } = request;
-    let label = normalize_speaker_label(&label)?;
-
-    if meeting_id.trim().is_empty() {
-        return Err("Meeting id cannot be empty".to_string());
-    }
-
-    if speaker_id.trim().is_empty() {
-        return Err("Speaker id cannot be empty".to_string());
-    }
-
-    let updated_count = DiarizationRepository::rename_speaker(
-        state.speaker_store.pool(),
-        &meeting_id,
-        &speaker_id,
-        &label,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-
-    if updated_count == 0 {
-        return Err("Speaker not found for meeting".to_string());
-    }
-
     Ok(())
 }
 
@@ -471,8 +380,6 @@ pub async fn reassign_transcripts(
 pub struct SpeakerProfileDto {
     pub id: String,
     pub name: String,
-    pub model_version: String,
-    pub sample_count: i64,
     pub speech_seconds: f64,
     /// How many meeting speakers make up this voice.
     pub recording_count: i64,
@@ -500,8 +407,6 @@ pub async fn list_speaker_profiles(
             recording_count: counts.get(&profile.id).copied().unwrap_or(0),
             id: profile.id,
             name: profile.name,
-            model_version: profile.model_version,
-            sample_count: profile.sample_count,
             speech_seconds: profile.speech_seconds,
         })
         .collect())
@@ -778,12 +683,25 @@ pub struct AttributeSpeakerResponse {
 }
 
 /// A reason voices can't be learned at all right now, if there is one.
-fn voice_learning_blocker() -> Option<String> {
+async fn voice_learning_blocker() -> Option<String> {
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
         Err(error) => return Some(format!("Unable to locate the running Meetily app: {error}.")),
     };
-    is_running_from_mounted_disk_image(&executable).then(|| {
+    if !executable.starts_with("/Volumes/") {
+        return None;
+    }
+    // External drives are mounted here too, so ask macOS which volumes are disk
+    // images. Without an answer, assume the app is installed on a drive.
+    let command = tokio::process::Command::new("/usr/bin/hdiutil")
+        .arg("info")
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), command)
+        .await
+        .ok()?
+        .ok()?;
+    is_on_disk_image(&executable, &String::from_utf8_lossy(&output.stdout)).then(|| {
         "Move Meetily to Applications and eject the installer disk image to remember voices.".to_string()
     })
 }
@@ -810,23 +728,19 @@ pub async fn attribute_speaker<R: Runtime>(
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| "That remembered voice no longer exists".to_string())?,
         ),
-        (None, Some(name)) => {
-            let name = normalize_speaker_label(name)?;
-            SpeakerProfilesRepository::find_by_name(pool, &name)
-                .await
-                .map_err(|error| error.to_string())?
-        }
+        (None, Some(name)) => SpeakerProfilesRepository::find_by_name(pool, name)
+            .await
+            .map_err(|error| error.to_string())?,
         (None, None) => return Err("Choose a remembered voice or type a name".to_string()),
     };
-    let name = match (&existing, &request.name) {
-        (Some(profile), _) => profile.name.clone(),
-        (None, Some(name)) => normalize_speaker_label(name)?,
-        (None, None) => unreachable!("handled above"),
+    let name = match &existing {
+        Some(profile) => profile.name.clone(),
+        None => normalize_speaker_label(request.name.as_deref().unwrap_or_default())?,
     };
 
     // Naming must always work, so any reason the voice can't be learned only
     // skips the voiceprint; it's reported back instead of failing the request.
-    let (voice, voice_note) = match voice_learning_blocker() {
+    let (voice, voice_note) = match voice_learning_blocker().await {
         Some(reason) => (None, Some(reason)),
         None => match collect_speaker_voice(&app, &state, &request.meeting_id, &request.speaker_id).await {
             Ok(Some(voice)) => (Some(voice), None),
@@ -860,7 +774,7 @@ async fn apply_attribution(
     if !exists {
         return Err("Speaker not found for meeting".into());
     }
-    let source = || SampleSource {
+    let source = SampleSource {
         meeting_id: &request.meeting_id,
         speaker_id: &request.speaker_id,
     };
@@ -874,7 +788,7 @@ async fn apply_attribution(
                 model_version,
                 samples,
                 seconds,
-                source(),
+                source,
             )
             .await
             {
@@ -896,7 +810,7 @@ async fn apply_attribution(
                 model_version,
                 samples,
                 seconds,
-                source(),
+                source,
             )
             .await
             {
@@ -945,6 +859,17 @@ async fn apply_attribution(
     }
     transaction.commit().await.map_err(|error| error.to_string())?;
 
+    // A correction must also take this speech out of the person it was wrongly
+    // attributed to, or later meetings confuse the two voices.
+    if let Err(error) =
+        SpeakerProfilesRepository::remove_other_samples(pool, profile_id.as_deref(), source).await
+    {
+        log::warn!("Could not remove a corrected voice sample: {error}");
+        voice_note.get_or_insert_with(|| {
+            "This speech could not be removed from the voice it was attributed to before.".into()
+        });
+    }
+
     Ok(AttributeSpeakerResponse {
         profile_id,
         name,
@@ -953,215 +878,14 @@ async fn apply_attribution(
     })
 }
 
-fn is_running_from_mounted_disk_image(executable: &std::path::Path) -> bool {
-    executable.starts_with("/Volumes/")
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApplyDiarizationRequest {
-    pub meeting_id: String,
-    pub method: String,
-    pub segments: Vec<SpeakerSegment>,
-}
-
-#[tauri::command]
-pub async fn apply_diarization_segments(
-    state: State<'_, AppState>,
-    request: ApplyDiarizationRequest,
-) -> Result<(), String> {
-    let _edit = super::operations::try_meeting_edit(&request.meeting_id)?;
-    let core_pool = state.db_manager.pool();
-    let feature_pool = state.speaker_store.pool();
-    let ApplyDiarizationRequest {
-        meeting_id,
-        method,
-        segments,
-    } = request;
-    let segments = segments_for_meeting(segments, &meeting_id);
-
-    let transcripts = sqlx::query_as::<_, Transcript>(
-        "SELECT * FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time ASC",
-    )
-    .bind(&meeting_id)
-    .fetch_all(core_pool)
-    .await
-    .map_err(|error| error.to_string())?;
-
-    let mut transaction = feature_pool
-        .begin()
-        .await
-        .map_err(|error| error.to_string())?;
-
-    replace_speaker_segments(&mut transaction, &meeting_id, &method, &segments)
-        .await
-        .map_err(|error| error.to_string())?;
-    upsert_meeting_diarization_status(&mut transaction, &meeting_id, &method, &segments)
-        .await
-        .map_err(|error| error.to_string())?;
-
-    for transcript in transcripts {
-        let window = TranscriptWindow {
-            transcript_id: transcript.id.clone(),
-            audio_start_time: transcript.audio_start_time,
-            audio_end_time: transcript.audio_end_time,
-        };
-
-        let assignment = assign_speaker_to_transcript(&window, &segments, 0.1, &method);
-
-        DiarizationRepository::update_transcript_assignment(
-            &mut *transaction,
-            &transcript.id,
-            &meeting_id,
-            transcript.audio_start_time,
-            transcript.audio_end_time,
-            &assignment,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    }
-
-    transaction
-        .commit()
-        .await
-        .map_err(|error| error.to_string())?;
-
-    Ok(())
-}
-
-fn segments_for_meeting(segments: Vec<SpeakerSegment>, meeting_id: &str) -> Vec<SpeakerSegment> {
-    segments
-        .into_iter()
-        .filter(|segment| segment.meeting_id.as_str() == meeting_id)
-        .collect()
-}
-
-async fn replace_speaker_segments(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    meeting_id: &str,
-    method: &str,
-    segments: &[SpeakerSegment],
-) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM speaker_segments WHERE meeting_id = ?")
-        .bind(meeting_id)
-        .execute(&mut **transaction)
-        .await?;
-
-    for (index, segment) in segments.iter().enumerate() {
-        let segment_id = format!("{meeting_id}:{method}:{index}");
-        let segment_status = diarization_status_to_database_value(segment.diarization_status);
-        let segment_method = segment.diarization_method.as_deref().unwrap_or(method);
-
-        sqlx::query(
-            "INSERT INTO speaker_segments (
-                id, meeting_id, source, start_time, end_time,
-                speaker_id, speaker_label, speaker_profile_id,
-                candidate_speaker_ids, confidence, is_overlap,
-                diarization_status, diarization_method
-             )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(segment_id)
-        .bind(meeting_id)
-        .bind(&segment.source)
-        .bind(segment.start_time)
-        .bind(segment.end_time)
-        .bind(&segment.speaker_id)
-        .bind(&segment.speaker_label)
-        .bind(&segment.speaker_profile_id)
-        .bind(serde_json::to_string(&segment.candidate_speaker_ids).ok())
-        .bind(segment.confidence)
-        .bind(segment.is_overlap as i64)
-        .bind(segment_status)
-        .bind(segment_method)
-        .execute(&mut **transaction)
-        .await?;
-    }
-
-    Ok(())
-}
-
-async fn upsert_meeting_diarization_status(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    meeting_id: &str,
-    method: &str,
-    segments: &[SpeakerSegment],
-) -> Result<(), sqlx::Error> {
-    let current_status = meeting_status_from_segments(segments);
-    let method = method.to_ascii_lowercase();
-    let live_enabled = current_status == "provisional"
-        || current_status == "fallback_to_live"
-        || method.contains("live")
-        || method.contains("online");
-    let post_call_enabled =
-        current_status == "final" || method.contains("post") || method.contains("offline");
-
-    sqlx::query(
-        "INSERT INTO meeting_diarization_status (
-            meeting_id, enabled, live_enabled, post_call_enabled,
-            current_status, quality_flags, processed_at, updated_at
-         )
-         VALUES (?, 1, ?, ?, ?, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-         ON CONFLICT(meeting_id) DO UPDATE SET
-            enabled = 1,
-            live_enabled = excluded.live_enabled,
-            post_call_enabled = excluded.post_call_enabled,
-            current_status = excluded.current_status,
-            quality_flags = NULL,
-            processed_at = CURRENT_TIMESTAMP,
-            updated_at = CURRENT_TIMESTAMP",
-    )
-    .bind(meeting_id)
-    .bind(live_enabled as i64)
-    .bind(post_call_enabled as i64)
-    .bind(current_status)
-    .execute(&mut **transaction)
-    .await?;
-
-    Ok(())
-}
-
-fn meeting_status_from_segments(segments: &[SpeakerSegment]) -> &'static str {
-    if segments.is_empty() {
-        return "needs_review";
-    }
-
-    if segments
-        .iter()
-        .any(|segment| segment.diarization_status == DiarizationStatus::Failed)
-    {
-        return "failed";
-    }
-
-    if segments
-        .iter()
-        .any(|segment| segment.diarization_status == DiarizationStatus::NeedsReview)
-    {
-        return "needs_review";
-    }
-
-    if segments
-        .iter()
-        .any(|segment| segment.diarization_status == DiarizationStatus::FallbackToLive)
-    {
-        return "fallback_to_live";
-    }
-
-    if segments
-        .iter()
-        .any(|segment| segment.diarization_status == DiarizationStatus::Provisional)
-    {
-        return "provisional";
-    }
-
-    if segments
-        .iter()
-        .all(|segment| segment.diarization_status == DiarizationStatus::Final)
-    {
-        return "final";
-    }
-
-    "none"
+/// Whether `executable` is on a volume that `hdiutil info` lists as a mounted
+/// disk image. Its volume lines read `/dev/disk4s1 <type> /Volumes/Name`.
+fn is_on_disk_image(executable: &std::path::Path, hdiutil_info: &str) -> bool {
+    hdiutil_info
+        .lines()
+        .filter(|line| line.starts_with("/dev/disk"))
+        .filter_map(|line| line.find("/Volumes/").map(|start| line[start..].trim_end()))
+        .any(|volume| executable.starts_with(volume))
 }
 
 fn normalize_speaker_label(label: &str) -> Result<String, String> {
@@ -1177,6 +901,7 @@ fn normalize_speaker_label(label: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::speaker_store::memory_pool;
 
     #[test]
     fn model_download_state_clears_when_the_worker_is_dropped() {
@@ -1190,9 +915,7 @@ mod tests {
     #[tokio::test]
     async fn attribution_does_not_restore_a_deleted_cached_profile() {
         for has_voice in [false, true] {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
-                .connect("sqlite::memory:").await.unwrap();
-            sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
+            let pool = memory_pool().await;
             let id = SpeakerProfilesRepository::create_from_sample(
                 &pool, "Alice", &[1.0, 0.0], crate::diarization::models::EMBEDDING_MODEL_VERSION, 1, 10.0,
                 SampleSource { meeting_id: "earlier", speaker_id: "alice" },
@@ -1218,9 +941,7 @@ mod tests {
 
     #[tokio::test]
     async fn voice_deletion_waits_for_refinement_before_clearing_links() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
-            .connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
+        let pool = memory_pool().await;
         let profile_id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Alice", &[1.0, 0.0], "test-model", 1, 10.0,
             SampleSource { meeting_id: "meeting", speaker_id: "alice" },
@@ -1253,9 +974,7 @@ mod tests {
 
     #[tokio::test]
     async fn overlap_cannot_create_a_remembered_voice() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
-            .connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
+        let pool = memory_pool().await;
         sqlx::query("INSERT INTO transcript_speakers (transcript_id, meeting_id, speaker_id, is_overlap) VALUES ('row', 'meeting', 'multiple-speakers', 1)")
             .execute(&pool).await.unwrap();
         let request = AttributeSpeakerRequest { meeting_id: "meeting".into(),
@@ -1270,15 +989,7 @@ mod tests {
     #[tokio::test]
     async fn voice_storage_failures_still_apply_the_speaker_name() {
         for existing_profile in [true, false] {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect("sqlite::memory:")
-                .await
-                .unwrap();
-            sqlx::migrate!("./speaker-migrations")
-                .run(&pool)
-                .await
-                .unwrap();
+            let pool = memory_pool().await;
             sqlx::query(
                 "INSERT INTO transcript_speakers (transcript_id, meeting_id, speaker_id, speaker_label)
                 VALUES ('row', 'meeting', 'speaker', 'Speaker 1')",
@@ -1346,64 +1057,68 @@ mod tests {
         }
     }
 
-    #[test]
-    fn detects_apps_running_from_a_mounted_disk_image() {
-        assert!(is_running_from_mounted_disk_image(std::path::Path::new(
-            "/Volumes/meetily/meetily.app/Contents/MacOS/meetily"
-        )));
-        assert!(!is_running_from_mounted_disk_image(std::path::Path::new(
-            "/Applications/meetily.app/Contents/MacOS/meetily"
-        )));
-    }
-
-    fn segment(meeting_id: &str, speaker_label: &str) -> SpeakerSegment {
-        SpeakerSegment {
-            meeting_id: meeting_id.to_string(),
-            source: "unit_test".to_string(),
-            start_time: 0.0,
-            end_time: 1.0,
-            speaker_id: Some(speaker_label.to_lowercase().replace(' ', "-")),
-            speaker_label: Some(speaker_label.to_string()),
-            speaker_profile_id: None,
-            candidate_speaker_ids: Vec::new(),
-            confidence: Some(0.8),
-            is_overlap: false,
-            diarization_status: DiarizationStatus::Provisional,
-            diarization_method: Some("unit_test".to_string()),
+    #[tokio::test]
+    async fn correcting_an_attribution_moves_the_voice_to_the_right_person() {
+        let pool = memory_pool().await;
+        sqlx::query(
+            "INSERT INTO transcript_speakers (transcript_id, meeting_id, speaker_id, speaker_label)
+             VALUES ('row', 'meeting', 'speaker', 'Speaker 1')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let model = crate::diarization::models::EMBEDDING_MODEL_VERSION;
+        let mut people = Vec::new();
+        for (name, embedding) in [("Bob", [1.0, 0.0]), ("Alice", [0.0, 1.0])] {
+            let id = SpeakerProfilesRepository::create_from_sample(
+                &pool, name, &embedding, model, 1, 10.0,
+                SampleSource { meeting_id: "earlier", speaker_id: name },
+            )
+            .await
+            .unwrap();
+            people.push(id);
         }
+        for id in &people {
+            let existing = SpeakerProfilesRepository::get(&pool, id).await.unwrap();
+            let request = AttributeSpeakerRequest {
+                meeting_id: "meeting".into(),
+                speaker_id: "speaker".into(),
+                profile_id: Some(id.clone()),
+                name: None,
+            };
+            let name = existing.as_ref().unwrap().name.clone();
+            let voice = Some((vec![0.0, 1.0], 10.0, 1));
+            let response =
+                apply_attribution(&pool, &request, name, existing, voice, None).await.unwrap();
+            assert!(matches!(response.outcome, AttributionOutcome::Added));
+            assert_eq!(response.profile_id.as_ref(), Some(id));
+            assert_eq!(response.voice_note, None);
+        }
+
+        let bob = SpeakerProfilesRepository::get(&pool, &people[0]).await.unwrap().unwrap();
+        assert_eq!(bob.embedding, vec![1.0, 0.0]);
+        assert_eq!(bob.speech_seconds, 10.0);
+        let alice = SpeakerProfilesRepository::get(&pool, &people[1]).await.unwrap().unwrap();
+        assert_eq!(alice.speech_seconds, 20.0);
+        let linked: Option<String> = sqlx::query_scalar(
+            "SELECT speaker_profile_id FROM transcript_speakers WHERE transcript_id = 'row'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(linked.as_ref(), Some(&people[1]));
     }
 
     #[test]
-    fn segments_for_meeting_excludes_segments_from_other_meetings() {
-        let segments = segments_for_meeting(
-            vec![
-                segment("meeting-1", "Speaker 1"),
-                segment("meeting-2", "Speaker 2"),
-            ],
-            "meeting-1",
-        );
-
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].meeting_id, "meeting-1");
-        assert_eq!(segments[0].speaker_label.as_deref(), Some("Speaker 1"));
-    }
-
-    #[test]
-    fn meeting_status_from_segments_returns_needs_review_for_empty_segments() {
-        assert_eq!(meeting_status_from_segments(&[]), "needs_review");
-    }
-
-    #[test]
-    fn meeting_status_from_segments_prefers_failed_over_final_segments() {
-        let mut failed = segment("meeting-1", "Speaker 1");
-        failed.diarization_status = DiarizationStatus::Failed;
-        let mut final_segment = segment("meeting-1", "Speaker 2");
-        final_segment.diarization_status = DiarizationStatus::Final;
-
-        assert_eq!(
-            meeting_status_from_segments(&[final_segment, failed]),
-            "failed"
-        );
+    fn only_a_mounted_disk_image_counts_as_the_installer() {
+        let info = "framework       : 683\nimage-path      : /Volumes/Work/Downloads/meetily.dmg\n\
+                    /dev/disk4\tGUID_partition_scheme\t\n\
+                    /dev/disk4s1\t48465300-0000-11AA-AA11-00306543ECAC\t/Volumes/Meetily Branch\n";
+        let on_image = |path: &str| is_on_disk_image(std::path::Path::new(path), info);
+        assert!(on_image("/Volumes/Meetily Branch/Meetily.app/Contents/MacOS/meetily"));
+        assert!(!on_image("/Volumes/Work/Applications/Meetily.app/Contents/MacOS/meetily"));
+        assert!(!on_image("/Volumes/Meetily Branch 2/Meetily.app/Contents/MacOS/meetily"));
+        assert!(!on_image("/Applications/Meetily.app/Contents/MacOS/meetily"));
     }
 
     #[test]

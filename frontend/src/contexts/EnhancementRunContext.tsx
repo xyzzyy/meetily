@@ -1,9 +1,9 @@
 'use client';
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, ReactNode } from 'react';
+import { createContext, useCallback, useContext, useMemo, useRef, useState, ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import { invoke } from '@tauri-apps/api/core';
-import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import { useTauriEvent } from '@/hooks/useTauriEvent';
 import { toast } from 'sonner';
 
 export interface EnhancementProgress {
@@ -81,8 +81,6 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
     if (!onMeeting) router.push(`/meeting-details?id=${meetingId}`);
     openEnhancement(meetingId);
   }, [openEnhancement, router]);
-  const viewMeetingRef = useRef(viewMeeting);
-  useEffect(() => { viewMeetingRef.current = viewMeeting; }, [viewMeeting]);
 
   const markStarted = useCallback((meetingId: string) => {
     setRun({ meetingId, status: 'running', progress: null, error: null });
@@ -111,67 +109,51 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
     }
   }, [run]);
 
-  useEffect(() => {
-    const unlisteners: UnlistenFn[] = [];
-    let disposed = false;
-    const popupShows = (meetingId: string) =>
-      dialogRef.current?.open === true && dialogRef.current.meetingId === meetingId;
-    const finishCancelled = (meetingId: string) => {
-      if (cancelledMeetingRef.current !== meetingId) return false;
-      cancelledMeetingRef.current = null;
-      return true;
-    };
+  const popupShows = (meetingId: string) =>
+    dialogRef.current?.open === true && dialogRef.current.meetingId === meetingId;
+  const finishCancelled = (meetingId: string) => {
+    if (cancelledMeetingRef.current !== meetingId) return false;
+    cancelledMeetingRef.current = null;
+    return true;
+  };
 
-    const setup = async () => {
-      const handlers = [
-        listen<EnhancementProgress>('retranscription-progress', event => {
-          const progress = event.payload;
-          if (cancelledMeetingRef.current === progress.meeting_id) return;
-          // Also picks up a run the app did not start, such as after a window reload.
-          setRun({ meetingId: progress.meeting_id, status: 'running', progress, error: null });
-        }),
-        listen<{ meeting_id: string; warning?: string | null }>('retranscription-complete', event => {
-          const { meeting_id: meetingId, warning } = event.payload;
-          const cancelled = finishCancelled(meetingId);
-          setRun(current => current?.meetingId === meetingId ? null : current);
-          if (cancelled || popupShows(meetingId)) return;
-          toast.success('Enhancement finished', {
-            ...reachableNotice,
-            description: warning || 'The enhanced transcript was applied. Undo is available.',
-            action: { label: 'View', onClick: () => viewMeetingRef.current(meetingId) },
-          });
-        }),
-        listen<{ meeting_id: string; error: string; cancelled?: boolean }>('retranscription-error', event => {
-          const { meeting_id: meetingId, error, cancelled } = event.payload;
-          if (finishCancelled(meetingId) || cancelled === true) {
-            setRun(current => current?.meetingId === meetingId ? null : current);
-            return;
-          }
-          // An open popup shows the error itself, so only a minimized run keeps it.
-          if (popupShows(meetingId)) {
-            setRun(current => current?.meetingId === meetingId ? null : current);
-            return;
-          }
-          setRun({ meetingId, status: 'failed', progress: null, error });
-          toast.error('Enhancement failed', {
-            ...reachableNotice,
-            description: error,
-            action: { label: 'View', onClick: () => viewMeetingRef.current(meetingId) },
-          });
-        }),
-      ];
-      for (const handler of handlers) {
-        const unlisten = await handler;
-        if (disposed) unlisten(); else unlisteners.push(unlisten);
-      }
-    };
-    void setup();
+  useTauriEvent<EnhancementProgress>('retranscription-progress', event => {
+    const progress = event.payload;
+    if (cancelledMeetingRef.current === progress.meeting_id) return;
+    // Also picks up a run the app did not start, such as after a window reload.
+    setRun({ meetingId: progress.meeting_id, status: 'running', progress, error: null });
+  });
 
-    return () => {
-      disposed = true;
-      unlisteners.forEach(unlisten => unlisten());
-    };
-  }, []);
+  useTauriEvent<{ meeting_id: string; warning?: string | null }>('retranscription-complete', event => {
+    const { meeting_id: meetingId, warning } = event.payload;
+    const cancelled = finishCancelled(meetingId);
+    setRun(current => current?.meetingId === meetingId ? null : current);
+    if (cancelled || popupShows(meetingId)) return;
+    toast.success('Enhancement finished', {
+      ...reachableNotice,
+      description: warning || 'The enhanced transcript was applied. Undo is available.',
+      action: { label: 'View', onClick: () => viewMeeting(meetingId) },
+    });
+  });
+
+  useTauriEvent<{ meeting_id: string; error: string; cancelled?: boolean }>('retranscription-error', event => {
+    const { meeting_id: meetingId, error, cancelled } = event.payload;
+    if (finishCancelled(meetingId) || cancelled === true) {
+      setRun(current => current?.meetingId === meetingId ? null : current);
+      return;
+    }
+    // An open popup shows the error itself, so only a minimized run keeps it.
+    if (popupShows(meetingId)) {
+      setRun(current => current?.meetingId === meetingId ? null : current);
+      return;
+    }
+    setRun({ meetingId, status: 'failed', progress: null, error });
+    toast.error('Enhancement failed', {
+      ...reachableNotice,
+      description: error,
+      action: { label: 'View', onClick: () => viewMeeting(meetingId) },
+    });
+  });
 
   const value = useMemo(() => ({
     run, dialog, openEnhancement, setDialogOpen, markStarted, markStartFailed, dismissFailure, cancelEnhancement,

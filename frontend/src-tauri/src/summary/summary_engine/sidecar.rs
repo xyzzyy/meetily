@@ -1,300 +1,259 @@
-// Sidecar process lifecycle management for llama-helper
-// Handles spawning, health checking, keep-alive, and graceful shutdown
+// Lifecycle of the llama-helper process: start, requests, health, idle stop, and shutdown
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{Mutex, RwLock};
-use tokio_util::sync::CancellationToken;
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
+use tokio::sync::Mutex;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::models;
 
-// ============================================================================
-// Sidecar State Management
-// ============================================================================
+const MONITOR_INTERVAL: Duration = Duration::from_secs(30);
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Sidecar process manager with keep-alive and health monitoring
+/// Owns at most one llama-helper process and restarts it when a request needs it.
 pub struct SidecarManager {
-    /// Child process handle
-    child_process: Arc<Mutex<Option<Child>>>,
-
-    /// Stdin writer for sending requests
-    stdin_writer: Arc<Mutex<Option<ChildStdin>>>,
-
-    /// Stdout reader for receiving responses
-    stdout_reader: Arc<Mutex<Option<BufReader<ChildStdout>>>>,
-
-    /// Serializes stdin write + stdout read pairs so pings never interleave with requests
-    io_lock: Arc<Mutex<()>>,
-
-    /// Cancels background health/idle loops for the current spawned process
-    loop_cancel: Arc<std::sync::Mutex<CancellationToken>>,
-
-    /// Last activity timestamp
-    last_activity: Arc<RwLock<Instant>>,
-
-    /// Health status
-    is_healthy: Arc<AtomicBool>,
-
-    /// Shutdown flag
-    should_shutdown: Arc<AtomicBool>,
-
-    /// Active request count (for graceful shutdown)
-    active_request_count: Arc<AtomicUsize>,
-
-    /// Path to llama-helper binary
     helper_binary_path: PathBuf,
 
-    /// Current model path (if loaded)
-    current_model_path: Arc<RwLock<Option<PathBuf>>>,
+    /// Configurable via the LLAMA_IDLE_TIMEOUT env var
+    idle_timeout: Duration,
 
-    /// Idle timeout in seconds (configurable via env var)
-    idle_timeout_secs: u64,
+    /// Held for a whole request, so requests, pings, starts, and stops never overlap.
+    /// A request that waits here starts its own process if the previous one was stopped.
+    process: Mutex<Option<HelperProcess>>,
 
-    /// Only the owning manager cancels background loops on Drop; background task clones do not.
-    is_owner: bool,
+    /// Requests that are running or waiting for `process`
+    active_request_count: AtomicUsize,
+
+    /// Cancelled when the manager must not start a process again
+    closed: CancellationToken,
 }
 
-/// RAII guard for tracking active requests
+struct HelperProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    model_path: PathBuf,
+    last_activity: Instant,
+    /// Ends the monitor loop of this process
+    _monitor: DropGuard,
+}
+
 /// Decrements the active request count when dropped
-struct RequestGuard {
-    counter: Arc<AtomicUsize>,
-}
+struct RequestGuard<'a>(&'a AtomicUsize);
 
-impl RequestGuard {
-    fn new(counter: Arc<AtomicUsize>) -> Self {
+impl<'a> RequestGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
         counter.fetch_add(1, Ordering::SeqCst);
-        Self { counter }
+        Self(counter)
     }
 }
 
-impl Drop for RequestGuard {
+impl Drop for RequestGuard<'_> {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl HelperProcess {
+    /// Send one JSON line and read the one-line answer
+    async fn exchange(&mut self, request_json: &str) -> Result<String> {
+        self.stdin
+            .write_all(request_json.as_bytes())
+            .await
+            .context("Failed to write request to stdin")?;
+        self.stdin
+            .write_all(b"\n")
+            .await
+            .context("Failed to write newline")?;
+        self.stdin.flush().await.context("Failed to flush stdin")?;
+
+        let mut line = String::new();
+        self.stdout
+            .read_line(&mut line)
+            .await
+            .context("Failed to read response from stdout")?;
+        if line.is_empty() {
+            bail!("Sidecar closed stdout (process may have crashed)");
+        }
+        Ok(line.trim().to_string())
+    }
+
+    async fn ping(&mut self) -> Result<()> {
+        let response = tokio::time::timeout(PING_TIMEOUT, self.exchange(r#"{"type":"ping"}"#))
+            .await
+            .context("Sidecar did not answer a ping")??;
+        let value: serde_json::Value = serde_json::from_str(&response)?;
+        if value.get("type").and_then(|t| t.as_str()) != Some("pong") {
+            bail!("Unexpected ping response: {}", response);
+        }
+        Ok(())
+    }
+
+    /// Ask an idle process to exit, and kill it if it does not
+    async fn stop(self) {
+        let Self { mut child, mut stdin, .. } = self;
+        let exited = tokio::time::timeout(EXIT_TIMEOUT, async {
+            // The process may already be gone, so a failed write is fine.
+            let _ = stdin.write_all(b"{\"type\":\"shutdown\"}\n").await;
+            let _ = stdin.flush().await;
+            drop(stdin);
+            child.wait().await
+        })
+        .await;
+        match exited {
+            Ok(Ok(status)) => log::info!("Sidecar exited with status: {}", status),
+            Ok(Err(e)) => log::error!("Failed to wait for sidecar: {}", e),
+            Err(_) => {
+                log::warn!("Sidecar didn't exit gracefully, killing");
+                let _ = child.kill().await;
+            }
+        }
+    }
+
+    /// Kill a process that is busy or broken. It reads no commands while it generates.
+    async fn kill(mut self) {
+        let _ = self.child.kill().await;
+        log::info!("Sidecar killed");
     }
 }
 
 impl SidecarManager {
-    /// Create a new sidecar manager
-    pub fn new(_app_data_dir: PathBuf) -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let helper_binary_path = Self::resolve_helper_binary()?;
-
-        // Get idle timeout from env var or use default
         let idle_timeout_secs = std::env::var("LLAMA_IDLE_TIMEOUT")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(models::DEFAULT_IDLE_TIMEOUT_SECS);
 
         log::info!(
-            "SidecarManager initialized with idle timeout: {}s",
-            idle_timeout_secs
-        );
-        log::info!("Helper binary path: {}", helper_binary_path.display());
-
-        Ok(Self {
-            child_process: Arc::new(Mutex::new(None)),
-            stdin_writer: Arc::new(Mutex::new(None)),
-            stdout_reader: Arc::new(Mutex::new(None)),
-            io_lock: Arc::new(Mutex::new(())),
-            loop_cancel: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
-            last_activity: Arc::new(RwLock::new(Instant::now())),
-            is_healthy: Arc::new(AtomicBool::new(false)),
-            should_shutdown: Arc::new(AtomicBool::new(false)),
-            active_request_count: Arc::new(AtomicUsize::new(0)),
-            helper_binary_path,
-            current_model_path: Arc::new(RwLock::new(None)),
+            "SidecarManager initialized with idle timeout: {}s, helper: {}",
             idle_timeout_secs,
-            is_owner: true,
-        })
+            helper_binary_path.display()
+        );
+        Ok(Self::with_helper(
+            helper_binary_path,
+            Duration::from_secs(idle_timeout_secs),
+        ))
+    }
+
+    fn with_helper(helper_binary_path: PathBuf, idle_timeout: Duration) -> Self {
+        Self {
+            helper_binary_path,
+            idle_timeout,
+            process: Mutex::new(None),
+            active_request_count: AtomicUsize::new(0),
+            closed: CancellationToken::new(),
+        }
     }
 
     /// Resolve the path to llama-helper binary
     fn resolve_helper_binary() -> Result<PathBuf> {
-        // 1. Check environment variable (dev mode or manual override)
-        if let Ok(env_path) = std::env::var("MEETILY_LLAMA_HELPER") {
-            if !env_path.is_empty() {
-                let path = PathBuf::from(env_path);
-                if path.exists() {
-                    log::info!("Using llama-helper from MEETILY_LLAMA_HELPER: {}", path.display());
-                    return Ok(path);
-                }
-            }
+        let binary_name = format!("llama-helper{}", std::env::consts::EXE_SUFFIX);
+        let mut candidates = Vec::new();
+        if let Some(path) = std::env::var_os("MEETILY_LLAMA_HELPER") {
+            candidates.push(PathBuf::from(path));
         }
-
-        // In production, Tauri bundles the binary with target triple suffix
-        // 2. Check relative to current executable (most reliable for AppImage/bundled apps)
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                log::info!("Searching for llama-helper relative to executable: {}", exe_dir.display());
-                
-                // Get the target triple (same logic as before)
-                let target_triple = std::env::var("TARGET")
-                    .unwrap_or_else(|_| {
-                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                        { "x86_64-unknown-linux-gnu".to_string() }
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        { "aarch64-unknown-linux-gnu".to_string() }
-                        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-                        { "x86_64-apple-darwin".to_string() }
-                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                        { "aarch64-apple-darwin".to_string() }
-                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                        { "x86_64-pc-windows-msvc".to_string() }
-                        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-                        { "aarch64-pc-windows-msvc".to_string() }
-                        #[cfg(not(any(
-                            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-                            all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
-                            all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64"))
-                        )))]
-                        { "unknown".to_string() }
-                    });
-
-                let binary_name = if cfg!(windows) {
-                    format!("llama-helper-{}.exe", target_triple)
-                } else {
-                    format!("llama-helper-{}", target_triple)
-                };
-
-                // Try exact match in exe dir
-                let bundled = exe_dir.join(&binary_name);
-                if bundled.exists() {
-                    log::info!("Found exact match next to executable: {}", bundled.display());
-                    return Ok(bundled);
-                }
-
-                // Fuzzy match in exe dir
-                log::info!("Attempting fuzzy match in exe dir: {}", exe_dir.display());
-                if let Ok(entries) = std::fs::read_dir(exe_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                            if name.starts_with("llama-helper") && !name.ends_with(".d") {
-                                log::info!("Found fuzzy match next to executable: {}", path.display());
-                                return Ok(path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Check bundled resources (RESOURCE_DIR) - Fallback
-        if let Ok(resource_dir) = std::env::var("RESOURCE_DIR") {
-            log::info!("Searching for llama-helper in RESOURCE_DIR: {}", resource_dir);
-            let resource_path = PathBuf::from(&resource_dir);
-             // Get the target triple again (or we could have shared it, but code duplication is safer for this tool usage)
-            let target_triple = std::env::var("TARGET")
-                .unwrap_or_else(|_| {
-                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                    { "x86_64-unknown-linux-gnu".to_string() }
-                    // ... (abbreviated for brevity in thought, but must be full in tool)
-                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    { "aarch64-unknown-linux-gnu".to_string() }
-                    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-                    { "x86_64-apple-darwin".to_string() }
-                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                    { "aarch64-apple-darwin".to_string() }
-                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                    { "x86_64-pc-windows-msvc".to_string() }
-                    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-                    { "aarch64-pc-windows-msvc".to_string() }
-                    #[cfg(not(any(
-                        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-                        all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
-                        all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64"))
-                    )))]
-                    { "unknown".to_string() }
-                });
-
-            let binary_name = if cfg!(windows) {
-                format!("llama-helper-{}.exe", target_triple)
-            } else {
-                format!("llama-helper-{}", target_triple)
-            };
-
-            let bundled = resource_path.join(&binary_name);
-            if bundled.exists() {
-                log::info!("Found exact match in RESOURCE_DIR: {}", bundled.display());
-                return Ok(bundled);
-            }
-
-            // Fuzzy match in RESOURCE_DIR
-            if let Ok(entries) = std::fs::read_dir(&resource_path) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if name.starts_with("llama-helper") && !name.ends_with(".d") {
-                            log::info!("Found fuzzy match in RESOURCE_DIR: {}", path.display());
-                            return Ok(path);
-                        }
-                    }
-                }
-            }
-        } else {
-            log::warn!("RESOURCE_DIR environment variable not set");
-        }
-
-        // 3. Fallback for dev: try relative paths from workspace (no target triple in dev builds)
-        if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
-            let project_root = PathBuf::from(&manifest_dir)
-                .parent()
-                .and_then(|p| p.parent())
-                .ok_or_else(|| anyhow!("Failed to determine project root"))?
-                .to_path_buf();
-
-            let candidates = vec![
-                project_root.join("target/release/llama-helper"),
-                project_root.join("target/debug/llama-helper"),
-                project_root.join("target/release/llama-helper.exe"),
-                project_root.join("target/debug/llama-helper.exe"),
-            ];
-
-            for candidate in candidates {
-                if candidate.exists() {
-                    log::info!("Using dev llama-helper: {}", candidate.display());
-                    return Ok(candidate);
-                }
-            }
-        }
-
-        Err(anyhow!(
-            "llama-helper binary not found. Build with 'cd llama-helper && cargo build --release' or set MEETILY_LLAMA_HELPER env var."
-        ))
-    }
-
-    /// Ensure sidecar is running, spawn if needed
-    pub async fn ensure_running(&self, model_path: PathBuf) -> Result<()> {
-        // Check if already running with correct model
+        // Tauri copies the helper next to the app executable, without the target
+        // triple, in development and in every bundle format.
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .as_deref()
+            .and_then(Path::parent)
         {
-            let current_model = self.current_model_path.read().await;
-            if current_model.as_ref() == Some(&model_path) && self.is_healthy() {
-                log::debug!("Sidecar already running with correct model");
-                self.update_activity().await;
-                return Ok(());
-            }
+            candidates.push(exe_dir.join(&binary_name));
+        }
+        // Release builds only use the bundled helper.
+        if cfg!(debug_assertions) {
+            let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+            candidates.push(target.join("release").join(&binary_name));
+            candidates.push(target.join("debug").join(&binary_name));
         }
 
-        // Need to spawn or restart
-        self.spawn(model_path).await
+        candidates
+            .into_iter()
+            .find(|path| path.is_file())
+            .ok_or_else(|| anyhow!(
+                "llama-helper binary not found. Build with 'cd llama-helper && cargo build --release' or set MEETILY_LLAMA_HELPER env var."
+            ))
     }
 
-    /// Spawn the sidecar process
-    async fn spawn(&self, model_path: PathBuf) -> Result<()> {
-        // Shutdown existing process if running
-        self.shutdown().await?;
+    /// Run one request on the given model and return the helper's answer.
+    ///
+    /// Requests run one at a time. A request that fails, times out, or is cancelled
+    /// stops the process, and the next request starts a new one.
+    pub async fn send_request(
+        self: &Arc<Self>,
+        model_path: &Path,
+        request_json: &str,
+        timeout: Duration,
+        cancellation_token: Option<&CancellationToken>,
+    ) -> Result<String> {
+        let _active = RequestGuard::new(&self.active_request_count);
+        let cancelled = async {
+            match cancellation_token {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(cancelled);
 
-        log::info!("Spawning llama-helper sidecar");
-        log::info!("Model path: {}", model_path.display());
+        let mut slot = tokio::select! {
+            biased;
+            _ = &mut cancelled => bail!("Generation cancelled by user"),
+            slot = self.process.lock() => slot,
+        };
+        if self.closed.is_cancelled() {
+            bail!("Sidecar is shut down");
+        }
+        let process = self.ensure_running(&mut slot, model_path).await?;
+
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancelled => Err(anyhow!("Generation cancelled by user")),
+            _ = self.closed.cancelled() => Err(anyhow!("Sidecar is shut down")),
+            result = tokio::time::timeout(timeout, process.exchange(request_json)) => {
+                result.unwrap_or_else(|_| Err(anyhow!("Request timed out after {:?}", timeout)))
+            }
+        };
+        process.last_activity = Instant::now();
+
+        if let Err(error) = &result {
+            log::warn!("Stopping sidecar after an unfinished request: {}", error);
+            if let Some(process) = slot.take() {
+                process.kill().await;
+            }
+        }
+        result
+    }
+
+    /// Return the running process, or start one if it is missing, dead, or on another model
+    async fn ensure_running<'a>(
+        self: &Arc<Self>,
+        slot: &'a mut Option<HelperProcess>,
+        model_path: &Path,
+    ) -> Result<&'a mut HelperProcess> {
+        let reusable = slot.as_mut().is_some_and(|process| {
+            process.model_path == model_path && matches!(process.child.try_wait(), Ok(None))
+        });
+        if !reusable {
+            if let Some(process) = slot.take() {
+                process.stop().await;
+            }
+            *slot = Some(self.spawn(model_path)?);
+        }
+        slot.as_mut().ok_or_else(|| anyhow!("Sidecar not running"))
+    }
+
+    fn spawn(self: &Arc<Self>, model_path: &Path) -> Result<HelperProcess> {
+        log::info!("Spawning llama-helper sidecar for model: {}", model_path.display());
 
         // Run the helper at low priority so a local summary does not take CPU
         // time from recording and live transcription.
@@ -311,7 +270,7 @@ impl SidecarManager {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit()) // Log stderr to main process
-            .env("LLAMA_IDLE_TIMEOUT", self.idle_timeout_secs.to_string());
+            .kill_on_drop(true);
 
         #[cfg(target_os = "windows")]
         {
@@ -324,365 +283,152 @@ impl SidecarManager {
         let mut child = command
             .spawn()
             .with_context(|| format!("Failed to spawn llama-helper at {:?}", self.helper_binary_path))?;
+        let stdin = child.stdin.take().context("Failed to get stdin")?;
+        let stdout = child.stdout.take().context("Failed to get stdout")?;
 
-        let stdin = child.stdin.take().ok_or_else(|| anyhow!("Failed to get stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("Failed to get stdout"))?;
+        let monitor = CancellationToken::new();
+        self.start_monitor(monitor.clone());
+        Ok(HelperProcess {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            model_path: model_path.to_path_buf(),
+            last_activity: Instant::now(),
+            _monitor: monitor.drop_guard(),
+        })
+    }
 
-        // Store handles
-        {
-            let mut child_lock = self.child_process.lock().await;
-            *child_lock = Some(child);
-        }
+    /// Check the process in the background until it stops or the manager is dropped
+    fn start_monitor(self: &Arc<Self>, stopped: CancellationToken) {
+        // A strong reference would keep the manager and its process alive forever.
+        let manager = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(MONITOR_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stopped.cancelled() => break,
+                    _ = interval.tick() => {}
+                }
+                let Some(manager) = manager.upgrade() else { break };
+                manager.check_process().await;
+            }
+        });
+    }
 
-        {
-            let mut stdin_lock = self.stdin_writer.lock().await;
-            *stdin_lock = Some(stdin);
-        }
-
-        {
-            let mut stdout_lock = self.stdout_reader.lock().await;
-            *stdout_lock = Some(BufReader::new(stdout));
-        }
-
-        // Update state
-        {
-            let mut current_model = self.current_model_path.write().await;
-            *current_model = Some(model_path);
-        }
-
-        self.is_healthy.store(true, Ordering::SeqCst);
-        self.should_shutdown.store(false, Ordering::SeqCst);
-        self.update_activity().await;
-
-        let cancel_token = {
-            let mut guard = self.loop_cancel.lock().unwrap();
-            guard.cancel();
-            let fresh = CancellationToken::new();
-            *guard = fresh.clone();
-            fresh
+    /// Stop a process that is idle for too long or does not answer
+    async fn check_process(&self) {
+        // A request is running when the lock is taken.
+        let Ok(mut slot) = self.process.try_lock() else {
+            return;
+        };
+        let Some(process) = slot.as_mut() else {
+            return;
         };
 
-        log::info!("Sidecar spawned successfully");
-
-        // Start background tasks bound to this process's cancellation token
-        self.start_health_check_loop(cancel_token.clone());
-        self.start_idle_check_loop(cancel_token);
-
-        Ok(())
-    }
-
-    /// Send a request to the sidecar and wait for response
-    pub async fn send_request(&self, request_json: String, timeout: Duration) -> Result<String> {
-        let _guard = RequestGuard::new(self.active_request_count.clone());
-        let io_guard = self.io_lock.lock().await;
-
-        {
-            let mut stdin_lock = self.stdin_writer.lock().await;
-            let stdin = stdin_lock
-                .as_mut()
-                .ok_or_else(|| anyhow!("Sidecar not running"))?;
-
-            stdin
-                .write_all(request_json.as_bytes())
-                .await
-                .context("Failed to write request to stdin")?;
-            stdin
-                .write_all(b"\n")
-                .await
-                .context("Failed to write newline")?;
-            stdin.flush().await.context("Failed to flush stdin")?;
-        }
-
-        let result = tokio::time::timeout(timeout, self.read_response()).await;
-        drop(io_guard);
-
-        match result {
-            Ok(Ok(response)) => {
-                self.update_activity().await;
-                Ok(response)
+        let idle = process.last_activity.elapsed();
+        if idle > self.idle_timeout {
+            log::info!("Sidecar idle for {}s, shutting down", idle.as_secs());
+            if let Some(process) = slot.take() {
+                process.stop().await;
             }
-            Ok(Err(e)) => Err(e),
-            Err(_) => {
-                log::error!("Request timeout after {:?}, shutting down sidecar", timeout);
-                if let Err(shutdown_err) = self.shutdown().await {
-                    log::error!("Failed to shutdown sidecar after timeout: {}", shutdown_err);
-                }
-                Err(anyhow!("Request timed out after {:?}", timeout))
+        } else if let Err(e) = process.ping().await {
+            log::warn!("Sidecar health check failed: {}", e);
+            if let Some(process) = slot.take() {
+                process.kill().await;
             }
         }
     }
 
-    /// Read a single line response from stdout
-    async fn read_response(&self) -> Result<String> {
-        let mut stdout_lock = self.stdout_reader.lock().await;
-        let reader = stdout_lock
-            .as_mut()
-            .ok_or_else(|| anyhow!("Sidecar not running"))?;
-
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .context("Failed to read response from stdout")?;
-
-        if line.is_empty() {
-            return Err(anyhow!("Sidecar closed stdout (process may have crashed)"));
-        }
-
-        Ok(line.trim().to_string())
-    }
-
-    /// Send ping to keep sidecar alive
-    async fn send_ping(&self) -> Result<()> {
-        let _io_guard = self.io_lock.lock().await;
-        if self.active_request_count.load(Ordering::SeqCst) > 0 {
-            return Ok(());
-        }
-        let request = serde_json::json!({"type": "ping"}).to_string();
-        let timeout = Duration::from_secs(5);
-
-        {
-            let mut stdin_lock = self.stdin_writer.lock().await;
-            if let Some(stdin) = stdin_lock.as_mut() {
-                stdin.write_all(request.as_bytes()).await?;
-                stdin.write_all(b"\n").await?;
-                stdin.flush().await?;
-            } else {
-                return Err(anyhow!("Sidecar not running"));
-            }
-        }
-
-        let response = tokio::time::timeout(timeout, self.read_response()).await??;
-
-        let resp: serde_json::Value = serde_json::from_str(&response)?;
-        if resp.get("type").and_then(|t| t.as_str()) == Some("pong") {
-            Ok(())
-        } else {
-            Err(anyhow!("Unexpected ping response: {}", response))
-        }
-    }
-
-    /// Gracefully shutdown the sidecar
-    /// Waits for active requests to complete before killing the process
-    pub async fn shutdown_gracefully(&self) -> Result<()> {
-        log::info!("Initiating graceful shutdown of sidecar");
-        
-        // Set shutdown flag to prevent new internal tasks
-        self.should_shutdown.store(true, Ordering::SeqCst);
-        
-        // Wait for active requests to complete
-        // We poll every 500ms
+    /// Wait for active requests to complete, then stop the process
+    pub async fn shutdown_gracefully(&self) {
+        const MAX_WAIT: Duration = Duration::from_secs(600); // Allows for long generations
         let start = Instant::now();
-        let max_wait = Duration::from_secs(600); // Wait up to 10 minutes for long generations
-        
-        loop {
-            let count = self.active_request_count.load(Ordering::SeqCst);
-            if count == 0 {
-                log::info!("No active requests, proceeding with shutdown");
+        while self.active_request_count.load(Ordering::SeqCst) > 0 {
+            if start.elapsed() > MAX_WAIT {
+                log::warn!("Timed out waiting for active requests, forcing shutdown");
                 break;
             }
-            
-            if start.elapsed() > max_wait {
-                log::warn!("Timed out waiting for active requests ({} active), forcing shutdown", count);
-                break;
-            }
-            
-            log::debug!("Waiting for {} active requests to complete...", count);
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        
-        self.shutdown().await
+        self.shutdown().await;
     }
 
-    /// Force shutdown the sidecar
-    pub async fn shutdown(&self) -> Result<()> {
-        // Set shutdown flag and cancel any background health/idle loops immediately
-        self.should_shutdown.store(true, Ordering::SeqCst);
-        if let Ok(guard) = self.loop_cancel.lock() {
-            guard.cancel();
+    /// Stop the process now, end running and waiting requests, and refuse new ones
+    pub async fn shutdown(&self) {
+        self.closed.cancel();
+        let process = self.process.lock().await.take();
+        if let Some(process) = process {
+            process.stop().await;
         }
-
-        // Send shutdown command
-        if self.is_healthy() {
-            let request = serde_json::json!({"type": "shutdown"}).to_string();
-            let _timeout = Duration::from_secs(5);
-
-            // Try to send shutdown command, but ignore errors
-            // We don't use send_request to avoid incrementing counter
-            let _ = async {
-                let mut stdin_lock = self.stdin_writer.lock().await;
-                if let Some(stdin) = stdin_lock.as_mut() {
-                    stdin.write_all(request.as_bytes()).await?;
-                    stdin.write_all(b"\n").await?;
-                    stdin.flush().await?;
-                }
-                Ok::<(), anyhow::Error>(())
-            }.await;
-        }
-
-        // Kill process if still running
-        {
-            let mut child_lock = self.child_process.lock().await;
-            if let Some(mut child) = child_lock.take() {
-                match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
-                    Ok(Ok(status)) => {
-                        log::info!("Sidecar exited with status: {}", status);
-                    }
-                    Ok(Err(e)) => {
-                        log::error!("Failed to wait for sidecar: {}", e);
-                    }
-                    Err(_) => {
-                        log::warn!("Sidecar didn't exit gracefully, killing");
-                        let _ = child.kill().await;
-                    }
-                }
-            }
-        }
-
-        // Clear handles
-        {
-            let mut stdin_lock = self.stdin_writer.lock().await;
-            *stdin_lock = None;
-        }
-
-        {
-            let mut stdout_lock = self.stdout_reader.lock().await;
-            *stdout_lock = None;
-        }
-
-        {
-            let mut current_model = self.current_model_path.write().await;
-            *current_model = None;
-        }
-
-        self.is_healthy.store(false, Ordering::SeqCst);
-
         log::info!("Sidecar shutdown complete");
-        Ok(())
-    }
-
-    /// Check if sidecar is healthy
-    pub fn is_healthy(&self) -> bool {
-        self.is_healthy.load(Ordering::SeqCst)
-    }
-
-    /// Update last activity timestamp
-    async fn update_activity(&self) {
-        let mut last_activity = self.last_activity.write().await;
-        *last_activity = Instant::now();
-    }
-
-    /// Get seconds since last activity
-    async fn seconds_since_activity(&self) -> u64 {
-        let last_activity = self.last_activity.read().await;
-        last_activity.elapsed().as_secs()
-    }
-
-    fn clone_handle(&self) -> Self {
-        Self {
-            child_process: self.child_process.clone(),
-            stdin_writer: self.stdin_writer.clone(),
-            stdout_reader: self.stdout_reader.clone(),
-            io_lock: self.io_lock.clone(),
-            loop_cancel: self.loop_cancel.clone(),
-            last_activity: self.last_activity.clone(),
-            is_healthy: self.is_healthy.clone(),
-            should_shutdown: self.should_shutdown.clone(),
-            active_request_count: self.active_request_count.clone(),
-            helper_binary_path: self.helper_binary_path.clone(),
-            current_model_path: self.current_model_path.clone(),
-            idle_timeout_secs: self.idle_timeout_secs,
-            is_owner: false,
-        }
-    }
-
-    /// Start health check loop (runs in background)
-    fn start_health_check_loop(&self, cancel: CancellationToken) {
-        let manager = self.clone_handle();
-
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = interval.tick() => {}
-                }
-
-                if manager.should_shutdown.load(Ordering::SeqCst) {
-                    break;
-                }
-
-                if !manager.is_healthy() || manager.active_request_count.load(Ordering::SeqCst) > 0 {
-                    continue;
-                }
-
-                log::debug!("Health check: sending ping");
-                if let Err(e) = manager.send_ping().await {
-                    log::warn!("Health check failed: {}", e);
-                    manager.is_healthy.store(false, Ordering::SeqCst);
-                }
-            }
-
-            log::debug!("Health check loop exited");
-        });
-    }
-
-    /// Start idle check loop (runs in background)
-    fn start_idle_check_loop(&self, cancel: CancellationToken) {
-        let manager = self.clone_handle();
-
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = interval.tick() => {}
-                }
-
-                if manager.should_shutdown.load(Ordering::SeqCst) {
-                    break;
-                }
-
-                if manager.active_request_count.load(Ordering::SeqCst) > 0 {
-                    manager.update_activity().await;
-                    continue;
-                }
-
-                let idle_secs = manager.seconds_since_activity().await;
-                if idle_secs > manager.idle_timeout_secs {
-                    log::info!(
-                        "Sidecar idle for {}s (timeout: {}s), shutting down",
-                        idle_secs,
-                        manager.idle_timeout_secs
-                    );
-                    if let Err(e) = manager.shutdown().await {
-                        log::error!("Failed to shutdown idle sidecar: {}", e);
-                    }
-                    break;
-                }
-            }
-
-            log::debug!("Idle check loop exited");
-        });
     }
 }
 
-impl Drop for SidecarManager {
-    fn drop(&mut self) {
-        if !self.is_owner {
-            return;
-        }
-        self.should_shutdown.store(true, Ordering::SeqCst);
-        if let Ok(guard) = self.loop_cancel.lock() {
-            guard.cancel();
-        }
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
-        // Note: Actual cleanup happens in shutdown() method
-        // We can't do async work in Drop, so this is best-effort
-        log::debug!("SidecarManager dropped");
+    const TIMEOUT: Duration = Duration::from_secs(20);
+
+    /// A stand-in for llama-helper that echoes requests, hangs, or crashes on demand.
+    fn manager() -> (tempfile::TempDir, Arc<SidecarManager>) {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper.sh");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\nwhile read -r line; do\n  case \"$line\" in\n    *ping*) echo '{\"type\":\"pong\"}' ;;\n    *shutdown*) exit 0 ;;\n    *crash*) exit 1 ;;\n    *hang*) exec sleep 30 ;;\n    *) echo \"$$ $line\" ;;\n  esac\ndone\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (
+            dir,
+            Arc::new(SidecarManager::with_helper(helper, Duration::from_secs(300))),
+        )
+    }
+
+    #[tokio::test]
+    async fn requests_reuse_the_process_until_the_model_changes() {
+        let (_dir, manager) = manager();
+        let (a, b) = (Path::new("a.gguf"), Path::new("b.gguf"));
+        let first = manager.send_request(a, "hello", TIMEOUT, None).await.unwrap();
+        assert!(first.ends_with(" hello"));
+        assert_eq!(manager.send_request(a, "hello", TIMEOUT, None).await.unwrap(), first);
+        assert_ne!(manager.send_request(b, "hello", TIMEOUT, None).await.unwrap(), first);
+        manager.shutdown().await;
+        assert!(manager.send_request(a, "hello", TIMEOUT, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_request_after_a_crash_starts_a_new_process() {
+        let (_dir, manager) = manager();
+        let model = Path::new("model.gguf");
+        assert!(manager.send_request(model, "crash", TIMEOUT, None).await.is_err());
+        assert!(manager.send_request(model, "hello", TIMEOUT, None).await.is_ok());
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_request_leaves_the_others_running() {
+        let (_dir, manager) = manager();
+        let model = Path::new("model.gguf");
+        let (running, waiting) = (CancellationToken::new(), CancellationToken::new());
+        let (cancelled, dropped, kept, ()) = tokio::join!(
+            manager.send_request(model, "hang", TIMEOUT, Some(&running)),
+            manager.send_request(model, "never sent", TIMEOUT, Some(&waiting)),
+            manager.send_request(model, "hello", TIMEOUT, None),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                waiting.cancel();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                running.cancel();
+            }
+        );
+        assert!(cancelled.unwrap_err().to_string().contains("cancelled"));
+        assert!(dropped.unwrap_err().to_string().contains("cancelled"));
+        assert!(kept.unwrap().ends_with(" hello"));
+        manager.shutdown().await;
     }
 }

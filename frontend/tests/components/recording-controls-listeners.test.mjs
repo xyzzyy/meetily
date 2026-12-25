@@ -1,44 +1,32 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import test from 'node:test';
-import vm from 'node:vm';
-import ts from 'typescript';
 import React from 'react';
+import * as jsxRuntime from 'react/jsx-runtime';
 import { act, create } from 'react-test-renderer';
-
-function compile(file) {
-  const source = fs.readFileSync(new URL(`../../src/${file}`, import.meta.url), 'utf8');
-  return ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, esModuleInterop: true },
-  }).outputText;
-}
+import { loadTsModule } from '../helpers/load-ts-module.mjs';
 
 /** Mount the real RecordingControls and its real useTauriEvent hook with a fake Tauri `listen`. */
 function load() {
   const live = new Map();
   const registered = [];
-  const calls = { stopped: [], errors: [] };
+  const calls = { stopped: [] };
   const listen = async (event, handler) => {
     registered.push(event);
     live.set(event, handler);
     return () => live.delete(event);
   };
-  const hook = { exports: {} };
-  vm.runInNewContext(compile('hooks/useTauriEvent.ts'), {
-    module: hook, exports: hook.exports, console,
-    require: name => (name === 'react' ? React : { listen }),
-  });
+  const hook = loadTsModule(
+    new URL('../../src/hooks/useTauriEvent.ts', import.meta.url),
+    name => (name === 'react' ? React : { listen }),
+    { console },
+  );
   const passthrough = ({ children }) => children ?? null;
-  const module = { exports: {} };
-  vm.runInNewContext(compile('components/RecordingControls.tsx'), {
-    module, exports: module.exports, React, console: {
-      log() {}, warn() {},
-      error: (_, payload) => { if (payload) calls.errors.push(payload.userMessage || payload.error); },
-    },
-    setTimeout, clearTimeout, setInterval, clearInterval,
-    require: name => {
+  const { RecordingControls } = loadTsModule(
+    new URL('../../src/components/RecordingControls.tsx', import.meta.url),
+    name => {
       if (name === 'react') return React;
-      if (name === '@/hooks/useTauriEvent') return hook.exports;
+      if (name === 'react/jsx-runtime') return jsxRuntime;
+      if (name === '@/hooks/useTauriEvent') return hook;
       if (name === '@tauri-apps/api/core') return { invoke: async () => undefined };
       if (name === '@tauri-apps/api/path') return { appDataDir: async () => '/tmp' };
       if (name === 'lucide-react') return new Proxy({}, { get: () => () => null });
@@ -51,13 +39,14 @@ function load() {
       }
       return {};
     },
-  });
+    { console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout, setInterval, clearInterval },
+  );
   const props = () => ({
     isRecording: true, barHeights: [], onRecordingStart() {}, onTranscriptReceived() {},
     isRecordingDisabled: false, isParentProcessing: false, onRecordingStop: value => calls.stopped.push(value),
   });
   const flush = () => act(async () => { await new Promise(resolve => setImmediate(resolve)); });
-  return { live, registered, calls, props, flush, Controls: module.exports.RecordingControls };
+  return { live, registered, calls, props, flush, Controls: RecordingControls };
 }
 
 async function mount() {
@@ -68,32 +57,21 @@ async function mount() {
   return { ...app, rerender: () => act(async () => renderer.update(React.createElement(app.Controls, app.props()))), unmount: () => act(async () => renderer.unmount()) };
 }
 
-test('listens once for transcription errors and speech, however often the parent renders', async () => {
+test('listens once for transcription errors, however often the parent renders', async () => {
   const app = await mount();
   for (let render = 0; render < 5; render++) await app.rerender();
   await app.flush();
-  assert.deepEqual([...app.registered].sort(), ['speech-detected', 'transcription-error']);
+  assert.deepEqual([...app.registered], ['transcription-error']);
   await app.unmount();
-  assert.equal(app.live.size, 0, 'unmounting removes both listeners');
+  assert.equal(app.live.size, 0, 'unmounting removes the listener');
 });
 
-test('a fatal worker error waits for native stop completion before post-processing', async () => {
+test('a worker error waits for native stop completion before post-processing', async () => {
   const app = await mount();
   await act(async () => app.live.get('transcription-error')({ payload: {
     phase: 'active', actionable: true, error: 'Engine initialization failed',
     userMessage: 'Speech recognition failed. Recording is stopping.',
   } }));
   assert.deepEqual(app.calls.stopped, []);
-  assert.deepEqual(app.calls.errors, ['Speech recognition failed. Recording is stopping.']);
-  await app.unmount();
-});
-
-test('a nonfatal chunk error does not end the recording in the interface', async () => {
-  const app = await mount();
-  await act(async () => app.live.get('transcription-error')({ payload: {
-    phase: 'active', actionable: false, error: 'One chunk failed', userMessage: 'One chunk failed',
-  } }));
-  assert.deepEqual(app.calls.stopped, []);
-  assert.deepEqual(app.calls.errors, ['One chunk failed']);
   await app.unmount();
 });

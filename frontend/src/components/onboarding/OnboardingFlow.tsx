@@ -1,5 +1,6 @@
-import React, { useEffect } from 'react';
+import React from 'react';
 import { useOnboarding } from '@/contexts/OnboardingContext';
+import { usePlatform } from '@/hooks/usePlatform';
 import {
   WelcomeStep,
   PermissionsStep,
@@ -8,28 +9,12 @@ import {
 } from './steps';
 
 interface OnboardingFlowProps {
-  onComplete: () => void;
+  onComplete?: () => void;
 }
 
-export function OnboardingFlow({ onComplete }: OnboardingFlowProps) {
+export function OnboardingFlow(_props: OnboardingFlowProps) {
   const { currentStep } = useOnboarding();
-  const [isMac, setIsMac] = React.useState(false);
-
-  useEffect(() => {
-    // Check if running on macOS
-    const checkPlatform = async () => {
-      try {
-        // Dynamic import to avoid SSR issues if any
-        const { platform } = await import('@tauri-apps/plugin-os');
-        setIsMac(platform() === 'macos');
-      } catch (e) {
-        console.error('Failed to detect platform:', e);
-        // Fallback
-        setIsMac(navigator.userAgent.includes('Mac'));
-      }
-    };
-    checkPlatform();
-  }, []);
+  const isMac = usePlatform() === 'macos';
 
   // 4-Step Onboarding Flow (System-Recommended Models):
   // Step 1: Welcome - Introduce Meetily features

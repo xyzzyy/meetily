@@ -35,8 +35,6 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
 }) => {
   const { isPaused, isStopping: isGloballyStopping, isStartingRecording } = useRecordingState();
 
-  const [speechDetected, setSpeechDetected] = useState(false);
-  useTauriEvent('speech-detected', () => setSpeechDetected(true));
   const [isProcessing, setIsProcessing] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [pauseAction, setPauseAction] = useState<'pausing' | 'resuming' | null>(null);
@@ -45,7 +43,6 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   const handleStartRecording = useCallback(async () => {
     if (isStartingRecording) return;
     try {
-      setSpeechDetected(false);
       await onRecordingStart();
     } catch (error) {
       console.error('Failed to start recording:', error);
@@ -85,12 +82,9 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
         args: { save_path: `${dataDir}/recording-${timestamp}.wav` },
       });
       if (result !== 'stopped') return;
-      setIsProcessing(false);
       onRecordingStop(true);
     } catch (error) {
       console.error('Failed to stop recording:', error);
-      const msg = error instanceof Error ? error.message : String(error ?? '');
-      if (msg.includes('No recording in progress')) return;
       onRecordingStop(false);
     } finally {
       setIsProcessing(false);

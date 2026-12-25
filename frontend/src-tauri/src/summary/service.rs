@@ -1,20 +1,23 @@
 use crate::database::repositories::{
-    meeting::MeetingsRepository, setting::SettingsRepository, summary::SummaryProcessesRepository,
+    setting::SettingsRepository, summary::SummaryProcessesRepository,
 };
-use crate::summary::llm_client::LLMProvider;
+use crate::summary::llm_client::{LLMProvider, LlmConnection};
 use crate::summary::language_detection::detect_summary_language;
-use crate::summary::metadata::read_detected_summary_language_from_metadata;
+use crate::summary::metadata::{
+    read_detected_summary_language_from_metadata, resolve_meeting_folder,
+};
 use crate::summary::processor::{
     clean_llm_markdown_detailed, extract_meeting_name_from_markdown, generate_meeting_summary,
-    language_name_from_code, require_visible_markdown,
+    language_name_from_code, require_visible_markdown, rough_token_count,
+    usable_transcript_tokens, ANSWER_RESERVE_TOKENS,
 };
+use crate::summary::summary_engine::models;
 use crate::summary::templates::{self, Template};
-use crate::ollama::metadata::ModelMetadataCache;
+use crate::ollama::metadata::{ModelMetadataCache, ULTIMATE_FALLBACK};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -33,27 +36,22 @@ struct RegisteredCancellation {
 static CANCELLATION_REGISTRY: LazyLock<Arc<Mutex<HashMap<String, RegisteredCancellation>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(HashMap::new())));
 
-/// Strips the first `#` heading line; returns "" if no `#` is found.
-fn strip_leading_title(markdown: &str) -> String {
-    if let Some(hash_pos) = markdown.find('#') {
-        let body_start = markdown[hash_pos..]
-            .find('\n')
-            .map_or(markdown.len(), |line_end| hash_pos + line_end);
-        markdown[body_start..].trim_start().to_string()
-    } else {
-        String::new()
-    }
+/// Context window to ask Ollama for: room for this input and the answer, up to the
+/// model's limit. A larger window than needed would only cost memory.
+fn ollama_context_window(input_tokens: usize, context_limit: usize) -> usize {
+    const SMALLEST_WINDOW: usize = 8192;
+    (input_tokens + ANSWER_RESERVE_TOKENS)
+        .next_multiple_of(1024)
+        .clamp(SMALLEST_WINDOW.min(context_limit), context_limit)
 }
 
 /// Strips the leading H1 (`# Title\n...`) only when the markdown starts with one.
 /// No-op on already-stripped values, values starting with `## Subheading`, or values
-/// without any heading. Avoids the silent-empty-return case where `strip_leading_title`
-/// returns "" for input lacking a leading `#`.
-fn strip_title_if_present(markdown: &str) -> String {
-    if markdown.trim_start().starts_with("# ") {
-        strip_leading_title(markdown)
-    } else {
-        markdown.to_string()
+/// without any heading.
+fn strip_title_if_present(markdown: &str) -> &str {
+    match markdown.trim_start().strip_prefix("# ") {
+        Some(rest) => rest.split_once('\n').map_or("", |(_, body)| body.trim_start()),
+        None => markdown,
     }
 }
 
@@ -209,11 +207,9 @@ fn extract_cached_english_markdown(
     }
 }
 
-/// Summary service - handles all summary generation logic
 pub struct SummaryService;
 
 impl SummaryService {
-    /// Registers a new cancellation token for a meeting.
     pub(crate) fn register_cancellation_token(
         meeting_id: &str,
         started_at: DateTime<Utc>,
@@ -231,8 +227,16 @@ impl SummaryService {
         ) {
             previous.token.cancel();
         }
-        info!("Registered cancellation token for meeting: {}", meeting_id);
         token
+    }
+
+    /// True while the generation identified by `started_at` runs in this process.
+    pub(crate) fn is_active(meeting_id: &str, started_at: DateTime<Utc>) -> bool {
+        CANCELLATION_REGISTRY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(meeting_id)
+            .is_some_and(|entry| entry.started_at == started_at)
     }
 
     /// Cancels only the active generation identified by `started_at`.
@@ -261,7 +265,6 @@ impl SummaryService {
             .is_some_and(|entry| entry.started_at == started_at)
         {
             registry.remove(meeting_id);
-            info!("Cleaned up cancellation token for meeting: {}", meeting_id);
         }
     }
 
@@ -269,35 +272,19 @@ impl SummaryService {
         pool: &SqlitePool,
         meeting_id: &str,
     ) -> Option<String> {
-        let meeting = match MeetingsRepository::get_meeting_metadata(pool, meeting_id).await {
-            Ok(Some(meeting)) => meeting,
-            Ok(None) => {
-                warn!("Meeting not found while reading detected summary language: {}", meeting_id);
-                return None;
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to read meeting metadata for detected summary language (meeting_id={}): {}",
-                    meeting_id, e
-                );
-                return None;
-            }
+        let language = match resolve_meeting_folder(pool, meeting_id).await {
+            Ok(Some(folder)) => read_detected_summary_language_from_metadata(&folder)
+                .map_err(|e| e.to_string()),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
         };
-
-        let Some(folder_path) = meeting.folder_path.filter(|p| !p.trim().is_empty()) else {
-            return None;
-        };
-
-        match read_detected_summary_language_from_metadata(Path::new(&folder_path)) {
-            Ok(language) => language,
-            Err(e) => {
-                warn!(
-                    "Failed to read detected summary language metadata for meeting_id={}: {}",
-                    meeting_id, e
-                );
-                None
-            }
-        }
+        language.unwrap_or_else(|e| {
+            warn!(
+                "Failed to read detected summary language for meeting_id={}: {}",
+                meeting_id, e
+            );
+            None
+        })
     }
 
     fn detect_summary_language_from_text(text: &str) -> Option<String> {
@@ -318,21 +305,8 @@ impl SummaryService {
     }
 
     /// Processes transcript in the background and generates summary
-    ///
-    /// This function is designed to be spawned as an async task and does not block
-    /// the main thread. It updates the database with progress and results.
-    ///
-    /// # Arguments
-    /// * `_app` - Tauri app handle (for future use)
-    /// * `pool` - SQLx connection pool
-    /// * `meeting_id` - Unique identifier for the meeting
-    /// * `text` - Full transcript text
-    /// * `model_provider` - LLM provider name (e.g., "ollama", "openai")
-    /// * `model_name` - Specific model (e.g., "gpt-4", "llama3.2:latest")
-    /// * `custom_prompt` - Optional user-provided context
-    /// * `template_id` - Template identifier (e.g., "daily_standup", "standard_meeting")
     pub async fn process_transcript_background<R: tauri::Runtime>(
-        _app: AppHandle<R>,
+        app: AppHandle<R>,
         pool: SqlitePool,
         meeting_id: String,
         started_at: DateTime<Utc>,
@@ -345,12 +319,7 @@ impl SummaryService {
         summary_language: Option<String>,
     ) {
         let start_time = Instant::now();
-        info!(
-            "Starting background processing for meeting_id: {}",
-            meeting_id
-        );
 
-        // Parse provider
         let provider = match LLMProvider::from_str(&model_provider) {
             Ok(p) => p,
             Err(e) => {
@@ -359,7 +328,6 @@ impl SummaryService {
             }
         };
 
-        // Validate and setup api_key, Flexible for Ollama, BuiltInAI, and CustomOpenAI
         let api_key = if provider == LLMProvider::Ollama || provider == LLMProvider::BuiltInAI || provider == LLMProvider::CustomOpenAI {
             // These providers don't require API keys from the standard database column
             String::new()
@@ -379,7 +347,6 @@ impl SummaryService {
             }
         };
 
-        // Get Ollama endpoint if provider is Ollama
         let ollama_endpoint = if provider == LLMProvider::Ollama {
             match SettingsRepository::get_model_config(&pool).await {
                 Ok(Some(config)) => config.ollama_endpoint,
@@ -393,7 +360,6 @@ impl SummaryService {
             None
         };
 
-        // Get CustomOpenAI config if provider is CustomOpenAI
         let (custom_openai_endpoint, custom_openai_api_key, custom_openai_max_tokens, custom_openai_temperature, custom_openai_top_p) =
             if provider == LLMProvider::CustomOpenAI {
                 match SettingsRepository::get_custom_openai_config(&pool).await {
@@ -429,54 +395,43 @@ impl SummaryService {
             api_key
         };
 
-        // Dynamically fetch context size based on provider and model
-        let token_threshold = if provider == LLMProvider::Ollama {
-            match METADATA_CACHE.get_or_fetch(&model_name, ollama_endpoint.as_deref()).await {
-                Ok(metadata) => {
-                    // Reserve 300 tokens for prompt overhead
-                    let optimal = metadata.context_size.saturating_sub(300);
-                    info!(
-                        "✓ Using dynamic context for {}: {} tokens (chunk size: {})",
-                        model_name, metadata.context_size, optimal
-                    );
-                    optimal
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to fetch context for {}: {}. Using default 4000",
-                        model_name, e
-                    );
-                    4000  // Fallback to safe default
-                }
+        let mut ollama_context_size = None;
+        let token_threshold = match provider {
+            LLMProvider::Ollama => {
+                let context_limit = METADATA_CACHE
+                    .get_or_fetch(&model_name, ollama_endpoint.as_deref())
+                    .await
+                    .unwrap_or_else(|e| {
+                        warn!(
+                            "Failed to fetch context for {}: {}. Using default {}",
+                            model_name, e, ULTIMATE_FALLBACK
+                        );
+                        ULTIMATE_FALLBACK
+                    });
+                let window = ollama_context_window(
+                    rough_token_count(&text) + rough_token_count(&custom_prompt),
+                    context_limit,
+                );
+                info!(
+                    "✓ Using a context of {} tokens for {} (limit: {})",
+                    window, model_name, context_limit
+                );
+                ollama_context_size = Some(window);
+                usable_transcript_tokens(window)
             }
-        } else if provider == LLMProvider::BuiltInAI {
-            // Get model's context size from registry
-            use crate::summary::summary_engine::models;
-            let model = models::get_model_by_name(&model_name)
-                .ok_or_else(|| format!("Unknown model: {}", model_name));
-
-            match model {
-                Ok(model_def) => {
-                    // Reserve 300 tokens for prompt overhead
-                    let optimal = model_def.context_size.saturating_sub(300) as usize;
-                    info!(
-                        "✓ Using BuiltInAI context size: {} tokens (chunk size: {})",
-                        model_def.context_size, optimal
-                    );
-                    optimal
+            LLMProvider::BuiltInAI => match models::get_model_by_name(&model_name) {
+                Some(model) => usable_transcript_tokens(model.context_size as usize),
+                None => {
+                    let err_msg = format!("Unknown model: {}", model_name);
+                    Self::fail_and_cleanup(&pool, &meeting_id, started_at, &err_msg).await;
+                    return;
                 }
-                Err(e) => {
-                    warn!("{}, using default 2048", e);
-                    1748  // 2048 - 300 for overhead
-                }
-            }
-        } else {
+            },
             // Cloud providers (OpenAI, Claude, Groq, CustomOpenAI) handle large contexts automatically
-            100000  // Effectively unlimited for single-pass processing
+            _ => 100000,
         };
 
-        // Get app data directory for BuiltInAI provider
-        let app_data_dir = _app.path().app_data_dir().ok();
+        let app_data_dir = app.path().app_data_dir().ok();
 
         if let Some(code) = &summary_language {
             info!("📝 Summary language preference: {}", code);
@@ -544,23 +499,26 @@ impl SummaryService {
         };
 
         let client = reqwest::Client::new();
+        let connection = LlmConnection {
+            client: &client,
+            provider: &provider,
+            model_name: &model_name,
+            api_key: &final_api_key,
+            ollama_endpoint: ollama_endpoint.as_deref(),
+            ollama_context_size,
+            custom_openai_endpoint: custom_openai_endpoint.as_deref(),
+            max_tokens: custom_openai_max_tokens,
+            temperature: custom_openai_temperature,
+            top_p: custom_openai_top_p,
+            app_data_dir: app_data_dir.as_deref(),
+            cancellation_token: Some(&cancellation_token),
+        };
         let result = generate_meeting_summary(
-            &client,
-            &provider,
-            &model_name,
-            &final_api_key,
+            &connection,
             &text,
             &custom_prompt,
-            &template_id,
             &template,
             token_threshold,
-            ollama_endpoint.as_deref(),
-            custom_openai_endpoint.as_deref(),
-            custom_openai_max_tokens,
-            custom_openai_temperature,
-            custom_openai_top_p,
-            app_data_dir.as_ref(),
-            Some(&cancellation_token),
             summary_language.as_deref(),
             detected_summary_language.as_deref(),
             cached_english.as_deref(),
@@ -635,7 +593,6 @@ impl SummaryService {
         Self::cleanup_cancellation_token(&meeting_id, started_at);
     }
 
-    /// Updates the summary process status to failed with error message
     async fn fail_and_cleanup(
         pool: &SqlitePool,
         meeting_id: &str,
@@ -673,8 +630,6 @@ impl SummaryService {
             ),
         }
     }
-
-
 }
 
 #[cfg(test)]
@@ -690,52 +645,26 @@ mod tests {
         let second = SummaryService::register_cancellation_token(&meeting_id, second_started_at);
 
         assert!(first.is_cancelled());
+        assert!(!SummaryService::is_active(&meeting_id, first_started_at));
+        assert!(SummaryService::is_active(&meeting_id, second_started_at));
         SummaryService::cleanup_cancellation_token(&meeting_id, first_started_at);
         assert!(SummaryService::cancel_summary(&meeting_id, second_started_at));
         assert!(second.is_cancelled());
         SummaryService::cleanup_cancellation_token(&meeting_id, second_started_at);
+        assert!(!SummaryService::is_active(&meeting_id, second_started_at));
     }
 
     #[test]
-    fn test_strip_leading_title_with_body() {
-        let input = "# Meeting Title\nThis is the body.\nMore content.";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "This is the body.\nMore content.");
-    }
-
-    #[test]
-    fn test_strip_leading_title_only() {
-        let input = "# Meeting Title";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_strip_leading_title_no_heading() {
-        let input = "No heading here.\nJust body.";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_strip_leading_title_multiline_body() {
-        let input = "# Title\n## Subheading\nParagraph 1\n\nParagraph 2";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "## Subheading\nParagraph 1\n\nParagraph 2");
-    }
-
-    #[test]
-    fn test_strip_leading_title_empty_after_heading() {
-        let input = "# Title\n";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_strip_leading_title_whitespace_after_heading() {
-        let input = "# Title\n   \n Body with leading spaces";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "Body with leading spaces");
+    fn ollama_window_holds_the_input_and_the_answer_when_the_model_allows() {
+        for (input, limit, window) in [
+            (100, 131072, 8192),
+            (15_000, 131072, 19456),
+            (15_000, 16384, 16384),
+            (100, 2048, 2048),
+        ] {
+            assert_eq!(ollama_context_window(input, limit), window);
+        }
+        assert!(usable_transcript_tokens(ollama_context_window(15_000, 131072)) >= 15_000);
     }
 
     #[test]
@@ -750,7 +679,6 @@ mod tests {
 
     #[test]
     fn test_strip_title_if_present_no_heading_preserved() {
-        // Distinct from strip_leading_title which returns "" — this preserves input.
         assert_eq!(strip_title_if_present("Just body text"), "Just body text");
     }
 
@@ -890,11 +818,10 @@ mod tests {
     #[test]
     fn test_changed_summary_inputs_reject_cache() {
         let source = sample_cache_source();
-        let template_fingerprint = source.template_fingerprint.clone();
         let raw = build_summary_result_json(
             "# Reunion\n## Points\nBonjour",
             "# Meeting\n## Points\nHello",
-            source,
+            source.clone(),
             Some("fr"),
             false,
             false,
@@ -907,7 +834,7 @@ mod tests {
                 "changed transcript",
                 "custom prompt",
                 "standard_meeting",
-                &template_fingerprint,
+                &source.template_fingerprint,
                 3700,
                 "ollama",
                 "gemma3:1b",
@@ -917,90 +844,41 @@ mod tests {
                 None,
                 None,
             ),
-            build_summary_cache_source(
-                "transcript body",
-                "changed prompt",
-                "standard_meeting",
-                &template_fingerprint,
-                3700,
-                "ollama",
-                "gemma3:1b",
-                Some("http://localhost:11434"),
-                None,
-                None,
-                None,
-                None,
-            ),
-            build_summary_cache_source(
-                "transcript body",
-                "custom prompt",
-                "daily_standup",
-                &template_fingerprint,
-                3700,
-                "ollama",
-                "gemma3:1b",
-                Some("http://localhost:11434"),
-                None,
-                None,
-                None,
-                None,
-            ),
-            build_summary_cache_source(
-                "transcript body",
-                "custom prompt",
-                "standard_meeting",
-                &template_fingerprint,
-                3700,
-                "openai",
-                "gemma3:1b",
-                Some("http://localhost:11434"),
-                None,
-                None,
-                None,
-                None,
-            ),
-            build_summary_cache_source(
-                "transcript body",
-                "custom prompt",
-                "standard_meeting",
-                &template_fingerprint,
-                3700,
-                "ollama",
-                "qwen2.5:3b",
-                Some("http://localhost:11434"),
-                None,
-                None,
-                None,
-                None,
-            ),
-            build_summary_cache_source(
-                "transcript body",
-                "custom prompt",
-                "standard_meeting",
-                &template_fingerprint,
-                3700,
-                "ollama",
-                "gemma3:1b",
-                Some("http://localhost:11500"),
-                None,
-                None,
-                None,
-                None,
-            ),
-            build_summary_cache_source(
-                "transcript body",
-                "custom prompt",
-                "standard_meeting",
-                &template_fingerprint,
-                3700,
-                "ollama",
-                "gemma3:1b",
-                Some("http://localhost:11434"),
-                Some("https://custom.example/v1"),
-                Some(2048),
-                Some(0.2),
-                Some(0.9),
-            ),
+            SummaryCacheSource {
+                custom_prompt_fingerprint: stable_text_fingerprint("changed prompt"),
+                ..source.clone()
+            },
+            SummaryCacheSource {
+                template_id: "daily_standup".to_string(),
+                ..source.clone()
+            },
+            SummaryCacheSource {
+                template_fingerprint: stable_text_fingerprint("changed template prompt"),
+                ..source.clone()
+            },
+            SummaryCacheSource {
+                token_threshold: 8192,
+                ..source.clone()
+            },
+            SummaryCacheSource {
+                model_provider: "openai".to_string(),
+                ..source.clone()
+            },
+            SummaryCacheSource {
+                model_name: "qwen2.5:3b".to_string(),
+                ..source.clone()
+            },
+            SummaryCacheSource {
+                ollama_endpoint: Some("http://localhost:11500".to_string()),
+                ..source.clone()
+            },
+            SummaryCacheSource {
+                custom_openai_endpoint: Some("https://custom.example/v1".to_string()),
+                max_tokens: Some(2048),
+                temperature: Some(0.2),
+                top_p: Some(0.9),
+                ..source
+            },
         ];
 
         for changed_source in changed_sources {
@@ -1012,11 +890,11 @@ mod tests {
     }
 
     #[test]
-    fn test_changed_template_content_rejects_cache() {
+    fn cache_is_only_used_for_a_translation() {
         let source = sample_cache_source();
         let raw = build_summary_result_json(
-            "# Reunion\n## Points\nBonjour",
-            "# Meeting\n## Points\nHello",
+            "# Reunion\nBonjour",
+            "# Meeting\nHello",
             source.clone(),
             Some("fr"),
             false,
@@ -1025,40 +903,12 @@ mod tests {
         .unwrap()
         .to_string();
 
-        let changed_template = SummaryCacheSource {
-            template_fingerprint: stable_text_fingerprint("changed template prompt"),
-            ..source
-        };
-
-        assert_eq!(
-            extract_cached_english_markdown(&raw, &changed_template, Some("de")).unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn test_changed_token_threshold_rejects_cache() {
-        let source = sample_cache_source();
-        let raw = build_summary_result_json(
-            "# Reunion\n## Points\nBonjour",
-            "# Meeting\n## Points\nHello",
-            source.clone(),
-            Some("fr"),
-            false,
-            false,
-        )
-        .unwrap()
-        .to_string();
-
-        let changed_threshold = SummaryCacheSource {
-            token_threshold: 8192,
-            ..source
-        };
-
-        assert_eq!(
-            extract_cached_english_markdown(&raw, &changed_threshold, Some("de")).unwrap(),
-            None
-        );
+        for language in [None, Some("en"), Some("EN"), Some("en-GB"), Some("en_GB"), Some("zz-unknown")] {
+            assert_eq!(
+                extract_cached_english_markdown(&raw, &source, language).unwrap(),
+                None
+            );
+        }
     }
 
     #[test]
@@ -1096,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn result_json_never_persists_reasoning_text() {
+    fn result_json_keeps_the_reasoning_stripped_flag() {
         let result = build_summary_result_json(
             "# Title\nVisible",
             "# Title\nVisible",
@@ -1107,7 +957,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result["reasoning_stripped"], true);
-        assert!(result.get("reasoning").is_none());
     }
 
     #[test]

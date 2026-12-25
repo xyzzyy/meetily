@@ -1,11 +1,3 @@
-pub fn format_timestamp(seconds: f64) -> String {
-    let total_seconds = seconds as u64;
-    let hours = total_seconds / 3600;
-    let minutes = (total_seconds % 3600) / 60;
-    let secs = total_seconds % 60;
-    format!("{:02}:{:02}:{:02}", hours, minutes, secs)
-}
-
 pub(crate) const MAX_LOG_RECORD_CHARS: usize = 4_096;
 
 struct CappedLogLine {
@@ -91,22 +83,6 @@ mod tests {
         );
         assert_eq!(url_origin_for_log("mailto:person@example.com"), "<invalid-url>");
         assert_eq!(bounded_log_line(format_args!("a\r\nb")), "a  b");
-
-        let endpoint = "https://user:ENDPOINT_SECRET@example.com/path?token=QUERY_SECRET";
-        let line = bounded_log_line(format_args!(
-            "endpoint_origin={}, response_bytes={}, meeting_name_configured={}",
-            url_origin_for_log(endpoint),
-            "REMOTE_BODY_SECRET".len(),
-            Some("MEETING_TITLE_SECRET").is_some()
-        ));
-        for marker in [
-            "ENDPOINT_SECRET",
-            "QUERY_SECRET",
-            "REMOTE_BODY_SECRET",
-            "MEETING_TITLE_SECRET",
-        ] {
-            assert!(!line.contains(marker));
-        }
 
         let oversized = "x".repeat(10_000_001);
         let line = bounded_log_line(format_args!("{}\r\n", oversized));

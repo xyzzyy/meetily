@@ -5,7 +5,7 @@ Thank you for contributing to Meetily! Current application work belongs in `fron
 ## Before You Start
 
 > [!IMPORTANT]
-> Before starting contribution work, and again before proposing publication, search [open and closed issues](https://github.com/Zackriya-Solutions/meetily/issues?q=is%3Aissue) and [open and closed PRs](https://github.com/Zackriya-Solutions/meetily/pulls?q=is%3Apr). Search the underlying problem, related components, and alternative wording, not just the proposed title.
+> Before starting contribution work, and again before proposing publication, search [open and closed issues](https://github.com/xyzzyy/meetily/issues?q=is%3Aissue) and [open and closed PRs](https://github.com/xyzzyy/meetily/pulls?q=is%3Apr). Search the underlying problem, related components, and alternative wording, not just the proposed title.
 >
 > Use an existing issue when it covers the problem; an issue without an implementation is still an opportunity to contribute. If a PR already implements the same change, coordinate with its author before starting a competing contribution. Discuss a materially different approach before proceeding separately.
 
@@ -67,7 +67,7 @@ PRs into `staging` run the PR checks except the macOS app build. The `staging` â
 
 ### Issue Creation
 
-Use the [issue forms](https://github.com/Zackriya-Solutions/meetily/issues/new/choose) for bug reports, feature requests, and documentation issues. Search existing issues and PRs first. If a report already exists, add useful reproduction details there rather than opening another report.
+Use the [issue forms](https://github.com/xyzzyy/meetily/issues/new/choose) for bug reports, feature requests, and documentation issues. Search existing issues and PRs first. If a report already exists, add useful reproduction details there rather than opening another report.
 
 For bugs, provide the app version, OS and architecture, installation method, reproduction steps, and expected versus actual behavior. Include relevant settings, redacted logs, or screenshots where useful. Build-tool versions are only needed when relevant to a source-build problem.
 
@@ -122,13 +122,6 @@ Types:
 - Run checks relevant to the affected code and exercise the changed path.
 - State the commands, platform, and observed results in the PR, along with checks you could not run. Do not claim a build, test, or hardware check passed without running it.
 - Documentation-only changes do not need application tests; check their links and any changed instructions or configuration.
-
-## Documentation
-
-- Update documentation for new features
-- Keep README up to date
-- Document API changes
-- Add comments for complex code
 
 ## Review Process
 

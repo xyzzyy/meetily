@@ -9,13 +9,11 @@ export type FunAsrModelStatus =
 export interface FunAsrModelInfo {
   name: string;
   display_name: string;
-  path: string;
   encoder_available: boolean;
   has_partial_download: boolean;
   has_orphaned_encoder: boolean;
   size_mb: number;
   decoder_size_mb: number;
-  encoder_size_mb: number;
   description: string;
   recommended: boolean;
   status: FunAsrModelStatus;
@@ -60,10 +58,6 @@ export class FunAsrAPI {
 
   static deleteModel(modelName: string): Promise<string> {
     return invoke('funasr_delete_model', { modelName });
-  }
-
-  static loadModel(modelName: string): Promise<void> {
-    return invoke('funasr_load_model', { modelName });
   }
 }
 

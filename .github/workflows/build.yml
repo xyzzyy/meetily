@@ -20,10 +20,6 @@ on:
         required: false
         type: string
         default: "meetily"
-      asset-name-pattern:
-        required: false
-        type: string
-        default: ""
       upload-artifacts:
         required: false
         type: boolean
@@ -32,9 +28,6 @@ on:
         required: false
         type: boolean
         default: false
-      repository:
-        required: false
-        type: string
       ref:
         required: false
         type: string
@@ -53,7 +46,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
           fetch-depth: 0
 
@@ -186,106 +178,6 @@ jobs:
           version: 1.4.309.0
           cache: true
 
-      - name: Verify and Configure Vulkan SDK (Windows)
-        if: contains(inputs.platform, 'windows')
-        shell: pwsh
-        run: |
-          Write-Host "=== Vulkan SDK Configuration ==="
-
-          $vulkanSdk = $env:VULKAN_SDK
-          Write-Host "VULKAN_SDK: $vulkanSdk"
-
-          if (-not $vulkanSdk -or -not (Test-Path $vulkanSdk)) {
-            Write-Error "VULKAN_SDK not set or path does not exist"
-            exit 1
-          }
-
-          # Verify critical directories exist
-          $binDir = Join-Path $vulkanSdk "Bin"
-          $libDir = Join-Path $vulkanSdk "Lib"
-          $includeDir = Join-Path $vulkanSdk "Include"
-
-          Write-Host "Directory structure:"
-          Write-Host "  Bin: $(if (Test-Path $binDir) { 'EXISTS' } else { 'MISSING' })"
-          Write-Host "  Lib: $(if (Test-Path $libDir) { 'EXISTS' } else { 'MISSING' })"
-          Write-Host "  Include: $(if (Test-Path $includeDir) { 'EXISTS' } else { 'MISSING' })"
-
-          # Check for glslc and glslangValidator
-          $glslc = Join-Path $binDir "glslc.exe"
-          $glslangValidator = Join-Path $binDir "glslangValidator.exe"
-
-          Write-Host "Shader compilers:"
-          Write-Host "  glslc: $(if (Test-Path $glslc) { 'FOUND' } else { 'MISSING' })"
-          Write-Host "  glslangValidator: $(if (Test-Path $glslangValidator) { 'FOUND' } else { 'MISSING' })"
-
-          # Ensure Bin is in PATH for shader compilers
-          $currentPath = $env:PATH
-          if (-not $currentPath.Contains($binDir)) {
-            Write-Host "Adding Vulkan SDK Bin to PATH..."
-            "PATH=$binDir;$currentPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          }
-
-          # Set additional environment variables for CMake
-          Write-Host "Setting CMake-related environment variables..."
-          "Vulkan_LIBRARY=$libDir\vulkan-1.lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "Vulkan_INCLUDE_DIR=$includeDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "VK_SDK_PATH=$vulkanSdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-          Write-Host "=== Vulkan SDK Configuration Complete ==="
-
-      - name: Copy Vulkan runtime for bundling (Windows)
-        if: contains(inputs.platform, 'windows')
-        shell: pwsh
-        run: |
-          # Create runtime directory
-          $runtimeDir = "frontend/src-tauri/vulkan-runtime"
-          if (!(Test-Path $runtimeDir)) {
-            New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
-          }
-
-          # Find Vulkan SDK - check multiple possible locations
-          $vulkanSdk = $env:VULKAN_SDK
-          Write-Host "VULKAN_SDK env: $vulkanSdk"
-
-          # Common installation paths
-          $possiblePaths = @(
-            "$vulkanSdk\Bin\vulkan-1.dll",
-            "$vulkanSdk\runtime\x64\vulkan-1.dll",
-            "C:\VulkanSDK\1.4.309.0\Bin\vulkan-1.dll",
-            "C:\VulkanSDK\1.4.309.0\runtime\x64\vulkan-1.dll",
-            "$env:ProgramFiles\VulkanSDK\Bin\vulkan-1.dll",
-            "$env:SystemRoot\System32\vulkan-1.dll"
-          )
-
-          $vulkanDll = $null
-          foreach ($path in $possiblePaths) {
-            Write-Host "Checking: $path"
-            if (Test-Path $path) {
-              $vulkanDll = $path
-              Write-Host "Found vulkan-1.dll at: $path"
-              break
-            }
-          }
-
-          if ($vulkanDll) {
-            Copy-Item $vulkanDll -Destination $runtimeDir
-            Write-Host "Copied vulkan-1.dll to $runtimeDir"
-          } else {
-            Write-Host "Searching for vulkan-1.dll on system..."
-            $found = Get-ChildItem -Path "C:\" -Filter "vulkan-1.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($found) {
-              Write-Host "Found at: $($found.FullName)"
-              Copy-Item $found.FullName -Destination $runtimeDir
-            } else {
-              Write-Warning "vulkan-1.dll not found - Vulkan apps may not work without it"
-              Write-Host "System will use the user's installed Vulkan runtime"
-            }
-          }
-
-          # Verify
-          Write-Host "Contents of vulkan-runtime directory:"
-          Get-ChildItem $runtimeDir -ErrorAction SilentlyContinue
-
       - name: Setup DigiCert Environment
         if: contains(inputs.platform, 'windows') && inputs.sign-binaries
         shell: pwsh
@@ -294,37 +186,12 @@ jobs:
           "SM_HOST=${{ secrets.SM_HOST }}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "SM_API_KEY=${{ secrets.SM_API_KEY }}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "SM_CLIENT_CERT_PASSWORD=${{ secrets.SM_CLIENT_CERT_PASSWORD }}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "SM_CODE_SIGNING_CERT_SHA1_HASH=${{ secrets.SM_CODE_SIGNING_CERT_SHA1_HASH }}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
           # Decode and save client certificate using PowerShell
           $certPath = "D:\Certificate_pkcs12.p12"
           $base64String = "${{ secrets.SM_CLIENT_CERT_FILE_B64 }}"
           $certBytes = [System.Convert]::FromBase64String($base64String)
           [System.IO.File]::WriteAllBytes($certPath, $certBytes)
-
-          # Verify the certificate file was created and has content
-          if (Test-Path $certPath) {
-            $certFile = Get-Item $certPath
-            Write-Host "Certificate file created: $certPath"
-            Write-Host "  Size: $($certFile.Length) bytes"
-            Write-Host "  Last Modified: $($certFile.LastWriteTime)"
-
-            # Verify it's a valid PKCS12 file by checking if we can load it
-            try {
-              $testCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($certPath, "${{ secrets.SM_CLIENT_CERT_PASSWORD }}")
-              Write-Host "  ✓ Certificate file is valid PKCS12 format"
-              Write-Host "  ✓ Password is correct"
-              Write-Host "  Certificate Subject: $($testCert.Subject)"
-              Write-Host "  Certificate Thumbprint: $($testCert.Thumbprint)"
-            } catch {
-              Write-Warning "⚠ Certificate validation failed"
-              Write-Warning "Error: $($_.Exception.Message)"
-              Write-Warning "This may cause issues with signing, but we'll continue..."
-            }
-          } else {
-            Write-Error "Certificate file was not created at $certPath"
-            exit 1
-          }
 
           # Set the environment variable with Windows-style path
           "SM_CLIENT_CERT_FILE=D:\Certificate_pkcs12.p12" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -337,13 +204,6 @@ jobs:
         if: contains(inputs.platform, 'windows') && inputs.sign-binaries
         shell: pwsh
         run: |
-          Write-Host "============================================================"
-          Write-Host "=== SYNCING CERTIFICATE TO WINDOWS CERTIFICATE STORE ==="
-          Write-Host "============================================================"
-          Write-Host "This step syncs the DigiCert certificate from KeyLocker HSM"
-          Write-Host "to the Windows Certificate Store (required for signing)"
-          Write-Host ""
-
           # First, get the keypair alias from smctl keypair ls
           Write-Host "Retrieving keypair alias from DigiCert KeyLocker..."
           $keypairOutput = smctl keypair ls 2>&1 | Out-String
@@ -378,85 +238,16 @@ jobs:
             exit 1
           }
 
-          Write-Host ""
           Write-Host "✓ Certificate synced successfully"
-          Write-Host ""
-
-          # Verify certificate is now in Windows store
-          Write-Host "Verifying certificate in Windows Certificate Store..."
-          $cert = Get-ChildItem -Path Cert:\CurrentUser\My | Where-Object { $_.Thumbprint -eq $env:SM_CODE_SIGNING_CERT_SHA1_HASH } | Select-Object -First 1
-
-          if (-not $cert) {
-            # Try LocalMachine store
-            $cert = Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object { $_.Thumbprint -eq $env:SM_CODE_SIGNING_CERT_SHA1_HASH } | Select-Object -First 1
-          }
-
-          if ($cert) {
-            Write-Host "✓ Certificate found in Windows Certificate Store"
-            Write-Host "  Subject: $($cert.Subject)"
-            Write-Host "  Issuer: $($cert.Issuer)"
-            Write-Host "  Thumbprint: $($cert.Thumbprint)"
-            Write-Host "  Valid From: $($cert.NotBefore)"
-            Write-Host "  Valid Until: $($cert.NotAfter)"
-          } else {
-            Write-Warning "Certificate not found in Windows Certificate Store after sync"
-            Write-Warning "Signing may fail. Continuing anyway..."
-          }
 
           # Export keypair alias for Tauri signCommand
-          Write-Host ""
-          Write-Host "Exporting DIGICERT_KEYPAIR_ALIAS for Tauri signCommand..."
           "DIGICERT_KEYPAIR_ALIAS=$keypairAlias" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "✓ DIGICERT_KEYPAIR_ALIAS=$keypairAlias"
-
-          Write-Host ""
-          Write-Host "============================================================"
-          Write-Host ""
 
       - name: Verify DigiCert Setup
         if: contains(inputs.platform, 'windows') && inputs.sign-binaries
         shell: pwsh
         run: |
-          Write-Host "=== DigiCert Setup Verification ==="
-          Write-Host ""
-
-          # Verify SMCTL is available
-          Write-Host "SMCTL Version:"
-          smctl --version
-          Write-Host ""
-
-          # Check environment variables
-          Write-Host "Environment Variables:"
-          Write-Host "  SM_HOST: $env:SM_HOST"
-          Write-Host "  SM_API_KEY: $(if ($env:SM_API_KEY) { '***SET***' } else { 'NOT SET' })"
-          Write-Host "  SM_CLIENT_CERT_FILE: $env:SM_CLIENT_CERT_FILE"
-          Write-Host "  SM_CLIENT_CERT_PASSWORD: $(if ($env:SM_CLIENT_CERT_PASSWORD) { '***SET***' } else { 'NOT SET' })"
-          Write-Host ""
-
-          # Verify client certificate file exists and check size
-          if (Test-Path $env:SM_CLIENT_CERT_FILE) {
-            $certFile = Get-Item $env:SM_CLIENT_CERT_FILE
-            Write-Host "Client Certificate File:"
-            Write-Host "  Path: $($certFile.FullName)"
-            Write-Host "  Size: $($certFile.Length) bytes"
-            Write-Host "  Last Modified: $($certFile.LastWriteTime)"
-          } else {
-            Write-Error "Client certificate file NOT FOUND: $env:SM_CLIENT_CERT_FILE"
-          }
-          Write-Host ""
-
-          # List available keypairs (verifies API authentication works)
-          Write-Host "Available Keypairs:"
-          smctl keypair ls
-          Write-Host ""
-
-          # Verify certificate (healthcheck)
-          Write-Host "DigiCert Healthcheck:"
           smctl healthcheck
-          Write-Host ""
-
-          # Note: Healthcheck may show cert path/password warning but if keypair ls works,
-          # the signing should still work. We'll test in the pre-build signing test.
 
       - name: Prepare Vulkan SDK for Ubuntu 22.04
         if: contains(inputs.platform, 'ubuntu-22.04')
@@ -479,10 +270,6 @@ jobs:
         run: |
           cd frontend
           pnpm install --frozen-lockfile
-
-      - name: rustup install target
-        if: ${{ inputs.target != '' && !contains(inputs.target, 'unknown-linux-gnu') && !contains(inputs.target, 'pc-windows-msvc') }}
-        run: rustup target add ${{ inputs.target }}
 
       - name: Import Apple Developer Certificate
         if: contains(inputs.platform, 'macos') && inputs.sign-binaries
@@ -507,25 +294,6 @@ jobs:
           CERT_ID=$(echo "$CERT_INFO" | awk -F'"' '{print $2}')
           echo "CERT_ID=$CERT_ID" >> $GITHUB_ENV
           echo "Certificate imported: $CERT_ID"
-
-      - name: Configure build acceleration
-        if: contains(inputs.platform, 'macos')
-        run: |
-          echo "✓ macOS build will use Metal GPU acceleration (enabled by default)"
-          echo "✓ CoreML acceleration available for Apple Silicon"
-
-      - name: Patch asset name pattern
-        id: patch-release-name
-        shell: bash
-        if: ${{ inputs.release-id != '' && inputs.asset-name-pattern != '' }}
-        run: |
-          platform="${{ inputs.platform }}"
-          replacement="$(echo ${platform} | sed -E 's/-latest//')"
-          patched_platform=$(echo '${{ inputs.asset-name-pattern }}' | sed -E "s/\[platform\]/${replacement}/")
-          if [[ -n "${{ inputs.asset-prefix }}" ]]; then
-            patched_platform="${{ inputs.asset-prefix }}_${patched_platform}"
-          fi
-          echo "platform=${patched_platform}" >> $GITHUB_OUTPUT
 
       - name: Determine build features
         id: build-features
@@ -561,19 +329,12 @@ jobs:
           TAURI_GPU_FEATURE: ${{ contains(inputs.platform, 'macos') && 'metal' || contains(inputs.platform, 'ubuntu') && 'vulkan' || 'none' }}
         run: node frontend/scripts/build-llama-sidecar.js --release
 
-      - name: Build FUN-ASR helper sidecar
-        shell: bash
-        run: |
-          # CPU-only llama.cpp build (GPU backends are off in funasr-helper/CMakeLists.txt).
-          # Skips the build if frontend/src-tauri/binaries already has the helper.
-          node frontend/scripts/build-funasr-sidecar.js
-          ls -la frontend/src-tauri/binaries/
-
       - name: Cache FFmpeg binary
         uses: actions/cache@v4
         with:
           path: frontend/src-tauri/binaries/ffmpeg-*
-          key: ${{ runner.os }}-ffmpeg-${{ hashFiles('frontend/src-tauri/build.rs', 'frontend/src-tauri/build/ffmpeg.rs') }}    
+          key: ${{ runner.os }}-ffmpeg-${{ hashFiles('frontend/src-tauri/build.rs', 'frontend/src-tauri/build/ffmpeg.rs') }}
+
       - name: Cache Windows ONNX Runtime
         if: contains(inputs.platform, 'windows')
         uses: actions/cache@v4
@@ -581,34 +342,37 @@ jobs:
           path: frontend/src-tauri/binaries/onnxruntime
           key: ${{ runner.os }}-onnxruntime-${{ inputs.target }}-${{ hashFiles('frontend/src-tauri/build/onnxruntime.rs') }}
 
-
       - name: Install FUSE for AppImage processing
         if: contains(inputs.platform, 'ubuntu')
         run: |
           sudo apt-get update
           sudo apt-get install -y fuse libfuse2
 
+      # Tauri tries to sign when these variables exist, even if they are empty,
+      # so set them only for signed builds.
+      - name: Export Apple signing settings
+        if: contains(inputs.platform, 'macos') && inputs.sign-binaries
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ env.CERT_ID }}
+        run: |
+          for name in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
+            printf '%s<<END_OF_VALUE\n%s\nEND_OF_VALUE\n' "$name" "${!name}" >> "$GITHUB_ENV"
+          done
+
       - name: Build with Tauri
         id: tauri-build
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPLE_ID: ${{ inputs.sign-binaries && secrets.APPLE_ID || '' }}
-          APPLE_ID_PASSWORD: ${{ inputs.sign-binaries && secrets.APPLE_ID_PASSWORD || '' }}
-          APPLE_PASSWORD: ${{ inputs.sign-binaries && secrets.APPLE_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ inputs.sign-binaries && secrets.APPLE_TEAM_ID || '' }}
-          APPLE_CERTIFICATE: ${{ inputs.sign-binaries && secrets.APPLE_CERTIFICATE || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ inputs.sign-binaries && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-          APPLE_SIGNING_IDENTITY: ${{ inputs.sign-binaries && env.CERT_ID || '' }}
           # Tauri updater signing (ALWAYS enabled for .sig files)
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # License validation RSA public key (embedded at build time)
-          MEETILY_RSA_PUBLIC_KEY: ${{ secrets.MEETILY_RSA_PUBLIC_KEY }}
           MEETILY_DOODLE_URL: ${{ vars.MEETILY_DOODLE_URL }}
-          # Supabase configuration (for online license verification)
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         with:
           projectPath: frontend
           includeUpdaterJson: ${{ inputs.release-id == '' }}
@@ -651,13 +415,6 @@ jobs:
             # Remove libwayland-client.so files
             echo "Removing libwayland-client.so files..."
             find squashfs-root -name "libwayland-client.so*" -type f -delete
-
-            # List what was removed for verification
-            echo "Files remaining in lib directories:"
-            find squashfs-root -name "lib*" -type d | head -5 | while read dir; do
-              echo "Contents of $dir:"
-              ls "$dir" | grep -E "(wayland|fuse)" || echo "  No wayland/fuse libraries found"
-            done
 
             # AppImageKit's runtime dlopens libfuse.so.2, which stock Ubuntu 22.04+ lacks; the type2 runtime is static.
             wget -q https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage

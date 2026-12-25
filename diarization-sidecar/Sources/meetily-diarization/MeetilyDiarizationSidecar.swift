@@ -27,7 +27,6 @@ private struct Tuning: Codable {
 private struct AudioSource: Codable {
     let kind: String
     let path: String
-    let forcedSpeakerId: String?
 }
 
 private struct Response: Codable {
@@ -106,7 +105,7 @@ private enum MeetilyDiarizationSidecar {
                 let result = try await manager.process(URL(fileURLWithPath: source.path))
                 return result.segments.map { segment in
                     Interval(
-                        speakerId: source.forcedSpeakerId ?? "\(source.kind)-\(segment.speakerId)",
+                        speakerId: "\(source.kind)-\(segment.speakerId)",
                         source: source.kind,
                         start: Double(segment.startTimeSeconds),
                         end: Double(segment.endTimeSeconds),
@@ -135,7 +134,7 @@ private enum MeetilyDiarizationSidecar {
                         sum + Double(scores[frame * 8 + segment.speakerIndex])
                     }
                     return Interval(
-                        speakerId: source.forcedSpeakerId ?? "\(source.kind)-\(segment.speakerIndex)",
+                        speakerId: "\(source.kind)-\(segment.speakerIndex)",
                         source: source.kind,
                         start: Double(segment.startSeconds),
                         end: Double(segment.endSeconds),

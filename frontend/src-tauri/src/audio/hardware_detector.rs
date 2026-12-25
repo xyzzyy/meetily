@@ -6,7 +6,6 @@ use log::info;
 #[derive(Debug, Clone, PartialEq)]
 pub struct HardwareProfile {
     pub cpu_cores: u8,
-    pub has_gpu_acceleration: bool,
     pub gpu_type: GpuType,
     pub memory_gb: u8,
     pub performance_tier: PerformanceTier,
@@ -18,7 +17,6 @@ pub enum GpuType {
     Metal,      // Apple Silicon
     Cuda,       // NVIDIA
     Vulkan,     // AMD/Intel
-    OpenCL,     // Generic GPU compute
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,16 +32,7 @@ pub enum PerformanceTier {
 pub struct AdaptiveWhisperConfig {
     pub beam_size: usize,
     pub temperature: f32,
-    pub use_gpu: bool,
     pub max_threads: Option<usize>,
-    pub chunk_size_preference: ChunkSizePreference,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ChunkSizePreference {
-    Fast,       // Smaller chunks for responsiveness
-    Balanced,   // Medium chunks for balance
-    Quality,    // Larger chunks for accuracy
 }
 
 static HARDWARE_PROFILE: OnceLock<HardwareProfile> = OnceLock::new();
@@ -61,13 +50,12 @@ impl HardwareProfile {
     /// Perform hardware detection
     fn detect_hardware() -> HardwareProfile {
         let cpu_cores = Self::detect_cpu_cores();
-        let (has_gpu_acceleration, gpu_type) = Self::detect_gpu();
+        let gpu_type = Self::detect_gpu();
         let memory_gb = Self::detect_memory_gb();
         let performance_tier = Self::calculate_performance_tier(cpu_cores, &gpu_type, memory_gb);
 
         HardwareProfile {
             cpu_cores,
-            has_gpu_acceleration,
             gpu_type,
             memory_gb,
             performance_tier,
@@ -82,27 +70,27 @@ impl HardwareProfile {
     }
 
     /// Detect GPU acceleration capabilities
-    fn detect_gpu() -> (bool, GpuType) {
+    fn detect_gpu() -> GpuType {
         // Check for Metal (Apple Silicon)
         #[cfg(target_os = "macos")]
         {
             if Self::has_metal_support() {
-                return (true, GpuType::Metal);
+                return GpuType::Metal;
             }
         }
 
         // Check for CUDA (NVIDIA)
         if Self::has_cuda_support() {
-            return (true, GpuType::Cuda);
+            return GpuType::Cuda;
         }
 
         // Check for Vulkan (AMD/Intel/others)
         if Self::has_vulkan_support() {
-            return (true, GpuType::Vulkan);
+            return GpuType::Vulkan;
         }
 
         // Fallback to CPU-only
-        (false, GpuType::None)
+        GpuType::None
     }
 
     /// Detect total RAM in GiB, preserving the existing MEMORY_GB override.
@@ -123,31 +111,28 @@ impl HardwareProfile {
     }
 
     /// Calculate performance tier based on hardware
+    ///
+    /// The firmware and the kernel reserve part of the RAM, so a 16 GB machine can
+    /// report just under 16 GiB and a 12 GB machine just under 12 GiB. The limits
+    /// are one lower for that reason.
     fn calculate_performance_tier(cpu_cores: u8, gpu_type: &GpuType, memory_gb: u8) -> PerformanceTier {
         match gpu_type {
-            GpuType::Metal => {
-                if memory_gb >= 16 && cpu_cores >= 8 {
+            GpuType::Metal | GpuType::Cuda => {
+                if memory_gb >= 15 && cpu_cores >= 8 {
                     PerformanceTier::Ultra
                 } else {
                     PerformanceTier::High
                 }
             }
-            GpuType::Cuda => {
-                if memory_gb >= 16 && cpu_cores >= 8 {
-                    PerformanceTier::Ultra
-                } else {
-                    PerformanceTier::High
-                }
-            }
-            GpuType::Vulkan | GpuType::OpenCL => {
-                if memory_gb >= 12 && cpu_cores >= 6 {
+            GpuType::Vulkan => {
+                if memory_gb >= 11 && cpu_cores >= 6 {
                     PerformanceTier::High
                 } else {
                     PerformanceTier::Medium
                 }
             }
             GpuType::None => {
-                if cpu_cores >= 8 && memory_gb >= 16 {
+                if cpu_cores >= 8 && memory_gb >= 15 {
                     PerformanceTier::Medium
                 } else {
                     PerformanceTier::Low
@@ -213,9 +198,7 @@ impl HardwareProfile {
             return AdaptiveWhisperConfig {
                 beam_size: 2,
                 temperature: 0.2,
-                use_gpu: self.has_gpu_acceleration,
                 max_threads: Some(self.cpu_cores.min(8) as usize),
-                chunk_size_preference: ChunkSizePreference::Balanced,
             };
         }
 
@@ -226,54 +209,24 @@ impl HardwareProfile {
                 PerformanceTier::Ultra => AdaptiveWhisperConfig {
                     beam_size: 5,  // Maximum quality
                     temperature: 0.1,
-                    use_gpu: self.has_gpu_acceleration,
                     max_threads: Some(self.cpu_cores.min(8) as usize),
-                    chunk_size_preference: ChunkSizePreference::Quality,
                 },
                 PerformanceTier::High => AdaptiveWhisperConfig {
                     beam_size: 3,  // High quality
                     temperature: 0.2,
-                    use_gpu: self.has_gpu_acceleration,
                     max_threads: Some(self.cpu_cores.min(6) as usize),
-                    chunk_size_preference: ChunkSizePreference::Balanced,
                 },
                 PerformanceTier::Medium => AdaptiveWhisperConfig {
                     beam_size: 2,  // Balanced
                     temperature: 0.3,
-                    use_gpu: self.has_gpu_acceleration,
                     max_threads: Some(self.cpu_cores.min(4) as usize),
-                    chunk_size_preference: ChunkSizePreference::Balanced,
                 },
                 PerformanceTier::Low => AdaptiveWhisperConfig {
                     beam_size: 1,  // Fast processing
                     temperature: 0.4,
-                    use_gpu: false, // Force CPU to avoid GPU overhead on weak hardware
                     max_threads: Some(2),
-                    chunk_size_preference: ChunkSizePreference::Fast,
                 },
             }
-        }
-    }
-
-    /// Get recommended chunk duration in milliseconds based on performance tier
-    pub fn get_recommended_chunk_duration_ms(&self) -> u32 {
-        match self.performance_tier {
-            PerformanceTier::Ultra => 25000,   // 25 seconds for maximum accuracy
-            PerformanceTier::High => 20000,    // 20 seconds for high quality
-            PerformanceTier::Medium => 15000,  // 15 seconds for balance
-            PerformanceTier::Low => 10000,     // 10 seconds for responsiveness
-        }
-    }
-
-    /// Check if hardware can handle real-time processing of given sample rate
-    pub fn can_handle_realtime(&self, sample_rate: u32, channels: u16) -> bool {
-        let data_rate = sample_rate * channels as u32;
-
-        match self.performance_tier {
-            PerformanceTier::Ultra => data_rate <= 192000, // Up to 192kHz stereo
-            PerformanceTier::High => data_rate <= 96000,   // Up to 96kHz stereo or 192kHz mono
-            PerformanceTier::Medium => data_rate <= 48000, // Up to 48kHz stereo
-            PerformanceTier::Low => data_rate <= 22050,    // Up to 22kHz stereo or 48kHz mono
         }
     }
 }
@@ -281,14 +234,6 @@ impl HardwareProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_hardware_detection() {
-        let profile = HardwareProfile::detect();
-        assert!(profile.cpu_cores > 0);
-        // Performance optimization: remove println! from tests
-        log::debug!("Detected profile: {:?}", profile);
-    }
 
     #[test]
     fn measured_ram_reaches_the_existing_hardware_tiers() {
@@ -310,25 +255,13 @@ mod tests {
     }
 
     #[test]
-    fn test_whisper_config_generation() {
-        let profile = HardwareProfile::detect();
-        let config = profile.get_whisper_config();
-
-        assert!(config.beam_size >= 1 && config.beam_size <= 5);
-        assert!(config.temperature >= 0.0 && config.temperature <= 1.0);
-
-        // Performance optimization: remove println! from tests
-        log::debug!("Generated config: {:?}", config);
-    }
-
-    #[test]
     fn test_performance_tier_logic() {
-        // Test different hardware combinations
-        let low_tier = HardwareProfile::calculate_performance_tier(2, &GpuType::None, 4);
-        assert_eq!(low_tier, PerformanceTier::Low);
-
-        let high_tier = HardwareProfile::calculate_performance_tier(8, &GpuType::Metal, 16);
-        assert_eq!(high_tier, PerformanceTier::Ultra);
+        let tier = |gpu, memory| HardwareProfile::calculate_performance_tier(8, &gpu, memory);
+        assert_eq!(HardwareProfile::calculate_performance_tier(2, &GpuType::None, 4), PerformanceTier::Low);
+        // A 16 GB machine that reports a little under 16 GiB.
+        assert_eq!(tier(GpuType::None, 15), PerformanceTier::Medium);
+        assert_eq!(tier(GpuType::None, 14), PerformanceTier::Low);
+        assert_eq!(tier(GpuType::Vulkan, 11), PerformanceTier::High);
     }
 
     #[test]

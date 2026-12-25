@@ -33,11 +33,11 @@ Meetily records your meetings, transcribes them live, and writes summaries witho
 
 | | |
 |---|---|
-| **Local transcription** | Live speech-to-text with **Whisper** (whisper.cpp) or **Parakeet** models running on your own hardware. |
+| **Local transcription** | Live speech-to-text with **Whisper** (whisper.cpp), **Parakeet**, **FunASR**, **Cohere Transcribe 2**, or **Nemotron** (Apple silicon) models running on your own hardware. |
 | **Microphone + system audio** | Captures both sources at once and mixes them with RMS-based ducking and clipping prevention. Voice activity detection sends only speech to the transcriber. |
 | **AI summaries** | Summarize with **Ollama** (local), a built-in local model, **Claude**, **Groq**, **OpenRouter**, **OpenAI**, or any OpenAI-compatible endpoint. Summaries are template-based and can be edited. |
 | **Import & enhance** *(beta)* | Transcribe existing audio files, or re-transcribe a recorded meeting with a different model or language. |
-| **Model management** | Download, switch between, and delete Whisper and Parakeet models from inside the app. Deleting asks for confirmation first. |
+| **Model management** | Download, switch between, and delete transcription models from inside the app. Deleting asks for confirmation first. |
 | **GPU acceleration** | Metal/CoreML on macOS, Vulkan or CUDA on Windows/Linux, with a CPU fallback. |
 
 <p align="center">
@@ -51,8 +51,6 @@ Meetily Branch tracks upstream Meetily 0.5.0. It adds a few protections so you c
 
 - **Separate identity.** The app is named `Meetily Branch` and uses the bundle identifier `com.meetily.ai.branch`, so the operating system treats it as a different application from `com.meetily.ai`.
 - **Read-only model sharing.** If official Meetily has already downloaded models, Branch can **read** them so you don't download them twice. Downloads and deletions are confined to Branch's own models folder. Absolute paths and paths containing a `..` component are rejected, so a lookup can't escape the models directories.
-
-More updates coming soon.
 
 ## Getting started
 
@@ -86,7 +84,7 @@ On Windows, use `dev-gpu.bat` / `build-gpu.bat` instead. The `.ps1` versions alw
 
 These scripts pick a GPU backend for your hardware. `pnpm run tauri:dev` and `pnpm run tauri:build` work too. Before each run, Tauri builds the `llama-helper` sidecar that runs the built-in summary model and copies it into `src-tauri/binaries/`, so the first run takes a minute or two longer.
 
-> **AMD ROCm or OpenBLAS-only systems:** auto-detection picks `hipblas` or `openblas`, but the sidecar only supports `metal`, `cuda`, and `vulkan`, so its build fails before Tauri starts. Force a supported backend instead with `TAURI_GPU_FEATURE=vulkan ./build-gpu.sh` (needs the Vulkan SDK); `TAURI_GPU_FEATURE=metal` or `cuda` work the same way on hardware that supports them. `none` is not a sidecar feature: `build-gpu.sh` passes it straight through to `cargo build --features none`, which cargo rejects, so it can't force a CPU-only production build. `dev-gpu.sh` does handle `none` and builds the sidecar with no features, so `TAURI_GPU_FEATURE=none ./dev-gpu.sh` is a valid CPU-only dev build. The Windows `.bat` scripts always re-run detection and overwrite a pre-set value, so this workaround applies to the shell scripts. `pnpm run tauri:dev` and `pnpm run tauri:build` do not have this problem: they build the sidecar for the CPU on these systems.
+> **Choosing the backend yourself:** set `TAURI_GPU_FEATURE` to `cuda`, `vulkan`, `hipblas`, `openblas`, or `none` (CPU only) before any of these commands, for example `TAURI_GPU_FEATURE=vulkan ./build-gpu.sh`. The sidecar supports only `metal`, `cuda`, and `vulkan`, so with AMD ROCm (`hipblas`) or OpenBLAS it is built for the CPU.
 
 The repository root is a Cargo workspace, so the finished bundle is written to `target/release/bundle/` at the **repository root**, not under `frontend/`.
 
@@ -94,7 +92,7 @@ For detailed platform instructions, see [docs/BUILDING.md](docs/BUILDING.md).
 
 ### First launch on macOS
 
-When you first start recording, grant **Microphone** and **Screen Recording** permissions. macOS needs Screen Recording permission for system audio capture through ScreenCaptureKit, which requires macOS 13 or later.
+When you first start recording, grant the **Microphone** and **system audio recording** permissions. Meetily captures system audio through Core Audio taps, which require macOS 14.4 or later. You can change both permissions later in System Settings under **Privacy & Security**.
 
 ## Development
 
@@ -102,7 +100,7 @@ All app behavior lives in the Tauri app under `frontend/`. The Next.js UI calls 
 
 ### Picking a GPU backend
 
-`dev-gpu.sh`, `build-gpu.sh`, `tauri:dev`, and `tauri:build` detect your hardware. To force a specific backend (after the sidecar has been built once):
+`dev-gpu.sh`, `build-gpu.sh`, `tauri:dev`, and `tauri:build` detect your hardware. To force a specific backend:
 
 ```bash
 pnpm run tauri:dev:metal    # macOS
@@ -117,7 +115,7 @@ There are matching `tauri:build:*` scripts for each backend. For details, see [d
 
 ### Logging
 
-The app logs to the terminal you launched it from. The log level is fixed at `info` in code (`frontend/src-tauri/src/main.rs` and `lib.rs`), so setting `RUST_LOG` has no effect. To get more detailed logs, change the level there and rebuild.
+The app logs to the terminal you launched it from. Development builds log at `debug` level and release builds at `info`. To get debug logs from a release build, start it with `MEETILY_DEBUG_LOG=1`. Setting `RUST_LOG` has no effect. For the log file locations, see [docs/BUILDING.md](docs/BUILDING.md#development-commands-and-debugging).
 
 To open DevTools in the app, press `Cmd+Shift+I` on macOS or `Ctrl+Shift+I` on Windows/Linux.
 
@@ -128,6 +126,7 @@ To open DevTools in the app, press `Cmd+Shift+I` on macOS or `Ctrl+Shift+I` on W
 (cd frontend/src-tauri && cargo test)                           # Rust core
 node --test frontend/tests/components/model-deletion.test.mjs   # component tests
 (cd frontend && bun test tests/hooks)                           # React hook tests (needs Bun)
+python3 -m unittest discover -s scripts/tests                   # transcript comparison script
 ```
 
 ## Architecture
@@ -135,8 +134,8 @@ node --test frontend/tests/components/model-deletion.test.mjs   # component test
 ```
 ┌──────────────────────────── Meetily Branch (Tauri 2) ────────────────────────────┐
 │                                                                                   │
-│   Next.js 14 / React 18 UI  ◄── events ──  Rust core  ──►  Whisper / Parakeet     │
-│        (frontend/src)        ── commands ►  (src-tauri)     (local STT)           │
+│   Next.js 14 / React 18 UI  ◄── events ──  Rust core  ──►  Speech-to-text engines │
+│        (frontend/src)        ── commands ►  (src-tauri)     (local)               │
 │                                               │                                   │
 │                              SQLite storage · summary engine · LLM providers      │
 └───────────────────────────────────────────────────────────────────────────────────┘
@@ -148,7 +147,7 @@ The audio pipeline splits into two paths. The **recording path** mixes microphon
 |---|---|
 | Command registration and app setup | `frontend/src-tauri/src/lib.rs` |
 | Audio capture, mixing, VAD | `frontend/src-tauri/src/audio/` |
-| Transcription engines | `frontend/src-tauri/src/whisper_engine/`, `parakeet_engine/` |
+| Transcription engines | `frontend/src-tauri/src/whisper_engine/`, `parakeet_engine/`, `funasr_engine/`, `cohere.rs`, `nemotron.rs` |
 | Summaries and LLM clients | `frontend/src-tauri/src/summary/`, `ollama/`, `anthropic/`, `groq/`, `openrouter/`, `openai/` |
 | Storage and identity safety | `frontend/src-tauri/src/database/`, `storage_safety.rs`, `model_storage.rs` |
 | UI | `frontend/src/` |
@@ -184,11 +183,12 @@ Notification settings are the one exception: they are written to `meetily/notifi
 - [Building from source](docs/BUILDING.md) · [Building on Linux](docs/building_in_linux.md)
 - [GPU acceleration](docs/GPU_ACCELERATION.md)
 - [Architecture](docs/architecture.md)
+- Transcription models: [Cohere Transcribe 2](docs/cohere.md) · [Nemotron 3.5](docs/nemotron.md)
 - [Privacy policy](PRIVACY_POLICY.md)
 
 ## Contributing
 
-Issues and pull requests are welcome. Branch from `main`, using `fix/*` for bug fixes and `enhance/*` for features, then open a PR back into `main`. [CONTRIBUTING.md](CONTRIBUTING.md) covers code style and PR expectations. It was inherited from upstream, so wherever it says `devtest`, use `main` in this fork.
+Issues and pull requests are welcome. Branch from `staging` and open your PR back into `staging`. [CONTRIBUTING.md](CONTRIBUTING.md) covers the workflow, code style and PR expectations.
 
 To contribute to the official app instead, open your change against [upstream Meetily](https://github.com/Zackriya-Solutions/meetily).
 

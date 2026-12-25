@@ -27,7 +27,6 @@ interface SummaryPanelProps {
     title: string;
     created_at: string;
   };
-  meetingTitle: string;
   isSummaryDirty: boolean;
   summaryRef: RefObject<BlockNoteSummaryViewRef>;
   isSaving: boolean;
@@ -46,7 +45,6 @@ interface SummaryPanelProps {
   onSummaryChange: (summary: Summary) => void;
   onDirtyChange: (isDirty: boolean) => void;
   summaryError: string | null;
-  onRegenerateSummary: () => Promise<void>;
   getSummaryStatusMessage: (status: 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error') => string;
   availableTemplates: Array<{ id: string, name: string, description: string }>;
   selectedTemplate: string;
@@ -58,7 +56,6 @@ interface SummaryPanelProps {
 
 export function SummaryPanel({
   meeting,
-  meetingTitle,
   isSummaryDirty,
   summaryRef,
   isSaving,
@@ -77,7 +74,6 @@ export function SummaryPanel({
   onSummaryChange,
   onDirtyChange,
   summaryError,
-  onRegenerateSummary,
   getSummaryStatusMessage,
   availableTemplates,
   selectedTemplate,
@@ -213,6 +209,20 @@ export function SummaryPanel({
 
   const isSummaryLoading = summaryStatus === 'processing' || summaryStatus === 'summarizing' || summaryStatus === 'regenerating';
   const hasSummary = hasVisibleSummaryContent(aiSummary);
+  // Keep legacy editor mounted while dirty so clearing the last block to retype preserves undo history.
+  const isEditingEmptyLegacySummary = isSummaryDirty
+    && aiSummary !== null
+    && !('markdown' in aiSummary)
+    && !('summary_json' in aiSummary)
+    && Object.entries(aiSummary).some(([key, section]) =>
+      key !== 'MeetingName'
+      && key !== '_section_order'
+      && section !== null
+      && typeof section === 'object'
+      && 'blocks' in section
+      && Array.isArray((section as { blocks?: unknown }).blocks)
+    );
+  const showSummaryEditor = hasSummary || isEditingEmptyLegacySummary;
 
   const languageSlot = (
     <Popover open={langPickerOpen} onOpenChange={setLangPickerOpen}>
@@ -263,11 +273,11 @@ export function SummaryPanel({
               hasSummary={hasSummary}
               isModelConfigLoading={isModelConfigLoading}
               onOpenModelSettings={onOpenModelSettings}
-              languageSlot={transcripts.length > 0 || hasSummary ? languageSlot : undefined}
+              languageSlot={languageSlot}
             />
           </div>
 
-          {hasSummary && !isSummaryLoading && (
+          {showSummaryEditor && !isSummaryLoading && (
             <div className="flex-shrink-0">
               <SummaryUpdaterButtonGroup
                 isSaving={isSaving}
@@ -287,10 +297,10 @@ export function SummaryPanel({
             <p className="text-gray-600 dark:text-ink-300">Generating AI Summary...</p>
           </div>
         </div>
-      ) : !hasSummary ? (
+      ) : !showSummaryEditor ? (
         <EmptyStateSummary
           onGenerate={() => onGenerateSummary(customPrompt)}
-          hasModel={modelConfig.provider !== null && modelConfig.model !== null}
+          hasModel={Boolean(modelConfig.provider && modelConfig.model)}
           isGenerating={isSummaryLoading}
           error={summaryError}
         />
@@ -305,19 +315,13 @@ export function SummaryPanel({
               onDirtyChange={onDirtyChange}
               status={summaryStatus}
               error={summaryError}
-              onRegenerateSummary={onRegenerateSummary}
-              meeting={{
-                id: meeting.id,
-                title: meetingTitle,
-                created_at: meeting.created_at
-              }}
               onTranscriptRefClick={onTranscriptRefClick}
             />
           </div>
           {summaryStatus !== 'idle' && (
-            <div className={`mt-4 p-4 rounded-lg ${summaryStatus === 'error' ? 'bg-red-100 dark:bg-red-500/15 text-red-700 dark:text-red-300' :
-              summaryStatus === 'completed' ? 'bg-green-100 dark:bg-green-500/15 text-green-700 dark:text-green-300' :
-                'bg-blue-100 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300'
+            <div className={`mt-4 p-4 rounded-lg ${summaryStatus === 'error'
+              ? 'bg-red-100 dark:bg-red-500/15 text-red-700 dark:text-red-300'
+              : 'bg-green-100 dark:bg-green-500/15 text-green-700 dark:text-green-300'
               }`}>
               <p className="text-sm font-medium">{getSummaryStatusMessage(summaryStatus)}</p>
             </div>

@@ -64,7 +64,8 @@ test('a poll that finishes after fatal shutdown cannot restore recording control
   await act(async () => app.listeners.get('onRecordingStopped')({ save_error: null }));
   await act(async () => app.polls.forEach(resolve => resolve(active)));
   assert.equal(app.state.isRecording, false);
-  assert.equal(app.state.isActive, false);
+  assert.equal(app.state.isPaused, false);
+  assert.equal(app.state.activeDuration, null);
   assert.equal(app.intervals.size, 0);
 });
 
@@ -81,7 +82,7 @@ test('a current poll still updates recording state', async t => {
   t.after(app.unmount);
   await act(async () => app.polls[0](active));
   assert.equal(app.state.isRecording, true);
-  assert.equal(app.state.recordingDuration, 10);
+  assert.equal(app.state.activeDuration, 10);
 });
 
 test('pause during refresh keeps recording controls and the newer pause state', async t => {
@@ -91,8 +92,7 @@ test('pause during refresh keeps recording controls and the newer pause state', 
   await act(async () => app.polls[0](active));
   assert.equal(app.state.isRecording, true);
   assert.equal(app.state.isPaused, true);
-  assert.equal(app.state.isActive, false);
-  assert.equal(app.state.recordingDuration, 10);
+  assert.equal(app.state.activeDuration, 10);
 });
 
 test('resume during refresh keeps recording controls and the newer resume state', async t => {
@@ -102,5 +102,4 @@ test('resume during refresh keeps recording controls and the newer resume state'
   await act(async () => app.polls[0]({ ...active, is_paused: true, is_active: false }));
   assert.equal(app.state.isRecording, true);
   assert.equal(app.state.isPaused, false);
-  assert.equal(app.state.isActive, true);
 });

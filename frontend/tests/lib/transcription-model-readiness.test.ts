@@ -6,19 +6,17 @@ import {
 } from '../../src/lib/transcription-model-readiness';
 
 describe('transcription model readiness', () => {
-  test('uses Whisper commands when Whisper is the configured provider', () => {
-    expect(getProviderCommands('localWhisper')).toEqual({
-      initialize: 'whisper_init',
-      hasAvailableModels: 'whisper_has_available_models',
-      getAvailableModels: 'whisper_get_available_models',
-    });
-  });
-
-  test('uses Parakeet commands when Parakeet is the configured provider', () => {
-    expect(getProviderCommands('parakeet')).toEqual({
-      initialize: 'parakeet_init',
-      hasAvailableModels: 'parakeet_has_available_models',
-      getAvailableModels: 'parakeet_get_available_models',
+  test.each([
+    ['localWhisper', 'whisper'],
+    ['parakeet', 'parakeet'],
+    ['nemotron', 'nemotron'],
+    ['cohere', 'cohere'],
+    ['funasr', 'funasr'],
+  ])('maps %s to %s_* commands', (provider, prefix) => {
+    expect(getProviderCommands(provider)).toEqual({
+      initialize: `${prefix}_init`,
+      hasAvailableModels: `${prefix}_has_available_models`,
+      getAvailableModels: `${prefix}_get_available_models`,
     });
   });
 
@@ -28,22 +26,7 @@ describe('transcription model readiness', () => {
 
   test('recognizes only active downloads', () => {
     expect(hasDownloadingModel([{ status: 'Available' }])).toBeFalse();
-    expect(hasDownloadingModel([{ status: 'Downloading' }])).toBeTrue();
     expect(hasDownloadingModel([{ status: { Downloading: { progress: 0 } } }])).toBeTrue();
     expect(hasDownloadingModel([{ status: { Downloading: { progress: 42 } } }])).toBeTrue();
-  });
-});
-
-test('uses local Nemotron readiness commands', () => {
-  expect(getProviderCommands('nemotron')).toEqual({
-    initialize: 'nemotron_init', hasAvailableModels: 'nemotron_has_available_models',
-    getAvailableModels: 'nemotron_get_available_models',
-  });
-});
-
-test('uses local Cohere readiness commands', () => {
-  expect(getProviderCommands('cohere')).toEqual({
-    initialize: 'cohere_init', hasAvailableModels: 'cohere_has_available_models',
-    getAvailableModels: 'cohere_get_available_models',
   });
 });

@@ -48,17 +48,22 @@ export function BuiltInModelManager({
   const [downloadProgressInfo, setDownloadProgressInfo] = useState<Record<string, DownloadProgressInfo>>({});
   const [downloadingModels, setDownloadingModels] = useState<Set<string>>(new Set());
 
+  const selectedModelRef = useRef(selectedModel);
+  selectedModelRef.current = selectedModel;
+  const onModelSelectRef = useRef(onModelSelect);
+  onModelSelectRef.current = onModelSelect;
+
   const fetchModels = async () => {
     try {
       setIsLoading(true);
       const data = (await invoke('builtin_ai_list_models')) as ModelInfo[];
       setModels(data);
 
-      // Auto-select first available model if none selected
-      if (data.length > 0 && !selectedModel) {
+      // Auto-select first available model only if nothing is currently selected
+      if (data.length > 0 && !selectedModelRef.current) {
         const firstAvailable = data.find((m) => m.status.type === 'available');
         if (firstAvailable) {
-          onModelSelect(firstAvailable.name);
+          onModelSelectRef.current(firstAvailable.name);
         }
       }
     } catch (error) {
@@ -74,7 +79,6 @@ export function BuiltInModelManager({
     fetchModels();
   }, []);
 
-  // Listen for download progress events
   useEffect(() => {
     let unlisten: (() => void) | undefined;
 
@@ -82,13 +86,11 @@ export function BuiltInModelManager({
       unlisten = await listen('builtin-ai-download-progress', (event: any) => {
         const { model, progress, downloaded_mb, total_mb, speed_mbps, status } = event.payload;
 
-        // Update percentage progress
         setDownloadProgress((prev) => ({
           ...prev,
           [model]: progress,
         }));
 
-        // Update detailed progress info (MB, speed)
         setDownloadProgressInfo((prev) => ({
           ...prev,
           [model]: {
@@ -98,7 +100,7 @@ export function BuiltInModelManager({
           },
         }));
 
-        // Handle downloading status - restore downloadingModels state on modal reopen
+        // Restore downloadingModels state on modal reopen
         if (status === 'downloading') {
           setDownloadingModels((prev) => {
             if (!prev.has(model)) {
@@ -110,14 +112,12 @@ export function BuiltInModelManager({
           });
         }
 
-        // Handle completed status
-        if (status === 'completed') {
+        if (status === 'completed' || status === 'cancelled' || status === 'error') {
           setDownloadingModels((prev) => {
             const newSet = new Set(prev);
             newSet.delete(model);
             return newSet;
           });
-          // Clean up progress state
           setDownloadProgress((prev) => {
             const { [model]: _, ...rest } = prev;
             return rest;
@@ -126,66 +126,9 @@ export function BuiltInModelManager({
             const { [model]: _, ...rest } = prev;
             return rest;
           });
-          // Refresh models list
+          // Backend persists final status (including Error) before emitting the event.
+          // Completion, cancellation, and error toasts are shown by DownloadProgressToastProvider.
           fetchModels();
-          toast.success(`Model ${model} downloaded successfully`);
-        }
-
-        // Handle cancelled status
-        if (status === 'cancelled') {
-          setDownloadingModels((prev) => {
-            const newSet = new Set(prev);
-            newSet.delete(model);
-            return newSet;
-          });
-          // Clean up progress state
-          setDownloadProgress((prev) => {
-            const { [model]: _, ...rest } = prev;
-            return rest;
-          });
-          setDownloadProgressInfo((prev) => {
-            const { [model]: _, ...rest } = prev;
-            return rest;
-          });
-          // Refresh models list
-          fetchModels();
-        }
-
-        // Handle error status
-        if (status === 'error') {
-          setDownloadingModels((prev) => {
-            const newSet = new Set(prev);
-            newSet.delete(model);
-            return newSet;
-          });
-          // Clean up progress state
-          setDownloadProgress((prev) => {
-            const { [model]: _, ...rest } = prev;
-            return rest;
-          });
-          setDownloadProgressInfo((prev) => {
-            const { [model]: _, ...rest } = prev;
-            return rest;
-          });
-
-          // Update model status to error locally instead of fetching from backend
-          // Backend doesn't persist error status, so fetchModels() would return not_downloaded
-          setModels((prevModels) =>
-            prevModels.map((m) =>
-              m.name === model
-                ? {
-                    ...m,
-                    status: {
-                      type: 'error',
-                      progress: 0,
-                    } as any,
-                  }
-                : m
-            )
-          );
-
-          // Don't show error toast here - DownloadProgressToast already handles it
-          // Don't call fetchModels() - it would overwrite error status with not_downloaded
         }
       });
     };
@@ -201,23 +144,16 @@ export function BuiltInModelManager({
 
   const downloadModel = async (modelName: string) => {
     try {
-      // Optimistically add to downloadingModels for immediate UI feedback
       setDownloadingModels((prev) => new Set([...prev, modelName]));
 
       await invoke('builtin_ai_download_model', { modelName });
     } catch (error) {
       console.error('Failed to download model:', error);
 
-      // Check if this is a cancellation error (starts with "CANCELLED:")
       const errorMsg = String(error);
       if (errorMsg.startsWith('CANCELLED:')) {
-        // Cancel handler already removed from downloadingModels
-        // Don't show error toast for cancellations - cancel function already shows info toast
         return;
       }
-
-      // For real errors, show toast and remove from downloading
-      toast.error(`Failed to download ${modelName}`);
 
       setDownloadingModels((prev) => {
         const newSet = new Set(prev);
@@ -225,7 +161,6 @@ export function BuiltInModelManager({
         return newSet;
       });
 
-      // Refresh model list to get updated Error status from backend
       fetchModels();
     }
   };
@@ -233,7 +168,6 @@ export function BuiltInModelManager({
   const cancelDownload = async (modelName: string) => {
     try {
       await invoke('builtin_ai_cancel_download', { modelName });
-      toast.info(`Download of ${modelName} cancelled`);
       setDownloadingModels((prev) => {
         const newSet = new Set(prev);
         newSet.delete(modelName);
@@ -364,7 +298,6 @@ export function BuiltInModelManager({
                   </div>
                 </div>
                 <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:ml-4 sm:w-auto sm:justify-end">
-                  {/* Not Downloaded - Show Download button */}
                   {isNotDownloaded && !modelIsDownloading && (
                     <Button
                       variant="outline"
@@ -379,7 +312,6 @@ export function BuiltInModelManager({
                       Download
                     </Button>
                   )}
-                  {/* Downloading - Show Cancel button */}
                   {modelIsDownloading && (
                     <Button
                       variant="outline"
@@ -393,7 +325,6 @@ export function BuiltInModelManager({
                       Cancel
                     </Button>
                   )}
-                  {/* Error - Show Retry button */}
                   {isError && !modelIsDownloading && (
                     <Button
                       variant="outline"
@@ -408,7 +339,6 @@ export function BuiltInModelManager({
                       Retry
                     </Button>
                   )}
-                  {/* Corrupted - Show both Retry and Delete buttons */}
                   {isCorrupted && !modelIsDownloading && (
                     <>
                       <Button
@@ -435,7 +365,6 @@ export function BuiltInModelManager({
                       </Button>
                     </>
                   )}
-                  {/* Available - Show small trash icon */}
                   {isAvailable && !modelIsDownloading && (
                     <button
                       className="p-2 rounded hover:bg-gray-100 dark:hover:bg-ink-800 transition-colors text-gray-500 dark:text-ink-400 hover:text-red-600 dark:hover:text-red-400"
@@ -469,7 +398,6 @@ export function BuiltInModelManager({
                 </div>
               </div>
 
-              {/* Download progress bar */}
               {modelIsDownloading && progress !== undefined && (
                 <div className="mt-3 pt-3 border-t border-gray-200 dark:border-ink-800">
                   <div className="flex items-center justify-between mb-1">

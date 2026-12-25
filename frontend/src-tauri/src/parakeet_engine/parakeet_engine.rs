@@ -1,4 +1,8 @@
 use crate::parakeet_engine::model::ParakeetModel;
+use crate::whisper_engine::download::{
+    is_download_cancelled, ActiveDownload, ActiveDownloads, CancelDownloadOutcome,
+    DownloadCancelled, CANCEL_DOWNLOAD_CLEANUP_TIMEOUT, DOWNLOAD_STALL_TIMEOUT,
+};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -7,30 +11,20 @@ use std::sync::Arc;
 use tokio::fs;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use std::time::{Duration, Instant};
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock};
 use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
 
-/// Quantization type for Parakeet models
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub enum QuantizationType {
     FP32,   // Full precision
     Int8,   // 8-bit integer quantization (faster)
 }
 
-impl Default for QuantizationType {
-    fn default() -> Self {
-        QuantizationType::Int8 // Default to int8 for best performance
-    }
-}
-
-/// Model status for Parakeet models
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ModelStatus {
     Available,
     Missing,
     Downloading { progress: u8 },
-    Error(String),
     Corrupted { file_size: u64, expected_min_size: u64 },
 }
 
@@ -69,7 +63,6 @@ impl DownloadProgress {
     }
 }
 
-/// Information about a Parakeet model
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub name: String,
@@ -163,33 +156,11 @@ fn find_model_spec(model_name: &str) -> Option<&'static ModelSpec> {
         .find(|spec| spec.name == model_name)
 }
 
-struct ActiveDownload {
-    cancellation: CancellationToken,
-    completion: watch::Sender<bool>,
-}
-
 #[derive(Default)]
 struct ActiveDownloadState {
-    downloads: HashMap<String, Arc<ActiveDownload>>,
+    downloads: ActiveDownloads,
     revision: u64,
 }
-
-#[derive(Debug, thiserror::Error)]
-#[error("Download cancelled by user")]
-pub(crate) struct DownloadCancelled;
-
-pub(crate) fn is_download_cancelled(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<DownloadCancelled>().is_some()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CancelDownloadOutcome {
-    Cancelled,
-    Pending,
-}
-
-const CANCEL_DOWNLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 struct DownloadStateTestHook {
@@ -206,26 +177,14 @@ struct ModelLifecycleTestHook {
     unload_attempted: tokio::sync::Notify,
 }
 
-enum ContentRange {
-    Range { start: u64, end: u64, total: u64 },
-    Unsatisfied { total: u64 },
-}
-
-fn parse_content_range(value: &reqwest::header::HeaderValue) -> Result<ContentRange> {
+/// Returns (start, end, total) of a `Content-Range: bytes start-end/total` header.
+fn parse_content_range(value: &reqwest::header::HeaderValue) -> Result<(u64, u64, u64)> {
     let value = value
         .to_str()
         .map_err(|e| anyhow!("Invalid Content-Range header encoding: {}", e))?;
     let value = value
         .strip_prefix("bytes ")
         .ok_or_else(|| anyhow!("Content-Range must use bytes: {}", value))?;
-
-    if let Some(total) = value.strip_prefix("*/") {
-        return total
-            .parse()
-            .map(|total| ContentRange::Unsatisfied { total })
-            .map_err(|e| anyhow!("Invalid unsatisfied Content-Range total: {}", e));
-    }
-
     let (range, total) = value
         .split_once('/')
         .ok_or_else(|| anyhow!("Malformed Content-Range: {}", value))?;
@@ -241,42 +200,7 @@ fn parse_content_range(value: &reqwest::header::HeaderValue) -> Result<ContentRa
     let total = total
         .parse()
         .map_err(|e| anyhow!("Invalid Content-Range total: {}", e))?;
-    if start > end {
-        return Err(anyhow!("Content-Range start exceeds end: {}", value));
-    }
-
-    Ok(ContentRange::Range { start, end, total })
-}
-
-#[derive(Debug)]
-pub enum ParakeetEngineError {
-    ModelNotLoaded,
-    ModelNotFound(String),
-    TranscriptionFailed(String),
-    DownloadFailed(String),
-    IoError(std::io::Error),
-    Other(String),
-}
-
-impl std::fmt::Display for ParakeetEngineError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ParakeetEngineError::ModelNotLoaded => write!(f, "No Parakeet model loaded"),
-            ParakeetEngineError::ModelNotFound(name) => write!(f, "Model '{}' not found", name),
-            ParakeetEngineError::TranscriptionFailed(err) => write!(f, "Transcription failed: {}", err),
-            ParakeetEngineError::DownloadFailed(err) => write!(f, "Download failed: {}", err),
-            ParakeetEngineError::IoError(err) => write!(f, "IO error: {}", err),
-            ParakeetEngineError::Other(err) => write!(f, "Error: {}", err),
-        }
-    }
-}
-
-impl std::error::Error for ParakeetEngineError {}
-
-impl From<std::io::Error> for ParakeetEngineError {
-    fn from(err: std::io::Error) -> Self {
-        ParakeetEngineError::IoError(err)
-    }
+    Ok((start, end, total))
 }
 
 pub struct ParakeetEngine {
@@ -294,35 +218,15 @@ pub struct ParakeetEngine {
 }
 
 impl ParakeetEngine {
-    /// Create a new Parakeet engine with optional custom models directory
+    /// Parakeet keeps its models in a `parakeet` folder below `models_dir`.
     pub fn new_with_models_dir(models_dir: Option<PathBuf>) -> Result<Self> {
-        let models_dir = if let Some(dir) = models_dir {
-            dir.join("parakeet") // Parakeet models in subdirectory
-        } else {
-            // Fallback to default location
-            let current_dir = std::env::current_dir()
-                .map_err(|e| anyhow!("Failed to get current directory: {}", e))?;
-
-            if cfg!(debug_assertions) {
-                // Development mode
-                current_dir.join("models").join("parakeet")
-            } else {
-                // Production mode
-                dirs::data_dir()
-                    .or_else(|| dirs::home_dir())
-                    .ok_or_else(|| anyhow!("Could not find system data directory"))?
-                    .join("Meetily")
-                    .join("models")
-                    .join("parakeet")
-            }
-        };
+        let models_dir = models_dir
+            .ok_or_else(|| anyhow!("Parakeet model directory is not configured"))?
+            .join("parakeet");
 
         log::debug!("ParakeetEngine using models directory: {}", models_dir.display());
 
-        // Create directory if it doesn't exist
-        if !models_dir.exists() {
-            std::fs::create_dir_all(&models_dir)?;
-        }
+        std::fs::create_dir_all(&models_dir)?;
 
         Ok(Self {
             models_dir,
@@ -355,7 +259,6 @@ impl ParakeetEngine {
         self.model_lifecycle_test_hook.lock().await.clone()
     }
 
-    /// Discover available Parakeet models.
     pub async fn discover_models(&self) -> Result<Vec<ModelInfo>> {
         self.discover_models_from_specs(PARAKEET_MODEL_SPECS).await
     }
@@ -467,7 +370,40 @@ impl ParakeetEngine {
         Ok(())
     }
 
-    /// Load a Parakeet model
+    /// Load the configured model, or any available one if none is configured.
+    /// A missing configured model is an error: another model must not replace
+    /// the one the user selected.
+    pub async fn load_configured_model(&self, configured: Option<&str>) -> Result<String> {
+        if let Some(loaded) = self.get_current_model().await {
+            if configured.map_or(true, |name| name == loaded) {
+                return Ok(loaded);
+            }
+        }
+
+        let models = self.discover_models().await?;
+        let model_name = match configured {
+            Some(name) => name.to_string(),
+            None => {
+                let available = || {
+                    models
+                        .iter()
+                        .filter(|model| matches!(model.status, ModelStatus::Available))
+                };
+                available()
+                    .find(|model| model.quantization == QuantizationType::Int8)
+                    .or_else(|| available().next())
+                    .map(|model| model.name.clone())
+                    .ok_or_else(|| {
+                        anyhow!("No Parakeet models are available. Please download a model to enable fast transcription.")
+                    })?
+            }
+        };
+        self.load_model(&model_name).await.map_err(|error| {
+            anyhow!("Could not load Parakeet model '{model_name}': {error}. Check this model in Settings or select another one.")
+        })?;
+        Ok(model_name)
+    }
+
     pub async fn load_model(&self, model_name: &str) -> Result<()> {
         let model_info = {
             let models = self.available_models.read().await;
@@ -540,16 +476,12 @@ impl ParakeetEngine {
             ModelStatus::Downloading { .. } => {
                 Err(anyhow!("Parakeet model {} is currently downloading", model_name))
             }
-            ModelStatus::Error(err) => {
-                Err(anyhow!("Parakeet model {} has error: {}", model_name, err))
-            }
             ModelStatus::Corrupted { .. } => {
                 Err(anyhow!("Parakeet model {} is corrupted and cannot be loaded", model_name))
             }
         }
     }
 
-    /// Unload the current model
     pub async fn unload_model(&self) -> bool {
         #[cfg(test)]
         if let Some(hook) = self.load_test_hook().await {
@@ -568,17 +500,14 @@ impl ParakeetEngine {
         unloaded
     }
 
-    /// Get the currently loaded model name
     pub async fn get_current_model(&self) -> Option<String> {
         self.current_model_name.read().await.clone()
     }
 
-    /// Check if a model is loaded
     pub async fn is_model_loaded(&self) -> bool {
         self.current_model.read().await.is_some()
     }
 
-    /// Transcribe audio samples using the loaded Parakeet model
     pub async fn transcribe_audio(&self, audio_data: Vec<f32>) -> Result<String> {
         Ok(self.transcribe_audio_timed(audio_data).await?.text)
     }
@@ -610,16 +539,9 @@ impl ParakeetEngine {
         .map_err(|e| anyhow!("Parakeet transcription task failed: {}", e))?
     }
 
-    /// Get the models directory path
-    pub async fn get_models_directory(&self) -> PathBuf {
-        self.models_dir.clone()
-    }
-
-    /// Delete a corrupted model
     pub async fn delete_model(&self, model_name: &str) -> Result<String> {
         log::info!("Attempting to delete Parakeet model: {}", model_name);
 
-        // Get model info to find the directory path
         let model_info = {
             let models = self.available_models.read().await;
             models.get(model_name).cloned()
@@ -636,7 +558,6 @@ impl ParakeetEngine {
         // Allow deletion of corrupted or available models
         match &model_info.status {
             ModelStatus::Corrupted { .. } | ModelStatus::Available => {
-                // Delete the entire model directory
                 if model_info.path.exists() {
                     fs::remove_dir_all(&model_info.path).await
                         .map_err(|e| anyhow!("Failed to delete directory '{}': {}", model_info.path.display(), e))?;
@@ -645,7 +566,6 @@ impl ParakeetEngine {
                     log::warn!("Directory '{}' does not exist, nothing to delete", model_info.path.display());
                 }
 
-                // Update model status to Missing
                 {
                     let mut models = self.available_models.write().await;
                     if let Some(model) = models.get_mut(model_name) {
@@ -663,19 +583,6 @@ impl ParakeetEngine {
                 ))
             }
         }
-    }
-
-    /// Download a Parakeet model from HuggingFace (backward-compatible wrapper).
-    pub async fn download_model(
-        &self,
-        model_name: &str,
-        progress_callback: Option<Box<dyn Fn(u8) + Send>>,
-    ) -> Result<()> {
-        let detailed_callback = progress_callback.map(|callback| {
-            Box::new(move |progress: DownloadProgress| callback(progress.percent))
-                as Box<dyn Fn(DownloadProgress) + Send>
-        });
-        self.download_model_detailed(model_name, detailed_callback).await
     }
 
     /// Download a catalogued Parakeet model with detailed progress.
@@ -702,18 +609,7 @@ impl ParakeetEngine {
 
     async fn reserve_active_download(&self, model_name: &str) -> Result<Arc<ActiveDownload>> {
         let mut active_downloads = self.active_downloads.lock().await;
-        if active_downloads.downloads.contains_key(model_name) {
-            return Err(anyhow!("Download already in progress for model: {}", model_name));
-        }
-
-        let (completion, _) = watch::channel(false);
-        let active_download = Arc::new(ActiveDownload {
-            cancellation: CancellationToken::new(),
-            completion,
-        });
-        active_downloads
-            .downloads
-            .insert(model_name.to_string(), Arc::clone(&active_download));
+        let active_download = ActiveDownload::reserve(&mut active_downloads.downloads, model_name)?;
         active_downloads.revision = active_downloads.revision.wrapping_add(1);
         Ok(active_download)
     }
@@ -735,13 +631,12 @@ impl ParakeetEngine {
         progress
     }
 
-
     async fn send_download_request(
-        &self,
         client: &reqwest::Client,
         file_url: &str,
         range_start: Option<u64>,
         active_download: &ActiveDownload,
+        response_timeout: Duration,
     ) -> Result<reqwest::Response> {
         let mut request = client.get(file_url);
         if let Some(range_start) = range_start {
@@ -751,7 +646,8 @@ impl ParakeetEngine {
         tokio::select! {
             biased;
             _ = active_download.cancellation.cancelled() => Err(DownloadCancelled.into()),
-            response = request.send() => response
+            response = timeout(response_timeout, request.send()) => response
+                .map_err(|_| anyhow!("The download server did not answer. Try the download again."))?
                 .map_err(|error| anyhow!("Failed to start download for {}: {}", file_url, error)),
         }
     }
@@ -771,12 +667,6 @@ impl ParakeetEngine {
     }
 
     fn validate_full_response(response: &reqwest::Response, exact_bytes: u64) -> Result<()> {
-        if response.status() != reqwest::StatusCode::OK {
-            return Err(anyhow!(
-                "Expected full 200 response, received {}",
-                response.status()
-            ));
-        }
         if let Some(content_length) = Self::declared_content_length(response)? {
             if content_length != exact_bytes {
                 return Err(anyhow!(
@@ -794,19 +684,11 @@ impl ParakeetEngine {
         expected_start: u64,
         exact_bytes: u64,
     ) -> Result<()> {
-        if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(anyhow!(
-                "Expected partial 206 response, received {}",
-                response.status()
-            ));
-        }
         let content_range = response
             .headers()
             .get(reqwest::header::CONTENT_RANGE)
             .ok_or_else(|| anyhow!("Partial response is missing Content-Range"))?;
-        let ContentRange::Range { start, end, total } = parse_content_range(content_range)? else {
-            return Err(anyhow!("Partial response has an unsatisfied Content-Range"));
-        };
+        let (start, end, total) = parse_content_range(content_range)?;
         if start != expected_start || end != exact_bytes - 1 || total != exact_bytes {
             return Err(anyhow!(
                 "Partial response range {}-{} / {} does not match {}-{} / {}",
@@ -818,10 +700,7 @@ impl ParakeetEngine {
                 exact_bytes
             ));
         }
-        let expected_length = end
-            .checked_sub(start)
-            .and_then(|length| length.checked_add(1))
-            .ok_or_else(|| anyhow!("Partial response range length overflow"))?;
+        let expected_length = exact_bytes - expected_start;
         if let Some(content_length) = Self::declared_content_length(response)? {
             if content_length != expected_length {
                 return Err(anyhow!(
@@ -832,28 +711,6 @@ impl ParakeetEngine {
             }
         }
         Ok(())
-    }
-
-    fn validate_unsatisfied_response(response: &reqwest::Response, exact_bytes: u64) -> Result<()> {
-        if response.status() != reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-            return Err(anyhow!(
-                "Expected range-not-satisfiable 416 response, received {}",
-                response.status()
-            ));
-        }
-        let content_range = response
-            .headers()
-            .get(reqwest::header::CONTENT_RANGE)
-            .ok_or_else(|| anyhow!("416 response is missing Content-Range"))?;
-        match parse_content_range(content_range)? {
-            ContentRange::Unsatisfied { total } if total == exact_bytes => Ok(()),
-            ContentRange::Unsatisfied { total } => Err(anyhow!(
-                "416 response reports {} total bytes, expected {}",
-                total,
-                exact_bytes
-            )),
-            ContentRange::Range { .. } => Err(anyhow!("416 response has a satisfied Content-Range")),
-        }
     }
 
     async fn download_model_detailed_from_source(
@@ -939,9 +796,7 @@ impl ParakeetEngine {
             };
 
             if local_bytes == artifact.exact_bytes {
-                confirmed_bytes = confirmed_bytes
-                    .checked_add(artifact.exact_bytes)
-                    .ok_or_else(|| anyhow!("Progress overflow while skipping {}", artifact.filename))?;
+                confirmed_bytes += artifact.exact_bytes;
                 let progress = Self::in_flight_progress(confirmed_bytes, total_bytes, 0.0);
                 if let Some(callback) = &progress_callback {
                     callback(progress.clone());
@@ -955,64 +810,39 @@ impl ParakeetEngine {
             let file_url = format!("{}/{}", base_url.trim_end_matches('/'), artifact.filename);
             let range_start = (local_bytes > 0 && local_bytes < artifact.exact_bytes)
                 .then_some(local_bytes);
-            let response = self
-                .send_download_request(client, &file_url, range_start, active_download)
-                .await?;
+            let response = Self::send_download_request(
+                client,
+                &file_url,
+                range_start,
+                active_download,
+                DOWNLOAD_STALL_TIMEOUT,
+            )
+            .await?;
 
-            let (response, mut artifact_bytes, append) = match range_start {
-                Some(range_start) => match response.status() {
-                    reqwest::StatusCode::PARTIAL_CONTENT => {
-                        Self::validate_partial_response(&response, range_start, artifact.exact_bytes)?;
-                        confirmed_bytes = confirmed_bytes
-                            .checked_add(range_start)
-                            .ok_or_else(|| anyhow!("Progress overflow while resuming {}", artifact.filename))?;
-                        let progress =
-                            Self::in_flight_progress(confirmed_bytes, total_bytes, 0.0);
-                        if let Some(callback) = &progress_callback {
-                            callback(progress.clone());
-                        }
-                        self.set_downloading_status(model_name, progress.percent).await;
-                        last_percent = progress.percent;
-                        last_report = Instant::now();
-                        (response, range_start, true)
+            let (mut artifact_bytes, append) = match (response.status(), range_start) {
+                (reqwest::StatusCode::PARTIAL_CONTENT, Some(range_start)) => {
+                    Self::validate_partial_response(&response, range_start, artifact.exact_bytes)?;
+                    confirmed_bytes += range_start;
+                    let progress = Self::in_flight_progress(confirmed_bytes, total_bytes, 0.0);
+                    if let Some(callback) = &progress_callback {
+                        callback(progress.clone());
                     }
-                    reqwest::StatusCode::OK => {
-                        Self::validate_full_response(&response, artifact.exact_bytes)?;
-                        (response, 0, false)
-                    }
-                    reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
-                        Self::validate_unsatisfied_response(&response, artifact.exact_bytes)?;
-                        let retry = self
-                            .send_download_request(client, &file_url, None, active_download)
-                            .await?;
-                        Self::validate_full_response(&retry, artifact.exact_bytes)?;
-                        (retry, 0, false)
-                    }
-                    status => {
-                        return Err(anyhow!(
-                            "Download failed for {} with status {}",
-                            artifact.filename,
-                            status
-                        ));
-                    }
-                },
-                None => match response.status() {
-                    reqwest::StatusCode::OK => {
-                        Self::validate_full_response(&response, artifact.exact_bytes)?;
-                        (response, 0, false)
-                    }
-                    reqwest::StatusCode::PARTIAL_CONTENT => {
-                        Self::validate_partial_response(&response, 0, artifact.exact_bytes)?;
-                        (response, 0, false)
-                    }
-                    status => {
-                        return Err(anyhow!(
-                            "Download failed for {} with status {}",
-                            artifact.filename,
-                            status
-                        ));
-                    }
-                },
+                    self.set_downloading_status(model_name, progress.percent).await;
+                    last_percent = progress.percent;
+                    last_report = Instant::now();
+                    (range_start, true)
+                }
+                (reqwest::StatusCode::OK, _) => {
+                    Self::validate_full_response(&response, artifact.exact_bytes)?;
+                    (0, false)
+                }
+                (status, _) => {
+                    return Err(anyhow!(
+                        "Download failed for {} with status {}",
+                        artifact.filename,
+                        status
+                    ));
+                }
             };
 
             if active_download.cancellation.is_cancelled() {
@@ -1046,7 +876,7 @@ impl ParakeetEngine {
                         })?;
                         return Err(DownloadCancelled.into());
                     }
-                    chunk = timeout(Duration::from_secs(30), stream.next()) => chunk,
+                    chunk = timeout(DOWNLOAD_STALL_TIMEOUT, stream.next()) => chunk,
                 };
                 let chunk = match next_chunk {
                     Err(_) => {
@@ -1073,10 +903,7 @@ impl ParakeetEngine {
                 };
 
                 let chunk_bytes = chunk.len() as u64;
-                let next_artifact_bytes = artifact_bytes
-                    .checked_add(chunk_bytes)
-                    .ok_or_else(|| anyhow!("{} size overflow", artifact.filename))?;
-                if next_artifact_bytes > artifact.exact_bytes {
+                if artifact_bytes + chunk_bytes > artifact.exact_bytes {
                     writer.flush().await.map_err(|error| {
                         anyhow!("Failed to preserve {} after overlong response: {}", artifact.filename, error)
                     })?;
@@ -1086,25 +913,14 @@ impl ParakeetEngine {
                         artifact.exact_bytes
                     ));
                 }
-                let next_confirmed_bytes = confirmed_bytes
-                    .checked_add(chunk_bytes)
-                    .ok_or_else(|| anyhow!("Progress overflow while downloading {}", artifact.filename))?;
-                if next_confirmed_bytes > total_bytes {
-                    return Err(anyhow!("Download progress exceeds the catalog total"));
-                }
-
                 writer
                     .write_all(&chunk)
                     .await
                     .map_err(|error| anyhow!("Failed to write {}: {}", artifact.filename, error))?;
-                artifact_bytes = next_artifact_bytes;
-                confirmed_bytes = next_confirmed_bytes;
-                streamed_bytes = streamed_bytes
-                    .checked_add(chunk_bytes)
-                    .ok_or_else(|| anyhow!("Streamed byte count overflow"))?;
-                bytes_since_report = bytes_since_report
-                    .checked_add(chunk_bytes)
-                    .ok_or_else(|| anyhow!("Progress byte count overflow"))?;
+                artifact_bytes += chunk_bytes;
+                confirmed_bytes += chunk_bytes;
+                streamed_bytes += chunk_bytes;
+                bytes_since_report += chunk_bytes;
 
                 let progress = Self::in_flight_progress(confirmed_bytes, total_bytes, 0.0);
                 let elapsed = last_report.elapsed();
@@ -1154,13 +970,6 @@ impl ParakeetEngine {
             }
         }
 
-        if confirmed_bytes != total_bytes {
-            return Err(anyhow!(
-                "Download confirmed {} bytes, expected {} bytes",
-                confirmed_bytes,
-                total_bytes
-            ));
-        }
         let elapsed = download_started.elapsed().as_secs_f64();
         let speed_mbps = if elapsed > 0.0 {
             streamed_bytes as f64 / (1024.0 * 1024.0) / elapsed
@@ -1194,16 +1003,6 @@ impl ParakeetEngine {
         }
 
         let mut active_downloads = self.active_downloads.lock().await;
-        let owner_matches = matches!(
-            active_downloads.downloads.get(model_name),
-            Some(owner) if Arc::ptr_eq(owner, active_download)
-        );
-        if !owner_matches {
-            drop(active_downloads);
-            active_download.completion.send_replace(true);
-            return result.map(|_| ());
-        }
-
         let cancellation_won = active_download.cancellation.is_cancelled()
             || result
                 .as_ref()
@@ -1222,7 +1021,7 @@ impl ParakeetEngine {
         active_downloads.revision = active_downloads.revision.wrapping_add(1);
         drop(models);
         drop(active_downloads);
-        active_download.completion.send_replace(true);
+        active_download.complete();
 
         if cancellation_won {
             return Err(DownloadCancelled.into());
@@ -1246,29 +1045,14 @@ impl ParakeetEngine {
         model_name: &str,
         cleanup_timeout: Duration,
     ) -> Result<CancelDownloadOutcome> {
-        let active_download = {
-            let active_downloads = self.active_downloads.lock().await;
-            let Some(active_download) = active_downloads.downloads.get(model_name).cloned() else {
-                return Ok(CancelDownloadOutcome::Cancelled);
-            };
-            active_download.cancellation.cancel();
-            active_download
-        };
-
-        let mut completion = active_download.completion.subscribe();
-        if !*completion.borrow() {
-            match timeout(cleanup_timeout, completion.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    return Err(anyhow!(
-                        "Download worker ended before completing cancellation cleanup"
-                    ));
-                }
-                Err(_) => return Ok(CancelDownloadOutcome::Pending),
-            }
-        }
-
-        Ok(CancelDownloadOutcome::Cancelled)
+        let active_download = ActiveDownload::cancel(
+            &self.active_downloads.lock().await.downloads,
+            model_name,
+        );
+        Ok(match active_download {
+            Some(download) => download.wait_for_cleanup(cleanup_timeout).await,
+            None => CancelDownloadOutcome::Cancelled,
+        })
     }
 }
 
@@ -1805,47 +1589,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn range_416_retries_fresh_with_honest_progress() {
-        const ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
-            filename: "model.bin",
-            exact_bytes: 4,
-        }];
-        let (_temp_dir, engine, model_dir) = test_engine().await;
-        fs::create_dir_all(&model_dir).await.expect("create model directory");
-        fs::write(model_dir.join("model.bin"), b"zz")
-            .await
-            .expect("seed partial artifact");
-        let events = Arc::new(SegQueue::new());
-        let callback_events = Arc::clone(&events);
+    async fn a_server_that_never_answers_does_not_hold_the_download() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/model.bin", listener.local_addr().unwrap());
+        let owner = ActiveDownload::reserve(&mut ActiveDownloads::new(), TEST_MODEL_NAME).unwrap();
 
-        let (base_url, server) = serve_requests(vec![
-            response(
-                "model.bin",
-                Some("bytes=2-"),
-                "416 Range Not Satisfiable",
-                b"",
-                Some("bytes */4"),
+        let error = timeout(
+            Duration::from_secs(5),
+            ParakeetEngine::send_download_request(
+                crate::http::download_client(),
+                &url,
+                None,
+                &owner,
+                Duration::from_millis(100),
             ),
-            response("model.bin", None, "200 OK", b"ABCD", None),
-        ])
-        .await;
-        engine
-            .download_model_detailed_from_source(
-                TEST_MODEL_NAME,
-                &model_dir,
-                &base_url,
-                ARTIFACTS,
-                Some(Box::new(move |progress| {
-                    callback_events.push(progress);
-                })),
-            )
-            .await
-            .expect("416 should retry without Range");
-        server.await.expect("join 416 server");
+        )
+        .await
+        .expect("the request must stop waiting for response headers")
+        .unwrap_err();
+        assert!(error.to_string().contains("did not answer"), "{error}");
+    }
 
-        assert_eq!(fs::read(model_dir.join("model.bin")).await.unwrap(), b"ABCD");
-        assert!(std::iter::from_fn(|| events.pop())
-            .all(|progress| progress.downloaded_bytes <= progress.total_bytes));
+    #[tokio::test]
+    async fn a_loaded_model_is_reused_only_if_it_is_the_configured_one() {
+        const LOADED: &str = "parakeet-tdt-0.6b-v3-int8";
+        const SELECTED: &str = "parakeet-tdt-0.6b-v2-int8";
+        let (_temp_dir, engine, _model_dir) = test_engine().await;
+        *engine.current_model_name.write().await = Some(LOADED.to_string());
+
+        assert_eq!(engine.load_configured_model(Some(LOADED)).await.unwrap(), LOADED);
+        assert_eq!(engine.load_configured_model(None).await.unwrap(), LOADED);
+        let error = engine
+            .load_configured_model(Some(SELECTED))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(SELECTED) && error.contains("not downloaded"), "{error}");
     }
 
     #[tokio::test]

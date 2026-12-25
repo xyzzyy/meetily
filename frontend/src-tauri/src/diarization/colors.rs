@@ -42,19 +42,51 @@ fn next_color(used: &HashSet<String>) -> String {
     if let Some(color) = PALETTE.iter().find(|color| !used.contains(&color.value)) {
         return color.value.clone();
     }
-    // Larger meetings still need distinct, dark text colors after the palette runs out.
-    for n in 0..2_097_152u32 {
-        let color = format!(
-            "#{:02x}{:02x}{:02x}",
-            (n >> 14) & 127,
-            (n >> 7) & 127,
-            n & 127
-        );
-        if !used.contains(&color) {
-            return color;
+    // Larger meetings still need colours that are easy to tell apart. Golden-angle
+    // steps spread the hues; the two dark shades stay readable as text.
+    let used: Vec<[f32; 3]> = used.iter().filter_map(|color| rgb(color)).collect();
+    let distance = |candidate: &[f32; 3]| {
+        used.iter()
+            .map(|other| {
+                let squared: f32 = other.iter().zip(candidate).map(|(a, b)| (a - b).powi(2)).sum();
+                squared.sqrt()
+            })
+            .fold(f32::INFINITY, f32::min)
+    };
+    let mut fallback = None;
+    for n in 0..400 {
+        let lightness = if n % 2 == 0 { 0.28 } else { 0.16 };
+        let candidate = hsl(n as f32 * 137.508, 0.65, lightness);
+        let distance = distance(&candidate);
+        if distance >= MIN_COLOR_DISTANCE {
+            return hex(&candidate);
+        }
+        if distance > 0.0 && fallback.is_none() {
+            fallback = Some(hex(&candidate));
         }
     }
-    "#000000".into()
+    fallback.unwrap_or_else(|| "#000000".into())
+}
+
+/// Closest two generated colours may be, as a distance in RGB (0-255 a channel).
+const MIN_COLOR_DISTANCE: f32 = 25.0;
+
+fn rgb(color: &str) -> Option<[f32; 3]> {
+    let value = u32::from_str_radix(color.strip_prefix('#')?, 16).ok()?;
+    Some([16, 8, 0].map(|shift| ((value >> shift) & 255) as f32))
+}
+
+fn hex(rgb: &[f32; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0] as u8, rgb[1] as u8, rgb[2] as u8)
+}
+
+fn hsl(hue: f32, saturation: f32, lightness: f32) -> [f32; 3] {
+    let amplitude = saturation * lightness.min(1.0 - lightness);
+    [0.0, 8.0, 4.0].map(|offset: f32| {
+        let k = (offset + hue / 30.0) % 12.0;
+        let channel = lightness - amplitude * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0);
+        (channel * 255.0).round()
+    })
 }
 
 pub fn apply_colors(speakers: &mut [MeetingSpeaker], choices: &HashMap<String, String>) {
@@ -124,6 +156,21 @@ mod tests {
     }
 
     #[test]
+    fn speakers_beyond_the_palette_get_readable_colors_that_look_different() {
+        let mut rows = speakers(PALETTE.len() + 20);
+        apply_colors(&mut rows, &HashMap::new());
+        let colors: Vec<_> = rows.iter().map(|row| row.speaker_color.clone().unwrap()).collect();
+        for (index, color) in colors.iter().enumerate().skip(PALETTE.len()) {
+            assert!(contrast_on_white(color) >= 4.5, "{color} has low contrast");
+            for other in &colors[..index] {
+                let (a, b) = (rgb(color).unwrap(), rgb(other).unwrap());
+                let distance = a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
+                assert!(distance >= MIN_COLOR_DISTANCE, "{color} looks like {other}");
+            }
+        }
+    }
+
+    #[test]
     fn live_default_colors_and_names_get_palette_colors() {
         let mut rows = speakers(4);
         for (row, color) in rows.iter_mut().zip(["blue", "gray", LIVE_OVERLAP_COLOR, LIVE_REVIEW_COLOR]) {
@@ -154,24 +201,23 @@ mod tests {
         }
     }
 
+    fn contrast_on_white(color: &str) -> f64 {
+        let linear = |value: f32| {
+            let value = value as f64 / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let [red, green, blue] = rgb(color).unwrap().map(linear);
+        1.05 / (0.2126 * red + 0.7152 * green + 0.0722 * blue + 0.05)
+    }
+
     #[test]
     fn palette_has_readable_text_contrast_on_white() {
         for color in PALETTE.iter() {
-            let rgb = u32::from_str_radix(&color.value[1..], 16).unwrap();
-            let linear = |shift: u32| {
-                let value = ((rgb >> shift) & 255u32) as f64 / 255.0;
-                if value <= 0.04045 {
-                    value / 12.92
-                } else {
-                    ((value + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            let luminance = 0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0);
-            assert!(
-                1.05 / (luminance + 0.05) >= 4.5,
-                "{} has low contrast",
-                color.value
-            );
+            assert!(contrast_on_white(&color.value) >= 4.5, "{} has low contrast", color.value);
         }
     }
 }

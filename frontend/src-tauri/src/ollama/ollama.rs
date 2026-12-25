@@ -7,7 +7,7 @@ use tokio::time::{timeout, Duration, sleep};
 use tokio::sync::RwLock;
 use futures_util::StreamExt;
 use once_cell::sync::Lazy;
-use crate::ollama::metadata::ModelMetadataCache;
+use crate::ollama::base_url;
 use crate::http_error::{request_error, status_error};
 
 // Global set to track models currently being downloaded
@@ -15,10 +15,8 @@ static DOWNLOADING_MODELS: Lazy<Arc<RwLock<HashSet<String>>>> = Lazy::new(|| {
     Arc::new(RwLock::new(HashSet::new()))
 });
 
-// Global cache for model metadata (5 minute TTL)
-static METADATA_CACHE: Lazy<ModelMetadataCache> = Lazy::new(|| {
-    ModelMetadataCache::new(Duration::from_secs(300))
-});
+// Ollama reports nothing while it verifies a large download, so allow a long silence.
+const PULL_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 // Error categorization for better error handling and user feedback
 #[derive(Debug)]
@@ -159,11 +157,8 @@ async fn get_models_via_http_with_retry(endpoint: Option<&str>) -> Result<Vec<Ol
 }
 
 async fn get_models_via_http_async(endpoint: Option<&str>) -> Result<Vec<OllamaModel>, String> {
-    let base_url = endpoint.unwrap_or("http://localhost:11434");
-    let url = format!("{}/api/tags", base_url);
-
     let response = crate::http::api_client()
-        .get(&url)
+        .get(format!("{}/api/tags", base_url(endpoint)))
         .timeout(Duration::from_secs(3))
         .send()
         .await
@@ -241,13 +236,6 @@ fn format_size(size: i64) -> String {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DownloadProgress {
-    pub status: String,
-    pub completed: u64,
-    pub total: u64,
-}
-
 // The notice checks the same server as the active pull, after the worker stops.
 #[command]
 pub async fn get_ollama_download_status(
@@ -314,17 +302,14 @@ async fn pull_ollama_model_inner<R: Runtime>(
     model_name: &str,
     endpoint: Option<&str>,
 ) -> Result<(), (String, String)> {
-    let base_url = endpoint.unwrap_or("http://localhost:11434");
-    let response = crate::http::api_client()
-        .post(format!("{}/api/pull", base_url))
+    // A total timeout would also cover the progress stream and cut off long downloads.
+    let response = crate::http::download_client()
+        .post(format!("{}/api/pull", base_url(endpoint)))
         .json(&serde_json::json!({ "name": model_name, "stream": true }))
-        .timeout(Duration::from_secs(600))
         .send()
         .await
         .map_err(|error| {
-            let msg = if error.is_timeout() {
-                format!("Download timed out. The model may be large, please try using the Ollama CLI: ollama pull {}", model_name)
-            } else if error.is_connect() {
+            let msg = if error.is_connect() {
                 request_error(&error).to_string()
             } else {
                 format!("Failed to download model: {}", request_error(&error))
@@ -342,7 +327,10 @@ async fn pull_ollama_model_inner<R: Runtime>(
     let mut buffer = String::new();
     let mut last_progress = 0u8;
 
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = timeout(PULL_STALL_TIMEOUT, stream.next()).await.map_err(|_| {
+        let msg = "The model download stalled. Check the Ollama server and try again.".to_string();
+        (msg.clone(), msg)
+    })? {
         let chunk = chunk.map_err(|e| {
             let msg = format!("Failed to read stream: {}", request_error(&e));
             (msg.clone(), msg)
@@ -383,9 +371,8 @@ async fn pull_ollama_model_inner<R: Runtime>(
 
 #[command]
 pub async fn delete_ollama_model(model_name: String, endpoint: Option<String>) -> Result<(), String> {
-    let base_url = endpoint.as_deref().unwrap_or("http://localhost:11434");
     let response = crate::http::api_client()
-        .delete(format!("{}/api/delete", base_url))
+        .delete(format!("{}/api/delete", base_url(endpoint.as_deref())))
         .json(&serde_json::json!({ "name": model_name }))
         .timeout(Duration::from_secs(30))
         .send()
@@ -404,17 +391,6 @@ pub async fn delete_ollama_model(model_name: String, endpoint: Option<String>) -
         return Err(format!("Failed to delete model: {}", status_error(response.status())));
     }
     Ok(())
-}
-
-#[command]
-pub async fn get_ollama_model_context(model_name: String, endpoint: Option<String>) -> Result<usize, String> {
-    match METADATA_CACHE.get_or_fetch(&model_name, endpoint.as_deref()).await {
-        Ok(metadata) => Ok(metadata.context_size),
-        Err(e) => {
-            log::warn!("Failed to fetch context for {}: {}. Returning default 4000", model_name, e);
-            Ok(4000)
-        }
-    }
 }
 
 #[cfg(test)]

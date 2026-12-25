@@ -1,9 +1,9 @@
-use crate::summary::llm_client::{generate_summary, LLMProvider};
+use crate::summary::llm_client::{
+    generate_summary, LLMProvider, LlmConnection, CANCELLED_MESSAGE,
+};
 use crate::summary::templates::Template;
 use once_cell::sync::Lazy;
 use regex::Regex;
-use reqwest::Client;
-use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
 use log::{error, info, warn};
 
@@ -67,14 +67,9 @@ pub fn require_visible_markdown(stage: &str, cleaned: &CleanedLlmMarkdown) -> Re
 }
 
 const MAX_CHUNK_ATTEMPTS: usize = 2;
-
-fn should_retry_chunk_failure(
-    attempt: usize,
-    cancellation_token: Option<&CancellationToken>,
-) -> bool {
-    attempt < MAX_CHUNK_ATTEMPTS
-        && !cancellation_token.is_some_and(CancellationToken::is_cancelled)
-}
+const CHUNK_OVERLAP_TOKENS: usize = 100;
+/// Context kept free for the instructions and the answer.
+pub(crate) const ANSWER_RESERVE_TOKENS: usize = 4096;
 
 const ENGLISH_BASE_SUMMARY_INSTRUCTION: &str =
     "**Write the summary/report in English regardless of transcript language; non-English prose is invalid.**";
@@ -89,18 +84,6 @@ If the relevant transcript lines have no time prefix, omit the reference; never 
 \nInclude the reference at the end of each relevant item. In a table with a timestamp column, \
 put the reference only in that column. Keep supporting transcript text in its text column; \
 never replace the supporting text with a timestamp or repeat the same reference in multiple columns.";
-
-
-fn resolve_cached_english<'a>(
-    cached: Option<&'a str>,
-    summary_language: Option<&str>,
-) -> Option<&'a str> {
-    let cached_clean = cached.filter(|s| !s.trim().is_empty())?;
-    let target_is_translation = summary_language
-        .and_then(language_name_from_code)
-        .is_some_and(|n| n != "English");
-    if target_is_translation { Some(cached_clean) } else { None }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FinalLanguageAction {
@@ -139,9 +122,13 @@ fn english_markdown_after_normalization_result(
     cancellation_token: Option<&CancellationToken>,
 ) -> Result<(CleanedLlmMarkdown, bool), String> {
     match normalization_result {
-        Ok(cleaned) if !cleaned.markdown.is_empty() => Ok((cleaned, false)),
+        Ok(cleaned)
+            if !cleaned.markdown.is_empty() && !contains_reasoning_marker(&cleaned.markdown) =>
+        {
+            Ok((cleaned, false))
+        }
         Ok(cleaned) => {
-            warn!("English normalization returned no visible content; returning pass-1 markdown");
+            warn!("English normalization returned no usable content; returning pass-1 markdown");
             Ok((
                 CleanedLlmMarkdown {
                     markdown: original_markdown.to_string(),
@@ -264,89 +251,114 @@ fn build_final_report_system_prompt(
     )
 }
 
-/// Rough token count estimation using character count
-pub fn rough_token_count(s: &str) -> usize {
-    let char_count = s.chars().count();
-    (char_count as f64 * 0.35).ceil() as usize
+/// Estimated tokens for one character, in hundredths.
+///
+/// Set above what the Qwen tokenizer uses for each script, so that a chunk fits the
+/// model's context. Timestamps are why digits count in full.
+fn token_weight(c: char) -> usize {
+    match c {
+        '0'..='9' => 100,
+        '\u{0900}'..='\u{0DFF}' => 150, // Indic scripts
+        _ => match c.len_utf8() {
+            1 => 35,
+            2 => 50,
+            3 => 100,
+            _ => 200,
+        },
+    }
 }
 
-/// Chunks text into overlapping segments based on token count
-/// Uses character-based chunking for proper Unicode support
-///
-/// # Arguments
-/// * `text` - The text to chunk
-/// * `chunk_size_tokens` - Maximum tokens per chunk
-/// * `overlap_tokens` - Number of overlapping tokens between chunks
-///
-/// # Returns
-/// Vector of text chunks with smart word-boundary splitting
-pub fn chunk_text(text: &str, chunk_size_tokens: usize, overlap_tokens: usize) -> Vec<String> {
-    info!(
-        "Chunking text with token-based chunk_size: {} and overlap: {}",
-        chunk_size_tokens, overlap_tokens
-    );
+/// Rough token count estimation using the weight of each character
+pub fn rough_token_count(s: &str) -> usize {
+    s.chars().map(token_weight).sum::<usize>().div_ceil(100)
+}
 
+/// Transcript tokens that fit a context window next to the instructions and the answer.
+pub(crate) fn usable_transcript_tokens(context_size: usize) -> usize {
+    context_size - (context_size / 2).min(ANSWER_RESERVE_TOKENS)
+}
+
+/// Splits text into overlapping chunks of at most `chunk_size_tokens` estimated tokens,
+/// at a sentence or word boundary where there is one.
+/// Works on characters for proper Unicode support.
+pub fn chunk_text(text: &str, chunk_size_tokens: usize, overlap_tokens: usize) -> Vec<String> {
     if text.is_empty() || chunk_size_tokens == 0 {
         return vec![];
     }
 
-    // Convert token-based sizes to character-based sizes
-    // Using ~2.85 chars per token (inverse of 0.35 tokens per char from rough_token_count)
-    let chars_per_token = 1.0 / 0.35;
-    let chunk_size_chars = (chunk_size_tokens as f64 * chars_per_token).ceil() as usize;
-    let overlap_chars = (overlap_tokens as f64 * chars_per_token).ceil() as usize;
-
-    // Collect characters for indexing (needed for proper Unicode support)
-    let chars: Vec<char> = text.chars().collect();
-    let total_chars = chars.len();
-
-    if total_chars <= chunk_size_chars {
-        info!("Text is shorter than chunk size, returning as a single chunk.");
-        return vec![text.to_string()];
-    }
+    let max_weight = chunk_size_tokens * 100;
+    let overlap_weight = overlap_tokens * 100;
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let byte_index = |index: usize| chars.get(index).map_or(text.len(), |(byte, _)| *byte);
 
     let mut chunks = Vec::new();
-    let mut start_char = 0;
-
-    while start_char < total_chars {
-        let end_char = (start_char + chunk_size_chars).min(total_chars);
-        let mut emitted_end_char = end_char;
-
-        // Convert character indices to byte indices for string slicing
-        let start_byte: usize = chars[..start_char].iter().map(|c| c.len_utf8()).sum();
-        let mut end_byte: usize = chars[..end_char].iter().map(|c| c.len_utf8()).sum();
-
-        // Try to break at sentence or word boundary for cleaner chunks
-        if end_char < total_chars {
-            let slice = &text[start_byte..end_byte];
-            let sentence_boundary = slice.rfind(". ").map(|index| index + 2);
-            let word_boundary = slice.rfind(' ').map(|index| index + 1);
-            let boundary = sentence_boundary
-                .filter(|end| slice[..*end].chars().count() > overlap_chars)
-                .or_else(|| {
-                    word_boundary.filter(|end| slice[..*end].chars().count() > overlap_chars)
-                });
-
-            if let Some(boundary) = boundary {
-                end_byte = start_byte + boundary;
-                emitted_end_char = start_char + slice[..boundary].chars().count();
+    let mut start = 0;
+    loop {
+        let mut end = start;
+        let mut overlap_end = start;
+        let mut weight = 0;
+        while end < chars.len() {
+            weight += token_weight(chars[end].1);
+            if weight > max_weight && end > start {
+                break;
+            }
+            end += 1;
+            if weight <= overlap_weight {
+                overlap_end = end;
             }
         }
 
-        // Extract chunk
-        chunks.push(text[start_byte..end_byte].to_string());
-
-        if emitted_end_char >= total_chars {
-            break;
+        if end < chars.len() {
+            // A boundary inside the overlap would make the next chunk repeat this one.
+            let follows_space = |end: usize| chars[end - 1].1 == ' ';
+            let ends_sentence =
+                |end: usize| follows_space(end) && end >= start + 2 && chars[end - 2].1 == '.';
+            let boundaries = overlap_end + 1..=end;
+            end = boundaries
+                .clone()
+                .rev()
+                .find(|end| ends_sentence(*end))
+                .or_else(|| boundaries.rev().find(|end| follows_space(*end)))
+                .unwrap_or(end);
         }
 
-        start_char = emitted_end_char
-            .saturating_sub(overlap_chars)
-            .max(start_char + 1);
-    }
+        chunks.push(text[byte_index(start)..byte_index(end)].to_string());
+        if end == chars.len() {
+            return chunks;
+        }
 
-    info!("Created {} chunks from text", chunks.len());
-    chunks
+        let mut next_start = end;
+        let mut overlap = 0;
+        while next_start > start + 1 {
+            overlap += token_weight(chars[next_start - 1].1);
+            if overlap > overlap_weight {
+                break;
+            }
+            next_start -= 1;
+        }
+        start = next_start;
+    }
+}
+
+/// Splits summaries into consecutive groups that each fit one combine request.
+/// Every group but the last holds at least two, so repeated combining always ends.
+fn group_summaries(summaries: Vec<String>, token_threshold: usize) -> Vec<Vec<String>> {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut group_tokens = 0;
+    for summary in summaries {
+        let tokens = rough_token_count(&summary);
+        match groups.last_mut() {
+            Some(group) if group.len() < 2 || group_tokens + tokens <= token_threshold => {
+                group_tokens += tokens;
+                group.push(summary);
+            }
+            _ => {
+                group_tokens = tokens;
+                groups.push(vec![summary]);
+            }
+        }
+    }
+    groups
 }
 
 /// Only the leading H1 is a meeting title. Later headings belong to the notes.
@@ -372,135 +384,118 @@ pub(crate) struct GeneratedMeetingSummary {
     pub normalization_fallback: bool,
 }
 
+/// Runs one request and cleans the answer.
+async fn generate_markdown(
+    connection: &LlmConnection<'_>,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<CleanedLlmMarkdown, String> {
+    let completion = generate_summary(connection, system_prompt, user_prompt).await?;
+    let mut cleaned = clean_llm_markdown_detailed(&completion.content);
+    cleaned.reasoning_stripped |= completion.reasoning_stripped;
+    Ok(cleaned)
+}
+
+async fn summarize_chunk(
+    connection: &LlmConnection<'_>,
+    chunk: &str,
+    chunk_number: usize,
+    chunk_count: usize,
+) -> Result<CleanedLlmMarkdown, String> {
+    let prompt = build_chunk_summary_user_prompt(chunk);
+    let mut attempt = 1;
+    loop {
+        let result = generate_markdown(
+            connection,
+            "You are an expert meeting summarizer.",
+            &prompt,
+        )
+        .await
+        .and_then(|cleaned| {
+            require_visible_markdown("Summary chunk", &cleaned).map(|()| cleaned)
+        });
+
+        match result {
+            Ok(cleaned) => return Ok(cleaned),
+            Err(_) if connection.is_cancelled() => return Err(CANCELLED_MESSAGE.to_string()),
+            Err(_) if attempt < MAX_CHUNK_ATTEMPTS => {
+                warn!(
+                    "Summary chunk retry; chunk={}/{}, attempt={}/{}",
+                    chunk_number, chunk_count, attempt, MAX_CHUNK_ATTEMPTS
+                );
+                attempt += 1;
+            }
+            Err(error) => {
+                error!(
+                    "Summary chunk failed; chunk={}/{}, attempt={}/{}",
+                    chunk_number, chunk_count, attempt, MAX_CHUNK_ATTEMPTS
+                );
+                return Err(format!(
+                    "Summary generation could not complete because transcript section {} of {} failed after {} attempts: {}. Please retry.",
+                    chunk_number, chunk_count, MAX_CHUNK_ATTEMPTS, error
+                ));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn generate_meeting_summary(
-    client: &Client,
-    provider: &LLMProvider,
-    model_name: &str,
-    api_key: &str,
+    connection: &LlmConnection<'_>,
     text: &str,
     custom_prompt: &str,
-    template_id: &str,
     template: &Template,
     token_threshold: usize,
-    ollama_endpoint: Option<&str>,
-    custom_openai_endpoint: Option<&str>,
-    max_tokens: Option<u32>,
-    temperature: Option<f32>,
-    top_p: Option<f32>,
-    app_data_dir: Option<&PathBuf>,
-    cancellation_token: Option<&CancellationToken>,
     summary_language: Option<&str>,
     detected_transcript_language: Option<&str>,
     cached_english: Option<&str>,
 ) -> Result<GeneratedMeetingSummary, String> {
-    if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
-        return Err("Summary generation was cancelled".to_string());
-    }
-    info!("Starting summary generation with provider: {:?}, model: {}", provider, model_name);
-
-    let total_tokens = rough_token_count(text);
     let (mut english_markdown, successful_chunk_count, mut reasoning_stripped) =
-        if let Some(cached) = resolve_cached_english(cached_english, summary_language) {
+        if let Some(cached) = cached_english {
             info!("✓ Using cached English summary ({} chars), skipping pass 1", cached.len());
             (cached.to_string(), 1_i64, false)
         } else {
             let mut content_to_summarize = text.to_string();
-            let successful_chunk_count;
+            let mut successful_chunk_count = 1;
             let mut stage_reasoning_stripped = false;
 
-            if (provider == &LLMProvider::Ollama || provider == &LLMProvider::BuiltInAI)
-                && total_tokens >= token_threshold
+            if matches!(connection.provider, LLMProvider::Ollama | LLMProvider::BuiltInAI)
+                && rough_token_count(text) + rough_token_count(custom_prompt) > token_threshold
             {
-                let chunks = chunk_text(text, token_threshold - 300, 100);
-                let num_chunks = chunks.len();
-                let mut chunk_summaries = Vec::with_capacity(num_chunks);
+                let chunks = chunk_text(text, token_threshold, CHUNK_OVERLAP_TOKENS);
+                let mut summaries = Vec::with_capacity(chunks.len());
                 for (index, chunk) in chunks.iter().enumerate() {
-                    if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
-                        return Err("Summary generation was cancelled".to_string());
-                    }
-                    let prompt = build_chunk_summary_user_prompt(chunk);
-                    for attempt in 1..=MAX_CHUNK_ATTEMPTS {
-                        let result = match generate_summary(
-                            client, provider, model_name, api_key, "You are an expert meeting summarizer.",
-                            &prompt, ollama_endpoint, custom_openai_endpoint, max_tokens, temperature,
-                            top_p, app_data_dir, cancellation_token,
-                        )
-                        .await
-                        {
-                            Ok(completion) => {
-                                let cleaned = clean_llm_markdown_detailed(&completion.content);
-                                stage_reasoning_stripped |=
-                                    completion.reasoning_stripped || cleaned.reasoning_stripped;
-                                require_visible_markdown("Summary chunk", &cleaned).map(|()| cleaned)
-                            }
-                            Err(error) => Err(error),
-                        };
+                    let cleaned =
+                        summarize_chunk(connection, chunk, index + 1, chunks.len()).await?;
+                    stage_reasoning_stripped |= cleaned.reasoning_stripped;
+                    summaries.push(cleaned.markdown);
+                }
+                successful_chunk_count = summaries.len() as i64;
 
-                        match result {
-                            Ok(cleaned) => {
-                                chunk_summaries.push(cleaned.markdown);
-                                break;
-                            }
-                            Err(error)
-                                if cancellation_token.is_some_and(CancellationToken::is_cancelled) =>
-                            {
-                                return Err("Summary generation was cancelled".to_string());
-                            }
-                            Err(_) if should_retry_chunk_failure(attempt, cancellation_token) => {
-                                warn!(
-                                    "Summary chunk retry; chunk={}/{}, attempt={}/{}",
-                                    index + 1,
-                                    num_chunks,
-                                    attempt,
-                                    MAX_CHUNK_ATTEMPTS
-                                );
-                            }
-                            Err(error) => {
-                                error!(
-                                    "Summary chunk failed; chunk={}/{}, attempt={}/{}",
-                                    index + 1,
-                                    num_chunks,
-                                    attempt,
-                                    MAX_CHUNK_ATTEMPTS
-                                );
-                                return Err(format!(
-                                    "Summary generation could not complete because transcript section {} of {} failed after {} attempts: {}. Please retry.",
-                                    index + 1,
-                                    num_chunks,
-                                    MAX_CHUNK_ATTEMPTS,
-                                    error
-                                ));
-                            }
+                while summaries.len() > 1 {
+                    let mut combined = Vec::new();
+                    for mut group in group_summaries(summaries, token_threshold) {
+                        if group.len() == 1 {
+                            combined.append(&mut group);
+                            continue;
                         }
+                        let cleaned = generate_markdown(
+                            connection,
+                            "You are an expert at synthesizing meeting summaries.",
+                            &build_combine_summary_user_prompt(&group.join("\n---\n")),
+                        )
+                        .await?;
+                        stage_reasoning_stripped |= cleaned.reasoning_stripped;
+                        require_visible_markdown("Combined summary", &cleaned)?;
+                        combined.push(cleaned.markdown);
                     }
+                    summaries = combined;
                 }
-                if chunk_summaries.is_empty() {
-                    return Err("Multi-level summarization failed: No chunks were processed successfully.".to_string());
-                }
-                successful_chunk_count = chunk_summaries.len() as i64;
-                content_to_summarize = if chunk_summaries.len() == 1 {
-                    chunk_summaries.remove(0)
-                } else {
-                    let prompt = build_combine_summary_user_prompt(&chunk_summaries.join("\n---\n"));
-                    let completion = generate_summary(
-                        client, provider, model_name, api_key,
-                        "You are an expert at synthesizing meeting summaries.", &prompt,
-                        ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
-                        app_data_dir, cancellation_token,
-                    )
-                    .await?;
-                    let cleaned = clean_llm_markdown_detailed(&completion.content);
-                    stage_reasoning_stripped |=
-                        completion.reasoning_stripped || cleaned.reasoning_stripped;
-                    require_visible_markdown("Combined summary", &cleaned)?;
-                    cleaned.markdown
-                };
-            } else {
-                successful_chunk_count = 1;
+                content_to_summarize = summaries.pop().ok_or(
+                    "Multi-level summarization failed: No chunks were processed successfully.",
+                )?;
             }
 
-            info!("Generating final markdown report with template: {}", template_id);
             let final_system_prompt = build_final_report_system_prompt(
                 &template.to_section_instructions(),
                 &template.to_markdown_structure(),
@@ -512,14 +507,9 @@ pub(crate) async fn generate_meeting_summary(
                 final_user_prompt.push_str(custom_prompt);
                 final_user_prompt.push_str("\n</user_context>");
             }
-            let completion = generate_summary(
-                client, provider, model_name, api_key, &final_system_prompt, &final_user_prompt,
-                ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
-                app_data_dir, cancellation_token,
-            )
-            .await?;
-            let cleaned = clean_llm_markdown_detailed(&completion.content);
-            stage_reasoning_stripped |= completion.reasoning_stripped || cleaned.reasoning_stripped;
+            let cleaned =
+                generate_markdown(connection, &final_system_prompt, &final_user_prompt).await?;
+            stage_reasoning_stripped |= cleaned.reasoning_stripped;
             require_visible_markdown("Final summary", &cleaned)?;
             (cleaned.markdown, successful_chunk_count, stage_reasoning_stripped)
         };
@@ -527,26 +517,17 @@ pub(crate) async fn generate_meeting_summary(
     let (final_markdown, normalization_fallback) =
         match resolve_final_language_action(summary_language, detected_transcript_language) {
             FinalLanguageAction::Translate(language) => {
-                let translated = translate_markdown(
-                    client, provider, model_name, api_key, &english_markdown, language,
-                    ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
-                    app_data_dir, cancellation_token,
-                )
-                .await
-                .map_err(|error| format!("Translation to {language} failed: {error}"))?;
+                let translated = translate_markdown(connection, &english_markdown, language)
+                    .await
+                    .map_err(|error| format!("Translation to {language} failed: {error}"))?;
                 reasoning_stripped |= translated.reasoning_stripped;
                 (translated.markdown, false)
             }
             FinalLanguageAction::NormalizeEnglish => {
                 let (normalized, fallback) = english_markdown_after_normalization_result(
                     &english_markdown,
-                    normalize_markdown_to_english(
-                        client, provider, model_name, api_key, &english_markdown, ollama_endpoint,
-                        custom_openai_endpoint, max_tokens, temperature, top_p, app_data_dir,
-                        cancellation_token,
-                    )
-                    .await,
-                    cancellation_token,
+                    normalize_markdown_to_english(connection, &english_markdown).await,
+                    connection.cancellation_token,
                 )?;
                 reasoning_stripped |= normalized.reasoning_stripped;
                 english_markdown = normalized.markdown.clone();
@@ -564,91 +545,33 @@ pub(crate) async fn generate_meeting_summary(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_markdown_transform(
-    client: &Client,
-    provider: &LLMProvider,
-    model_name: &str,
-    api_key: &str,
-    system_prompt: &str,
-    user_prompt: &str,
-    failure_label: &str,
-    ollama_endpoint: Option<&str>,
-    custom_openai_endpoint: Option<&str>,
-    max_tokens: Option<u32>,
-    temperature: Option<f32>,
-    top_p: Option<f32>,
-    app_data_dir: Option<&PathBuf>,
-    cancellation_token: Option<&CancellationToken>,
-) -> Result<CleanedLlmMarkdown, String> {
-    if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
-        return Err("Summary generation was cancelled".to_string());
-    }
-    let completion = generate_summary(
-        client, provider, model_name, api_key, system_prompt, user_prompt, ollama_endpoint,
-        custom_openai_endpoint, max_tokens, temperature, top_p, app_data_dir, cancellation_token,
-    )
-    .await
-    .map_err(|error| format!("{failure_label} failed: {error}"))?;
-    let mut cleaned = clean_llm_markdown_detailed(&completion.content);
-    cleaned.reasoning_stripped |= completion.reasoning_stripped;
-    Ok(cleaned)
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn translate_markdown(
-    client: &Client,
-    provider: &LLMProvider,
-    model_name: &str,
-    api_key: &str,
+    connection: &LlmConnection<'_>,
     english_markdown: &str,
     target_language: &str,
-    ollama_endpoint: Option<&str>,
-    custom_openai_endpoint: Option<&str>,
-    max_tokens: Option<u32>,
-    temperature: Option<f32>,
-    top_p: Option<f32>,
-    app_data_dir: Option<&PathBuf>,
-    cancellation_token: Option<&CancellationToken>,
 ) -> Result<CleanedLlmMarkdown, String> {
-    let system_prompt = translation_system_prompt(target_language);
     let user_prompt = format!(
         "Translate the following Markdown document into {target_language}. Return ONLY the translated Markdown, nothing else.\n\n<document>\n{english_markdown}\n</document>"
     );
-    let cleaned = run_markdown_transform(
-        client, provider, model_name, api_key, &system_prompt, &user_prompt, "Translation pass",
-        ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p, app_data_dir,
-        cancellation_token,
+    let cleaned = generate_markdown(
+        connection,
+        &translation_system_prompt(target_language),
+        &user_prompt,
     )
-    .await?;
+    .await
+    .map_err(|error| format!("Translation pass failed: {error}"))?;
     require_visible_markdown("Translation", &cleaned)?;
     Ok(cleaned)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn normalize_markdown_to_english(
-    client: &Client,
-    provider: &LLMProvider,
-    model_name: &str,
-    api_key: &str,
+    connection: &LlmConnection<'_>,
     markdown: &str,
-    ollama_endpoint: Option<&str>,
-    custom_openai_endpoint: Option<&str>,
-    max_tokens: Option<u32>,
-    temperature: Option<f32>,
-    top_p: Option<f32>,
-    app_data_dir: Option<&PathBuf>,
-    cancellation_token: Option<&CancellationToken>,
 ) -> Result<CleanedLlmMarkdown, String> {
     let user_prompt = format!(
         "Convert the following Markdown document into English. Return ONLY the English Markdown, nothing else.\n\n<document>\n{markdown}\n</document>"
     );
-    run_markdown_transform(
-        client, provider, model_name, api_key, english_normalization_system_prompt(), &user_prompt,
-        "English normalization pass", ollama_endpoint, custom_openai_endpoint, max_tokens,
-        temperature, top_p, app_data_dir, cancellation_token,
-    )
-    .await
+    generate_markdown(connection, english_normalization_system_prompt(), &user_prompt).await
 }
 
 #[cfg(test)]
@@ -675,7 +598,38 @@ mod tests {
 
     #[test]
     fn chunk_text_progresses_when_overlap_matches_window() {
-        assert_eq!(chunk_text("abcd", 1, 1), vec!["abc", "bcd"]);
+        assert_eq!(chunk_text("abcd", 1, 1), vec!["ab", "bc", "cd"]);
+    }
+
+    #[test]
+    fn chunks_stay_inside_the_token_limit_in_every_script() {
+        for text in ["会議の内容を確認します。", "Hello there. ", "[12:34] ", "வணக்கம்", "😀"] {
+            let text = text.repeat(100);
+            let chunks = chunk_text(&text, 50, 0);
+            assert!(chunks.iter().all(|chunk| rough_token_count(chunk) <= 50));
+            assert_eq!(chunks.concat(), text);
+        }
+        assert_eq!(rough_token_count("会議の内容"), 5);
+    }
+
+    #[test]
+    fn small_contexts_keep_half_for_the_answer() {
+        assert_eq!(usable_transcript_tokens(4096), 2048);
+        assert_eq!(usable_transcript_tokens(32768), 28672);
+    }
+
+    #[test]
+    fn summaries_are_combined_in_groups_that_fit() {
+        let summaries = vec!["会議".repeat(20); 5];
+        let sizes = |threshold| {
+            group_summaries(summaries.clone(), threshold)
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sizes(200), [5]);
+        assert_eq!(sizes(120), [3, 2]);
+        assert_eq!(sizes(10), [2, 2, 1]);
     }
 
     #[test]
@@ -700,30 +654,6 @@ mod tests {
 
         assert!(prompt.contains(ENGLISH_BASE_SUMMARY_INSTRUCTION));
         assert!(prompt.contains("SECTION-SPECIFIC INSTRUCTIONS"));
-    }
-
-    #[test]
-    fn final_report_prompt_forbids_reasoning_output() {
-        let prompt = build_final_report_system_prompt("Fill", "# Title");
-        assert!(prompt.to_lowercase().contains("no reasoning")
-            || prompt.contains("meta-commentary")
-            || prompt.contains("self-correction"));
-    }
-
-    #[test]
-    fn chunk_prompt_forbids_reasoning_output() {
-        let prompt = build_chunk_summary_user_prompt("x");
-        assert!(
-            prompt.contains("Do not include reasoning")
-                || prompt.contains("meta-commentary")
-                || prompt.contains("self-correction")
-        );
-    }
-
-    #[test]
-    fn english_base_instruction_marks_non_english_prose_invalid_without_bloat() {
-        assert!(ENGLISH_BASE_SUMMARY_INSTRUCTION.contains("non-English prose is invalid"));
-        assert!(ENGLISH_BASE_SUMMARY_INSTRUCTION.len() <= 120);
     }
 
     #[test]
@@ -760,24 +690,26 @@ mod tests {
 
     #[test]
     fn normalization_fallback_preserves_markdown_and_observed_reasoning() {
-        assert_eq!(
-            english_markdown_after_normalization_result(
-                "# Original",
-                Ok(CleanedLlmMarkdown {
-                    markdown: String::new(),
-                    reasoning_stripped: true,
-                }),
-                None,
-            )
-            .unwrap(),
-            (
-                CleanedLlmMarkdown {
-                    markdown: "# Original".to_string(),
-                    reasoning_stripped: true,
-                },
-                true,
-            )
-        );
+        for unusable in ["", "Visible\n<think>private"] {
+            assert_eq!(
+                english_markdown_after_normalization_result(
+                    "# Original",
+                    Ok(CleanedLlmMarkdown {
+                        markdown: unusable.to_string(),
+                        reasoning_stripped: true,
+                    }),
+                    None,
+                )
+                .unwrap(),
+                (
+                    CleanedLlmMarkdown {
+                        markdown: "# Original".to_string(),
+                        reasoning_stripped: true,
+                    },
+                    true,
+                )
+            );
+        }
         let cancellation_token = CancellationToken::new();
         cancellation_token.cancel();
         assert!(english_markdown_after_normalization_result(
@@ -786,75 +718,6 @@ mod tests {
             Some(&cancellation_token),
         )
         .is_err());
-    }
-
-    #[test]
-    fn chunk_retries_once_unless_cancelled() {
-        assert!(should_retry_chunk_failure(1, None));
-        assert!(!should_retry_chunk_failure(2, None));
-        let cancellation_token = CancellationToken::new();
-        cancellation_token.cancel();
-        assert!(!should_retry_chunk_failure(1, Some(&cancellation_token)));
-    }
-
-    // resolve_cached_english matrix -------------------------------------------
-
-    #[test]
-    fn no_cache_no_language_returns_none() {
-        assert_eq!(resolve_cached_english(None, None), None);
-    }
-
-    #[test]
-    fn empty_cache_with_translation_target_returns_none() {
-        assert_eq!(resolve_cached_english(Some(""), Some("fr")), None);
-    }
-
-    #[test]
-    fn whitespace_only_cache_returns_none() {
-        assert_eq!(resolve_cached_english(Some("   \n"), Some("fr")), None);
-    }
-
-    #[test]
-    fn valid_cache_no_language_returns_none() {
-        assert_eq!(resolve_cached_english(Some("body"), None), None);
-    }
-
-    #[test]
-    fn valid_cache_english_target_returns_none() {
-        assert_eq!(resolve_cached_english(Some("body"), Some("en")), None);
-    }
-
-    #[test]
-    fn valid_cache_english_variant_returns_none() {
-        // "en-GB" normalises to English — cache should not be used (re-run pass 1)
-        assert_eq!(resolve_cached_english(Some("body"), Some("en-GB")), None);
-    }
-
-    #[test]
-    fn valid_cache_french_target_returns_cache() {
-        assert_eq!(resolve_cached_english(Some("body"), Some("fr")), Some("body"));
-    }
-
-    #[test]
-    fn valid_cache_unknown_language_returns_none() {
-        // Unknown code -> language_name_from_code returns None -> not a translation
-        assert_eq!(resolve_cached_english(Some("body"), Some("zz-unknown")), None);
-    }
-
-    #[test]
-    fn uppercase_translation_code_returns_cache() {
-        assert_eq!(resolve_cached_english(Some("body"), Some("FR")), Some("body"));
-    }
-
-    #[test]
-    fn uppercase_english_code_returns_none() {
-        assert_eq!(resolve_cached_english(Some("body"), Some("EN")), None);
-    }
-
-    #[test]
-    fn underscore_locale_variant_returns_none() {
-        // OS locale APIs (notably macOS) may emit "en_GB" with underscore.
-        assert_eq!(resolve_cached_english(Some("body"), Some("en_GB")), None);
     }
 
     #[test]

@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'b
 import { useEffect } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import type { SummaryProcessResponse } from '../../src/types';
+import { installFakeTimers } from '../helpers/fake-timers';
 
 const originalCore = { ...await import('@tauri-apps/api/core') };
 const originalPreferences = { ...await import('../../src/lib/summary-language-preferences') };
@@ -80,36 +81,21 @@ mock.module('../../src/app/meeting-details/page-content', () => ({ default: Summ
 const { default: MeetingDetails } = await import('../../src/app/meeting-details/page');
 
 let renderer: ReactTestRenderer | undefined;
-const timers = new Map<number, () => Promise<void>>();
-let nextTimer = 0;
-const realSetInterval = globalThis.setInterval;
-const realClearInterval = globalThis.clearInterval;
-const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+let fakeTimers: ReturnType<typeof installFakeTimers>;
 beforeEach(() => {
-  Object.defineProperty(globalThis, 'document', {
-    configurable: true,
-    value: Object.assign(new EventTarget(), { visibilityState: 'visible' }),
-  });
+  fakeTimers = installFakeTimers();
   selectedMeeting = 'meeting-a';
   readMetadata = async id => metadata(id);
   readTranscripts = async () => transcriptPage;
   savedSummary = { meeting_id: selectedMeeting, status: 'pending', start: 'attempt-a', end: null, data: null, error: null, meetingName: 'Meeting A' };
-  mounts = 0; timers.clear(); invoke.mockClear(); notify.mockClear();
+  mounts = 0; invoke.mockClear(); notify.mockClear();
   confirmReplacement.mockReset();
   confirmReplacement.mockResolvedValue(false);
-  globalThis.setInterval = ((callback: () => Promise<void>) => {
-    const id = ++nextTimer; timers.set(id, callback); return id;
-  }) as typeof setInterval;
-  globalThis.clearInterval = ((id: number) => { timers.delete(id); }) as typeof clearInterval;
-
 });
 afterEach(async () => {
   if (renderer) await act(async () => renderer!.unmount());
   renderer = undefined;
-  globalThis.setInterval = realSetInterval;
-  globalThis.clearInterval = realClearInterval;
-  if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
-  else Reflect.deleteProperty(globalThis, 'document');
+  fakeTimers.restore();
 });
 async function show() {
   await act(async () => {
@@ -118,7 +104,7 @@ async function show() {
   });
 }
 async function tick() {
-  await act(async () => { for (const callback of [...timers.values()]) await callback(); });
+  await act(async () => { for (const callback of [...fakeTimers.timers.values()]) await callback(); });
 }
 const text = () => JSON.stringify(renderer!.toJSON());
 async function complete(text: string, attempt: string) {
@@ -175,13 +161,13 @@ describe('meeting route transcript refresh', () => {
     const finishRefresh = deferMetadata();
     await act(async () => { void refresh(); });
     expect(text()).toContain('Summary B');
-    expect(timers.size).toBe(0);
+    expect(fakeTimers.timers.size).toBe(0);
     expect(mounts).toBe(1);
     await finishRefresh();
     await tick();
     expect(summaryState.summaryStatus).toBe('completed');
     expect(text()).toContain('Summary B');
-    expect(timers.size).toBe(0);
+    expect(fakeTimers.timers.size).toBe(0);
     expect(mounts).toBe(1);
   });
 
@@ -189,17 +175,17 @@ describe('meeting route transcript refresh', () => {
     await show();
     await complete('Summary A', 'attempt-a');
     await act(async () => { await summaryState.handleRegenerateSummary(); });
-    const currentTimer = [...timers.keys()][0];
+    const currentTimer = [...fakeTimers.timers.keys()][0];
     const finishRefresh = deferMetadata();
     await act(async () => { void refresh(); });
-    expect([...timers.keys()]).toEqual([currentTimer]);
+    expect([...fakeTimers.timers.keys()]).toEqual([currentTimer]);
     expect(summaryState.summaryStatus).toBe('regenerating');
     await finishRefresh();
-    expect([...timers.keys()]).toEqual([currentTimer]);
+    expect([...fakeTimers.timers.keys()]).toEqual([currentTimer]);
     expect(summaryState.summaryStatus).toBe('regenerating');
     await act(async () => { await summaryState.handleStopGeneration(); });
     expect(invoke.mock.calls.find(([command]) => command === 'api_cancel_summary')?.[1]?.processId).toBe('attempt-b');
-    expect(timers.size).toBe(0);
+    expect(fakeTimers.timers.size).toBe(0);
   });
   test('legacy edits require confirmation and a successful save clears their dirty state', async () => {
     savedSummary = { ...savedSummary, status: 'completed', data: { Agenda: { title: 'Agenda', blocks: [{ id: 'a', type: 'paragraph', color: 'default', content: 'Original legacy notes' }] } } };
@@ -249,6 +235,31 @@ describe('meeting route transcript refresh', () => {
     await act(async () => { await summaryState.handleRegenerateSummary(); });
     expect(confirmReplacement).toHaveBeenCalledTimes(1);
     expect(invoke.mock.calls.filter(([command]) => command === 'api_process_transcript')).toHaveLength(1);
+  });
+
+  test('saving via BlockNote editor does not trigger a duplicate legacy summary save', async () => {
+    savedSummary = { ...savedSummary, status: 'completed', data: { markdown: 'Original markdown' } };
+    await show();
+    const blockNoteSave = mock(async () => {});
+    (meetingData.blockNoteSummaryRef as any).current = { isDirty: true, saveSummary: blockNoteSave };
+    invoke.mockClear();
+    await act(async () => { await meetingData.saveAllChanges(); });
+    expect(blockNoteSave).toHaveBeenCalledTimes(1);
+    expect(invoke.mock.calls.filter(([command]) => command === 'api_save_meeting_summary')).toHaveLength(0);
+    expect(meetingData.isSummaryDirty).toBe(false);
+  });
+
+  test('saving a legacy edit preserves the edited content on a subsequent save', async () => {
+    savedSummary = { ...savedSummary, status: 'completed', data: legacySummary('Original legacy notes') };
+    await show();
+    const edited = legacySummary('Edited legacy notes');
+    invoke.mockClear();
+    await act(async () => { await meetingData.handleSaveSummary(edited); });
+    expect(text()).toContain('Edited legacy notes');
+    await act(async () => { await meetingData.saveAllChanges(); });
+    const saveCalls = invoke.mock.calls.filter(([command]) => command === 'api_save_meeting_summary');
+    expect(saveCalls).toHaveLength(2);
+    expect(JSON.stringify(saveCalls[1][1])).toContain('Edited legacy notes');
   });
 
 });

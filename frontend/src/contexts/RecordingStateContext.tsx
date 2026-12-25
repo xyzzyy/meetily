@@ -12,38 +12,28 @@ import { resolveDeviceLabel } from '@/lib/audioDevices';
  * that automatically syncs with the Rust backend, solving:
  * 1. Page refresh desync (backend recording but UI shows stopped)
  * 2. Pause state visibility across components
- * 3. Comprehensive state for future features (reconnection, etc.)
  */
 
-// Recording lifecycle status enum
 export enum RecordingStatus {
-  IDLE = 'idle',                          // Not recording
-  STARTING = 'starting',                  // Initiating recording
-  RECORDING = 'recording',                // Active recording
-  STOPPING = 'stopping',                  // Stop initiated, waiting for backend
-  PROCESSING_TRANSCRIPTS = 'processing',  // Transcription completion wait
-  SAVING = 'saving',                      // Saving to database
-  COMPLETED = 'completed',                // Successfully saved
-  ERROR = 'error'                         // Error occurred
+  IDLE = 'idle',
+  STARTING = 'starting',
+  RECORDING = 'recording',
+  STOPPING = 'stopping',
+  PROCESSING_TRANSCRIPTS = 'processing',
+  SAVING = 'saving',
+  COMPLETED = 'completed',
+  ERROR = 'error'
 }
 
 interface RecordingState {
-  isRecording: boolean;           // Is a recording session active
-  isPaused: boolean;              // Is the recording paused
-  isActive: boolean;              // Is actively recording (recording && !paused)
-  recordingDuration: number | null;  // Total duration including pauses
-  activeDuration: number | null;     // Active recording time (excluding pauses)
-
-  // NEW: Lifecycle status
+  isRecording: boolean;
+  isPaused: boolean;
+  activeDuration: number | null;
   status: RecordingStatus;
-  statusMessage?: string;  // Optional message for current status
 }
 
 interface RecordingStateContextType extends RecordingState {
-  // NEW: Setters for status management
-  setStatus: (status: RecordingStatus, message?: string) => void;
-
-  // Computed helpers (derived from status)
+  setStatus: (status: RecordingStatus) => void;
   isStopping: boolean;
   isProcessing: boolean;
   isSaving: boolean;
@@ -64,39 +54,40 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   const [state, setState] = useState<RecordingState>({
     isRecording: false,
     isPaused: false,
-    isActive: false,
-    recordingDuration: null,
     activeDuration: null,
-    status: RecordingStatus.IDLE,  // NEW: Initialize with IDLE status
-    statusMessage: undefined,       // NEW: No message initially
+    status: RecordingStatus.IDLE,
   });
 
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const lifecycleVersionRef = useRef(0);
   const pauseVersionRef = useRef(0);
+  const cancelledRef = useRef(false);
 
   // Stable status setter: avoids recreating context value on every state transition.
-  const setStatus = useCallback((status: RecordingStatus, message?: string) => {
-    setState(prev => {
-      if (prev.status === status && prev.statusMessage === message) return prev;
-      console.log(`[RecordingState] Status: ${prev.status} → ${status}`, message || '');
-      return {
-        ...prev,
-        status,
-        statusMessage: message,
-      };
-    });
+  const setStatus = useCallback((status: RecordingStatus) => {
+    setState(prev => (prev.status === status ? prev : { ...prev, status }));
   }, []);
 
-  /**
-   * Sync recording state with backend
-   * Called on mount (fixes refresh desync) and periodically while recording
-   */
+  const stopPolling = () => {
+    if (pollingIntervalRef.current) {
+      clearInterval(pollingIntervalRef.current);
+      pollingIntervalRef.current = null;
+    }
+  };
+
+  const startPolling = () => {
+    if (pollingIntervalRef.current) {
+      clearInterval(pollingIntervalRef.current);
+    }
+    pollingIntervalRef.current = setInterval(syncWithBackend, 15000);
+  };
+
   const syncWithBackend = async () => {
     const version = lifecycleVersionRef.current;
     const pauseVersion = pauseVersionRef.current;
     try {
       const backendState = await recordingService.getRecordingState();
+      if (cancelledRef.current) return;
 
       setState(prev => {
         // Start and stop events invalidate a snapshot for the whole session.
@@ -105,14 +96,9 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         // controls after a refresh. Keep the newer pause state instead.
         const pauseChanged = pauseVersion !== pauseVersionRef.current;
         const nextPaused = pauseChanged ? prev.isPaused : backendState.is_paused;
-        const nextActive = pauseChanged
-          ? backendState.is_recording && !prev.isPaused
-          : backendState.is_active;
         if (
           prev.isRecording === backendState.is_recording &&
           prev.isPaused === nextPaused &&
-          prev.isActive === nextActive &&
-          prev.recordingDuration === backendState.recording_duration &&
           prev.activeDuration === backendState.active_duration
         ) {
           return prev;
@@ -121,39 +107,20 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
           ...prev,
           isRecording: backendState.is_recording,
           isPaused: nextPaused,
-          isActive: nextActive,
-          recordingDuration: backendState.recording_duration,
           activeDuration: backendState.active_duration,
         };
       });
 
-      console.log('[RecordingStateContext] Synced with backend:', backendState);
+      // Keep the timer ticking after a mid-recording reload, not only after recording-started.
+      if (version === lifecycleVersionRef.current) {
+        if (backendState.is_recording && !pollingIntervalRef.current) {
+          startPolling();
+        } else if (!backendState.is_recording && pollingIntervalRef.current) {
+          stopPolling();
+        }
+      }
     } catch (error) {
       console.error('[RecordingStateContext] Failed to sync with backend:', error);
-      // Don't update state on error - keep current state
-    }
-  };
-
-  /**
-   * Start polling backend state (called when recording starts)
-   */
-  const startPolling = () => {
-    if (pollingIntervalRef.current) {
-      clearInterval(pollingIntervalRef.current);
-    }
-
-    console.log('[RecordingStateContext] Starting drift-sync polling (15s interval)');
-    pollingIntervalRef.current = setInterval(syncWithBackend, 15000);
-  };
-
-  /**
-   * Stop polling backend state (called when recording stops)
-   */
-  const stopPolling = () => {
-    if (pollingIntervalRef.current) {
-      console.log('[RecordingStateContext] Stopping state polling');
-      clearInterval(pollingIntervalRef.current);
-      pollingIntervalRef.current = null;
     }
   };
 
@@ -164,10 +131,10 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
 
   useEffect(() => {
     // Do not leak a listener when cleanup runs before its registration resolves.
-    let cancelled = false;
+    cancelledRef.current = false;
     const unsubscribers: (() => void)[] = [];
     const register = (promise: Promise<() => void>) =>
-      promise.then(fn => { if (cancelled) fn(); else unsubscribers.push(fn); });
+      promise.then(fn => { if (cancelledRef.current) fn(); else unsubscribers.push(fn); });
 
     const setup = async () => {
       try {
@@ -178,8 +145,6 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
               ...prev,
               isRecording: true,
               isPaused: false,
-              isActive: true,
-              recordingDuration: 0,
               activeDuration: 0,
               status: RecordingStatus.RECORDING,
             }));
@@ -188,13 +153,13 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
           register(recordingService.onRecordingStarting(() => {
             setState(prev => prev.status === RecordingStatus.RECORDING
               ? prev
-              : { ...prev, status: RecordingStatus.STARTING, statusMessage: 'Starting recording...' });
+              : { ...prev, status: RecordingStatus.STARTING });
           })),
           register(listen<{ stage: string }>('recording-shutdown-progress', ({ payload }) => {
             if (payload.stage !== 'stopping_audio') return;
             setState(prev => (prev.status === RecordingStatus.RECORDING ||
               (prev.status === RecordingStatus.IDLE && prev.isRecording))
-              ? { ...prev, status: RecordingStatus.STOPPING, statusMessage: 'Stopping recording...' }
+              ? { ...prev, status: RecordingStatus.STOPPING }
               : prev);
           })),
           register(recordingService.onRecordingStopped((payload) => {
@@ -209,11 +174,8 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
               return {
                 ...prev,
                 status: payload.save_error ? RecordingStatus.ERROR : newStatus,
-                statusMessage: payload.save_error || (newStatus === RecordingStatus.STOPPING ? 'Stopping recording...' : prev.statusMessage),
                 isRecording: false,
                 isPaused: false,
-                isActive: false,
-                recordingDuration: null,
                 activeDuration: null,
               };
             });
@@ -221,14 +183,14 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
           })),
           register(recordingService.onRecordingPaused(() => {
             pauseVersionRef.current++;
-            setState(prev => ({ ...prev, isPaused: true, isActive: false }));
+            setState(prev => ({ ...prev, isPaused: true }));
           })),
           register(recordingService.onRecordingResumed(() => {
             pauseVersionRef.current++;
-            setState(prev => ({ ...prev, isPaused: false, isActive: true }));
+            setState(prev => ({ ...prev, isPaused: false }));
           })),
           register(listen<{ error: boolean; message: string }>('linux-audio-notice', ({ payload }) => {
-            if (cancelled) return;
+            if (cancelledRef.current) return;
             if (payload.error) toast.error(payload.message, { duration: 8000 });
             else toast.info(payload.message, { duration: 6000 });
           })),
@@ -271,13 +233,12 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     void syncWithBackend();
 
     return () => {
-      cancelled = true;
+      cancelledRef.current = true;
       unsubscribers.forEach(unsub => unsub());
       stopPolling();
     };
   }, []);
 
-  // NEW: Computed helpers from status
   const contextValue = useMemo(() => ({
     ...state,
     setStatus,

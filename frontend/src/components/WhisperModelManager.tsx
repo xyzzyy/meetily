@@ -26,14 +26,12 @@ import {
 interface ModelManagerProps {
   selectedModel?: string;
   onModelSelect?: (modelName: string) => void;
-  className?: string;
   autoSave?: boolean;
 }
 
 export function ModelManager({
   selectedModel,
   onModelSelect,
-  className = '',
   autoSave = false
 }: ModelManagerProps) {
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -135,9 +133,10 @@ export function ModelManager({
         setInitialized(true);
       } catch (err) {
         console.error('Failed to initialize Whisper:', err);
-        setError(err instanceof Error ? err.message : 'Failed to load models');
+        const msg = errorMessage(err);
+        setError(msg || 'Failed to load models');
         toast.error('Failed to load transcription models', {
-          description: err instanceof Error ? err.message : 'Unknown error',
+          description: msg || 'Unknown error',
           duration: 5000
         });
       } finally {
@@ -148,17 +147,14 @@ export function ModelManager({
     initializeModels();
   }, [initialized, selectedModel, onModelSelect]);
 
-  // Set up event listeners for download progress
   useEffect(() => {
+    let disposed = false;
     let unlistenProgress: (() => void) | null = null;
     let unlistenComplete: (() => void) | null = null;
     let unlistenError: (() => void) | null = null;
 
     const setupListeners = async () => {
-      console.log('[ModelManager] Setting up event listeners...');
-
-      // Download progress with throttling
-      unlistenProgress = await listen<{ modelName: string; progress: number }>(
+      const progressUnlisten = await listen<{ modelName: string; progress: number }>(
         'model-download-progress',
         (event) => {
           const { modelName, progress } = event.payload;
@@ -171,7 +167,6 @@ export function ModelManager({
             Math.abs(progress - throttleData.progress) >= 5;
 
           if (shouldUpdate) {
-            console.log(`[ModelManager] Progress update for ${modelName}: ${progress}%`);
             progressThrottleRef.current.set(modelName, { progress, timestamp: now });
 
             setModels(prevModels =>
@@ -184,9 +179,10 @@ export function ModelManager({
           }
         }
       );
+      if (disposed) { progressUnlisten(); return; }
+      unlistenProgress = progressUnlisten;
 
-      // Download complete
-      unlistenComplete = await listen<{ modelName: string }>(
+      const completeUnlisten = await listen<{ modelName: string }>(
         'model-download-complete',
         (event) => {
           const { modelName } = event.payload;
@@ -208,7 +204,6 @@ export function ModelManager({
             return newSet;
           });
 
-          // Clean up throttle data
           progressThrottleRef.current.delete(modelName);
 
           // Keep the saved model until the user chooses the new one.
@@ -218,9 +213,10 @@ export function ModelManager({
           });
         }
       );
+      if (disposed) { completeUnlisten(); return; }
+      unlistenComplete = completeUnlisten;
 
-      // Download error
-      unlistenError = await listen<{ modelName: string; error: string }>(
+      const errorUnlisten = await listen<{ modelName: string; error: string }>(
         'model-download-error',
         (event) => {
           const { modelName, error } = event.payload;
@@ -242,7 +238,6 @@ export function ModelManager({
             return newSet;
           });
 
-          // Clean up throttle data
           progressThrottleRef.current.delete(modelName);
 
           toast.error(`Failed to download ${displayName}`, {
@@ -255,12 +250,14 @@ export function ModelManager({
           });
         }
       );
+      if (disposed) { errorUnlisten(); return; }
+      unlistenError = errorUnlisten;
     };
 
     setupListeners();
 
     return () => {
-      console.log('[ModelManager] Cleaning up event listeners...');
+      disposed = true;
       if (unlistenProgress) unlistenProgress();
       if (unlistenComplete) unlistenComplete();
       if (unlistenError) unlistenError();
@@ -270,7 +267,7 @@ export function ModelManager({
       cancellationReconcileTimersRef.current.clear();
       cancellationReconciliationModelsRef.current.clear();
     };
-  }, []); // Empty dependency array - listeners use refs for stable callbacks
+  }, []);
 
   const cancelDownload = async (modelName: string) => {
     const displayName = getDisplayName(modelName);
@@ -292,7 +289,7 @@ export function ModelManager({
     } catch (err) {
       console.error('Failed to cancel download:', err);
       toast.error('Failed to cancel download', {
-        description: err instanceof Error ? err.message : 'Unknown error',
+        description: errorMessage(err) || 'Unknown error',
         duration: 4000
       });
     }
@@ -367,7 +364,7 @@ export function ModelManager({
     } catch (err) {
       console.error('Failed to delete model:', err);
       toast.error(`Failed to delete ${displayName}`, {
-        description: err instanceof Error ? err.message : 'Delete failed',
+        description: errorMessage(err) || 'Delete failed',
         duration: 4000
       });
     } finally {
@@ -376,11 +373,11 @@ export function ModelManager({
   };
 
   if (loading) {
-    return <div className={className}><ModelListSkeleton rows={3} /></div>;
+    return <ModelListSkeleton rows={3} />;
   }
 
   if (error) {
-    return <div className={className}><ModelListError message={error} /></div>;
+    return <ModelListError message={error} />;
   }
 
   const basicModels = models.filter(m => BASIC_MODEL_NAMES.includes(m.name))
@@ -412,7 +409,7 @@ export function ModelManager({
   );
 
   return (
-    <div className={`space-y-3 ${className}`}>
+    <div className="space-y-3">
       <div className="space-y-3">
         {basicModels.map(renderCard)}
       </div>

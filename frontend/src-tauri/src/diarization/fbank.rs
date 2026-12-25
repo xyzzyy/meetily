@@ -117,7 +117,6 @@ impl FbankComputer {
                 *s *= w;
             }
 
-            // realfft requires a fresh scratch-free call; process ignores prior content
             if self.fft.process(&mut frame, &mut spectrum).is_err() {
                 continue;
             }

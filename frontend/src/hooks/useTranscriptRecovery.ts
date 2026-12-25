@@ -1,10 +1,3 @@
-/**
- * useTranscriptRecovery Hook
- *
- * Orchestrates transcript recovery operations for interrupted meetings.
- * Provides functionality to detect, preview, and recover meetings from IndexedDB.
- */
-
 import { useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { indexedDBService, MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
@@ -13,10 +6,8 @@ import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-pref
 import { toast } from 'sonner';
 
 interface AudioRecoveryStatus {
-  status: string; // "success" | "partial" | "failed" | "none"
+  status: string; // "success" | "failed" | "none"
   chunk_count: number;
-  estimated_duration_seconds: number;
-  audio_file_path?: string;
   message: string;
 }
 
@@ -35,9 +26,6 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   const [isLoading, setIsLoading] = useState(false);
   const [isRecovering, setIsRecovering] = useState(false);
 
-  /**
-   * Check for recoverable meetings in IndexedDB
-   */
   const checkForRecoverableTranscripts = useCallback(async () => {
     setIsLoading(true);
     try {
@@ -79,7 +67,6 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         })
       );
 
-
       setRecoverableMeetings(meetingsWithAudioStatus);
     } catch (error) {
       console.error('Failed to check for recoverable transcripts:', error);
@@ -89,24 +76,15 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
     }
   }, []);
 
-  /**
-   * Load transcripts for preview
-   */
   const loadMeetingTranscripts = useCallback(async (meetingId: string): Promise<StoredTranscript[]> => {
     try {
-      const transcripts = await indexedDBService.getTranscripts(meetingId);
-      // Sort by sequence ID
-      transcripts.sort((a, b) => (a.sequenceId || 0) - (b.sequenceId || 0));
-      return transcripts;
+      return await indexedDBService.getTranscripts(meetingId);
     } catch (error) {
       console.error('Failed to load meeting transcripts:', error);
       return [];
     }
   }, []);
 
-  /**
-   * Recover a meeting from IndexedDB
-   */
   const recoverMeeting = useCallback(async (meetingId: string): Promise<{ success: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string }> => {
     setIsRecovering(true);
     try {
@@ -132,14 +110,13 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         try {
           audioRecoveryStatus = await invoke<AudioRecoveryStatus>(
             'recover_audio_from_checkpoints',
-            { meetingFolder: folderPath, sampleRate: 48000 }
+            { meetingFolder: folderPath }
           );
         } catch (error) {
           console.error('Audio recovery failed:', error);
           audioRecoveryStatus = {
             status: 'failed',
             chunk_count: 0,
-            estimated_duration_seconds: 0,
             message: error instanceof Error ? error.message : 'Unknown error'
           };
         }
@@ -147,7 +124,6 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         audioRecoveryStatus = {
           status: 'none',
           chunk_count: 0,
-          estimated_duration_seconds: 0,
           message: 'No folder path available'
         };
       }
@@ -197,7 +173,6 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       // 7. Mark as saved in IndexedDB
       await indexedDBService.markMeetingSaved(meetingId);
 
-
       // 8. Clean up checkpoint files only after audio recovery succeeded
       if (folderPath && audioRecoveryStatus?.status === 'success') {
         try {
@@ -224,9 +199,6 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
     }
   }, [loadMeetingTranscripts]);
 
-  /**
-   * Delete a recoverable meeting
-   */
   const deleteRecoverableMeeting = useCallback(async (meetingId: string): Promise<void> => {
     try {
       await indexedDBService.deleteMeeting(meetingId);

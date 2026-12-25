@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const { copyFileSync, existsSync, mkdirSync } = require('fs');
+const { copyFileSync, existsSync, mkdirSync, readFileSync } = require('fs');
 const { execFileSync } = require('child_process');
 const os = require('os');
 const path = require('path');
@@ -30,8 +30,10 @@ const destination = path.join(
   `funasr-helper-${target}${extension}`
 );
 
-if (existsSync(destination) && process.env.MEETILY_FORCE_FUNASR_BUILD !== '1') {
-  console.log(`FUN-ASR sidecar already exists: ${destination}`);
+// CI stages the helper (built earlier or restored from a cache keyed on its
+// source) before Tauri runs. Local runs let CMake rebuild what changed.
+if (process.env.CI && existsSync(destination)) {
+  console.log(`Using the staged FUN-ASR sidecar: ${destination}`);
   process.exit(0);
 }
 
@@ -67,5 +69,10 @@ const binary = candidates.find(existsSync);
 if (!binary) {
   throw new Error(`FUN-ASR helper build succeeded but no binary was found in ${buildDir}`);
 }
-copyFileSync(binary, destination);
-console.log(`Copied FUN-ASR sidecar to ${destination}`);
+// Copy only when the binary changed, so an unchanged helper keeps its timestamp.
+if (!existsSync(destination) || !readFileSync(binary).equals(readFileSync(destination))) {
+  copyFileSync(binary, destination);
+  console.log(`Copied FUN-ASR sidecar to ${destination}`);
+} else {
+  console.log(`FUN-ASR sidecar is up to date: ${destination}`);
+}

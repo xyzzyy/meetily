@@ -1,16 +1,9 @@
-// ============================================================================
-// FFmpeg Binary Bundling
-// ============================================================================
-// Download and bundle FFmpeg binaries at build-time to eliminate runtime download delays
-
 /// Download and bundle FFmpeg binary for current target platform
 /// Checks cache first, downloads only if missing or corrupted
 pub fn ensure_ffmpeg_binary() {
     let target = std::env::var("TARGET")
         .or_else(|_| std::env::var("HOST"))
         .expect("Neither TARGET nor HOST environment variable set");
-
-    println!("cargo:warning=🎬 Checking FFmpeg binary for target: {}", target);
 
     let binary_name = if target.contains("windows") {
         format!("ffmpeg-{}.exe", target)
@@ -25,7 +18,6 @@ pub fn ensure_ffmpeg_binary() {
 
     // Cache check: Skip download if binary exists and works
     if binary_path.exists() {
-        println!("cargo:warning=🔍 Found cached FFmpeg binary: {}", binary_name);
         if verify_ffmpeg_binary(&binary_path) {
             println!("cargo:warning=✅ FFmpeg binary already cached and verified: {}", binary_name);
             return;
@@ -37,7 +29,6 @@ pub fn ensure_ffmpeg_binary() {
 
     println!("cargo:warning=📥 FFmpeg binary not found, downloading for {}", target);
 
-    // Create binaries directory if it doesn't exist
     if !binaries_dir.exists() {
         std::fs::create_dir_all(&binaries_dir)
             .expect("Failed to create binaries directory");
@@ -66,8 +57,6 @@ fn download_and_extract_ffmpeg(
 ) -> Result<(), String> {
     use std::io::Write;
 
-    println!("cargo:warning=🌐 Fetching FFmpeg download URL for {}", target);
-
     // Get platform-specific download URL
     let url = get_ffmpeg_url_for_target(target)?;
 
@@ -88,9 +77,6 @@ fn download_and_extract_ffmpeg(
         return Err(format!("HTTP error: {}", response.status()));
     }
 
-    let total_size = response.content_length().unwrap_or(0);
-    println!("cargo:warning=📦 Download size: {:.1} MB", total_size as f64 / 1_048_576.0);
-
     // Download to temp file
     let temp_dir = std::env::temp_dir();
     let archive_filename = url.split('/').last().unwrap_or("ffmpeg-archive");
@@ -107,25 +93,18 @@ fn download_and_extract_ffmpeg(
             .map_err(|e| format!("Failed to write archive: {}", e))?;
     }
 
-    println!("cargo:warning=📦 Downloaded to: {:?}", archive_path);
-    println!("cargo:warning=📂 Extracting FFmpeg binary...");
-
     // Extract binary (platform-specific)
     extract_ffmpeg_from_archive(&archive_path, target, output_path)?;
 
     // Cleanup archive
     let _ = std::fs::remove_file(&archive_path);
 
-    println!("cargo:warning=✨ Extraction complete");
-
     Ok(())
 }
 
 /// Get FFmpeg download URL for specific target triple
 fn get_ffmpeg_url_for_target(target: &str) -> Result<String, String> {
-    // Platform-specific URLs
     let url = if target.contains("windows") {
-        // Windows
         "https://github.com/Zackriya-Solutions/ffmpeg-binaries/releases/download/0.0.1/ffmpeg-8.0.1-essentials_build.zip"
     } else if target.contains("apple") {
         if target.contains("aarch64") {
@@ -158,7 +137,6 @@ fn extract_ffmpeg_from_archive(
 ) -> Result<(), String> {
     let extract_dir = std::env::temp_dir().join(format!("ffmpeg-extract-{}", target));
 
-    // Clean old extraction directory
     let _ = std::fs::remove_dir_all(&extract_dir);
     std::fs::create_dir_all(&extract_dir)
         .map_err(|e| format!("Failed to create extract dir: {}", e))?;
@@ -177,9 +155,6 @@ fn extract_ffmpeg_from_archive(
     // Find extracted FFmpeg binary (platform-specific locations)
     let ffmpeg_binary = find_ffmpeg_in_extracted_dir(&extract_dir, target)?;
 
-    println!("cargo:warning=📋 Found FFmpeg at: {:?}", ffmpeg_binary);
-
-    // Copy to target location
     std::fs::copy(&ffmpeg_binary, output_path)
         .map_err(|e| format!("Failed to copy binary to binaries/: {}", e))?;
 
@@ -193,10 +168,8 @@ fn extract_ffmpeg_from_archive(
         perms.set_mode(0o755); // rwxr-xr-x
         std::fs::set_permissions(output_path, perms)
             .map_err(|e| format!("Failed to set executable permissions: {}", e))?;
-        println!("cargo:warning=🔐 Set executable permissions");
     }
 
-    // Cleanup extraction directory
     let _ = std::fs::remove_dir_all(&extract_dir);
 
     Ok(())
@@ -230,11 +203,9 @@ fn extract_zip(
         };
 
         if file.is_dir() {
-            // Directory
             std::fs::create_dir_all(&outpath)
                 .map_err(|e| format!("Failed to create directory: {}", e))?;
         } else {
-            // File
             if let Some(parent) = outpath.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("Failed to create parent directory: {}", e))?;
@@ -269,10 +240,8 @@ fn extract_tar_xz(
     let file = std::fs::File::open(archive_path)
         .map_err(|e| format!("Failed to open TAR.XZ: {}", e))?;
 
-    // Decompress XZ
     let decompressor = xz2::read::XzDecoder::new(file);
 
-    // Extract TAR
     let mut archive = tar::Archive::new(decompressor);
     archive.unpack(extract_dir)
         .map_err(|e| format!("Failed to extract TAR: {}", e))?;
@@ -335,17 +304,7 @@ fn verify_ffmpeg_binary(path: &std::path::PathBuf) -> bool {
         .arg("-version")
         .output()
     {
-        Ok(output) => {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                if let Some(version_line) = stdout.lines().next() {
-                    println!("cargo:warning=✅ FFmpeg verification passed: {}", version_line);
-                }
-                true
-            } else {
-                false
-            }
-        }
+        Ok(output) => output.status.success(),
         Err(_) => false,
     }
 }

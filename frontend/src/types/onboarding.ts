@@ -1,5 +1,3 @@
-export type OnboardingStep = 1 | 2 | 3 | 4;
-
 export type PermissionStatus = 'checking' | 'not_determined' | 'authorized' | 'denied' | 'unverified';
 
 export interface OnboardingPermissions {
@@ -33,9 +31,4 @@ export interface PermissionRowProps {
   disabled?: boolean;
   onAction: () => void;
   onRetry?: () => void;
-}
-
-export interface StatusIndicatorProps {
-  status: 'idle' | 'checking' | 'success' | 'error';
-  size?: 'sm' | 'md' | 'lg';
 }

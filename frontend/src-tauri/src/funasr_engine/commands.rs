@@ -50,16 +50,6 @@ pub async fn funasr_get_available_models() -> Result<Vec<ModelInfo>, String> {
 }
 
 #[tauri::command]
-pub async fn funasr_get_current_model() -> Result<Option<String>, String> {
-    Ok(engine()?.get_current_model().await)
-}
-
-#[tauri::command]
-pub async fn funasr_is_model_loaded() -> Result<bool, String> {
-    Ok(engine()?.is_model_loaded().await)
-}
-
-#[tauri::command]
 pub async fn funasr_has_available_models() -> Result<bool, String> {
     Ok(engine()?
         .discover_models()
@@ -68,47 +58,9 @@ pub async fn funasr_has_available_models() -> Result<bool, String> {
         .any(|model| matches!(model.status, ModelStatus::Available)))
 }
 
-#[tauri::command]
-pub async fn funasr_load_model<R: Runtime>(
-    app: AppHandle<R>,
-    model_name: String,
-) -> Result<(), String> {
-    app.emit(
-        "funasr-model-loading-started",
-        serde_json::json!({ "modelName": model_name }),
-    )
-    .ok();
-    let result = engine()?
-        .load_model(&model_name)
-        .await
-        .map_err(|error| error.to_string());
-    match &result {
-        Ok(()) => {
-            app.emit(
-                "funasr-model-loading-completed",
-                serde_json::json!({ "modelName": model_name }),
-            )
-            .ok();
-        }
-        Err(error) => {
-            app.emit(
-                "funasr-model-loading-failed",
-                serde_json::json!({ "modelName": model_name, "error": error }),
-            )
-            .ok();
-        }
-    }
-    result
-}
-
-#[tauri::command]
+/// Stops the recording engine's helper. True means a model was loaded.
 pub async fn funasr_unload_model() -> Result<bool, String> {
     Ok(engine()?.unload_model().await)
-}
-
-#[tauri::command]
-pub async fn funasr_validate_model_ready<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
-    validate_model_ready_with_config(&app).await
 }
 
 /// Require an explicit saved FUN-ASR selection. A missing model or settings
@@ -134,7 +86,7 @@ pub async fn validate_model_ready_with_config<R: Runtime>(
     funasr_init().await?;
     let engine = engine()?;
     let selected = configured_funasr_model(
-        crate::api::api::api_get_transcript_config(app.clone(), app.state(), None).await,
+        crate::api::api::api_get_transcript_config(app.state()).await,
     )?;
     engine
         .load_selected_model(&selected)
@@ -153,11 +105,6 @@ pub(crate) fn batch_engine() -> Result<Arc<FunAsrEngine>, String> {
 }
 
 #[tauri::command]
-pub async fn funasr_get_models_directory() -> Result<String, String> {
-    Ok(engine()?.owned_directory().to_string_lossy().to_string())
-}
-
-#[tauri::command]
 pub async fn funasr_download_model<R: Runtime>(
     app: AppHandle<R>,
     model_name: String,
@@ -173,8 +120,6 @@ pub async fn funasr_download_model<R: Runtime>(
                     "progress": progress.percent,
                     "downloaded_bytes": progress.downloaded_bytes,
                     "total_bytes": progress.total_bytes,
-                    "downloaded_mb": progress.downloaded_mb,
-                    "total_mb": progress.total_mb,
                     "speed_mbps": progress.speed_mbps,
                     "status": "downloading"
                 }),
@@ -225,29 +170,21 @@ pub async fn funasr_cancel_download(model_name: String) -> Result<bool, String> 
 
 #[tauri::command]
 pub async fn funasr_delete_model(model_name: String) -> Result<String, String> {
-    engine()?
+    use crate::audio::recording_commands::{exit_block_state, ExitBlockState};
+
+    let engine = engine()?;
+    // Only a recording uses this engine, and it can still need the model while
+    // it stops. A model left loaded after a failed start can be deleted.
+    if !matches!(exit_block_state(), ExitBlockState::Ready)
+        && engine.get_current_model().await.as_deref() == Some(model_name.as_str())
+    {
+        return Err("The current recording uses this model. Stop the recording before you delete it.".into());
+    }
+    engine
         .delete_model(&model_name)
         .await
         .map_err(|error| error.to_string())?;
     Ok(format!("Deleted {model_name}"))
-}
-
-#[tauri::command]
-pub async fn funasr_transcribe_audio(
-    audio_data: Vec<f32>,
-    language: Option<String>,
-) -> Result<String, String> {
-    let language = super::normalize_language(language.as_deref())?;
-    engine()?
-        .transcribe(audio_data, language)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-pub async fn shutdown() {
-    if let Ok(engine) = engine() {
-        engine.unload_model().await;
-    }
 }
 
 #[cfg(test)]

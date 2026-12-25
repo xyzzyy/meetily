@@ -1,5 +1,3 @@
-// diarization/clustering.rs
-//
 // Online speaker clustering over L2-normalized embeddings.
 // Each incoming embedding joins the nearest cluster centroid if cosine
 // similarity exceeds the threshold, otherwise starts a new "Speaker N"
@@ -28,16 +26,13 @@ pub struct SpeakerCluster {
     pub count: usize,
     pub label: String,
     /// True for clusters seeded from saved voice profiles (not counted
-    /// toward "Speaker N" numbering and excluded from centroid snapshots
-    /// until they have real segments).
+    /// toward "Speaker N" numbering).
     pub from_profile: bool,
     pub profile_id: Option<String>,
 }
 
 pub struct SpeakerClusterer {
     clusters: Vec<SpeakerCluster>,
-    last_label: Option<String>,
-    last_cluster: Option<usize>,
     anon_speaker_count: usize,
 }
 
@@ -53,8 +48,6 @@ impl SpeakerClusterer {
     pub fn new() -> Self {
         Self {
             clusters: Vec::new(),
-            last_label: None,
-            last_cluster: None,
             anon_speaker_count: 0,
         }
     }
@@ -71,24 +64,9 @@ impl SpeakerClusterer {
         });
     }
 
-    /// Label of the most recently assigned segment (used to carry labels
-    /// across segments too short for reliable embeddings).
-    pub fn last_label(&self) -> Option<String> {
-        self.last_label.clone()
-    }
-
-    /// The remembered voice behind the last label, if it matched one.
-    pub fn last_profile_id(&self) -> Option<String> {
-        self.clusters.get(self.last_cluster?)?.profile_id.clone()
-    }
-
-    /// Assign an L2-normalized embedding to a cluster, returning its label.
+    /// Assign an L2-normalized embedding to a cluster.
     /// Unmatched profile-seeded clusters require the stricter profile
     /// threshold for their first match.
-    pub fn assign(&mut self, embedding: &[f32]) -> String {
-        self.assign_detailed(embedding).label
-    }
-
     pub fn assign_detailed(&mut self, embedding: &[f32]) -> ClusterAssignment {
         let best = self
             .clusters
@@ -101,7 +79,6 @@ impl SpeakerClusterer {
                     && *similarity >= CLUSTER_SIMILARITY_THRESHOLD
             })
             .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
 
         let mut profile_matches: Vec<(usize, f32)> = self
             .clusters
@@ -122,8 +99,6 @@ impl SpeakerClusterer {
                 && similarity - runner_up >= PROFILE_MATCH_MARGIN
             {
                 let label = self.update_cluster(index, embedding);
-                self.last_label = Some(label.clone());
-                self.last_cluster = Some(index);
                 return ClusterAssignment {
                     label,
                     profile_id: self.clusters[index].profile_id.clone(),
@@ -133,20 +108,15 @@ impl SpeakerClusterer {
             }
         }
 
-
         let (label, profile_id, confidence, needs_review) = match best {
-            Some((idx, similarity)) => {
-                self.last_cluster = Some(idx);
-                (
-                    self.update_cluster(idx, embedding),
-                    self.clusters[idx].profile_id.clone(),
-                    similarity,
-                    false,
-                )
-            }
+            Some((idx, similarity)) => (
+                self.update_cluster(idx, embedding),
+                self.clusters[idx].profile_id.clone(),
+                similarity,
+                false,
+            ),
             None => {
                 if self.anon_speaker_count >= MAX_TENTATIVE_SPEAKERS {
-                    self.last_cluster = None;
                     ("Unknown speaker".to_string(), None, 0.0, true)
                 } else {
                     self.anon_speaker_count += 1;
@@ -158,13 +128,11 @@ impl SpeakerClusterer {
                         from_profile: false,
                         profile_id: None,
                     });
-                    self.last_cluster = Some(self.clusters.len() - 1);
                     (label, None, 1.0, false)
                 }
             }
         };
 
-        self.last_label = Some(label.clone());
         ClusterAssignment {
             label,
             profile_id,
@@ -193,27 +161,6 @@ impl SpeakerClusterer {
         cluster.count += 1;
         cluster.label.clone()
     }
-
-    /// Snapshot of (label, centroid, segment count) for profile persistence.
-    /// Profile-seeded clusters that never matched audio are excluded.
-    pub fn centroids(&self) -> impl Iterator<Item = (&str, &[f32], usize)> {
-        self.clusters
-            .iter()
-            .filter(|c| c.count > 0)
-            .map(|c| (c.label.as_str(), c.centroid.as_slice(), c.count))
-    }
-
-    /// Replace a cluster's label (e.g. when matched to a saved voice profile).
-    pub fn relabel(&mut self, old_label: &str, new_label: &str) {
-        for cluster in &mut self.clusters {
-            if cluster.label == old_label {
-                cluster.label = new_label.to_string();
-            }
-        }
-        if self.last_label.as_deref() == Some(old_label) {
-            self.last_label = Some(new_label.to_string());
-        }
-    }
 }
 
 #[cfg(test)]
@@ -230,8 +177,8 @@ mod tests {
         let mut c = SpeakerClusterer::new();
         let a = unit(vec![1.0, 0.1, 0.0]);
         let a2 = unit(vec![0.95, 0.15, 0.05]);
-        assert_eq!(c.assign(&a), "Speaker 1");
-        assert_eq!(c.assign(&a2), "Speaker 1");
+        assert_eq!(c.assign_detailed(&a).label, "Speaker 1");
+        assert_eq!(c.assign_detailed(&a2).label, "Speaker 1");
     }
 
     #[test]
@@ -239,44 +186,29 @@ mod tests {
         let mut c = SpeakerClusterer::new();
         let a = unit(vec![1.0, 0.0, 0.0]);
         let b = unit(vec![0.0, 1.0, 0.0]);
-        assert_eq!(c.assign(&a), "Speaker 1");
-        assert_eq!(c.assign(&b), "Speaker 2");
-        assert_eq!(c.last_label().as_deref(), Some("Speaker 2"));
+        assert_eq!(c.assign_detailed(&a).label, "Speaker 1");
+        assert_eq!(c.assign_detailed(&b).label, "Speaker 2");
     }
 
     #[test]
-    fn last_profile_id_follows_the_last_matched_voice() {
-        let mut c = SpeakerClusterer::new();
-        c.seed_profile("profile-alice", "Alice", unit(vec![1.0, 0.0, 0.0]));
-        assert_eq!(c.last_profile_id(), None);
-        let alice = c.assign_detailed(&unit(vec![1.0, 0.02, 0.0]));
-        assert_eq!(alice.profile_id.as_deref(), Some("profile-alice"));
-        assert_eq!(c.last_profile_id().as_deref(), Some("profile-alice"));
-        c.assign(&unit(vec![0.0, 1.0, 0.0]));
-        assert_eq!(c.last_profile_id(), None, "an anonymous speaker has no remembered voice");
-    }
-
-    #[test]
-    fn duplicate_names_keep_the_last_matched_profile() {
+    fn duplicate_names_keep_the_matched_profile() {
         let mut c = SpeakerClusterer::new();
         c.seed_profile("alex-a", "Alex", vec![1.0, 0.0]);
         c.seed_profile("alex-b", "Alex", vec![0.0, 1.0]);
-        c.assign(&[0.0, 1.0]);
-        assert_eq!(c.last_profile_id().as_deref(), Some("alex-b"));
-        c.relabel("Alex", "Renamed");
-        assert_eq!(c.last_profile_id().as_deref(), Some("alex-b"));
-        c.assign(&[0.0, 1.0]);
-        assert_eq!(c.last_profile_id().as_deref(), Some("alex-b"));
+        for _ in 0..2 {
+            let assignment = c.assign_detailed(&[0.0, 1.0]);
+            assert_eq!(assignment.profile_id.as_deref(), Some("alex-b"));
+        }
     }
 
     #[test]
     fn anonymous_label_collision_does_not_assign_a_profile() {
         let mut c = SpeakerClusterer::new();
         c.seed_profile("saved", "Speaker 1", vec![1.0, 0.0]);
-        c.assign(&[1.0, 0.0]);
-        assert_eq!(c.last_profile_id().as_deref(), Some("saved"));
-        assert_eq!(c.assign(&[0.0, 1.0]), "Speaker 1");
-        assert_eq!(c.last_profile_id(), None);
+        assert_eq!(c.assign_detailed(&[1.0, 0.0]).profile_id.as_deref(), Some("saved"));
+        let anonymous = c.assign_detailed(&[0.0, 1.0]);
+        assert_eq!(anonymous.label, "Speaker 1");
+        assert_eq!(anonymous.profile_id, None);
     }
 
     #[test]
@@ -302,7 +234,7 @@ mod tests {
     #[test]
     fn an_unused_profile_cannot_override_a_better_active_cluster() {
         let mut clusterer = SpeakerClusterer::new();
-        assert_eq!(clusterer.assign(&[1.0, 0.0]), "Speaker 1");
+        assert_eq!(clusterer.assign_detailed(&[1.0, 0.0]).label, "Speaker 1");
         clusterer.seed_profile("alice", "Alice", unit(vec![0.66, (1.0_f32 - 0.66_f32.powi(2)).sqrt()]));
         let assignment = clusterer.assign_detailed(&[1.0, 0.0]);
         assert_eq!(assignment.label, "Speaker 1");
@@ -313,7 +245,7 @@ mod tests {
     #[test]
     fn a_distinct_profile_can_win_against_an_active_cluster() {
         let mut clusterer = SpeakerClusterer::new();
-        clusterer.assign(&[1.0, 0.0]);
+        clusterer.assign_detailed(&[1.0, 0.0]);
         clusterer.seed_profile("alice", "Alice", vec![0.0, 1.0]);
         let assignment = clusterer.assign_detailed(&[0.0, 1.0]);
         assert_eq!(assignment.profile_id.as_deref(), Some("alice"));

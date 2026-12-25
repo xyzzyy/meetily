@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { parseSummaryContent } from '../../src/lib/summary-content';
 import type { MeetingSummary, SummaryProcessResponse } from '../../src/types';
+import { installFakeTimers } from '../helpers/fake-timers';
 
 // Bun shares module mocks between test files; restore application modules after this suite.
 const originalPreferences = { ...await import('../../src/lib/summary-language-preferences') };
@@ -62,35 +63,23 @@ function Status({ initialSummary, meetingId = 'meeting-a' }: {
 }
 
 let renderer: ReactTestRenderer;
-const timers = new Map<number, () => Promise<void>>();
-let nextTimer = 0;
-const realSetInterval = globalThis.setInterval;
-const realClearInterval = globalThis.clearInterval;
-const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+let fakeTimers: ReturnType<typeof installFakeTimers>;
+let timers: ReturnType<typeof installFakeTimers>['timers'];
 beforeEach(() => {
-  Object.defineProperty(globalThis, 'document', {
-    configurable: true,
-    value: Object.assign(new EventTarget(), { visibilityState: 'visible' }),
-  });
+  fakeTimers = installFakeTimers();
+  timers = fakeTimers.timers;
   renderer = undefined as unknown as ReactTestRenderer;
   isSummaryDirty = false;
   confirmReplacement.mockReset();
   confirmReplacement.mockResolvedValue(false);
-  timers.clear(); notify.mockClear(); invoke.mockClear();
+  notify.mockClear(); invoke.mockClear();
   getSummary = async () => response();
   startProcess = async () => ({ process_id: 'attempt-a' });
   readTranscripts = async () => transcriptPage;
-  globalThis.setInterval = ((callback: () => Promise<void>) => {
-    const id = ++nextTimer; timers.set(id, callback); return id;
-  }) as typeof setInterval;
-  globalThis.clearInterval = ((id: number) => { timers.delete(id); }) as typeof clearInterval;
 });
 afterEach(async () => {
   if (renderer) await act(async () => renderer.unmount());
-  globalThis.setInterval = realSetInterval;
-  globalThis.clearInterval = realClearInterval;
-  if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
-  else Reflect.deleteProperty(globalThis, 'document');
+  fakeTimers.restore();
 });
 async function show(initialSummary: SummaryProcessResponse | null, meetingId = 'meeting-a') {
   await act(async () => {

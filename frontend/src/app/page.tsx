@@ -18,30 +18,24 @@ import { toast } from 'sonner';
 import { useRouter } from 'next/navigation';
 
 const SettingsModals = dynamic(() => import('./_components/SettingsModal').then(m => m.SettingsModals), { ssr: false });
-const TranscriptRecovery = dynamic(() => import('@/components/TranscriptRecovery').then(m => m.TranscriptRecovery), { ssr: false });
+const TranscriptRecovery = dynamic(() => import('@/components/TranscriptRecovery/TranscriptRecovery').then(m => m.TranscriptRecovery), { ssr: false });
 
 export default function Home() {
-  // Local page state (not moved to contexts)
   const [isRecording, setIsRecordingState] = useState(false);
   const [barHeights, setBarHeights] = useState(['58%', '76%', '58%']);
   const [isRecordingDisabled, setIsRecordingDisabled] = useState(false);
   const [showRecoveryDialog, setShowRecoveryDialog] = useState(false);
   const recoveryCheckStartedRef = useRef(false);
 
-  // Use contexts for state management
   const { transcriptModelConfig } = useConfig();
   const recordingState = useRecordingState();
-
-  // Extract status from global state
   const { status, isStopping, isProcessing } = recordingState;
 
-  // Hooks
   const permissions = usePermissionCheck();
   const { setIsMeetingActive, isCollapsed: sidebarCollapsed, refetchMeetings } = useSidebar();
   const { modals, messages, showModal, hideModal } = useModalState(transcriptModelConfig);
-  const { handleRecordingStart } = useRecordingStart(isRecording, setIsRecordingState, showModal);
+  const { handleRecordingStart } = useRecordingStart(recordingState.isRecording, setIsRecordingState, showModal);
 
-  // Sync local recording state and sidebar active flag from the event-driven RecordingStateContext
   useEffect(() => {
     setIsRecordingState(recordingState.isRecording);
     if (recordingState.isRecording) {
@@ -49,13 +43,11 @@ export default function Home() {
     }
   }, [recordingState.isRecording, setIsMeetingActive]);
 
-  // Get handleRecordingStop function and setIsStopping (state comes from global context)
   const { handleRecordingStop, setIsStopping } = useRecordingStop(
     setIsRecordingState,
     setIsRecordingDisabled
   );
 
-  // Recovery hook
   const {
     recoverableMeetings,
     checkForRecoverableTranscripts,
@@ -66,13 +58,10 @@ export default function Home() {
 
   const router = useRouter();
 
-  // Startup recovery check
   useEffect(() => {
     const performStartupChecks = async () => {
       if (recoveryCheckStartedRef.current) return;
       try {
-        // Skip recovery check if currently recording or processing stop
-        // This prevents the recovery dialog from showing when:
         if (recordingState.isRecording ||
           status === RecordingStatus.STOPPING ||
           status === RecordingStatus.PROCESSING_TRANSCRIPTS ||
@@ -120,39 +109,40 @@ export default function Home() {
     }
   }, [recoverableMeetings, recordingState.isRecording, status]);
 
-  // Handle recovery with toast notifications and navigation
   const handleRecovery = async (meetingId: string) => {
     try {
       const result = await recoverMeeting(meetingId);
+      const remainingMeetings = recoverableMeetings.filter(m => m.meetingId !== meetingId);
 
-      if (result.success) {
-        toast.success('Meeting recovered successfully!', {
-          description: result.audioRecoveryStatus?.status === 'success'
-            ? 'Transcripts and audio recovered'
-            : 'Transcripts recovered (no audio available)',
-          action: result.meetingId ? {
-            label: 'View Meeting',
-            onClick: () => {
-              router.push(`/meeting-details?id=${result.meetingId}`);
+      toast.success('Meeting recovered successfully!', {
+        description: result.audioRecoveryStatus?.status === 'success'
+          ? 'Transcripts and audio recovered'
+          : 'Transcripts recovered (no audio available)',
+        action: result.meetingId ? {
+          label: 'View Meeting',
+          onClick: () => {
+            if (remainingMeetings.length > 0) {
+              sessionStorage.removeItem('recovery_dialog_shown');
             }
-          } : undefined,
-          duration: 10000,
-        });
-
-        // Refresh sidebar to show the newly recovered meeting
-        await refetchMeetings();
-
-        // If no more recoverable meetings, clear session flag so dialog can show again
-        if (recoverableMeetings.length === 0) {
-          sessionStorage.removeItem('recovery_dialog_shown');
-        }
-
-        // Auto-navigate after a short delay
-        if (result.meetingId) {
-          setTimeout(() => {
             router.push(`/meeting-details?id=${result.meetingId}`);
-          }, 2000);
-        }
+          }
+        } : undefined,
+        duration: 10000,
+      });
+
+      await refetchMeetings();
+
+      if (remainingMeetings.length === 0) {
+        sessionStorage.removeItem('recovery_dialog_shown');
+      }
+
+      if (result.meetingId) {
+        setTimeout(() => {
+          if (remainingMeetings.length > 0) {
+            sessionStorage.removeItem('recovery_dialog_shown');
+          }
+          router.push(`/meeting-details?id=${result.meetingId}`);
+        }, 2000);
       }
     } catch (error) {
       toast.error('Failed to recover meeting', {
@@ -188,19 +178,16 @@ export default function Home() {
     }
   }, [recordingState.isRecording]);
 
-  // Computed values using global status
   const isProcessingStop = status === RecordingStatus.PROCESSING_TRANSCRIPTS || isProcessing;
 
   return (
     <div className="flex flex-col h-screen bg-gray-50 dark:bg-ink-950">
-      {/* All Modals supported*/}
       <SettingsModals
         modals={modals}
         messages={messages}
         onClose={hideModal}
       />
 
-      {/* Recovery Dialog */}
       {showRecoveryDialog && (
         <TranscriptRecovery
           isOpen={showRecoveryDialog}
@@ -220,7 +207,7 @@ export default function Home() {
         />
 
         {/* Recording controls - only show when permissions are granted or already recording and not showing status messages */}
-        {(permissions.hasMicrophone || isRecording) &&
+        {(permissions.hasMicrophone || recordingState.isRecording || isRecording) &&
           status !== RecordingStatus.PROCESSING_TRANSCRIPTS &&
           status !== RecordingStatus.SAVING && (
             <div className="fixed bottom-12 left-0 right-0 z-10">
@@ -248,10 +235,14 @@ export default function Home() {
             </div>
           )}
 
-        {/* Status Overlays - Processing and Saving */}
         <StatusOverlays
-          isProcessing={status === RecordingStatus.PROCESSING_TRANSCRIPTS && !recordingState.isRecording}
-          isSaving={status === RecordingStatus.SAVING}
+          message={
+            status === RecordingStatus.PROCESSING_TRANSCRIPTS && !recordingState.isRecording
+              ? 'Finalizing transcription...'
+              : status === RecordingStatus.SAVING
+                ? 'Saving transcript...'
+                : null
+          }
           sidebarCollapsed={sidebarCollapsed}
         />
       </div>

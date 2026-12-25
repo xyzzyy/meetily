@@ -1,6 +1,6 @@
 "use client";
 
-import { MeetingSpeaker, SpeakerProfile, Transcript, TranscriptSegmentData } from '@/types';
+import { MeetingSpeaker, SpeakerProfile, TranscriptSegmentData } from '@/types';
 import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptView';
 import { SpeakerAttributionIndicator } from '@/components/SpeakerAttributionIndicator';
 import { SpeakerColorPicker } from './SpeakerColorPicker';
@@ -19,22 +19,21 @@ import { useSpeakerRefinementAvailability } from '@/hooks/useSpeakerRefinementAv
 
 const isTimingMismatch = (error: unknown) =>
   String(error ?? '').includes('Speaker analysis did not cover enough of the existing transcript');
+// The command rejects with this text when the user cancels the run.
+const isCancelled = (error: unknown) =>
+  String(error ?? '').includes('speaker refinement was cancelled');
 
 interface TranscriptPanelProps {
-  transcripts: Transcript[];
   customPrompt: string;
   onPromptChange: (value: string) => void;
   onCopyTranscript: () => void;
   onOpenMeetingFolder: () => Promise<void>;
-  isRecording: boolean;
-  disableAutoScroll?: boolean;
 
   // Scroll-to-segment support (transcript references)
   scrollToTime?: number;
   scrollToKey?: number;
 
-  // Optional pagination props (when using virtualization)
-  usePagination?: boolean;
+  // Pagination
   segments?: TranscriptSegmentData[];
   hasMore?: boolean;
   isLoadingMore?: boolean;
@@ -54,21 +53,16 @@ interface DiarizationStatus {
   progress: number;
   method?: string | null;
   failureReason?: string | null;
-  qualityFlags?: string | null;
 }
 
 export function TranscriptPanel({
-  transcripts,
   customPrompt,
   onPromptChange,
   onCopyTranscript,
   onOpenMeetingFolder,
-  isRecording,
-  disableAutoScroll = false,
   scrollToTime,
   scrollToKey,
-  usePagination = false,
-  segments,
+  segments = [],
   hasMore,
   isLoadingMore,
   totalCount,
@@ -78,36 +72,14 @@ export function TranscriptPanel({
   meetingFolderPath,
   onRefetchTranscripts,
 }: TranscriptPanelProps) {
-  // Convert transcripts to segments if pagination is not used but we want virtualization
-  const convertedSegments = useMemo(() => {
-    if (usePagination && segments) {
-      return segments;
-    }
-    // Convert transcripts to segments for virtualization
-    return transcripts.map(t => ({
-      id: t.id,
-      timestamp: t.audio_start_time ?? 0,
-      endTime: t.audio_end_time,
-      text: t.text,
-      confidence: t.confidence,
-      speaker_id: t.speaker_id,
-      speaker_label: t.speaker_label,
-      speaker_color: t.speaker_color,
-      is_overlap: t.is_overlap,
-      diarization_status: t.diarization_status,
-      diarization_method: t.diarization_method,
-      diarization_confidence: t.diarization_confidence,
-    }));
-  }, [transcripts, usePagination, segments]);
-
   const [speakersExpanded, setSpeakersExpanded] = useState(true);
   const [speakers, setSpeakers] = useState<MeetingSpeaker[]>([]);
   const displaySegments = useMemo(() => {
     const colors = new Map(speakers.map(speaker => [speaker.speakerId, speaker.speakerColor]));
-    return convertedSegments.map(segment => ({ ...segment,
+    return segments.map(segment => ({ ...segment,
       speaker_color: colors.get(segment.speaker_id ?? '') ?? segment.speaker_color,
     }));
-  }, [convertedSegments, speakers]);
+  }, [segments, speakers]);
   const [isLoadingSpeakers, setIsLoadingSpeakers] = useState(false);
   const [savingSpeakerId, setSavingSpeakerId] = useState<string | null>(null);
   const [attributingSpeakerId, setAttributingSpeakerId] = useState<string | null>(null);
@@ -124,7 +96,7 @@ export function TranscriptPanel({
   const [newSpeakerLabel, setNewSpeakerLabel] = useState('');
   const [assignmentOverlap, setAssignmentOverlap] = useState(false);
   const [diarizationStatus, setDiarizationStatus] = useState<DiarizationStatus | null>(null);
-  const { diarizationSettings, isLoadingDiarizationSettings, betaFeatures } = useConfig();
+  const { diarizationSettings, isLoadingDiarizationSettings, betaFeatures, showConfidenceIndicator } = useConfig();
   const { supported: refinementSupported, unavailableReason } = useSpeakerRefinementAvailability();
   const canEnhance = Boolean(betaFeatures.importAndRetranscribe && meetingId && meetingFolderPath);
   const { run: enhancementRun, openEnhancement } = useEnhancementRun();
@@ -136,14 +108,15 @@ export function TranscriptPanel({
   const diarizationEnabled = !isLoadingDiarizationSettings
     && diarizationSettings.enabled && diarizationSettings.mode !== 'off';
 
-  const speakerSourceCount = usePagination
-    ? totalCount ?? convertedSegments.length
-    : transcripts.length;
+  const speakerSourceCount = totalCount ?? segments.length;
 
   const refinementActive = isStartingDiarization || [
     'processing', 'preparing_models', 'rebuilding_windows', 'transcribing_windows', 'saving',
   ].includes(diarizationStatus?.currentStatus || '');
   const recoveryRequired = diarizationStatus?.currentStatus === 'recovery_required';
+  const refinementCancelled = diarizationStatus?.currentStatus === 'cancelled';
+  const needsAttention = ['fallback_to_live', 'needs_review', 'failed', 'recovery_required']
+    .includes(diarizationStatus?.currentStatus || '');
   // Enhance holds the meeting's edit lock until it finishes.
   const editsDisabled = refinementActive || recoveryRequired || enhancementProgress !== null || savingSpeakerId !== null
     || attributingSpeakerId !== null || isApplyingCorrection || isMerging;
@@ -183,16 +156,11 @@ export function TranscriptPanel({
   }, [meetingId, speakerSourceCount]);
 
   useEffect(() => {
-    if (isRecording) {
-      setSpeakers([]);
-      return;
-    }
-
     void loadSpeakers();
-  }, [isRecording, loadSpeakers]);
+  }, [loadSpeakers]);
 
   useEffect(() => {
-    if (!meetingId || isRecording) {
+    if (!meetingId) {
       setDiarizationStatus(null);
       return;
     }
@@ -212,13 +180,11 @@ export function TranscriptPanel({
           progress: event.payload.progress,
           failureReason: event.payload.error || null,
           method: previous?.method,
-          qualityFlags: previous?.qualityFlags,
         }));
         if (event.payload.status === 'completed') {
-          // The pagination hook owns refreshes even before this panel mounts.
-          if (!usePagination) void onRefetchTranscripts?.();
+          // The pagination hook refetches the rows on this event, even before this panel mounts.
           void loadSpeakers();
-          // Apply and Undo can restore a different status, method, and quality flags.
+          // Apply and Undo can restore a different status and method.
           void invoke<DiarizationStatus | null>('get_meeting_diarization_status', { meetingId })
             .then(setDiarizationStatus)
             .catch(error => console.warn('Failed to reload speaker refinement status:', error));
@@ -226,15 +192,14 @@ export function TranscriptPanel({
       }
     ).then(cleanup => { if (disposed) cleanup(); else unlisten = cleanup; });
     return () => { disposed = true; unlisten?.(); };
-  }, [isRecording, loadSpeakers, meetingId, onRefetchTranscripts, usePagination]);
+  }, [loadSpeakers, meetingId]);
 
-  const runDiarization = async (retry: boolean) => {
+  const runDiarization = async () => {
     if (!meetingId || !diarizationEnabled || !refinementSupported || !beginEdit()) return;
     setIsStartingDiarization(true);
-    const command = retry ? 'retry_final_diarization' : 'start_final_diarization';
     try {
       try {
-        await invoke(command, { request: { meetingId, overwriteManualEdits: false } });
+        await invoke('start_final_diarization', { request: { meetingId, overwriteManualEdits: false } });
       } catch (error) {
         if (!String(error).includes('manual speaker edits')) throw error;
         const overwrite = await confirm(
@@ -242,7 +207,7 @@ export function TranscriptPanel({
           { title: 'Replace manual speaker edits?', kind: 'warning' }
         );
         if (!overwrite) return;
-        await invoke(command, { request: { meetingId, overwriteManualEdits: true } });
+        await invoke('start_final_diarization', { request: { meetingId, overwriteManualEdits: true } });
       }
       await onRefetchTranscripts?.();
       await loadSpeakers();
@@ -253,7 +218,7 @@ export function TranscriptPanel({
           description: 'The saved transcript and labels were kept. Enhance can rebuild the text and timing from the recording.',
           ...(canEnhance ? { action: { label: 'Enhance', onClick: showEnhancement } } : {}),
         });
-      } else {
+      } else if (!isCancelled(error)) {
         toast.error('Speaker processing could not finish', { description: String(error) });
       }
     } finally {
@@ -415,15 +380,13 @@ export function TranscriptPanel({
 
   return (
     <div className="flex h-full min-w-0 w-full bg-white dark:bg-ink-900 flex-col relative @container">
-      {/* Title area */}
       <div className="p-4 border-b border-gray-200 dark:border-ink-800">
         <TranscriptButtonGroup
-          transcriptCount={usePagination ? (totalCount ?? convertedSegments.length) : (transcripts?.length || 0)}
+          transcriptCount={speakerSourceCount}
           onCopyTranscript={onCopyTranscript}
           onOpenMeetingFolder={onOpenMeetingFolder}
           meetingId={meetingId}
           meetingFolderPath={meetingFolderPath}
-          onRefetchTranscripts={onRefetchTranscripts}
         />
       </div>
 
@@ -455,25 +418,29 @@ export function TranscriptPanel({
         </div>
       )}
 
-      {!isRecording && diarizationStatus && !['none', 'completed'].includes(diarizationStatus.currentStatus) && (
+      {diarizationStatus && !['none', 'completed'].includes(diarizationStatus.currentStatus) && (
         <div className={`border-b px-4 py-2 text-sm ${
-          ['fallback_to_live', 'needs_review', 'failed', 'cancelled', 'recovery_required'].includes(diarizationStatus.currentStatus)
+          needsAttention
             ? 'border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 text-amber-950 dark:text-amber-200'
             : 'border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-500/10 text-blue-950 dark:text-blue-200'
         }`}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <p className="font-medium">
-                {['fallback_to_live', 'needs_review', 'failed', 'cancelled', 'recovery_required'].includes(diarizationStatus.currentStatus)
-                    ? diarizationStatus.currentStatus === 'recovery_required'
-                      ? 'Transcript recovery is required'
-                      : 'Speaker processing needs attention'
-                    : 'Refining speakers locally…'}
+                {recoveryRequired
+                  ? 'Transcript recovery is required'
+                  : needsAttention
+                    ? 'Speaker processing needs attention'
+                    : refinementCancelled
+                      ? 'Speaker processing was cancelled'
+                      : 'Refining speakers locally…'}
               </p>
               <p className="break-words text-xs opacity-80">
                 {timingMismatch
                   ? 'The saved transcript and labels were kept. Enhance can rebuild the text and timing from the recording.'
-                  : diarizationStatus.failureReason || `${diarizationStatus.progress}% complete`}
+                  : refinementCancelled
+                    ? 'The saved transcript and labels were kept.'
+                    : diarizationStatus.failureReason || `${diarizationStatus.progress}% complete`}
               </p>
             </div>
             {refinementActive ? (
@@ -493,7 +460,7 @@ export function TranscriptPanel({
                 Enhance
               </Button>
             ) : ['fallback_to_live', 'needs_review', 'failed', 'cancelled'].includes(diarizationStatus.currentStatus) ? (
-              <Button size="sm" variant="outline" disabled={editsDisabled || !diarizationEnabled || !refinementSupported} title={unavailableReason || undefined} onClick={() => void runDiarization(true)}>
+              <Button size="sm" variant="outline" disabled={editsDisabled || !diarizationEnabled || !refinementSupported} title={unavailableReason || undefined} onClick={() => void runDiarization()}>
                 Retry
               </Button>
             ) : null}
@@ -504,7 +471,7 @@ export function TranscriptPanel({
         </div>
       )}
 
-      {!isRecording && meetingId && (speakerSourceCount > 0 || isLoadingSpeakers || (meetingFolderPath && diarizationEnabled)) && (
+      {meetingId && (speakerSourceCount > 0 || isLoadingSpeakers || (meetingFolderPath && diarizationEnabled)) && (
         <div className="shrink-0 px-4 py-2 border-b border-border space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
             <Button
@@ -536,7 +503,7 @@ export function TranscriptPanel({
                 <Button size="sm" variant="ghost" className="h-7 px-2"
                   title={unavailableReason || "Analyze this meeting locally and update speaker labels. Transcript text stays the same."}
                   disabled={editsDisabled || !refinementSupported}
-                  onClick={() => void runDiarization(diarizationStatus?.currentStatus === 'completed')}>
+                  onClick={() => void runDiarization()}>
                   {isStartingDiarization ? 'Starting…' : diarizationStatus?.currentStatus === 'completed' ? 'Run again' : 'Identify speakers'}
                 </Button>
               )}
@@ -547,7 +514,6 @@ export function TranscriptPanel({
                   className="h-7 px-2"
                   disabled={editsDisabled}
                   onClick={() => {
-                    if (editsDisabled) return;
                     setSpeakersExpanded(true);
                     setCorrectionMode(value => !value);
                     setSelectedRowIds(new Set());
@@ -570,83 +536,78 @@ export function TranscriptPanel({
               <p className="text-xs text-muted-foreground">No named speakers yet. Use Correct rows to assign a speaker.</p>
             )}
             <div className="max-h-40 divide-y divide-border overflow-y-auto">
-              {speakers.map((speaker) => {
-                return (
-                  <div
-                    key={speaker.speakerId}
-                    className="py-1"
-                  >
-                    <div className="flex items-center gap-1">
-                      <SpeakerColorPicker
-                        name={speaker.speakerLabel}
-                        color={speaker.speakerColor || '#2563eb'}
-                        disabled={editsDisabled}
-                        usedColors={new Map(speakers.filter(other => other.speakerId !== speaker.speakerId)
-                          .filter(other => !!other.speakerColor)
-                          .map(other => [other.speakerColor!, other.speakerLabel]))}
-                        onChange={color => changeSpeakerColor(speaker, color)}
-                      />
+              {speakers.map((speaker) => (
+                <div
+                  key={speaker.speakerId}
+                  className="py-1"
+                >
+                  <div className="flex items-center gap-1">
+                    <SpeakerColorPicker
+                      name={speaker.speakerLabel}
+                      color={speaker.speakerColor || '#2563eb'}
+                      disabled={editsDisabled}
+                      usedColors={new Map(speakers.filter(other => other.speakerId !== speaker.speakerId)
+                        .filter(other => !!other.speakerColor)
+                        .map(other => [other.speakerColor!, other.speakerLabel]))}
+                      onChange={color => changeSpeakerColor(speaker, color)}
+                    />
 
-                      <>
-                          <div className="flex min-w-0 flex-1 items-baseline gap-1.5" title={`${speaker.speakerLabel} · ${speaker.segmentCount} transcript segments`}>
-                            <span className="truncate text-sm font-medium text-foreground">
-                              {speaker.speakerLabel}
-                            </span>
-                            <SpeakerAttributionIndicator
-                              verified={speaker.segmentCount > 0 && speaker.verifiedSegmentCount === speaker.segmentCount}
-                              description={speaker.verifiedSegmentCount && speaker.verifiedSegmentCount < speaker.segmentCount
-                                ? `${speaker.verifiedSegmentCount} of ${speaker.segmentCount} transcript segments confirmed by you. Other segments were assigned automatically.`
-                                : undefined}
-                            />
-                            <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground" aria-label={`${speaker.segmentCount} transcript segments`}>
-                              {speaker.segmentCount}
-                            </span>
-                          </div>
-                          <SpeakerAttributeButton
-                            speaker={speaker}
-                            profiles={speakerProfiles}
-                            disabled={editsDisabled}
-                            busy={attributingSpeakerId === speaker.speakerId}
-                            onAttribute={(target, attribution) => void attributeSpeaker(target, attribution)}
-                          />
-                          {speakers.length > 1 && mergingSpeakerId !== speaker.speakerId && (
-                            <Button
-                              size="sm"
-                              className="h-7 shrink-0 px-1.5 text-[11px]"
-                              variant="ghost"
-                              disabled={editsDisabled}
-                              onClick={() => {
-                                if (editsDisabled) return;
-                                setMergingSpeakerId(speaker.speakerId);
-                                setMergeTargetId('');
-                              }}
-                            >
-                              Merge
-                            </Button>
-                          )}
-                      </>
+                    <div className="flex min-w-0 flex-1 items-baseline gap-1.5" title={`${speaker.speakerLabel} · ${speaker.segmentCount} transcript segments`}>
+                      <span className="truncate text-sm font-medium text-foreground">
+                        {speaker.speakerLabel}
+                      </span>
+                      <SpeakerAttributionIndicator
+                        verified={speaker.segmentCount > 0 && speaker.verifiedSegmentCount === speaker.segmentCount}
+                        description={speaker.verifiedSegmentCount && speaker.verifiedSegmentCount < speaker.segmentCount
+                          ? `${speaker.verifiedSegmentCount} of ${speaker.segmentCount} transcript segments confirmed by you. Other segments were assigned automatically.`
+                          : undefined}
+                      />
+                      <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground" aria-label={`${speaker.segmentCount} transcript segments`}>
+                        {speaker.segmentCount}
+                      </span>
                     </div>
-                    {mergingSpeakerId === speaker.speakerId && (
-                      <div className="mt-2 flex flex-wrap items-center gap-2">
-                        <select
-                          aria-label="Merge into speaker"
-                          className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs"
-                          disabled={editsDisabled}
-                          value={mergeTargetId}
-                          onChange={event => setMergeTargetId(event.target.value)}
-                        >
-                          <option value="">Merge into…</option>
-                          {speakers.filter(target => target.speakerId !== speaker.speakerId).map(target => (
-                            <option key={target.speakerId} value={target.speakerId}>{target.speakerLabel}</option>
-                          ))}
-                        </select>
-                        <Button size="sm" disabled={!mergeTargetId || editsDisabled} onClick={() => void mergeSpeaker()}>Merge</Button>
-                        <Button size="sm" variant="ghost" disabled={editsDisabled} onClick={() => setMergingSpeakerId(null)}>Cancel</Button>
-                      </div>
+                    <SpeakerAttributeButton
+                      speaker={speaker}
+                      profiles={speakerProfiles}
+                      disabled={editsDisabled}
+                      busy={attributingSpeakerId === speaker.speakerId}
+                      onAttribute={(target, attribution) => void attributeSpeaker(target, attribution)}
+                    />
+                    {speakers.length > 1 && mergingSpeakerId !== speaker.speakerId && (
+                      <Button
+                        size="sm"
+                        className="h-7 shrink-0 px-1.5 text-[11px]"
+                        variant="ghost"
+                        disabled={editsDisabled}
+                        onClick={() => {
+                          setMergingSpeakerId(speaker.speakerId);
+                          setMergeTargetId('');
+                        }}
+                      >
+                        Merge
+                      </Button>
                     )}
                   </div>
-                );
-              })}
+                  {mergingSpeakerId === speaker.speakerId && (
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <select
+                        aria-label="Merge into speaker"
+                        className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs"
+                        disabled={editsDisabled}
+                        value={mergeTargetId}
+                        onChange={event => setMergeTargetId(event.target.value)}
+                      >
+                        <option value="">Merge into…</option>
+                        {speakers.filter(target => target.speakerId !== speaker.speakerId).map(target => (
+                          <option key={target.speakerId} value={target.speakerId}>{target.speakerLabel}</option>
+                        ))}
+                      </select>
+                      <Button size="sm" disabled={!mergeTargetId || editsDisabled} onClick={() => void mergeSpeaker()}>Merge</Button>
+                      <Button size="sm" variant="ghost" disabled={editsDisabled} onClick={() => setMergingSpeakerId(null)}>Cancel</Button>
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
 
             {correctionMode && (
@@ -696,17 +657,11 @@ export function TranscriptPanel({
         </div>
       )}
 
-      {/* Transcript content - use virtualized view for better performance */}
       <div className="flex-1 overflow-hidden pb-4">
         <VirtualizedTranscriptView
           segments={displaySegments}
-          isRecording={isRecording}
-          isPaused={false}
-          isProcessing={false}
-          isStopping={false}
-          enableStreaming={false}
-          showConfidence={true}
-          disableAutoScroll={disableAutoScroll}
+          showConfidence={showConfidenceIndicator}
+          disableAutoScroll
           scrollToTime={scrollToTime}
           scrollToKey={scrollToKey}
           hasMore={hasMore}
@@ -719,8 +674,7 @@ export function TranscriptPanel({
         />
       </div>
 
-      {/* Custom prompt input at bottom of transcript section */}
-      {!isRecording && convertedSegments.length > 0 && (
+      {segments.length > 0 && (
         <div className="p-1 border-t border-gray-200 dark:border-ink-800">
           <textarea
             placeholder="Add context for AI summary. For example people involved, meeting overview, objective etc..."

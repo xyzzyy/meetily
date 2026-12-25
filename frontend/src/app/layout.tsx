@@ -8,8 +8,8 @@ import MainContent from '@/components/MainContent'
 import { Toaster, toast } from 'sonner'
 import "sonner/dist/styles.css"
 import { useState, useEffect, useCallback } from 'react'
-import { listen, UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
+import { useTauriEvent } from '@/hooks/useTauriEvent'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { RecordingStateProvider } from '@/contexts/RecordingStateContext'
 import { OllamaDownloadProvider } from '@/contexts/OllamaDownloadContext'
@@ -70,8 +70,6 @@ function ConditionalImportDialog({
   );
 }
 
-// export { metadata } from './metadata'
-
 export default function RootLayout({
   children,
 }: {
@@ -81,19 +79,15 @@ export default function RootLayout({
   // Wait for the onboarding check so the main page cannot probe audio
   // devices (and trigger macOS permission prompts) before setup.
   const [onboardingChecked, setOnboardingChecked] = useState(false)
-  const [onboardingCompleted, setOnboardingCompleted] = useState(false)
 
-  // Import audio state
   const [showDropOverlay, setShowDropOverlay] = useState(false)
   const [showImportDialog, setShowImportDialog] = useState(false)
   const [importFilePath, setImportFilePath] = useState<string | null>(null)
 
   useEffect(() => {
-    // Check onboarding status first
     invoke<{ completed: boolean } | null>('get_onboarding_status')
       .then((status) => {
         const isComplete = status?.completed ?? false
-        setOnboardingCompleted(isComplete)
 
         if (!isComplete) {
           console.log('[Layout] Onboarding not completed, showing onboarding flow')
@@ -106,7 +100,6 @@ export default function RootLayout({
         console.error('[Layout] Failed to check onboarding status:', error)
         // Default to showing onboarding if we can't check
         setShowOnboarding(true)
-        setOnboardingCompleted(false)
       })
       .finally(() => setOnboardingChecked(true))
   }, [])
@@ -119,29 +112,7 @@ export default function RootLayout({
       return () => document.removeEventListener('contextmenu', handleContextMenu);
     }
   }, []);
-  useEffect(() => {
-    // Listen for tray recording toggle request
-    const unlisten = listen('request-recording-toggle', () => {
-      console.log('[Layout] Received request-recording-toggle from tray');
-
-      if (showOnboarding) {
-        toast.error("Please complete setup first", {
-          description: "You need to finish onboarding before you can start recording."
-        });
-      } else {
-        // If in main app, forward to useRecordingStart via window event
-        console.log('[Layout] Forwarding to start-recording-from-sidebar');
-        window.dispatchEvent(new CustomEvent('start-recording-from-sidebar'));
-      }
-    });
-
-    return () => {
-      unlisten.then(fn => fn());
-    };
-  }, [showOnboarding]);
-
-  // Handle file drop for audio import
-  const handleFileDrop = useCallback((paths: string[]) => {
+  const handleFileDrop = (paths: string[]) => {
     // Check if beta features are enabled (read from localStorage directly since we're outside ConfigProvider)
     const betaFeatures = loadBetaFeatures();
 
@@ -152,7 +123,6 @@ export default function RootLayout({
       return;
     }
 
-    // Find the first audio file
     const audioFile = paths.find(p => {
       const ext = p.split('.').pop()?.toLowerCase();
       return !!ext && isAudioExtension(ext);
@@ -167,61 +137,22 @@ export default function RootLayout({
         description: `Supported formats: ${getAudioFormatsDisplayList()}`
       });
     }
-  }, []);
+  };
 
-  // Listen for drag-drop events
-  useEffect(() => {
-    if (showOnboarding) return; // Don't handle drops during onboarding
+  useTauriEvent('tauri://drag-enter', () => {
+    if (!showOnboarding && loadBetaFeatures().importAndRetranscribe) {
+      setShowDropOverlay(true);
+    }
+  });
+  useTauriEvent('tauri://drag-leave', () => {
+    if (!showOnboarding) setShowDropOverlay(false);
+  });
+  useTauriEvent<{ paths: string[] }>('tauri://drag-drop', (event) => {
+    if (showOnboarding) return;
+    setShowDropOverlay(false);
+    handleFileDrop(event.payload.paths);
+  });
 
-    const unlisteners: UnlistenFn[] = [];
-    const cleanedUpRef = { current: false };
-
-    const setupListeners = async () => {
-      // Drag enter/over - show overlay only if beta feature is enabled
-      const unlistenDragEnter = await listen('tauri://drag-enter', () => {
-        if (loadBetaFeatures().importAndRetranscribe) {
-          setShowDropOverlay(true);
-        }
-      });
-      if (cleanedUpRef.current) {
-        unlistenDragEnter();
-        return;
-      }
-      unlisteners.push(unlistenDragEnter);
-
-      // Drag leave - hide overlay
-      const unlistenDragLeave = await listen('tauri://drag-leave', () => {
-        setShowDropOverlay(false);
-      });
-      if (cleanedUpRef.current) {
-        unlistenDragLeave();
-        unlisteners.forEach(u => u());
-        return;
-      }
-      unlisteners.push(unlistenDragLeave);
-
-      // Drop - process files
-      const unlistenDrop = await listen<{ paths: string[] }>('tauri://drag-drop', (event) => {
-        setShowDropOverlay(false);
-        handleFileDrop(event.payload.paths);
-      });
-      if (cleanedUpRef.current) {
-        unlistenDrop();
-        unlisteners.forEach(u => u());
-        return;
-      }
-      unlisteners.push(unlistenDrop);
-    };
-
-    setupListeners();
-
-    return () => {
-      cleanedUpRef.current = true;
-      unlisteners.forEach((unlisten) => unlisten());
-    };
-  }, [showOnboarding, handleFileDrop]);
-
-  // Handle import dialog close
   const handleImportDialogClose = useCallback((open: boolean) => {
     setShowImportDialog(open);
     if (!open) {
@@ -238,8 +169,7 @@ export default function RootLayout({
   const handleOnboardingComplete = () => {
     console.log('[Layout] Onboarding completed, reloading app')
     setShowOnboarding(false)
-    setOnboardingCompleted(true)
-    // Optionally reload the window to ensure all state is fresh
+    // Reload so all providers start with fresh post-onboarding state
     window.location.reload()
   }
 
@@ -265,7 +195,6 @@ export default function RootLayout({
                                 {/* Download progress toast provider - listens for background downloads */}
                                 <DownloadProgressToastProvider />
 
-                                {/* Show onboarding or main app */}
                                 {!onboardingChecked ? null : showOnboarding ? (
                                   <OnboardingFlow onComplete={handleOnboardingComplete} />
                                 ) : (
@@ -274,7 +203,6 @@ export default function RootLayout({
                                     <MainContent>{children}</MainContent>
                                   </div>
                                 )}
-                                {/* Import audio overlay and dialog */}
                                 <ImportDropOverlay visible={showDropOverlay} />
                                 <ConditionalImportDialog
                                   showImportDialog={showImportDialog}

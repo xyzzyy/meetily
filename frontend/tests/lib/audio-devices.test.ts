@@ -1,8 +1,5 @@
-import { afterAll, describe, expect, mock, test } from 'bun:test';
-const originalCore = { ...await import('@tauri-apps/api/core') };
-afterAll(() => { mock.module('@tauri-apps/api/core', () => originalCore); });
-mock.module('@tauri-apps/api/core', () => ({ ...originalCore, invoke: mock(async () => []) }));
-const { encodeDeviceOption, decodeDeviceOption, deviceLabel, isDeviceAvailable } = await import('../../src/lib/audioDevices');
+import { describe, expect, test } from 'bun:test';
+import { encodeDeviceOption, decodeDeviceOption, deviceLabel, isDeviceAvailable } from '../../src/lib/audioDevices';
 describe('audio device identity', () => {
   test('default and literal IDs cannot collide', () => {
     for (const id of [null, 'default:', 'device:mic', 'USB Mic (input)']) {

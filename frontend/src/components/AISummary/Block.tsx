@@ -11,7 +11,6 @@ interface BlockProps {
   onMouseDown: (e: React.MouseEvent<HTMLDivElement>) => void;
   onMouseEnter: () => void;
   onMouseUp: (e: React.MouseEvent<HTMLDivElement>) => void;
-  onKeyDown: (e: React.KeyboardEvent) => void;
   onDelete?: () => void;
   onContextMenu: (e: React.MouseEvent) => void;
   onNavigate?: (direction: 'up' | 'down', cursorPosition: number) => void;
@@ -65,13 +64,13 @@ export const BlockComponent: React.FC<BlockProps> = ({
   onMouseDown,
   onMouseEnter,
   onMouseUp,
-  onKeyDown,
   onDelete,
   onContextMenu,
   onNavigate,
   onCreateNewBlock,
 }) => {
   const [showCommands, setShowCommands] = useState(false);
+  const [commandStart, setCommandStart] = useState<number | null>(null);
   const [commandFilter, setCommandFilter] = useState('');
   const [selectedCommandIndex, setSelectedCommandIndex] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -119,13 +118,8 @@ export const BlockComponent: React.FC<BlockProps> = ({
         const selectedCommand = filteredCommands[selectedCommandIndex];
         handleCommandSelect(selectedCommand);
       } else if (e.key === 'Escape') {
-        // Clear the slash command text when escaping
-        const value = textareaRef.current?.value || '';
-        const slashIndex = value.lastIndexOf('/');
-        if (slashIndex >= 0) {
-          onChange(value.slice(0, slashIndex).trimEnd());
-        }
         setShowCommands(false);
+        setCommandStart(null);
       }
     } else if (e.key === 'Enter') {
       if (!e.shiftKey && onCreateNewBlock) {
@@ -175,44 +169,40 @@ export const BlockComponent: React.FC<BlockProps> = ({
         e.preventDefault();
         onNavigate(e.key === 'ArrowUp' ? 'up' : 'down', cursorPosition);
       }
-    } else if (e.key !== 'Delete' && e.key !== 'Backspace') {
-      // Only forward non-deletion events to parent
-      onKeyDown(e);
     }
   };
 
   const handleCommandSelect = (command: CommandOption) => {
     if (!textareaRef.current) return;
-    
-    // Remove the slash command text completely
-    onChange('');
+
+    const updatedContent = commandStart !== null && block.content[commandStart] === '/'
+      ? block.content.slice(0, commandStart).trimEnd()
+      : block.content;
+    onChange(updatedContent);
     onTypeChange(command.type);
     setShowCommands(false);
+    setCommandStart(null);
   };
 
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
-    
-    if (value.endsWith('/')) {
+
+    if (value.length > block.content.length && value.endsWith('/')) {
       setShowCommands(true);
+      setCommandStart(value.length - 1);
       setCommandFilter('');
       setSelectedCommandIndex(0);
-      // Don't add the '/' to the content when entering command mode
-      return;
     } else if (showCommands) {
-      const slashIndex = value.lastIndexOf('/');
-      if (slashIndex >= 0) {
-        setCommandFilter(value.slice(slashIndex + 1));
-        // Only update content before the slash
-        onChange(value.slice(0, slashIndex));
-        return;
+      if (commandStart !== null && value.length > commandStart && value[commandStart] === '/') {
+        setCommandFilter(value.slice(commandStart + 1));
       } else {
         setShowCommands(false);
+        setCommandStart(null);
       }
     }
-    
+
     onChange(value);
-    
+
     // Auto-resize
     e.target.style.height = 'auto';
     e.target.style.height = e.target.scrollHeight + 'px';
