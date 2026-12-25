@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
@@ -15,13 +15,6 @@ pub struct MeetingModel {
 #[sqlx(transparent)]
 pub struct DateTimeUtc(pub DateTime<Utc>);
 
-impl From<NaiveDateTime> for DateTimeUtc {
-    fn from(naive: NaiveDateTime) -> Self {
-        DateTimeUtc(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
-    }
-}
-
-// Renamed from TranscriptSegment to Transcript to match the table name
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct Transcript {
     pub id: String,
@@ -47,86 +40,25 @@ pub struct SummaryProcess {
     pub result: Option<String>, // JSON
     pub start_time: Option<chrono::DateTime<chrono::Utc>>,
     pub end_time: Option<chrono::DateTime<chrono::Utc>>,
-    pub chunk_count: i64,
-    pub processing_time: f64,
-    pub metadata: Option<String>,      // JSON
-    pub result_backup: Option<String>, // Backup of result before regeneration
-    pub result_backup_timestamp: Option<chrono::DateTime<chrono::Utc>>, // When backup was created
+    pub metadata: Option<String>, // JSON
 }
 
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct TranscriptChunk {
-    pub meeting_id: String,
-    pub meeting_name: Option<String>,
-    pub transcript_text: String,
-    pub model: String,
-    pub model_name: String,
-    pub chunk_size: Option<i64>,
-    pub overlap: Option<i64>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+// API keys are read by column name in SettingsRepository, so they stay out of
+// these rows.
+#[derive(Debug, Clone, FromRow)]
 pub struct Setting {
-    pub id: String,
     pub provider: String,
     pub model: String,
     #[sqlx(rename = "whisperModel")]
-    #[serde(rename = "whisperModel")]
     pub whisper_model: String,
-    #[sqlx(rename = "groqApiKey")]
-    #[serde(rename = "groqApiKey")]
-    pub groq_api_key: Option<String>,
-    #[sqlx(rename = "openaiApiKey")]
-    #[serde(rename = "openaiApiKey")]
-    pub openai_api_key: Option<String>,
-    #[sqlx(rename = "anthropicApiKey")]
-    #[serde(rename = "anthropicApiKey")]
-    pub anthropic_api_key: Option<String>,
-    #[sqlx(rename = "ollamaApiKey")]
-    #[serde(rename = "ollamaApiKey")]
-    pub ollama_api_key: Option<String>,
-    #[sqlx(rename = "openRouterApiKey")]
-    #[serde(rename = "openRouterApiKey")]
-    pub open_router_api_key: Option<String>,
     #[sqlx(rename = "ollamaEndpoint")]
-    #[serde(rename = "ollamaEndpoint")]
     pub ollama_endpoint: Option<String>,
-    /// Custom OpenAI-compatible endpoint configuration stored as JSON
-    #[sqlx(rename = "customOpenAIConfig")]
-    #[serde(rename = "customOpenAIConfig")]
-    pub custom_openai_config: Option<String>,
 }
 
-impl Setting {
-    /// Parse the custom OpenAI config from JSON string
-    pub fn get_custom_openai_config(&self) -> Option<crate::summary::CustomOpenAIConfig> {
-        self.custom_openai_config
-            .as_ref()
-            .and_then(|json| serde_json::from_str(json).ok())
-    }
-}
-
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+#[derive(Debug, Clone, FromRow)]
 pub struct TranscriptSetting {
-    pub id: String,
     pub provider: String,
     pub model: String,
-    #[sqlx(rename = "whisperApiKey")]
-    #[serde(rename = "whisperApiKey")]
-    pub whisper_api_key: Option<String>,
-    #[sqlx(rename = "deepgramApiKey")]
-    #[serde(rename = "deepgramApiKey")]
-    pub deepgram_api_key: Option<String>,
-    #[sqlx(rename = "elevenLabsApiKey")]
-    #[serde(rename = "elevenLabsApiKey")]
-    pub eleven_labs_api_key: Option<String>,
-    #[sqlx(rename = "groqApiKey")]
-    #[serde(rename = "groqApiKey")]
-    pub groq_api_key: Option<String>,
-    #[sqlx(rename = "openaiApiKey")]
-    #[serde(rename = "openaiApiKey")]
-    pub openai_api_key: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
@@ -143,69 +75,8 @@ pub enum SpeakerModel {
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct DiarizationSetting {
     pub model: SpeakerModel,
-    pub id: String,
     pub enabled: i64,
     pub mode: String,
     pub show_provisional_labels: i64,
     pub post_call_refinement_enabled: i64,
-    pub overlap_handling: String,
-    pub speaker_review_enabled: i64,
-    pub updated_at: DateTimeUtc,
-}
-
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct MeetingDiarizationStatus {
-    pub meeting_id: String,
-    pub enabled: i64,
-    pub live_enabled: i64,
-    pub post_call_enabled: i64,
-    pub current_status: String,
-    pub quality_flags: Option<String>,
-    pub processed_at: Option<DateTimeUtc>,
-    pub updated_at: DateTimeUtc,
-}
-
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct SpeakerSegmentModel {
-    pub id: String,
-    pub meeting_id: String,
-    pub source: String,
-    pub start_time: f64,
-    pub end_time: f64,
-    pub speaker_id: Option<String>,
-    pub speaker_label: Option<String>,
-    pub confidence: Option<f64>,
-    pub is_overlap: i64,
-    pub diarization_status: String,
-    pub diarization_method: Option<String>,
-    pub created_at: DateTimeUtc,
-}
-
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct SpeakerProfileModel {
-    pub id: String,
-    pub name: String,
-    pub embedding: Vec<u8>,
-    pub model_version: String,
-    pub sample_count: i64,
-    pub speech_seconds: f64,
-    pub created_at: DateTimeUtc,
-    pub updated_at: DateTimeUtc,
-    pub last_used_at: Option<DateTimeUtc>,
-}
-
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct DiarizationRunModel {
-    pub id: String,
-    pub meeting_id: String,
-    pub status: String,
-    pub method: String,
-    pub progress: i64,
-    pub quality_flags: Option<String>,
-    pub error: Option<String>,
-    pub transcript_backup: Option<String>,
-    pub assigned_coverage: Option<f64>,
-    pub transcription_success_rate: Option<f64>,
-    pub started_at: DateTimeUtc,
-    pub completed_at: Option<DateTimeUtc>,
 }

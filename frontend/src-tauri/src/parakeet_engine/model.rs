@@ -1,4 +1,4 @@
-use ndarray::{Array, Array1, Array2, Array3, ArrayD, ArrayViewD, IxDyn};
+use ndarray::{Array, Array1, Array2, Array3, ArrayD, ArrayViewD, Axis, IxDyn};
 use once_cell::sync::Lazy;
 use ort::execution_providers::CPUExecutionProvider;
 use ort::inputs;
@@ -17,8 +17,8 @@ const WINDOW_SIZE: f32 = 0.01;
 const MAX_TOKENS_PER_STEP: usize = 3;
 const TDT_DURATIONS: [usize; 5] = [0, 1, 2, 3, 4];
 
-static DECODE_SPACE_RE: Lazy<Result<Regex, regex::Error>> =
-    Lazy::new(|| Regex::new(r"\A\s|\s\B|(\s)\b"));
+static DECODE_SPACE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\A\s|\s\B|(\s)\b").expect("the pattern is valid"));
 
 #[derive(Debug, Clone)]
 pub struct TimestampedResult {
@@ -52,12 +52,6 @@ pub struct ParakeetModel {
     vocab: Vec<String>,
     blank_idx: i32,
     vocab_size: usize,
-}
-
-impl Drop for ParakeetModel {
-    fn drop(&mut self) {
-        log::debug!("Dropping ParakeetModel with {} vocab tokens", self.vocab.len());
-    }
 }
 
 impl ParakeetModel {
@@ -122,15 +116,6 @@ impl ParakeetModel {
             .with_parallel_execution(false)?;
 
         let session = builder.commit_from_file(model_dir.as_ref().join(&model_filename))?;
-
-        for input in &session.inputs {
-            log::info!(
-                "Parakeet Model '{}' input: name={}, type={:?}",
-                model_filename,
-                input.name,
-                input.input_type
-            );
-        }
 
         Ok(session)
     }
@@ -237,28 +222,6 @@ impl ParakeetModel {
         Ok((zero_state("input_states_1")?, zero_state("input_states_2")?))
     }
 
-    pub fn recognize_batch(
-        &mut self,
-        waveforms: &ArrayViewD<f32>,
-        waveforms_len: &ArrayViewD<i64>,
-    ) -> Result<Vec<TimestampedResult>, ParakeetError> {
-        // Preprocess and encode
-        let (features, features_lens) = self.preprocess(waveforms, waveforms_len)?;
-        let (encoder_out, encoder_out_lens) =
-            self.encode(&features.view(), &features_lens.view())?;
-
-        // Decode for each batch item
-        let mut results = Vec::new();
-        for (encodings, &encodings_len) in encoder_out.outer_iter().zip(encoder_out_lens.iter()) {
-            let (tokens, timestamps) =
-                self.decode_sequence(&encodings.view(), encodings_len as usize)?;
-            let result = self.decode_tokens(tokens, timestamps);
-            results.push(result);
-        }
-
-        Ok(results)
-    }
-
     fn decode_sequence(
         &mut self,
         encodings: &ArrayViewD<f32>, // [time_steps, 1024]
@@ -307,13 +270,8 @@ impl ParakeetModel {
                 ))
             })?;
 
-            let is_tdt = vocab_logits_slice.len() > self.vocab_size;
-            let (vocab_logits, duration_logits) = if is_tdt {
-                let (v, d) = vocab_logits_slice.split_at(self.vocab_size);
-                (v, Some(d))
-            } else {
-                (vocab_logits_slice, None)
-            };
+            // TDT models append duration scores to the vocabulary scores.
+            let (vocab_logits, duration_logits) = vocab_logits_slice.split_at(self.vocab_size);
 
             let token = vocab_logits
                 .iter()
@@ -342,34 +300,25 @@ impl ParakeetModel {
                 emitted_tokens += 1;
             }
 
-            if let Some(duration_logits) = duration_logits {
-                // TDT: advance by the model's predicted duration (frames to skip).
-                let dur_idx = duration_logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                    .map(|(idx, _)| idx)
-                    .unwrap_or(0);
-                let mut skip = TDT_DURATIONS.get(dur_idx).copied().unwrap_or(1);
+            // Advance by the model's predicted duration (frames to skip).
+            let dur_idx = duration_logits
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            let mut skip = TDT_DURATIONS.get(dur_idx).copied().unwrap_or(1);
 
-                // Ensure forward progress on blank-with-zero-duration, and cap
-                // same-frame emissions to avoid runaway repetition.
-                if skip == 0 && (token == self.blank_idx || emitted_tokens >= MAX_TOKENS_PER_STEP) {
-                    skip = 1;
-                }
-                if skip > 0 {
-                    t += skip;
-                    emitted_tokens = 0;
-                }
-            } else {
-                // RNN-T greedy: advance one frame on blank or after emission cap.
-                if token == self.blank_idx || emitted_tokens >= MAX_TOKENS_PER_STEP {
-                    t += 1;
-                    emitted_tokens = 0;
-                }
+            // Ensure forward progress on blank-with-zero-duration, and cap
+            // same-frame emissions to avoid runaway repetition.
+            if skip == 0 && (token == self.blank_idx || emitted_tokens >= MAX_TOKENS_PER_STEP) {
+                skip = 1;
+            }
+            if skip > 0 {
+                t += skip;
+                emitted_tokens = 0;
             }
         }
-
 
         Ok((tokens, timestamps))
     }
@@ -377,28 +326,18 @@ impl ParakeetModel {
     fn decode_tokens(&self, ids: Vec<i32>, timestamps: Vec<usize>) -> TimestampedResult {
         let tokens: Vec<String> = ids
             .iter()
-            .filter_map(|&id| {
-                let idx = id as usize;
-                if idx < self.vocab.len() {
-                    Some(self.vocab[idx].clone())
-                } else {
-                    None
-                }
-            })
+            .map(|&id| self.vocab[id as usize].clone())
             .collect();
 
-        let text = match &*DECODE_SPACE_RE {
-            Ok(regex) => regex
-                .replace_all(&tokens.join(""), |caps: &regex::Captures| {
-                    if caps.get(1).is_some() {
-                        " "
-                    } else {
-                        ""
-                    }
-                })
-                .to_string(),
-            Err(_) => tokens.join(""), // Fallback if regex failed to compile
-        };
+        let text = DECODE_SPACE_RE
+            .replace_all(&tokens.join(""), |caps: &regex::Captures| {
+                if caps.get(1).is_some() {
+                    " "
+                } else {
+                    ""
+                }
+            })
+            .to_string();
 
         let float_timestamps: Vec<f32> = timestamps
             .iter()
@@ -416,26 +355,20 @@ impl ParakeetModel {
         &mut self,
         samples: Vec<f32>,
     ) -> Result<TimestampedResult, ParakeetError> {
-        let batch_size = 1;
+        // The model takes a batch; each request is a batch of one.
         let samples_len = samples.len();
-
-        // Create waveforms array [batch_size, samples_len]
-        let waveforms = Array2::from_shape_vec((batch_size, samples_len), samples)?.into_dyn();
-
-        // Create waveforms_lens array [batch_size] with the actual length
+        let waveforms = Array2::from_shape_vec((1, samples_len), samples)?.into_dyn();
         let waveforms_lens = Array1::from_vec(vec![samples_len as i64]).into_dyn();
 
-        // Run recognition to get detailed results
-        let results = self.recognize_batch(&waveforms.view(), &waveforms_lens.view())?;
+        let (features, features_lens) =
+            self.preprocess(&waveforms.view(), &waveforms_lens.view())?;
+        let (encoder_out, encoder_out_lens) =
+            self.encode(&features.view(), &features_lens.view())?;
 
-        // Extract the first (and only) result
-        let timestamped_result = results.into_iter().next().ok_or_else(|| {
-            ParakeetError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "No transcription result returned",
-            ))
-        })?;
-
-        Ok(timestamped_result)
+        let (tokens, timestamps) = self.decode_sequence(
+            &encoder_out.index_axis(Axis(0), 0),
+            encoder_out_lens[[0]] as usize,
+        )?;
+        Ok(self.decode_tokens(tokens, timestamps))
     }
 }

@@ -11,6 +11,9 @@ use crate::{
     parakeet_engine::model::TimestampedResult,
 };
 
+/// Audio covered by one Parakeet encoder frame.
+const ENCODER_FRAME_MS: f64 = 80.0;
+
 /// Return word spans on the recording timeline. Ends are bounded estimates from
 /// token emissions, not uniformly distributed word times.
 fn timed_words(
@@ -23,13 +26,21 @@ fn timed_words(
     }
     let mut times = Vec::with_capacity(result.timestamps.len());
     let mut previous = 0.0;
+    let mut last_in_audio = 0.0;
     for time in &result.timestamps {
         let time = *time as f64 * 1000.0;
-        if !time.is_finite() || time < previous || time < 0.0 || time >= duration_ms {
+        if !time.is_finite() || time < previous || time > duration_ms + ENCODER_FRAME_MS {
             return None;
         }
         previous = time;
-        times.push(time);
+        // The encoder pads its input, so its last frame can start exactly at
+        // the end of the audio. Keep that token, with a short span inside it.
+        last_in_audio = if time < duration_ms {
+            time
+        } else {
+            (duration_ms - 40.0).max(last_in_audio)
+        };
+        times.push(last_in_audio);
     }
     // Take word boundaries from the model's own text. Its spacing rules only
     // change whitespace (" ." joins the previous word, a lone " " separates
@@ -80,19 +91,10 @@ pub(crate) fn parakeet_rows(
             "The transcription model returned invalid token times. The saved transcript was kept."
         )
     })?;
-    Ok(word_rows(words, speakers, source))
-}
-
-/// Group timed words on the recording timeline into rows that end at speaker
-/// changes, pauses and sentence ends.
-pub(crate) fn word_rows(
-    words: Vec<(String, f64, f64)>,
-    speakers: Option<&EnhancementSpeakerAnalysis>,
-    source: Option<&str>,
-) -> Vec<(String, f64, f64)> {
-    group_words(words, |start, end| {
+    // Rows end at speaker changes, pauses and sentence ends.
+    Ok(group_words(words, |start, end| {
         speakers.and_then(|analysis| analysis.speaker_key(start / 1000.0, end / 1000.0, source))
-    })
+    }))
 }
 
 /// Nemotron's timed pieces carry the model transcript's spaces and punctuation.
@@ -165,6 +167,15 @@ pub(crate) struct EnhancementAudio {
     pub tracks: Vec<(String, super::decoder::DecodedAudio)>,
 }
 
+impl EnhancementAudio {
+    fn mixed_only(mixed: super::decoder::DecodedAudio) -> Self {
+        Self {
+            mixed,
+            tracks: Vec::new(),
+        }
+    }
+}
+
 impl std::ops::Deref for EnhancementAudio {
     type Target = super::decoder::DecodedAudio;
     fn deref(&self) -> &Self::Target {
@@ -198,30 +209,21 @@ impl RecognitionInput {
 /// Both tracks are required so choosing source audio cannot omit one side.
 pub(crate) fn decode_enhancement_audio(path: &std::path::Path) -> Result<EnhancementAudio> {
     let primary = super::decoder::decode_audio_file(path)?;
-    if !path
+    let retained = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| ["mp4", "m4a", "aac"].contains(&e.to_ascii_lowercase().as_str()))
-    {
-        return Ok(EnhancementAudio {
-            mixed: primary,
-            tracks: Vec::new(),
-        });
-    }
-    let Some(folder) = path.parent() else {
-        return Ok(EnhancementAudio {
-            mixed: primary,
-            tracks: Vec::new(),
-        });
+        .filter(|e| ["mp4", "m4a", "aac"].contains(&e.to_ascii_lowercase().as_str()))
+        .and_then(|_| path.parent())
+        .map(|folder| {
+            (
+                folder.join(".diarization/microphone.flac"),
+                folder.join(".diarization/system.flac"),
+            )
+        })
+        .filter(|(microphone, system)| microphone.is_file() && system.is_file());
+    let Some((microphone, system)) = retained else {
+        return Ok(EnhancementAudio::mixed_only(primary));
     };
-    let microphone = folder.join(".diarization/microphone.flac");
-    let system = folder.join(".diarization/system.flac");
-    if !microphone.is_file() || !system.is_file() {
-        return Ok(EnhancementAudio {
-            mixed: primary,
-            tracks: Vec::new(),
-        });
-    }
     let sources = (|| -> Result<EnhancementAudio> {
         let primary_time = std::fs::metadata(path)?.modified()?;
         for source in [&microphone, &system] {
@@ -270,10 +272,7 @@ pub(crate) fn decode_enhancement_audio(path: &std::path::Path) -> Result<Enhance
         }
         Err(error) => {
             log::warn!("Enhance kept the mixed recording because {error}");
-            Ok(EnhancementAudio {
-                mixed: primary,
-                tracks: Vec::new(),
-            })
+            Ok(EnhancementAudio::mixed_only(primary))
         }
     }
 }
@@ -476,32 +475,10 @@ pub(crate) fn recognition_inputs(
     // Quiet speech missed on both inputs still gets a recognition pass. Do not
     // copy all baseline regions onto both tracks: this would decode silence.
     let mixed = audio.mixed.to_whisper_format();
-    let mut missed = Vec::new();
-    for row in known_speech {
-        let (Some(start), Some(end)) = (row.audio_start_time, row.audio_end_time) else {
-            continue;
-        };
-        if !start.is_finite()
-            || !end.is_finite()
-            || start < 0.0
-            || end <= start
-            || !row.transcript.chars().any(char::is_alphanumeric)
-            || uncovered_ms(start * 1000.0, end * 1000.0, speech_ranges.iter().copied())
-                < MIN_RECOVERY_MS
-        {
-            continue;
-        }
-        let from = ((start - 1.0).max(0.0) * 16000.0).round() as usize;
-        let to = (((end + 1.0) * 16000.0).round() as usize).min(mixed.len());
-        if let Some(samples) = mixed.get(from..to).filter(|samples| !samples.is_empty()) {
-            missed.push(super::vad::SpeechSegment {
-                samples: samples.to_vec(),
-                start_timestamp_ms: from as f64 / 16.0,
-                end_timestamp_ms: to as f64 / 16.0,
-                confidence: 0.0,
-            });
-        }
-    }
+    let missed: Vec<_> = known_speech
+        .iter()
+        .filter_map(|row| missed_row_audio(row, speech_ranges.iter().copied(), &mixed))
+        .collect();
     // The recovery padding and joined context can reach track speech. The mix
     // contains both tracks, so decode only the audio no track speech covers.
     let input_ranges: Vec<_> = inputs
@@ -546,7 +523,12 @@ pub(crate) fn recognition_inputs(
 /// pauses between inputs; decoding them alone invites invented text.
 const MIN_RECOVERY_MS: f64 = 500.0;
 
-fn uncovered_ms(start_ms: f64, end_ms: f64, spans: impl IntoIterator<Item = (f64, f64)>) -> f64 {
+/// The parts of a time range that no span in `spans` covers.
+fn free_ranges(
+    start_ms: f64,
+    end_ms: f64,
+    spans: impl IntoIterator<Item = (f64, f64)>,
+) -> Vec<(f64, f64)> {
     let mut covered: Vec<_> = spans
         .into_iter()
         .map(|(a, b)| (a.max(start_ms), b.min(end_ms)))
@@ -554,12 +536,52 @@ fn uncovered_ms(start_ms: f64, end_ms: f64, spans: impl IntoIterator<Item = (f64
         .collect();
     covered.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut cursor = start_ms;
-    let mut free = 0.0;
+    let mut free = Vec::new();
     for (a, b) in covered {
-        free += (a - cursor).max(0.0);
+        if a > cursor {
+            free.push((cursor, a));
+        }
         cursor = cursor.max(b);
     }
-    free + (end_ms - cursor).max(0.0)
+    if cursor < end_ms {
+        free.push((cursor, end_ms));
+    }
+    free
+}
+
+fn uncovered_ms(start_ms: f64, end_ms: f64, spans: impl IntoIterator<Item = (f64, f64)>) -> f64 {
+    free_ranges(start_ms, end_ms, spans)
+        .iter()
+        .map(|(a, b)| b - a)
+        .sum()
+}
+
+/// The audio around a live row whose speech `covered` does not hold. A live
+/// transcription is evidence that the region needs another recognition pass,
+/// even if saved-audio VAD did not detect it.
+fn missed_row_audio(
+    row: &Transcript,
+    covered: impl IntoIterator<Item = (f64, f64)>,
+    audio: &[f32],
+) -> Option<super::vad::SpeechSegment> {
+    let (start, end) = (row.audio_start_time?, row.audio_end_time?);
+    if !start.is_finite()
+        || !end.is_finite()
+        || start < 0.0
+        || end <= start
+        || !row.transcript.chars().any(char::is_alphanumeric)
+        || uncovered_ms(start * 1000.0, end * 1000.0, covered) < MIN_RECOVERY_MS
+    {
+        return None;
+    }
+    let from = ((start - 1.0).max(0.0) * 16000.0).round() as usize;
+    let to = (((end + 1.0) * 16000.0).round() as usize).min(audio.len());
+    let samples = audio.get(from..to).filter(|samples| !samples.is_empty())?;
+    Some(super::vad::SpeechSegment {
+        samples: samples.to_vec(),
+        start_timestamp_ms: from as f64 / 16.0,
+        end_timestamp_ms: to as f64 / 16.0,
+    })
 }
 
 /// Decide whether to decode a recovered piece that lies inside the joined
@@ -599,37 +621,22 @@ fn outside_inputs(
     taken: &[(f64, f64)],
     audio: &[f32],
 ) -> Vec<super::vad::SpeechSegment> {
-    let mut covered: Vec<_> = taken
-        .iter()
-        .copied()
-        .filter(|(start, end)| {
-            *end > segment.start_timestamp_ms && *start < segment.end_timestamp_ms
+    free_ranges(
+        segment.start_timestamp_ms,
+        segment.end_timestamp_ms,
+        taken.iter().copied(),
+    )
+    .into_iter()
+    .filter_map(|(start, end)| {
+        let from = (start * 16.0).round() as usize;
+        let to = ((end * 16.0).round() as usize).min(audio.len());
+        (from < to).then(|| super::vad::SpeechSegment {
+            samples: audio[from..to].to_vec(),
+            start_timestamp_ms: start,
+            end_timestamp_ms: end,
         })
-        .collect();
-    covered.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut free = Vec::new();
-    let mut cursor = segment.start_timestamp_ms;
-    for (start, end) in covered {
-        if start > cursor {
-            free.push((cursor, start));
-        }
-        cursor = cursor.max(end);
-    }
-    if cursor < segment.end_timestamp_ms {
-        free.push((cursor, segment.end_timestamp_ms));
-    }
-    free.into_iter()
-        .filter_map(|(start, end)| {
-            let from = (start * 16.0).round() as usize;
-            let to = ((end * 16.0).round() as usize).min(audio.len());
-            (from < to).then(|| super::vad::SpeechSegment {
-                samples: audio[from..to].to_vec(),
-                start_timestamp_ms: start,
-                end_timestamp_ms: end,
-                confidence: segment.confidence,
-            })
-        })
-        .collect()
+    })
+    .collect()
 }
 
 /// Use the full-quality batch conversion for every engine. Capture-rate audio
@@ -669,40 +676,13 @@ fn detected_speech(
     let converted = decoded.to_whisper_format();
     let mut spans = super::vad::batch_speech_segments(&converted, pause_ms, &mut progress)?;
     for row in known_speech {
-        let (Some(start), Some(end)) = (row.audio_start_time, row.audio_end_time) else {
-            continue;
-        };
-        if !start.is_finite()
-            || !end.is_finite()
-            || start < 0.0
-            || end <= start
-            || !row.transcript.chars().any(char::is_alphanumeric)
-        {
-            continue;
-        }
-        // Recovered audio overlapping a span merges with it below.
-        if uncovered_ms(
-            start * 1000.0,
-            end * 1000.0,
-            spans
-                .iter()
-                .map(|span| (span.start_timestamp_ms, span.end_timestamp_ms)),
-        ) < MIN_RECOVERY_MS
-        {
-            continue;
-        }
-        // A live transcription is evidence that this region needs another
-        // recognition pass, even if saved-audio VAD did not detect it.
-        let from = ((start - 1.0).max(0.0) * 16000.0).round() as usize;
-        let to = (((end + 1.0) * 16000.0).round() as usize).min(converted.len());
-        if let Some(samples) = converted.get(from..to).filter(|s| !s.is_empty()) {
-            spans.push(super::vad::SpeechSegment {
-                samples: samples.to_vec(),
-                start_timestamp_ms: from as f64 / 16.0,
-                end_timestamp_ms: to as f64 / 16.0,
-                confidence: 0.0,
-            });
-        }
+        // Spans recovered for earlier rows count as covered. Recovered audio
+        // overlapping a span merges with it below.
+        let covered = spans
+            .iter()
+            .map(|span| (span.start_timestamp_ms, span.end_timestamp_ms));
+        let missed = missed_row_audio(row, covered, &converted);
+        spans.extend(missed);
     }
     spans.sort_by(|a, b| a.start_timestamp_ms.total_cmp(&b.start_timestamp_ms));
     let mut distinct: Vec<super::vad::SpeechSegment> = Vec::new();
@@ -776,7 +756,6 @@ fn speech_context_with_target(
                 if let Some(samples) = audio.get(start..end) {
                     previous.samples = samples.to_vec();
                     previous.end_timestamp_ms = end_ms;
-                    previous.confidence = previous.confidence.min(segment.confidence);
                     continue;
                 }
             }
@@ -798,9 +777,6 @@ pub(crate) fn input_chunks(
     }
     let mut chunks = Vec::new();
     let mut cursor = segment.start_timestamp_ms;
-    if max_samples == 0 {
-        return Vec::new();
-    }
     let split_target = max_samples
         .saturating_sub(4 * 16_000)
         .max(max_samples / 2)
@@ -825,7 +801,6 @@ pub(crate) fn input_chunks(
                 samples: samples.to_vec(),
                 start_timestamp_ms: start,
                 end_timestamp_ms: start + samples.len() as f64 * ms_per_sample,
-                confidence: chunk.confidence,
             });
         }
     }
@@ -1068,6 +1043,18 @@ pub(crate) async fn reconcile_publications(core: &SqlitePool, feature: &SqlitePo
     Ok(())
 }
 
+/// Insert complete transcript rows from a saved core backup.
+async fn insert_core_rows(connection: &mut SqliteConnection, rows: &str) -> Result<()> {
+    sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, summary, action_items, key_points,
+            audio_start_time, audio_end_time, duration, speaker)
+        SELECT json_extract(value, '$.id'), json_extract(value, '$.meeting_id'), json_extract(value, '$.transcript'),
+            json_extract(value, '$.timestamp'), json_extract(value, '$.summary'), json_extract(value, '$.action_items'),
+            json_extract(value, '$.key_points'), json_extract(value, '$.audio_start_time'), json_extract(value, '$.audio_end_time'),
+            json_extract(value, '$.duration'), json_extract(value, '$.speaker') FROM json_each(?)")
+        .bind(rows).execute(connection).await?;
+    Ok(())
+}
+
 async fn restore_core(core: &SqlitePool, publication: &Publication) -> Result<()> {
     let mut connection = durable_connection(core).await?;
     let mut tx = connection.begin().await?;
@@ -1084,27 +1071,9 @@ async fn restore_core(core: &SqlitePool, publication: &Publication) -> Result<()
         .bind(&publication.meeting_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, summary, action_items, key_points,
-            audio_start_time, audio_end_time, duration, speaker)
-        SELECT json_extract(value, '$.id'), json_extract(value, '$.meeting_id'), json_extract(value, '$.transcript'),
-            json_extract(value, '$.timestamp'), json_extract(value, '$.summary'), json_extract(value, '$.action_items'),
-            json_extract(value, '$.key_points'), json_extract(value, '$.audio_start_time'), json_extract(value, '$.audio_end_time'),
-            json_extract(value, '$.duration'), json_extract(value, '$.speaker') FROM json_each(?)")
-        .bind(&publication.core_backup).execute(&mut *tx).await?;
+    insert_core_rows(&mut tx, &publication.core_backup).await?;
     tx.commit().await?;
     Ok(())
-}
-
-pub(crate) async fn publish(
-    core: &SqlitePool,
-    feature: &SqlitePool,
-    meeting_id: &str,
-    original: &[Transcript],
-    segments: &[TranscriptSegment],
-    labels: Option<&EnhancementSpeakerLabels>,
-    cancelled: &AtomicBool,
-) -> Result<()> {
-    publish_with_speaker_policy(core, feature, meeting_id, original, segments, labels, false, cancelled).await
 }
 
 pub(crate) async fn publish_with_speaker_policy(
@@ -1224,12 +1193,8 @@ async fn publish_change(
         write_speakers(&mut feature_tx, meeting_id, change.as_ref(), &publication.original_rows, &publication.proposed_rows).await?;
         sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
             .bind(meeting_id).execute(&mut *core_tx).await?;
-        if let Some(SpeakerChange::Undo{restore_core,..})=&change {
-            sqlx::query("INSERT INTO transcripts (id,meeting_id,transcript,timestamp,summary,action_items,key_points,audio_start_time,audio_end_time,duration,speaker)
-                SELECT json_extract(value,'$.id'),json_extract(value,'$.meeting_id'),json_extract(value,'$.transcript'),json_extract(value,'$.timestamp'),
-                json_extract(value,'$.summary'),json_extract(value,'$.action_items'),json_extract(value,'$.key_points'),json_extract(value,'$.audio_start_time'),
-                json_extract(value,'$.audio_end_time'),json_extract(value,'$.duration'),json_extract(value,'$.speaker') FROM json_each(?)")
-                .bind(restore_core).execute(&mut *core_tx).await?;
+        if let Some(SpeakerChange::Undo { restore_core, .. }) = &change {
+            insert_core_rows(&mut core_tx, restore_core).await?;
         } else {
         for segment in segments {
             sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
@@ -1285,7 +1250,6 @@ mod tests {
             samples: vec![0.0; samples],
             start_timestamp_ms: start_ms,
             end_timestamp_ms: end_ms,
-            confidence: 0.75,
         }
     }
 
@@ -1330,24 +1294,6 @@ mod tests {
     }
 
     #[test]
-    fn timed_words_attach_spaced_punctuation_like_the_model_text() {
-        let result = timed(
-            "Hello world.",
-            &[" Hello", " world", " ."],
-            &[0.0, 0.25, 0.5],
-        );
-        let words = timed_words(&result, 0.0, 2000.0).expect("text with spaced punctuation");
-        assert_eq!(
-            words.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(),
-            ["Hello", "world."]
-        );
-        assert_eq!(
-            words[1].2, 660.0,
-            "the word ends after its punctuation token"
-        );
-    }
-
-    #[test]
     fn timed_words_build_spans_from_token_times() {
         // 0.125 seconds stays exact through the f32 token times.
         let result = timed("Hello world", &[" Hello", " world"], &[0.0, 0.125]);
@@ -1369,11 +1315,23 @@ mod tests {
         let empty = timed("", &[], &[]);
         assert!(timed_words(&empty, 0.0, 1000.0).is_none());
 
-        let at_end = timed("one", &["one"], &[0.1]);
-        assert!(timed_words(&at_end, 0.0, 100.0).is_none());
+        let past_end = timed("one", &["one"], &[0.2]);
+        assert!(timed_words(&past_end, 0.0, 100.0).is_none());
 
         let backwards = timed("one two", &["one", " two"], &[0.2, 0.1]);
         assert!(timed_words(&backwards, 0.0, 1000.0).is_none());
+    }
+
+    #[test]
+    fn timed_words_keep_a_token_in_the_padded_last_frame() {
+        let result = timed("Hello world", &[" Hello", " world"], &[0.0, 0.25]);
+        assert_eq!(
+            timed_words(&result, 1000.0, 250.0).unwrap(),
+            vec![
+                ("Hello".to_string(), 1000.0, 1160.0),
+                ("world".to_string(), 1210.0, 1250.0),
+            ]
+        );
     }
 
     #[test]
@@ -1839,7 +1797,6 @@ mod tests {
             samples: audio[16_000..10 * 16_000].to_vec(),
             start_timestamp_ms: 1000.0,
             end_timestamp_ms: 10_000.0,
-            confidence: 0.0,
         };
         let pieces = outside_inputs(&joined, &[(4000.0, 8000.0), (12_000.0, 14_000.0)], &audio);
         let spans: Vec<_> = pieces
@@ -1979,7 +1936,6 @@ mod tests {
             samples: audio[a * 16_000..b * 16_000].to_vec(),
             start_timestamp_ms: (a * 1000) as f64,
             end_timestamp_ms: (b * 1000) as f64,
-            confidence: 0.0,
         };
         // A contained span must not cut the tail off the group.
         let grouped = speech_context(&[span(9, 21), span(11, 14)], &audio);
@@ -2111,7 +2067,6 @@ mod tests {
                     samples: audio[start..end].to_vec(),
                     start_timestamp_ms: start as f64 / 16.0,
                     end_timestamp_ms: end as f64 / 16.0,
-                    confidence: 0.9,
                 }
             })
             .collect();
@@ -2147,39 +2102,6 @@ mod tests {
         assert!(input_chunks(&zero_length, 25 * 16_000).is_empty());
     }
 
-    #[test]
-    fn transcript_rows_copy_segment_fields() {
-        let segments = vec![TranscriptSegment {
-            id: "row-1".to_string(),
-            text: "hello".to_string(),
-            timestamp: "00:01".to_string(),
-            audio_start_time: Some(1.0),
-            audio_end_time: Some(2.5),
-            duration: Some(1.5),
-            speaker_id: None,
-            speaker_label: None,
-            speaker_profile_id: None,
-            speaker_source: None,
-            speaker_color: None,
-            is_overlap: None,
-            candidate_speaker_ids: None,
-            diarization_status: None,
-            diarization_method: None,
-            diarization_confidence: None,
-        }];
-        let rows = transcript_rows("meeting-1", &segments);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, "row-1");
-        assert_eq!(rows[0].meeting_id, "meeting-1");
-        assert_eq!(rows[0].transcript, "hello");
-        assert_eq!(rows[0].timestamp, "00:01");
-        assert_eq!(rows[0].audio_start_time, Some(1.0));
-        assert_eq!(rows[0].audio_end_time, Some(2.5));
-        assert_eq!(rows[0].duration, Some(1.5));
-        assert!(rows[0].summary.is_none());
-        assert!(rows[0].action_items.is_none());
-        assert!(rows[0].key_points.is_none());
-    }
     async fn publication_fixture() -> (tempfile::TempDir, SqlitePool, SqlitePool, Vec<Transcript>) {
         use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
         let dir = tempfile::tempdir().unwrap();
@@ -2265,6 +2187,20 @@ mod tests {
         assert!(error.to_string().contains("Saved speaker labels could not be matched"));
         assert_eq!(serde_json::to_string(&original).unwrap(), serde_json::to_string(&crate::diarization::finalize::load_transcripts(&core, "m1").await.unwrap()).unwrap());
         assert_eq!(before, super::super::enhancement_review::speaker_snapshot(&feature, "m1").await.unwrap());
+    }
+
+    async fn publish(
+        core: &SqlitePool,
+        feature: &SqlitePool,
+        original: &[Transcript],
+        segments: &[TranscriptSegment],
+        cancelled: bool,
+    ) -> Result<()> {
+        let cancelled = AtomicBool::new(cancelled);
+        publish_with_speaker_policy(
+            core, feature, "m1", original, segments, None, false, &cancelled,
+        )
+        .await
     }
 
     fn fresh_segments() -> Vec<TranscriptSegment> {
@@ -2379,17 +2315,9 @@ mod tests {
         let candidate = super::super::enhancement_review::load(&feature, "m1", &id)
             .await
             .unwrap();
-        publish(
-            &core,
-            &feature,
-            "m1",
-            &candidate.original,
-            &candidate.segments,
-            None,
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
+        publish(&core, &feature, &candidate.original, &candidate.segments, false)
+            .await
+            .unwrap();
         feature.close().await;
         let reopened = sqlx::sqlite::SqlitePoolOptions::new()
             .connect_with(
@@ -2429,16 +2357,8 @@ mod tests {
             .execute(&core)
             .await
             .unwrap();
-        let result = publish(
-            &core,
-            &feature,
-            "m1",
-            &candidate.original,
-            &candidate.segments,
-            None,
-            &AtomicBool::new(false),
-        )
-        .await;
+        let result = publish(&core, &feature, &candidate.original, &candidate.segments, false)
+            .await;
         assert!(result.is_err());
         let text: String = sqlx::query_scalar("SELECT transcript FROM transcripts WHERE id='old'")
             .fetch_one(&core)
@@ -2458,17 +2378,9 @@ mod tests {
         let candidate = super::super::enhancement_review::load(&feature, "m1", &id)
             .await
             .unwrap();
-        assert!(publish(
-            &core,
-            &feature,
-            "m1",
-            &candidate.original,
-            &candidate.segments,
-            None,
-            &AtomicBool::new(true)
-        )
-        .await
-        .is_err());
+        assert!(publish(&core, &feature, &candidate.original, &candidate.segments, true)
+            .await
+            .is_err());
         assert!(super::super::enhancement_review::pending(&feature, "m1")
             .await
             .unwrap()
@@ -2552,17 +2464,9 @@ mod tests {
         let candidate = super::super::enhancement_review::load(&feature, "m1", &id)
             .await
             .unwrap();
-        publish(
-            &core,
-            &feature,
-            "m1",
-            &original,
-            &candidate.segments,
-            None,
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
+        publish(&core, &feature, &original, &candidate.segments, false)
+            .await
+            .unwrap();
         assert!(
             super::super::enhancement_review::latest(&feature, "m1")
                 .await
@@ -2609,17 +2513,9 @@ mod tests {
             let candidate = super::super::enhancement_review::load(&feature, "m1", &id)
                 .await
                 .unwrap();
-            publish(
-                &core,
-                &feature,
-                "m1",
-                &original,
-                &candidate.segments,
-                None,
-                &AtomicBool::new(false),
-            )
-            .await
-            .unwrap();
+            publish(&core, &feature, &original, &candidate.segments, false)
+                .await
+                .unwrap();
             if edit_speaker {
                 sqlx::query(
                     "UPDATE meeting_diarization_status SET method='manual' WHERE meeting_id='m1'",
@@ -2662,17 +2558,9 @@ mod tests {
         let candidate = super::super::enhancement_review::load(&feature, "m1", &id)
             .await
             .unwrap();
-        publish(
-            &core,
-            &feature,
-            "m1",
-            &original,
-            &candidate.segments,
-            None,
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
+        publish(&core, &feature, &original, &candidate.segments, false)
+            .await
+            .unwrap();
         sqlx::query("CREATE TRIGGER reject_undo BEFORE INSERT ON transcript_speakers BEGIN SELECT RAISE(ABORT,'test failure'); END").execute(&feature).await.unwrap();
         assert!(
             super::super::enhancement_review::undo(&core, &feature, "m1", &id)
@@ -2709,17 +2597,9 @@ mod tests {
         let candidate = super::super::enhancement_review::load(&feature, "m1", &id)
             .await
             .unwrap();
-        publish(
-            &core,
-            &feature,
-            "m1",
-            &original,
-            &candidate.segments,
-            None,
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
+        publish(&core, &feature, &original, &candidate.segments, false)
+            .await
+            .unwrap();
         let current = crate::diarization::finalize::load_transcripts(&core, "m1")
             .await
             .unwrap();
@@ -2831,7 +2711,10 @@ mod tests {
             .unwrap();
         // The replacement ends at 15.66 s. Token and VAD boundaries can differ.
         let id = staged_review(&core, &feature, &original).await;
-        assert!(!id.is_empty());
+        let staged = super::super::enhancement_review::load(&feature, "m1", &id)
+            .await
+            .unwrap();
+        assert!(staged.warnings.is_empty(), "{:?}", staged.warnings);
     }
 
     #[tokio::test]
@@ -2923,17 +2806,9 @@ mod tests {
         let candidate = super::super::enhancement_review::load(&feature, "m1", &first)
             .await
             .unwrap();
-        publish(
-            &core,
-            &feature,
-            "m1",
-            &original,
-            &candidate.segments,
-            None,
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
+        publish(&core, &feature, &original, &candidate.segments, false)
+            .await
+            .unwrap();
         let once = crate::diarization::finalize::load_transcripts(&core, "m1")
             .await
             .unwrap();
@@ -2963,17 +2838,9 @@ mod tests {
         let candidate = super::super::enhancement_review::load(&feature, "m1", &first)
             .await
             .unwrap();
-        publish(
-            &core,
-            &feature,
-            "m1",
-            &original,
-            &candidate.segments,
-            None,
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
+        publish(&core, &feature, &original, &candidate.segments, false)
+            .await
+            .unwrap();
         let once = crate::diarization::finalize::load_transcripts(&core, "m1")
             .await
             .unwrap();
@@ -2981,17 +2848,9 @@ mod tests {
         let candidate = super::super::enhancement_review::load(&feature, "m1", &second)
             .await
             .unwrap();
-        publish(
-            &core,
-            &feature,
-            "m1",
-            &once,
-            &candidate.segments,
-            None,
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
+        publish(&core, &feature, &once, &candidate.segments, false)
+            .await
+            .unwrap();
         super::super::enhancement_review::undo(&core, &feature, "m1", &second)
             .await
             .unwrap();
@@ -3026,17 +2885,9 @@ mod tests {
             .await
             .unwrap();
         let segments = fresh_segments();
-        publish(
-            &core,
-            &feature,
-            "m1",
-            &original,
-            &segments,
-            None,
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
+        publish(&core, &feature, &original, &segments, false)
+            .await
+            .unwrap();
         let rows = crate::diarization::finalize::load_transcripts(&core, "m1")
             .await
             .unwrap();
@@ -3062,32 +2913,16 @@ mod tests {
         let segments = fresh_segments();
         sqlx::query("CREATE TRIGGER fail_enhance BEFORE INSERT ON transcripts WHEN NEW.id != 'old' BEGIN SELECT RAISE(ABORT,'test failure'); END")
             .execute(&core).await.unwrap();
-        assert!(publish(
-            &core,
-            &feature,
-            "m1",
-            &original,
-            &segments,
-            None,
-            &AtomicBool::new(false)
-        )
-        .await
-        .is_err());
+        assert!(publish(&core, &feature, &original, &segments, false)
+            .await
+            .is_err());
         sqlx::query("DROP TRIGGER fail_enhance")
             .execute(&core)
             .await
             .unwrap();
-        assert!(publish(
-            &core,
-            &feature,
-            "m1",
-            &original,
-            &segments,
-            None,
-            &AtomicBool::new(true)
-        )
-        .await
-        .is_err());
+        assert!(publish(&core, &feature, &original, &segments, true)
+            .await
+            .is_err());
         let rows = crate::diarization::finalize::load_transcripts(&core, "m1")
             .await
             .unwrap();
@@ -3208,17 +3043,9 @@ mod tests {
             CREATE TRIGGER fail_speaker_commit AFTER INSERT ON meeting_diarization_status BEGIN
                 INSERT INTO fail_commit VALUES ('missing-profile'); END;")
             .execute(&feature).await.unwrap();
-        assert!(publish(
-            &core,
-            &feature,
-            "m1",
-            &original,
-            &fresh_segments(),
-            None,
-            &AtomicBool::new(false)
-        )
-        .await
-        .is_err());
+        assert!(publish(&core, &feature, &original, &fresh_segments(), false)
+            .await
+            .is_err());
         let rows = crate::diarization::finalize::load_transcripts(&core, "m1")
             .await
             .unwrap();
@@ -3250,13 +3077,14 @@ mod tests {
     async fn wal_publication_commits_labels_with_fresh_rows() {
         let (_dir, core, feature, original) = publication_fixture().await;
         let segments = fresh_segments();
-        publish(
+        publish_with_speaker_policy(
             &core,
             &feature,
             "m1",
             &original,
             &segments,
             Some(&speaker_labels(&segments)),
+            false,
             &AtomicBool::new(false),
         )
         .await

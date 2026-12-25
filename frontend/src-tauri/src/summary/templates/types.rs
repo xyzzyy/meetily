@@ -1,5 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+/// Template metadata for UI display
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TemplateInfo {
+    /// Template identifier (e.g., "daily_standup", "standard_meeting")
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
 /// Represents a single section in a meeting template
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TemplateSection {

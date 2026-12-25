@@ -3,8 +3,6 @@ use std::collections::HashMap;
 use serde::Serialize;
 use whatlang::{detect, Lang};
 
-use super::processor::language_name_from_code;
-
 const MIN_MEANINGFUL_CHARS: usize = 20;
 const MIN_RELIABLE_CONFIDENCE: f64 = 0.25;
 
@@ -28,7 +26,6 @@ pub(crate) fn detect_summary_language(transcript_texts: &[String]) -> SummaryLan
     let mut weights: HashMap<&'static str, usize> = HashMap::new();
     let mut saw_meaningful_text = false;
     let mut saw_low_confidence = false;
-    let mut saw_unsupported = false;
 
     for text in transcript_texts {
         let cleaned = text.trim();
@@ -49,13 +46,8 @@ pub(crate) fn detect_summary_language(transcript_texts: &[String]) -> SummaryLan
         }
 
         let Some(code) = summary_code_from_whatlang(info.lang()) else {
-            saw_unsupported = true;
             continue;
         };
-        if language_name_from_code(code).is_none() {
-            saw_unsupported = true;
-            continue;
-        }
 
         *weights.entry(code).or_insert(0) += meaningful_chars;
     }
@@ -67,10 +59,8 @@ pub(crate) fn detect_summary_language(transcript_texts: &[String]) -> SummaryLan
                 SummaryLanguageDetectionReason::Empty
             } else if saw_low_confidence {
                 SummaryLanguageDetectionReason::LowConfidence
-            } else if saw_unsupported {
-                SummaryLanguageDetectionReason::Unsupported
             } else {
-                SummaryLanguageDetectionReason::LowConfidence
+                SummaryLanguageDetectionReason::Unsupported
             },
         };
     }
@@ -156,6 +146,7 @@ fn summary_code_from_whatlang(lang: Lang) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::summary::processor::language_name_from_code;
 
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| s.to_string()).collect()

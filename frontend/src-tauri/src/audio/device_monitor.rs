@@ -11,6 +11,11 @@ use cidre::{core_audio as ca, os};
 
 use super::devices::{AudioDevice, list_audio_devices};
 
+/// Polling interval at the start and while a device is missing.
+const FAST_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Polling interval while all devices are present.
+const SLOW_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Device monitoring events
 #[derive(Debug, Clone)]
 pub enum DeviceEvent {
@@ -19,13 +24,6 @@ pub enum DeviceEvent {
         device_name: String,
         device_type: DeviceMonitorType,
     },
-    /// A previously disconnected device has reconnected
-    DeviceReconnected {
-        device_name: String,
-        device_type: DeviceMonitorType,
-    },
-    /// Device list has changed (new device added or removed)
-    DeviceListChanged,
 }
 
 /// Type of device being monitored
@@ -64,24 +62,12 @@ impl MonitoredDevice {
     fn disconnect_threshold(&self) -> u32 {
         // Bluetooth devices get more grace period (they can briefly disconnect)
         if self.is_bluetooth {
-            3 // 3 polling cycles (6-15 seconds)
+            3 // polling cycles
         } else {
-            2 // 2 polling cycles (4-10 seconds)
-        }
-    }
-
-    /// Get appropriate reconnect check interval
-    #[allow(dead_code)]
-    fn reconnect_interval(&self) -> Duration {
-        if self.is_bluetooth {
-            Duration::from_secs(5) // Check every 5s for Bluetooth
-        } else {
-            Duration::from_secs(3) // Check every 3s for wired devices
+            2 // polling cycles
         }
     }
 }
-
-//---------- Core Audio callback-driven device detection (macOS)----------
 
 /// Callback data shared between the Core Audio listener and the monitor loop.
 #[cfg(target_os = "macos")]
@@ -117,7 +103,6 @@ impl Drop for DeviceChangeListenerGuard {
         // dereference this pointer after removal returns, so freeing here would be a
         // use-after-free. The leak is bounded — one allocation per recording session,
         // reclaimed at app exit.
-        // unsafe { let _ = Box::from_raw(self.data_ptr); }
         info!("Core Audio device change listener removed (1 listener, callback data intentionally leaked)");
     }
 }
@@ -170,10 +155,8 @@ pub struct AudioDeviceMonitor {
     /// Wakes the monitor loop instantly when Core Audio reports a device
     /// change (macOS); never signaled on other platforms.
     device_change_notify: Arc<tokio::sync::Notify>,
-    /// Mailbox for hot-swap device updates. When a mic hot-swap completes,
-    /// the new device names are written here. The monitor loop reads it on
-    /// its next poll cycle and updates its tracked device list.
-    /// Format: (new_mic_name, optional_new_system_name)
+    /// Hot-swap updates for the next poll cycle: (microphone name, system name).
+    /// See `notify_mic_swapped`.
     device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
 }
 
@@ -196,21 +179,15 @@ impl AudioDeviceMonitor {
         )
     }
 
-    /// Notify the monitor that the mic has been hot-swapped to a new device.
-    /// Optionally also update the system audio tracked name (since BT devices
-    /// like AirPods are often both mic AND speaker — when they disconnect,
-    /// both entries go stale). The monitor loop picks this up on its next
-    /// poll cycle.
+    /// Tell the monitor which devices the recording uses now, after a hot-swap.
+    ///
+    /// An empty microphone name or a `None` system name leaves that device
+    /// unchanged. Updates that arrive before the next poll cycle are merged.
     pub fn notify_mic_swapped(&self, new_mic_name: String, new_system_name: Option<String>) {
         if let Ok(mut mailbox) = self.device_update_mailbox.lock() {
-            #[cfg(not(target_os = "linux"))]
-            { *mailbox = Some((new_mic_name, new_system_name)); }
-            #[cfg(target_os = "linux")]
-            {
-                let pending = mailbox.get_or_insert_with(|| (String::new(), None));
-                if !new_mic_name.is_empty() { pending.0 = new_mic_name; }
-                if new_system_name.is_some() { pending.1 = new_system_name; }
-            }
+            let pending = mailbox.get_or_insert_with(|| (String::new(), None));
+            if !new_mic_name.is_empty() { pending.0 = new_mic_name; }
+            if new_system_name.is_some() { pending.1 = new_system_name; }
         }
     }
 
@@ -283,14 +260,12 @@ impl AudioDeviceMonitor {
         device_change_notify: Arc<tokio::sync::Notify>,
         device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
     ) {
-        let mut last_device_list = Vec::new();
-        let check_interval = Duration::from_secs(2); // Poll every 2 seconds
+        let mut check_interval = FAST_POLL_INTERVAL;
 
         #[cfg(target_os = "macos")]
         let _listener_guard = register_device_change_listeners(device_change_notify.clone());
 
         loop {
-            // Check for stop signal with timeout
             tokio::select! {
                 _ = stop_signal.notified() => {
                     info!("Device monitor received stop signal");
@@ -298,15 +273,19 @@ impl AudioDeviceMonitor {
                 }
                 _ = device_change_notify.notified() => {
                     debug!("Device monitor woken by Core Audio callback — checking devices immediately");
-                    // Fall through to poll/diff below
                 }
-                _ = tokio::time::sleep(check_interval) => {
-                    // Continue with monitoring check
-                }
+                _ = tokio::time::sleep(check_interval) => {}
             }
 
-            // Get current device list
-            let current_devices = match list_audio_devices().await {
+            // The OS call can stall on a Bluetooth device. A stop must not wait for it.
+            let listed = tokio::select! {
+                _ = stop_signal.notified() => {
+                    info!("Device monitor received stop signal");
+                    break;
+                }
+                listed = list_audio_devices() => listed,
+            };
+            let current_devices = match listed {
                 Ok(devices) => devices,
                 Err(e) => {
                     error!("Failed to list audio devices: {}", e);
@@ -322,21 +301,17 @@ impl AudioDeviceMonitor {
             // consecutive_missing.
             if let Ok(mut mailbox) = device_update_mailbox.lock() {
                 if let Some((new_mic_name, new_system_name)) = mailbox.take() {
-                    #[cfg(target_os = "linux")]
-                    {
-                        if !new_mic_name.is_empty() && !monitored_devices.iter().any(|d| d.device_type == DeviceMonitorType::Microphone) {
-                            monitored_devices.push(MonitoredDevice::new(new_mic_name.clone(), DeviceMonitorType::Microphone));
-                        }
-                        if let Some(name) = &new_system_name {
-                            if !monitored_devices.iter().any(|d| d.device_type == DeviceMonitorType::SystemAudio) {
-                                monitored_devices.push(MonitoredDevice::new(name.clone(), DeviceMonitorType::SystemAudio));
-                            }
+                    if !new_mic_name.is_empty() && !monitored_devices.iter().any(|d| d.device_type == DeviceMonitorType::Microphone) {
+                        monitored_devices.push(MonitoredDevice::new(new_mic_name.clone(), DeviceMonitorType::Microphone));
+                    }
+                    if let Some(name) = &new_system_name {
+                        if !monitored_devices.iter().any(|d| d.device_type == DeviceMonitorType::SystemAudio) {
+                            monitored_devices.push(MonitoredDevice::new(name.clone(), DeviceMonitorType::SystemAudio));
                         }
                     }
                     for dev in &mut monitored_devices {
                         match dev.device_type {
                             DeviceMonitorType::Microphone => {
-                                #[cfg(target_os = "linux")]
                                 if new_mic_name.is_empty() { continue; }
                                 info!("[DEVICE_MONITOR] Updated tracked mic: '{}' → '{}' (hot-swap)", dev.name, new_mic_name);
                                 *dev = MonitoredDevice::new(new_mic_name.clone(), dev.device_type.clone());
@@ -352,15 +327,6 @@ impl AudioDeviceMonitor {
                 }
             }
 
-            // Check if device list changed
-            if current_devices.len() != last_device_list.len() {
-                debug!("Device list changed: {} -> {} devices",
-                       last_device_list.len(), current_devices.len());
-                let _ = event_sender.send(DeviceEvent::DeviceListChanged);
-            }
-            last_device_list = current_devices.clone();
-
-            // Check each monitored device
             for monitored in &mut monitored_devices {
                 let device_found = current_devices.iter().any(|d| {
                     #[cfg(target_os = "linux")]
@@ -373,21 +339,13 @@ impl AudioDeviceMonitor {
                 });
 
                 if device_found {
-                    // Device is present
                     if monitored.consecutive_missing > 0 {
-                        // Device has reconnected!
                         info!("✅ Device '{}' reconnected after {} missing checks",
                               monitored.name, monitored.consecutive_missing);
-
-                        let _ = event_sender.send(DeviceEvent::DeviceReconnected {
-                            device_name: monitored.name.clone(),
-                            device_type: monitored.device_type.clone(),
-                        });
 
                         monitored.consecutive_missing = 0;
                     }
                 } else {
-                    // Device is missing
                     monitored.consecutive_missing += 1;
 
                     debug!("⚠️ Device '{}' missing for {} checks (threshold: {})",
@@ -397,7 +355,7 @@ impl AudioDeviceMonitor {
                     // Re-fire every `threshold` cycles while the device is still missing. A
                     // successful hot-swap retargets us via the mailbox (resets the counter); a
                     // FAILED swap leaves the dead device tracked, so this re-fire is what retries
-                    // it. Total attempts are bounded in trigger_mic_fallback_to_default. (P1 #2)
+                    // it. Total attempts are bounded in trigger_mic_fallback_to_default.
                     if monitored.consecutive_missing % monitored.disconnect_threshold() == 0 {
                         warn!("❌ Device '{}' ({:?}) disconnected!",
                               monitored.name, monitored.device_type);
@@ -410,25 +368,10 @@ impl AudioDeviceMonitor {
                 }
             }
 
-            // Adjust check interval based on device states
-            // If any device is missing, check more frequently
-            let has_missing = monitored_devices.iter().any(|d| d.consecutive_missing > 0);
-            let next_interval = if has_missing {
-                Duration::from_secs(2) // Fast polling when device missing
-            } else {
-                Duration::from_secs(5) // Slower polling when all devices present
-            };
-
-            if next_interval != check_interval {
-                debug!("Adjusting monitor interval to {:?}", next_interval);
-            }
+            // Poll fast while a device is missing, so its disconnect is confirmed quickly.
+            let any_missing = monitored_devices.iter().any(|d| d.consecutive_missing > 0);
+            check_interval = if any_missing { FAST_POLL_INTERVAL } else { SLOW_POLL_INTERVAL };
         }
-    }
-}
-
-impl Default for AudioDeviceMonitor {
-    fn default() -> Self {
-        Self::new().0
     }
 }
 
@@ -467,5 +410,17 @@ mod tests {
 
         // Stop should be safe even if not started
         monitor.stop_monitoring().await;
+    }
+
+    #[test]
+    fn swap_updates_merge_and_leave_unnamed_devices_unchanged() {
+        let (monitor, _receiver) = AudioDeviceMonitor::new();
+        monitor.notify_mic_swapped("new mic".to_string(), None);
+        monitor.notify_mic_swapped(String::new(), Some("new speakers".to_string()));
+        let pending = monitor.device_update_mailbox.lock().unwrap().take();
+        assert_eq!(
+            pending,
+            Some(("new mic".to_string(), Some("new speakers".to_string())))
+        );
     }
 }

@@ -3,28 +3,58 @@ use super::recording_state::AudioChunk;
 use anyhow::{anyhow, Context, Result};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::ffmpeg::find_ffmpeg_path;
 
 /// One `file` line for ffmpeg's concat list. A single quote in the path (for
 /// example a meeting called "John's Standup") must be escaped or ffmpeg cannot
 /// parse the list and the recording never merges.
-fn concat_list_line(path: &std::path::Path) -> String {
+fn concat_list_line(path: &Path) -> String {
     format!("file '{}'\n", path.display().to_string().replace('\'', "'\\''"))
 }
 
-/// Audio data without device type (we only store mixed audio)
-#[derive(Clone)]
-struct AudioData {
-    data: Vec<f32>,
-    // sample_rate: u32,
+/// Merge checkpoint files into `output` without re-encoding them.
+fn concat_checkpoints(files: &[PathBuf], list_file: &Path, output: &Path) -> Result<()> {
+    let mut list_content = String::new();
+    for file in files {
+        // Use absolute path for FFmpeg (required for safe mode)
+        let path = file
+            .canonicalize()
+            .with_context(|| format!("Checkpoint file missing: {}", file.display()))?;
+        list_content.push_str(&concat_list_line(&path));
+    }
+    std::fs::write(list_file, list_content).context("Failed to write concat file")?;
+
+    let ffmpeg_path = find_ffmpeg_path()
+        .ok_or_else(|| anyhow!("FFmpeg not found. Please install FFmpeg to save recordings."))?;
+    let mut command = std::process::Command::new(ffmpeg_path);
+    // "-safe 0" allows absolute paths, "-y" overwrites an earlier output file.
+    command
+        .args(["-f", "concat", "-safe", "0", "-i"])
+        .arg(list_file)
+        .args(["-c", "copy", "-y"])
+        .arg(output);
+
+    // Hide console window on Windows to prevent CMD popup during finalization
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let result = command.output().context("Failed to run FFmpeg")?;
+    if !result.status.success() {
+        return Err(anyhow!("FFmpeg failed: {}", String::from_utf8_lossy(&result.stderr)));
+    }
+    Ok(())
 }
 
 /// Incremental audio saver that writes checkpoints every 30 seconds
 /// to minimize memory usage and enable crash recovery
 pub struct IncrementalAudioSaver {
-    checkpoint_buffer: Vec<AudioData>,
+    checkpoint_buffer: Vec<Vec<f32>>,
     checkpoint_interval_samples: usize, // 30s at 48kHz = 1,440,000 samples
     samples_since_checkpoint_attempt: usize,
     checkpoint_count: u32,
@@ -42,7 +72,6 @@ impl IncrementalAudioSaver {
     pub fn new(meeting_folder: PathBuf, sample_rate: u32) -> Result<Self> {
         let checkpoints_dir = meeting_folder.join(".checkpoints");
 
-        // Verify checkpoints directory exists
         if !checkpoints_dir.exists() {
             return Err(anyhow!(
                 "Checkpoints directory does not exist: {}",
@@ -66,12 +95,7 @@ impl IncrementalAudioSaver {
     /// samples after a failed write, and wait for another interval before retry.
     pub fn add_chunk(&mut self, chunk: AudioChunk) -> Result<()> {
         self.samples_since_checkpoint_attempt += chunk.data.len();
-        let audio_data = AudioData {
-            data: chunk.data,
-            // sample_rate: chunk.sample_rate,
-        };
-
-        self.checkpoint_buffer.push(audio_data);
+        self.checkpoint_buffer.push(chunk.data);
 
         if self.samples_since_checkpoint_attempt >= self.checkpoint_interval_samples {
             // Reset before writing so a failure cannot cause a retry on every chunk.
@@ -85,20 +109,13 @@ impl IncrementalAudioSaver {
 
     /// Save current buffer as a checkpoint file
     fn save_checkpoint(&mut self) -> Result<()> {
-        // Concatenate all chunks in buffer
-        let audio_data: Vec<f32> = self
-            .checkpoint_buffer
-            .iter()
-            .flat_map(|c| &c.data)
-            .cloned()
-            .collect();
+        let audio_data: Vec<f32> = self.checkpoint_buffer.concat();
 
         if audio_data.is_empty() {
             warn!("Attempted to save empty checkpoint, skipping");
             return Ok(());
         }
 
-        // Generate checkpoint filename
         let checkpoint_path = self
             .checkpoints_dir
             .join(format!("audio_chunk_{:03}.mp4", self.checkpoint_count));
@@ -141,7 +158,6 @@ impl IncrementalAudioSaver {
     pub async fn finalize(&mut self) -> Result<PathBuf> {
         info!("Finalizing incremental recording...");
 
-        // Save final buffer if not empty
         if !self.checkpoint_buffer.is_empty() {
             info!(
                 "Saving final checkpoint with remaining {} chunks",
@@ -181,75 +197,10 @@ impl IncrementalAudioSaver {
             self.checkpoint_count
         );
 
-        // Create concat list file for FFmpeg
-        let list_file = self.checkpoints_dir.join("concat_list.txt");
-        let mut list_content = String::new();
-
-        for i in 0..self.checkpoint_count {
-            let checkpoint_path = self
-                .checkpoints_dir
-                .join(format!("audio_chunk_{:03}.mp4", i));
-
-            // Verify checkpoint exists
-            if !checkpoint_path.exists() {
-                return Err(anyhow!(
-                    "Checkpoint file missing: {}",
-                    checkpoint_path.display()
-                ));
-            }
-
-            // Use absolute path for FFmpeg (required for safe mode)
-            let abs_path = checkpoint_path.canonicalize()?;
-            list_content.push_str(&concat_list_line(&abs_path));
-        }
-
-        std::fs::write(&list_file, list_content)?;
-
-        let ffmpeg_path = find_ffmpeg_path()
-            .ok_or_else(|| anyhow!("FFmpeg not found. Please install FFmpeg to finalize recordings."))?;
-        info!("FFmpeg selected");
-
-        // Run FFmpeg concat command
-        // Using concat demuxer with copy codec for fast merging (no re-encoding)
-
-        let mut command = std::process::Command::new(ffmpeg_path);
-
-        command.args(&[
-            "-f",
-            "concat", // Use concat demuxer
-            "-safe",
-            "0", // Allow absolute paths
-            "-i",
-            list_file.to_str().unwrap(),
-            "-c",
-            "copy", // Copy codec - no re-encoding!
-            "-y",   // Overwrite output file
-            output.to_str().unwrap(),
-        ]);
-
-        // Hide console window on Windows to prevent CMD popup during finalization
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let ffmpeg_output = command.output()?;
-
-        if !ffmpeg_output.status.success() {
-            let stderr = String::from_utf8_lossy(&ffmpeg_output.stderr);
-            error!("FFmpeg merge failed");
-            return Err(anyhow!("FFmpeg concat failed: {}", stderr));
-        }
-
-        // Verify output file was created
-        if !output.exists() {
-            return Err(anyhow!(
-                "Merged audio file was not created: {}",
-                output.display()
-            ));
-        }
+        let files: Vec<PathBuf> = (0..self.checkpoint_count)
+            .map(|i| self.checkpoints_dir.join(format!("audio_chunk_{:03}.mp4", i)))
+            .collect();
+        concat_checkpoints(&files, &self.checkpoints_dir.join("concat_list.txt"), output)?;
 
         info!("Successfully merged {} checkpoints", self.checkpoint_count);
 
@@ -259,27 +210,15 @@ impl IncrementalAudioSaver {
     /// Return buffered samples in order for loss and retry tests.
     #[cfg(test)]
     pub(super) fn buffered_audio(&self) -> Vec<f32> {
-        self.checkpoint_buffer.iter().flat_map(|chunk| chunk.data.iter().copied()).collect()
-    }
-
-    /// Get the meeting folder path
-    pub fn get_meeting_folder(&self) -> &PathBuf {
-        &self.meeting_folder
-    }
-
-    /// Get current checkpoint count
-    pub fn get_checkpoint_count(&self) -> u32 {
-        self.checkpoint_count
+        self.checkpoint_buffer.concat()
     }
 }
 
 /// Audio recovery status for transcript recovery feature
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioRecoveryStatus {
-    pub status: String, // "success" | "partial" | "failed" | "none"
+    pub status: String, // "success" | "failed" | "none"
     pub chunk_count: u32,
-    pub estimated_duration_seconds: f64,
-    pub audio_file_path: Option<String>,
     pub message: String,
 }
 
@@ -311,26 +250,21 @@ fn audio_checkpoint_files(directory: &PathBuf) -> Result<Vec<PathBuf>> {
 #[tauri::command]
 pub async fn recover_audio_from_checkpoints(
     meeting_folder: String,
-    _sample_rate: u32,
 ) -> Result<AudioRecoveryStatus, String> {
     info!("Starting audio recovery");
 
     let folder_path = PathBuf::from(&meeting_folder);
     let checkpoints_dir = folder_path.join(".checkpoints");
 
-    // Check if checkpoints directory exists
     if !checkpoints_dir.exists() {
         info!("No checkpoints directory found");
         return Ok(AudioRecoveryStatus {
             status: "none".to_string(),
             chunk_count: 0,
-            estimated_duration_seconds: 0.0,
-            audio_file_path: None,
             message: "No audio checkpoints found".to_string(),
         });
     }
 
-    // Scan for checkpoint files
     let checkpoint_files = audio_checkpoint_files(&checkpoints_dir)
         .map_err(|e| format!("Failed to read checkpoints directory: {}", e))?;
 
@@ -339,111 +273,38 @@ pub async fn recover_audio_from_checkpoints(
         return Ok(AudioRecoveryStatus {
             status: "none".to_string(),
             chunk_count: 0,
-            estimated_duration_seconds: 0.0,
-            audio_file_path: None,
             message: "No audio checkpoint files found".to_string(),
         });
     }
 
     let chunk_count = checkpoint_files.len() as u32;
-    let estimated_duration = (chunk_count as f64) * 30.0; // 30 seconds per chunk
+    info!("Found {} checkpoint files", chunk_count);
 
-    info!(
-        "Found {} checkpoint files, estimated duration: {:.2}s",
-        chunk_count, estimated_duration
-    );
+    let list_file = checkpoints_dir.join("concat_list.txt");
+    let result = concat_checkpoints(&checkpoint_files, &list_file, &folder_path.join("audio.mp4"));
+    let _ = std::fs::remove_file(list_file);
 
-    // Create FFmpeg concat file
-    let concat_file_path = checkpoints_dir.join("concat_list.txt");
-    let mut concat_content = String::new();
-
-    for checkpoint in &checkpoint_files {
-        let path = checkpoint
-            .canonicalize()
-            .map_err(|e| format!("Failed to canonicalize path: {}", e))?;
-        concat_content.push_str(&concat_list_line(&path));
-    }
-
-    std::fs::write(&concat_file_path, concat_content)
-        .map_err(|e| format!("Failed to write concat file: {}", e))?;
-
-    // Run FFmpeg to merge chunks
-    let output_path = folder_path.join("audio.mp4");
-    let output_path_str = output_path
-        .to_str()
-        .ok_or("Invalid output path")?
-        .to_string();
-
-    let ffmpeg_path = find_ffmpeg_path()
-        .ok_or_else(|| "FFmpeg not found. Please install FFmpeg to recover audio.".to_string())?;
-    info!("FFmpeg selected for recovery");
-
-    let mut command = std::process::Command::new(ffmpeg_path);
-
-    command.args(&[
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        concat_file_path.to_str().unwrap(),
-        "-c",
-        "copy",
-        "-y", // Overwrite if exists
-        &output_path_str,
-    ]);
-
-    // Hide console window on Windows
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let ffmpeg_result = command.output();
-
-    match ffmpeg_result {
-        Ok(output) if output.status.success() => {
-            // Clean up concat file
-            let _ = std::fs::remove_file(concat_file_path);
-
+    Ok(match result {
+        Ok(()) => {
             info!("Successfully recovered audio from {} checkpoints", chunk_count);
-
-            Ok(AudioRecoveryStatus {
+            AudioRecoveryStatus {
                 status: "success".to_string(),
                 chunk_count,
-                estimated_duration_seconds: estimated_duration,
-                audio_file_path: Some(output_path_str),
                 message: format!("Successfully recovered {} audio chunks", chunk_count),
-            })
-        }
-        Ok(output) => {
-            let error = String::from_utf8_lossy(&output.stderr);
-            error!("FFmpeg recovery failed");
-            Ok(AudioRecoveryStatus {
-                status: "failed".to_string(),
-                chunk_count,
-                estimated_duration_seconds: estimated_duration,
-                audio_file_path: None,
-                message: format!("FFmpeg failed: {}", error),
-            })
+            }
         }
         Err(e) => {
-            error!("Failed to run FFmpeg");
-            Ok(AudioRecoveryStatus {
+            error!("Audio recovery failed");
+            AudioRecoveryStatus {
                 status: "failed".to_string(),
                 chunk_count,
-                estimated_duration_seconds: estimated_duration,
-                audio_file_path: None,
-                message: format!("Failed to run FFmpeg: {}", e),
-            })
+                message: format!("{e:#}"),
+            }
         }
-    }
+    })
 }
 
 /// Clean up checkpoint files after successful recording or recovery
-/// This command is called by the frontend after successful save to clean up checkpoint files
 #[tauri::command]
 pub async fn cleanup_checkpoints(meeting_folder: String) -> Result<(), String> {
     info!("Cleaning up checkpoints");
@@ -462,14 +323,12 @@ pub async fn cleanup_checkpoints(meeting_folder: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Check if a meeting folder has audio checkpoint files
 /// Return true if the checkpoint directory contains published audio chunks.
 #[tauri::command]
 pub async fn has_audio_checkpoints(meeting_folder: String) -> Result<bool, String> {
     let folder_path = PathBuf::from(&meeting_folder);
     let checkpoints_dir = folder_path.join(".checkpoints");
 
-    // Check if checkpoints directory exists
     if !checkpoints_dir.exists() {
         return Ok(false);
     }
@@ -509,7 +368,7 @@ mod tests {
         }
 
         let folder = meeting.to_string_lossy().to_string();
-        let recovered = recover_audio_from_checkpoints(folder, 48000).await.unwrap();
+        let recovered = recover_audio_from_checkpoints(folder).await.unwrap();
         assert_eq!(recovered.status, "success", "{}", recovered.message);
         assert_eq!(recovered.chunk_count, 2);
         let merged = super::super::decoder::decode_audio_file(&meeting.join("audio.mp4")).unwrap();
@@ -541,14 +400,14 @@ mod tests {
         std::fs::create_dir(checkpoints.join("audio_chunk_001.mp4")).unwrap();
         let folder = directory.path().to_string_lossy().to_string();
         assert!(!has_audio_checkpoints(folder.clone()).await.unwrap());
-        let empty = recover_audio_from_checkpoints(folder.clone(), 48000).await.unwrap();
+        let empty = recover_audio_from_checkpoints(folder.clone()).await.unwrap();
         assert_eq!(empty.status, "none");
         assert_eq!(empty.chunk_count, 0);
 
         encode_single_audio(bytemuck::cast_slice(&vec![0.25f32; 4800]), 48000, 1,
             &checkpoints.join("audio_chunk_000.mp4")).unwrap();
         assert!(has_audio_checkpoints(folder.clone()).await.unwrap());
-        let recovered = recover_audio_from_checkpoints(folder, 48000).await.unwrap();
+        let recovered = recover_audio_from_checkpoints(folder).await.unwrap();
         assert_eq!(recovered.status, "success", "{}", recovered.message);
         assert_eq!(recovered.chunk_count, 1);
         assert!(directory.path().join("audio.mp4").is_file());
@@ -557,7 +416,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_checkpoint_creation() {
-        // Create temp meeting folder
         let temp_dir = tempdir().unwrap();
         let meeting_folder = temp_dir.path().join("Test_Meeting");
         std::fs::create_dir_all(&meeting_folder).unwrap();
@@ -647,7 +505,6 @@ mod tests {
 
         let mut saver = IncrementalAudioSaver::new(meeting_folder.clone(), 48000).unwrap();
 
-        // Try to finalize without adding any chunks
         let result = saver.finalize().await;
         assert!(result.is_err());
         assert!(result

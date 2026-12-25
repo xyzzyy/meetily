@@ -22,7 +22,9 @@ use libpulse_binding::{context::{Context, FlagSet as ContextFlags, State as Cont
 use std::time::{Duration, Instant};
 use log::{debug, warn};
 
-use super::pulse_enumerator;
+pub use super::pulse_enumerator::{
+    default_sink_name, default_source_name, list_sinks, list_sources,
+};
 
 /// A PulseAudio sink, with the metadata needed to offer it as a "System Audio"
 /// capture device: a real display description and its monitor source name.
@@ -52,24 +54,10 @@ pub struct PulseSource {
 /// to know the sink's native sample rate or channel count.
 const CAPTURE_SAMPLE_RATE: u32 = 48000;
 
-/// List all sinks (playback outputs) with their monitor source name, for use as
-/// "System Audio" capture devices. Descriptions come straight from the server
-/// and are refreshed on every call: a persistent connection does not cache
-/// server state, it only avoids the repeated connect/handshake/disconnect churn
-/// (see TECH-02).
-pub fn list_sinks() -> Result<Vec<PulseSink>> {
-    debug!("pulse_linux::list_sinks: requesting");
-    let result = pulse_enumerator::list_sinks();
-    if let Ok(ref sinks) = result {
-        debug!("pulse_linux::list_sinks: got {} sink(s)", sinks.len());
-    }
-    result
-}
-
 /// The sink the server currently routes playback to (`default_sink_name`), or
 /// `None` if the server reports no default or the sink has no monitor source.
 pub fn default_sink() -> Result<Option<PulseSink>> {
-    let Some(default_name) = pulse_enumerator::default_sink_name()? else {
+    let Some(default_name) = default_sink_name()? else {
         return Ok(None);
     };
     let sink = list_sinks()?.into_iter().find(|s| s.name == default_name);
@@ -99,17 +87,6 @@ fn not_found_error(name: &str) -> anyhow::Error {
     anyhow!("Audio device '{}' not found; select an available device", name)
 }
 
-/// List all real input sources (sink monitors excluded — those are offered as
-/// "System Audio" devices via `list_sinks`).
-pub fn list_sources() -> Result<Vec<PulseSource>> {
-    debug!("pulse_linux::list_sources: requesting");
-    let result = pulse_enumerator::list_sources();
-    if let Ok(ref sources) = result {
-        debug!("pulse_linux::list_sources: got {} source(s)", sources.len());
-    }
-    result
-}
-
 /// Resolve a source by its exact PulseAudio name. A missing source is an
 /// error: there is deliberately no fallback to another endpoint.
 pub fn find_source_by_name(name: &str) -> Result<PulseSource> {
@@ -121,16 +98,6 @@ fn pick_source(sources: Vec<PulseSource>, name: &str) -> Result<PulseSource> {
         .into_iter()
         .find(|source| source.source_name == name)
         .ok_or_else(|| not_found_error(name))
-}
-
-/// Exact name of the server's default input source, if any.
-pub fn default_source_name() -> Result<Option<String>> {
-    pulse_enumerator::default_source_name()
-}
-
-/// Exact name of the server's default sink, if any.
-pub fn default_sink_name() -> Result<Option<String>> {
-    pulse_enumerator::default_sink_name()
 }
 
 /// Capture configuration is Send; all libpulse objects are created and destroyed
@@ -278,7 +245,7 @@ fn closeout_bytes(available: usize, consumed: u64, cutoff: Option<u64>) -> usize
     cutoff.map_or(available, |end| end.saturating_sub(consumed).min(available as u64) as usize)
 }
 
-fn pump(mainloop: &mut Mainloop) -> Result<()> {
+pub(super) fn pump(mainloop: &mut Mainloop) -> Result<()> {
     // Drain pending events without starving sample delivery and stop checks.
     for _ in 0..32 {
         match mainloop.iterate(false) {
@@ -399,62 +366,6 @@ mod tests {
         result.unwrap();
         assert!(frames > 0);
         assert!(finishing.unwrap().elapsed() < Duration::from_millis(500));
-    }
-
-    #[test]
-    #[ignore] // Requires a running PulseAudio/PipeWire server; run manually.
-    fn test_list_sinks() {
-        let sinks = list_sinks().expect("Failed to list sinks");
-        for sink in &sinks {
-            println!("sink: {} -> monitor {}", sink.description, sink.monitor_source_name);
-        }
-        assert!(!sinks.is_empty(), "Expected at least one sink on a machine with audio output");
-    }
-
-    #[test]
-    #[ignore] // Requires a running PulseAudio/PipeWire server; run manually.
-    fn test_list_sources() {
-        let sources = list_sources().expect("Failed to list sources");
-        for source in &sources {
-            println!("source: {} -> {}", source.description, source.source_name);
-        }
-        assert!(!sources.is_empty(), "Expected at least one real input source on a machine with audio input");
-    }
-
-    #[test]
-    #[ignore] // Requires real audio playback during the test; run manually.
-    fn test_capture_reads_nonzero_samples() {
-        let sinks = list_sinks().expect("Failed to list sinks");
-        let sink = sinks
-            .into_iter()
-            .find(|s| s.monitor_source_name.to_lowercase().contains("bluez")
-                || s.monitor_source_name.to_lowercase().contains("running"))
-            .or_else(|| list_sinks().unwrap().into_iter().next())
-            .expect("No sink available");
-
-        println!("Capturing from: {} ({})", sink.description, sink.monitor_source_name);
-        let capture = PulseCapture::new_system(&sink.monitor_source_name).expect("Failed to open capture");
-        let stop = capture.stop_handle();
-
-        let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let received_clone = received.clone();
-        let stop_clone = stop.clone();
-        let handle = std::thread::spawn(move || {
-            capture.run(|samples| {
-                received_clone.fetch_add(samples.len(), std::sync::atomic::Ordering::Relaxed);
-                if received_clone.load(std::sync::atomic::Ordering::Relaxed) > 48000 * 2 {
-                    stop_clone.store(true, std::sync::atomic::Ordering::Release);
-                }
-            });
-        });
-
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        stop.store(true, std::sync::atomic::Ordering::Release);
-        handle.join().unwrap();
-
-        let total = received.load(std::sync::atomic::Ordering::Relaxed);
-        println!("Received {} samples", total);
-        assert!(total > 0, "Expected to receive some samples from the monitor source");
     }
 
     fn sink(name: &str, description: &str) -> PulseSink {

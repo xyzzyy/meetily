@@ -9,36 +9,30 @@
 
 use crate::audio::transcription::{TranscriptResult, TranscriptionError, TranscriptionProvider};
 use crate::gguf_server::{
-    emit_progress, file_ready, gguf, number, remove_model_files, resolve_configured_model,
-    unpack_runtime, wait_for, wav, words_on_timeline as map_words_on_timeline, DownloadGuard,
-    GgufServer, Word,
+    align_words, file_ready, gguf, model_files_exist, number, remove_model_files,
+    resolve_configured_model, unless_cancelled, unpack_runtime, validate_audio, wav,
+    words_on_timeline as map_words_on_timeline, ActiveUse, GgufServer, ProviderState, Word,
 };
-use crate::http::partial;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Runtime};
 use tokio::{process::Command, sync::Mutex};
 
 #[path = "cohere_artifacts.rs"]
 mod artifacts;
-use artifacts::{current_runtime, ModelSpec, RuntimeSpec, MODELS};
+use artifacts::{current_runtime, ModelSpec, RuntimeSpec, MODELS, RUNTIME_VERSION};
 
-/// The model being downloaded, if any.
-static DOWNLOADING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-static CANCEL: AtomicBool = AtomicBool::new(false);
-static INSTALL_LOCK: Mutex<()> = Mutex::const_new(());
+static STATE: ProviderState = ProviderState::new("Cohere Transcribe 2", "cohere");
 
 /// Cohere Transcribe 2 chunks internally into 35 s windows with continuous word
 /// timestamps. Bound each HTTP request to 5 minutes so cancellation and
 /// progress updates stay responsive on long recordings.
 const MAX_REQUEST_SAMPLES: usize = 300 * 16_000;
-const MIN_SAMPLES: usize = 1600;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// The 14 ISO 639-1 languages supported by Cohere Transcribe 2 / Nano.
@@ -67,10 +61,7 @@ fn binary(path: &Path, runtime: &RuntimeSpec) -> PathBuf {
 }
 
 fn runtime_ready(path: &Path, runtime: &RuntimeSpec) -> bool {
-    std::fs::read_to_string(path.join("runtime/.version"))
-        .map(|version| version == runtime.version)
-        .unwrap_or(false)
-        && binary(path, runtime).is_file()
+    crate::gguf_server::runtime_ready(path, &binary(path, runtime), RUNTIME_VERSION)
 }
 
 fn ready(path: &Path, model: &ModelSpec) -> bool {
@@ -116,27 +107,23 @@ pub async fn cohere_get_available_models<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<Vec<Value>, String> {
     let path = root(&app)?;
-    let downloading = DOWNLOADING.lock().unwrap().clone();
-    let runtime_size = current_runtime()
-        .map(|runtime| runtime.archive.size)
-        .unwrap_or(0);
+    let runtime = current_runtime();
+    let runtime_size = runtime.map_or(0, |runtime| runtime.archive.size);
+    let mut shared = vec![path.join("runtime")];
+    shared.extend(runtime.map(|runtime| path.join(runtime.archive.name)));
     Ok(MODELS
         .iter()
         .map(|model| {
-            let status = if downloading.as_deref() == Some(model.id) {
-                json!({"Downloading": {"progress": 0}})
-            } else if supported() && ready(&path, model) {
-                json!("Available")
-            } else {
-                json!("Missing")
-            };
+            let ready = supported() && ready(&path, model);
             json!({
                 "name": model.id,
                 "display_name": model.display_name,
                 "size_mb": (model.file.size + runtime_size) / 1_000_000,
                 "memory": model.memory,
                 "supported": supported(),
-                "status": status,
+                "has_partial_download": !ready
+                    && STATE.has_partial_download(&path, &model.file, MODELS.iter().map(|m| &m.file), &shared),
+                "status": STATE.model_status(model.id, ready),
             })
         })
         .collect())
@@ -155,33 +142,26 @@ fn model_url(model: &ModelSpec) -> String {
 async fn install<R: Runtime>(
     app: &AppHandle<R>,
     path: &Path,
-    model: &ModelSpec,
+    model: &'static ModelSpec,
     runtime: &RuntimeSpec,
 ) -> Result<(), String> {
     tokio::fs::create_dir_all(path).await.map_err(|e| e.to_string())?;
     let total = runtime.archive.size + model.file.size;
     let percent = |bytes: u64| (bytes * 100 / total).min(99);
-    let last_emitted = std::sync::Mutex::new(None::<(&'static str, u64)>);
-    let emit = |phase: &'static str, pct: u64| {
-        let mut last = last_emitted.lock().unwrap();
-        if *last != Some((phase, pct)) {
-            *last = Some((phase, pct));
-            emit_progress(app, "cohere-download-progress", model.id, phase, pct);
-        }
-    };
+    let emit = STATE.progress_emitter(app, model.id);
     if !runtime_ready(path, runtime) {
         emit("Downloading runtime", 0);
         let archive = path.join(runtime.archive.name);
-        crate::http::fetch_verified_artifact(runtime.url, &archive, &runtime.archive, &CANCEL, |b| {
+        crate::http::fetch_verified_artifact(runtime.url, &archive, &runtime.archive, &STATE.cancel, |b| {
             emit("Downloading runtime", percent(b))
         })
         .await?;
-        unpack_runtime(path, &archive, runtime.dir, runtime.binary, runtime.version, "The runtime archive has no crispasr program.").await?;
+        unpack_runtime(path, &archive, runtime.dir, runtime.binary, RUNTIME_VERSION, "The runtime archive has no crispasr program.").await?;
     }
     let done = runtime.archive.size;
     if !file_ready(path, &model.file) {
         emit("Downloading model", percent(done));
-        crate::http::fetch_verified_artifact(&model_url(model), &gguf(path, &model.file), &model.file, &CANCEL, |b| {
+        crate::http::fetch_verified_artifact(&model_url(model), &gguf(path, &model.file), &model.file, &STATE.cancel, |b| {
             emit("Downloading model", percent(done + b))
         })
         .await?;
@@ -197,44 +177,20 @@ pub async fn cohere_download_model<R: Runtime>(
 ) -> Result<(), String> {
     let runtime = current_runtime().ok_or_else(unsupported_message)?;
     let spec = model_spec(&model).ok_or("Unknown Cohere Transcribe 2 model.")?;
-    {
-        let mut downloading = DOWNLOADING.lock().unwrap();
-        if downloading.is_some() {
-            return Err("A Cohere Transcribe 2 download is already running.".into());
-        }
-        *downloading = Some(spec.id.to_string());
-    }
-    let guard = DownloadGuard(&DOWNLOADING);
-    let _lock = INSTALL_LOCK.lock().await;
-    // Bound after the lock so the download clears before a waiting delete can take the lock.
-    let _guard = guard;
-    if ACTIVE.load(Ordering::SeqCst) > 0 {
-        return Err("Stop transcription before downloading Cohere Transcribe 2.".into());
-    }
-    CANCEL.store(false, Ordering::SeqCst);
-    let result = install(&app, &root(&app)?, spec, runtime).await;
-    let _ = app.emit("cohere-download-finished", json!({"model": spec.id, "error": result.as_ref().err()}));
-    result
+    let path = root(&app)?;
+    STATE.download(&app, spec.id, install(&app, &path, spec, runtime)).await
 }
 
 #[tauri::command]
 pub async fn cohere_cancel_download() {
-    CANCEL.store(true, Ordering::SeqCst);
+    STATE.cancel.store(true, Ordering::SeqCst);
 }
 
 async fn delete(path: &Path, model: &ModelSpec) -> Result<(), String> {
-    let others = MODELS.iter().any(|other| {
-        let file = gguf(path, &other.file);
-        other.id != model.id && (file.exists() || partial(&file).exists())
-    });
+    let others = MODELS
+        .iter()
+        .any(|other| other.id != model.id && model_files_exist(path, &other.file));
     remove_model_files(path, &model.file, others).await
-}
-
-fn lock_model_files_for_delete(
-    lock: &Mutex<()>,
-) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
-    lock.try_lock()
-        .map_err(|_| "Wait for the download to stop.".to_string())
 }
 
 #[tauri::command]
@@ -243,13 +199,7 @@ pub async fn cohere_delete_model<R: Runtime>(
     model: String,
 ) -> Result<(), String> {
     let spec = model_spec(&model).ok_or("Unknown Cohere Transcribe 2 model.")?;
-    let _lock = lock_model_files_for_delete(&INSTALL_LOCK)?;
-    if DOWNLOADING.lock().unwrap().is_some() {
-        return Err("Wait for the download to stop.".into());
-    }
-    if ACTIVE.load(Ordering::SeqCst) > 0 {
-        return Err("Stop transcription before deleting Cohere Transcribe 2.".into());
-    }
+    let _lock = STATE.lock_for_delete()?;
     delete(&root(&app)?, spec).await
 }
 
@@ -300,9 +250,6 @@ fn parse_word_reply(body: &Value, duration_s: f64) -> Result<Reply, String> {
                     let Some(end) = number(word, "end") else {
                         continue;
                     };
-                    if !start.is_finite() || !end.is_finite() {
-                        continue;
-                    }
                     let start = start.max(0.0);
                     let end = end.max(start);
                     raw_words.push(Word {
@@ -323,47 +270,19 @@ fn parse_word_reply(body: &Value, duration_s: f64) -> Result<Reply, String> {
 /// reproduces `text` exactly (including spaces for Latin scripts and no spaces
 /// for CJK). Falls back to one segment-wide span when CrispASR omits or fails
 /// word alignment for non-empty speech.
-fn attach_transcript_spacing(text: &str, mut words: Vec<Word>, duration_s: f64) -> Vec<Word> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    static FORMATTING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let formatting = FORMATTING.get_or_init(|| regex::Regex::new(r"[\s\p{P}]").unwrap());
-
-    let stripped_text = formatting.replace_all(text, "");
-    let stripped_words: String = words
-        .iter()
-        .map(|w| formatting.replace_all(&w.text, ""))
-        .collect();
-
-    if !words.is_empty() && !stripped_text.is_empty() && stripped_text == stripped_words {
-        let positions: Vec<usize> = text
-            .char_indices()
-            .filter(|(_, c)| {
-                let mut buf = [0u8; 4];
-                !formatting.is_match(c.encode_utf8(&mut buf))
-            })
-            .map(|(position, _)| position)
-            .collect();
-        words.retain(|w| !formatting.replace_all(&w.text, "").is_empty());
-        let (mut character, mut byte) = (0, 0);
-        for word in &mut words {
-            character += formatting.replace_all(&word.text, "").chars().count();
-            let end = positions.get(character).copied().unwrap_or(text.len());
-            word.text = text[byte..end].to_string();
-            byte = end;
-        }
-        return words;
-    }
-
-    // Fall back to a single span covering the audio or valid word bounds so
-    // non-empty speech is never dropped.
+fn attach_transcript_spacing(text: &str, words: Vec<Word>, duration_s: f64) -> Vec<Word> {
     let start = words.first().map(|w| w.start).unwrap_or(0.0);
     let end = words
         .last()
         .map(|w| w.end)
         .unwrap_or(duration_s)
         .max(start);
+    if let Some(aligned) = align_words(text, words).filter(|aligned| !aligned.is_empty()) {
+        return aligned;
+    }
+
+    // Fall back to a single span covering the audio or valid word bounds so
+    // non-empty speech is never dropped.
     vec![Word {
         text: text.to_string(),
         start,
@@ -450,9 +369,10 @@ impl Server {
                 .or_else(|| reply.get("error").and_then(Value::as_str))
                 .unwrap_or("no details");
             let error = format!("Cohere Transcribe 2 ({status}): {message}");
-            return Err(match self.0.child.try_wait() {
-                Ok(None) => RequestError::Segment(error),
-                _ => RequestError::Server(error),
+            return Err(if self.0.is_running() {
+                RequestError::Segment(error)
+            } else {
+                RequestError::Server(error)
             });
         }
         match job {
@@ -468,39 +388,25 @@ pub struct CohereProvider {
     runtime: &'static RuntimeSpec,
     /// Empty after a server failure. The next request starts a new server.
     server: Mutex<Option<Server>>,
+    /// Last, so the server stops before its files can change.
+    _active: ActiveUse,
 }
 
 impl CohereProvider {
-    /// Counts as active until dropped, which blocks download and delete.
     fn new(
         path: PathBuf,
         model: &'static ModelSpec,
         runtime: &'static RuntimeSpec,
         server: Option<Server>,
     ) -> Self {
-        ACTIVE.fetch_add(1, Ordering::SeqCst);
         Self {
             path,
             model,
             runtime,
             server: Mutex::new(server),
+            _active: STATE.activate(),
         }
     }
-}
-
-impl Drop for CohereProvider {
-    fn drop(&mut self) {
-        ACTIVE.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-fn lock_model_files_for_start(
-    lock: &Mutex<()>,
-) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
-    lock.try_lock().map_err(|_| {
-        "Cohere Transcribe 2 is downloading or loading a model. Wait for it to finish, or cancel the download in Settings, then try again."
-            .to_string()
-    })
 }
 
 pub async fn configured_provider<R: Runtime>(
@@ -511,10 +417,7 @@ pub async fn configured_provider<R: Runtime>(
     validate_install(app, &selected)?;
     let runtime = current_runtime().ok_or_else(unsupported_message)?;
     let spec = model_spec(&selected).ok_or("Select a Cohere Transcribe 2 model in Settings.")?;
-    let _lock = lock_model_files_for_start(&INSTALL_LOCK)?;
-    if ACTIVE.load(Ordering::SeqCst) > 0 {
-        return Err("Cohere Transcribe 2 is in use. Stop the current transcription first.".into());
-    }
+    let _lock = STATE.lock_for_start()?;
     let path = root(app)?;
     let server = Server::spawn(&path, spec, runtime).await?;
     Ok(CohereProvider::new(path, spec, runtime, Some(server)))
@@ -528,17 +431,7 @@ impl CohereProvider {
         language: Option<&str>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<(Reply, f64)>, TranscriptionError> {
-        if audio.len() < MIN_SAMPLES {
-            return Err(TranscriptionError::AudioTooShort {
-                samples: audio.len(),
-                minimum: MIN_SAMPLES,
-            });
-        }
-        if audio.iter().any(|s| !s.is_finite()) {
-            return Err(TranscriptionError::EngineFailed(
-                "Audio contains invalid samples.".into(),
-            ));
-        }
+        validate_audio(audio)?;
         let mut guard = self.server.lock().await;
         let mut parts = Vec::new();
         let ranges = crate::audio::transcription::funasr_provider::request_ranges(
@@ -561,13 +454,7 @@ impl CohereProvider {
                 }
             };
             let piece = &audio[range];
-            let result = match cancel {
-                Some(flag) => tokio::select! {
-                    result = server.request(piece, job, language) => result,
-                    _ = wait_for(flag) => return Err(TranscriptionError::EngineFailed("Cancelled.".into())),
-                },
-                None => server.request(piece, job, language).await,
-            };
+            let result = unless_cancelled(cancel, server.request(piece, job, language)).await?;
             match result {
                 Ok(reply) => {
                     *guard = Some(server);
@@ -633,10 +520,6 @@ impl TranscriptionProvider for CohereProvider {
 
     async fn is_model_loaded(&self) -> bool {
         true
-    }
-
-    async fn get_current_model(&self) -> Option<String> {
-        Some(self.model.id.to_string())
     }
 
     fn provider_name(&self) -> &'static str {
@@ -765,14 +648,6 @@ mod tests {
         assert_eq!(words[2], ("Second.".into(), 10_200.0, 10_900.0));
     }
 
-    #[test]
-    fn wav_header_matches_16khz_mono_pcm() {
-        let bytes = wav(&[0.0, 0.5, -0.5, 1.0]);
-        assert_eq!(&bytes[0..4], b"RIFF");
-        assert_eq!(&bytes[8..12], b"WAVE");
-        assert_eq!(bytes.len(), 44 + 8);
-    }
-
     #[tokio::test]
     async fn delete_keeps_runtime_while_another_model_exists_and_removes_folder_after_last() {
         let dir = tempfile::tempdir().unwrap();
@@ -783,7 +658,7 @@ mod tests {
         let full = &MODELS[1];
         tokio::fs::write(gguf(&root, &nano.file), b"nano").await.unwrap();
         tokio::fs::write(gguf(&root, &full.file), b"full").await.unwrap();
-        tokio::fs::write(root.join("runtime/.version"), artifacts::RUNTIME_VERSION)
+        tokio::fs::write(root.join("runtime/.version"), RUNTIME_VERSION)
             .await
             .unwrap();
 
@@ -794,14 +669,6 @@ mod tests {
 
         delete(&root, full).await.unwrap();
         assert!(!root.exists());
-    }
-
-    #[tokio::test]
-    async fn delete_rejects_immediately_while_install_lock_is_held() {
-        let lock = Mutex::new(());
-        let _held = lock.lock().await;
-        let err = lock_model_files_for_delete(&lock).unwrap_err();
-        assert!(err.contains("Wait for the download"));
     }
 
     #[test]
@@ -848,7 +715,7 @@ mod tests {
             }
             pos += 8 + len + (len % 2);
         }
-        assert!(pcm.len() > MIN_SAMPLES, "expected PCM audio");
+        assert!(validate_audio(&pcm).is_ok(), "expected PCM audio");
 
         let server = Server::spawn(&root, spec, runtime).await.unwrap();
         let provider = CohereProvider::new(root, spec, runtime, Some(server));

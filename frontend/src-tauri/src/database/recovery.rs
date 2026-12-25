@@ -28,7 +28,8 @@ fn shm_path(database: &Path) -> PathBuf {
     companion(database, "-shm")
 }
 
-fn companion(database: &Path, suffix: &str) -> PathBuf {
+/// `name.sqlite` -> `name.sqlite<suffix>`, matching SQLite's own naming.
+pub(super) fn companion(database: &Path, suffix: &str) -> PathBuf {
     let mut name = database.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)

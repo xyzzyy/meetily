@@ -2,7 +2,7 @@ use sqlx::{migrate::MigrateDatabase, Result, Sqlite, SqlitePool};
 use std::fs;
 use std::path::Path;
 
-use super::recovery;
+use super::{compatibility, recovery};
 
 #[derive(Clone)]
 pub struct DatabaseManager {
@@ -13,7 +13,7 @@ impl DatabaseManager {
     pub async fn new(tauri_db_path: &str, backend_db_path: &str) -> Result<Self> {
         if let Some(parent_dir) = Path::new(tauri_db_path).parent() {
             if !parent_dir.exists() {
-                fs::create_dir_all(parent_dir).map_err(|e| sqlx::Error::Io(e))?;
+                fs::create_dir_all(parent_dir).map_err(sqlx::Error::Io)?;
             }
         }
 
@@ -34,20 +34,21 @@ impl DatabaseManager {
                     backend_db_path,
                     tauri_db_path
                 );
-                fs::copy(backend_db_path, tauri_db_path).map_err(|e| sqlx::Error::Io(e))?;
+                copy_into_place(Path::new(backend_db_path), Path::new(tauri_db_path))
+                    .map_err(sqlx::Error::Io)?;
             } else {
                 log::info!("Creating database at {}", tauri_db_path);
                 Sqlite::create_database(tauri_db_path).await?;
             }
         }
 
-        super::compatibility::prepare_upstream_compatible_core(Path::new(tauri_db_path))
+        compatibility::prepare_upstream_compatible_core(Path::new(tauri_db_path))
             .await
             .map_err(sqlx::Error::Protocol)?;
 
         let pool = SqlitePool::connect(tauri_db_path).await?;
 
-        if let Err(error) = super::indexes::core(&pool).await {
+        if let Err(error) = Self::prepare_schema(&pool).await {
             // Close before returning so no connection still has the file open if
             // the caller goes on to inspect or repair it.
             pool.close().await;
@@ -55,6 +56,16 @@ impl DatabaseManager {
         }
 
         Ok(DatabaseManager { pool })
+    }
+
+    async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
+        compatibility::adopt_backend_audio_columns(pool).await?;
+        super::indexes::core(pool).await?;
+        // Rows without an ID are still readable, so this must not block startup.
+        if let Err(error) = compatibility::assign_missing_transcript_ids(pool).await {
+            log::warn!("Could not assign IDs to imported transcript rows: {error}");
+        }
+        Ok(())
     }
 
     /// Open the core database. When that fails, check a copy of the files to
@@ -105,7 +116,8 @@ impl DatabaseManager {
     ) -> Result<Self> {
         let dir = Self::app_directory(app_handle)?;
         fs::create_dir_all(&dir).map_err(sqlx::Error::Io)?;
-        fs::copy(legacy_db_path, dir.join("meeting_minutes.db")).map_err(sqlx::Error::Io)?;
+        copy_into_place(Path::new(legacy_db_path), &dir.join("meeting_minutes.db"))
+            .map_err(sqlx::Error::Io)?;
         Self::new_from_app_handle(app_handle).await
     }
 
@@ -114,10 +126,7 @@ impl DatabaseManager {
     }
 
     pub async fn cleanup(&self) -> Result<()> {
-        log::info!("Starting database cleanup...");
-
-        // Force checkpoint of WAL to main database file and remove WAL file
-        // TRUNCATE mode: checkpoints all pages AND deletes the WAL file
+        // Copy the WAL into the main file and truncate it.
         match sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .execute(&self.pool)
             .await
@@ -125,13 +134,23 @@ impl DatabaseManager {
             Ok(_) => log::info!("WAL checkpoint completed successfully"),
             Err(e) => log::warn!("WAL checkpoint failed (non-fatal): {}", e),
         }
-
-        // Close the connection pool gracefully
         self.pool.close().await;
-        log::info!("Database connection pool closed");
-
         Ok(())
     }
+}
+
+/// Copy a database file so that `destination` is always a complete file.
+///
+/// The import source can already be the app's own legacy file. Copying a file
+/// onto itself empties it, so that case leaves the file as it is.
+fn copy_into_place(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let source = source.canonicalize()?;
+    if destination.canonicalize().is_ok_and(|existing| existing == source) {
+        return Ok(());
+    }
+    let staging = recovery::companion(destination, "-importing");
+    fs::copy(&source, &staging)?;
+    fs::rename(&staging, destination)
 }
 
 #[cfg(test)]
@@ -252,6 +271,100 @@ mod tests {
         assert_eq!(meeting_count(&manager).await, 0);
         manager.pool.close().await;
         assert_eq!(fs::read(orphaned_wal(dir.path())).unwrap(), old_wal);
+    }
+
+    #[test]
+    fn importing_the_apps_own_legacy_database_keeps_its_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("meeting_minutes.db");
+        fs::write(&legacy, b"legacy data").unwrap();
+
+        copy_into_place(&legacy, &legacy).unwrap();
+        // The same file can also be named by a different path.
+        copy_into_place(&dir.path().join(".").join("meeting_minutes.db"), &legacy).unwrap();
+        assert_eq!(fs::read(&legacy).unwrap(), b"legacy data");
+
+        let other = dir.path().join("homebrew.db");
+        fs::write(&other, b"other data").unwrap();
+        copy_into_place(&other, &legacy).unwrap();
+        assert_eq!(fs::read(&legacy).unwrap(), b"other data");
+        assert_eq!(fs::read(&other).unwrap(), b"other data");
+        assert_eq!(file_names(dir.path()), ["homebrew.db", "meeting_minutes.db"]);
+        assert!(copy_into_place(&dir.path().join("missing.db"), &legacy).is_err());
+        assert_eq!(fs::read(&legacy).unwrap(), b"other data");
+    }
+
+    /// The last Python backend already created the audio columns, and it never
+    /// gave transcript rows an ID.
+    async fn python_backend_database(path: &Path) {
+        let mut connection = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, folder_path TEXT)",
+            "CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, transcript TEXT NOT NULL, timestamp TEXT NOT NULL, summary TEXT, action_items TEXT, key_points TEXT, audio_start_time REAL, audio_end_time REAL, duration REAL, FOREIGN KEY (meeting_id) REFERENCES meetings(id))",
+            "INSERT INTO meetings VALUES ('m1', 'Imported', '2025-10-01 09:00:00', '2025-10-01 09:00:00', '/recordings/m1')",
+        ] {
+            run(&mut connection, sql).await;
+        }
+        for index in 0..150 {
+            sqlx::query("INSERT INTO transcripts (meeting_id, transcript, timestamp) VALUES ('m1', ?, '09:00:00')")
+                .bind(format!("row {index}"))
+                .execute(&mut connection)
+                .await
+                .unwrap();
+        }
+        connection.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_database_from_the_last_python_backend_opens_with_every_row() {
+        use crate::database::repositories::meeting::MeetingsRepository;
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("meeting_minutes.sqlite");
+        let legacy = dir.path().join("meeting_minutes.db");
+        python_backend_database(&legacy).await;
+
+        // A second launch must accept the adopted migration record too.
+        for _ in 0..2 {
+            let manager = DatabaseManager::open(&database, &legacy.to_string_lossy()).await.unwrap();
+            let mut rows = Vec::new();
+            for offset in [0, 100] {
+                let (page, total) = MeetingsRepository::get_meeting_transcripts_paginated(
+                    manager.pool(), "m1", 100, offset,
+                ).await.unwrap();
+                assert_eq!(total, 150);
+                rows.extend(page);
+            }
+            let text: Vec<_> = rows.iter().map(|row| row.transcript.clone()).collect();
+            let expected: Vec<_> = (0..150).map(|index| format!("row {index}")).collect();
+            assert_eq!(text, expected, "untimed rows keep the order they were saved in");
+            let ids: std::collections::HashSet<_> = rows.iter().map(|row| row.id.as_str()).collect();
+            assert_eq!(ids.len(), 150);
+            assert!(!ids.contains(""));
+            let folder = MeetingsRepository::get_meeting_metadata(manager.pool(), "m1")
+                .await.unwrap().unwrap().folder_path;
+            assert_eq!(folder.as_deref(), Some("/recordings/m1"));
+            manager.pool.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_import_from_an_earlier_build_is_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("meeting_minutes.sqlite");
+        python_backend_database(&database).await;
+        let pool = SqlitePool::connect(&database.to_string_lossy()).await.unwrap();
+        // Earlier builds stopped here on every launch.
+        assert!(sqlx::migrate!("./migrations").run(&pool).await.is_err());
+        pool.close().await;
+
+        let manager = DatabaseManager::open(&database, "missing.db").await.unwrap();
+        assert_eq!(meeting_count(&manager).await, 1);
+        manager.pool.close().await;
     }
 
     #[tokio::test]
