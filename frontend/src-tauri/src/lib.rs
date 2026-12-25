@@ -512,7 +512,6 @@ pub fn run() {
             parakeet_engine::commands::parakeet_get_available_models,
             parakeet_engine::commands::parakeet_has_available_models,
             parakeet_engine::commands::parakeet_download_model,
-            parakeet_engine::commands::parakeet_retry_download,
             parakeet_engine::commands::parakeet_cancel_download,
             parakeet_engine::commands::parakeet_delete_corrupted_model,
             // Nemotron local runtime commands
@@ -574,7 +573,6 @@ pub fn run() {
             diarization::commands::download_diarization_model,
             diarization::commands::delete_diarization_model,
             diarization::commands::start_final_diarization,
-            diarization::commands::retry_final_diarization,
             diarization::commands::cancel_final_diarization,
             diarization::commands::get_meeting_diarization_status,
             diarization::commands::get_meeting_speakers,

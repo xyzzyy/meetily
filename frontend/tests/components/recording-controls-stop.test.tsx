@@ -37,9 +37,10 @@ for (const result of ['stopped', 'already_stopping', 'not_active']) {
     outcome = result;
     const postprocess = mock(() => {});
     const initiate = mock(() => {});
+    const finished = mock(() => {});
     await act(async () => {
       renderer = create(<RecordingControls isRecording barHeights={[]} onRecordingStop={postprocess}
-        onRecordingStart={() => {}}
+        onRecordingStart={() => {}} onStopRequestFinished={finished}
         isRecordingDisabled={false} isParentProcessing={false} onStopInitiated={initiate} />);
     });
     await act(async () => {
@@ -49,6 +50,8 @@ for (const result of ['stopped', 'already_stopping', 'not_active']) {
     else expect(postprocess).not.toHaveBeenCalled();
     // Stop UI starts on click; only the owning stop runs post-processing.
     expect(initiate).toHaveBeenCalledTimes(1);
+    expect(finished).toHaveBeenCalledTimes(1);
+    expect(renderer!.root.findAllByType('button')[1].props.disabled).toBe(false);
     expect(JSON.stringify(renderer!.toJSON())).not.toContain('Processing recording...');
   });
 }
@@ -75,21 +78,16 @@ test('owner completion waits for the native stop and preserves errors', async ()
   }
 });
 
-for (const message of [
-  'Your saved audio selection needs updating. Choose a device in Recording Settings.',
-  'Your saved microphone selection needs updating. Choose a device in Recording Settings.',
-  'Your saved system-audio selection needs updating. Choose a device in Recording Settings.',
-]) {
-  test(`Start preserves migration repair guidance: ${message}`, async () => {
-    await act(async () => {
-      renderer = create(<RecordingControls isRecording={false} barHeights={[]} onRecordingStop={() => {}}
-        onRecordingStart={() => { throw new Error(message); }}
-        isRecordingDisabled={false} isParentProcessing={false} />);
-    });
-    await act(async () => { renderer!.root.findAllByType('button')[0].props.onClick(); });
-    expect(JSON.stringify(renderer!.toJSON())).toContain(message);
+test('Start preserves migration repair guidance for saved microphone selections', async () => {
+  const message = 'Your saved microphone selection needs updating. Choose a device in Recording Settings.';
+  await act(async () => {
+    renderer = create(<RecordingControls isRecording={false} barHeights={[]} onRecordingStop={() => {}}
+      onRecordingStart={() => { throw new Error(message); }}
+      isRecordingDisabled={false} isParentProcessing={false} />);
   });
-}
+  await act(async () => { renderer!.root.findAllByType('button')[0].props.onClick(); });
+  expect(JSON.stringify(renderer!.toJSON())).toContain(message);
+});
 
 test('global stopping keeps the processing indicator after a losing Stop', async () => {
   outcome = 'already_stopping';

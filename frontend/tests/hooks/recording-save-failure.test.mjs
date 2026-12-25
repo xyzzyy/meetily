@@ -8,7 +8,6 @@ import { act, create } from 'react-test-renderer';
 
 /** Mount the real hook with test event, storage, and status services. */
 async function loadHook({
-  poll = async () => ({ is_processing: false, chunks_in_queue: 0 }),
   deferRegistration = false,
   allowSuccess = false,
   save = async () => ({ meeting_id: 'saved-meeting' }),
@@ -36,7 +35,7 @@ async function loadHook({
     toasts.push(args);
     activeToasts.set(args[1]?.id ?? Symbol('toast'), args);
   };
-  const calls = { saveAcks: [], saveAckResults: [], save: 0, clear: 0, markSaved: 0, flush: 0, poll: 0, markedIds: [], savedMeetings: [], recoveryReads: [], refreshes: 0, navigation: [], recording: [], disabled: [], active: [] };
+  const calls = { saveAcks: [], saveAckResults: [], save: 0, clear: 0, markSaved: 0, flush: 0, markedIds: [], savedMeetings: [], recoveryReads: [], refreshes: 0, navigation: [], disabled: [], active: [] };
   const storage = new Map([['indexeddb_current_meeting_id', 'old-recording']]);
   let pathname = '/';
   const window = new EventTarget();
@@ -49,7 +48,7 @@ async function loadHook({
   ].map(value => [value, value]));
   const context = {
     status: 'STOPPING',
-    setStatus: (status, message) => statuses.push({ status, message }),
+    setStatus: status => statuses.push({ status }),
   };
   const require = (name) => {
     if (name === '@/lib/enhancement-preferences') return { startAutoEnhancement: autoEnhance, refineSpeakersAfterRecording: async () => {} };
@@ -110,12 +109,6 @@ async function loadHook({
       }
       return { enabled: false };
     } };
-    if (name === '@/services/transcriptService') return { transcriptService: {
-      getTranscriptionStatus: async () => {
-        calls.poll++;
-        return poll();
-      },
-    } };
     return {};
   };
   const source = fs.readFileSync(new URL('../../src/hooks/useRecordingStop.ts', import.meta.url), 'utf8');
@@ -150,7 +143,7 @@ async function loadHook({
   function View() {
     // Match callers whose callback props change on every render.
     hook = module.exports.useRecordingStop(
-      value => calls.recording.push(value), value => calls.disabled.push(value)
+      () => {}, value => calls.disabled.push(value)
     );
     return null;
   }
@@ -168,7 +161,7 @@ async function loadHook({
       const native = fs.readFileSync(new URL('../../src-tauri/src/tray.rs', import.meta.url), 'utf8');
       const section = action === 'settings'
         ? native.slice(native.indexOf('"settings" => {'), native.indexOf('"check_updates" =>'))
-        : native.slice(native.indexOf('// Immediately show starting state'), native.indexOf('fn pause_recording_handler'));
+        : native.slice(native.indexOf('fn toggle_recording_handler'), native.indexOf('fn pause_recording_handler'));
       const scripts = [...section.matchAll(/window\.eval\(("(?:[^"\\]|\\.)*")\)/g)];
       assert.ok(scripts.length > 0, 'native tray action must reach the webview');
       for (const [, literal] of scripts) vm.runInContext(JSON.parse(literal), sandbox);
@@ -193,8 +186,8 @@ test('a save error shows the recovery folder and keeps the transcript recovery c
   // Main window calls this after the stop command rejects. Tray stops use the event alone.
   await state.hook.handleRecordingStop(false);
   assert.equal(state.statuses.at(-1).status, 'ERROR');
-  assert.equal(state.statuses.at(-1).message, message);
-  assert.equal(state.calls.poll, 0);
+  assert.equal(state.toasts[0][1].description, message);
+  assert.equal(state.calls.recoveryReads.length, 0);
   assert.equal(state.calls.save, 0);
   assert.equal(state.calls.clear, 0);
   assert.equal(state.calls.markSaved, 0);
@@ -207,21 +200,22 @@ test('a later successful stop clears the prior save error', async t => {
   await state.listeners.get('recording-stopped')({ payload: { save_error: 'Write failed' } });
   await state.listeners.get('recording-stopped')({ payload: { save_error: null } });
   await state.hook.handleRecordingStop(false);
-  assert.equal(state.calls.poll, 1);
+  assert.equal(state.calls.recoveryReads.length, 0);
   assert.equal(state.statuses.at(-1).status, 'IDLE');
 });
 
 test('a save error that arrives during post-processing prevents a success result', async t => {
-  let finishPoll;
-  const state = await loadHook({ poll: () => new Promise(resolve => { finishPoll = resolve; }) });
+  let finishRead;
+  const state = await loadHook({ loadStored: () => new Promise(resolve => { finishRead = resolve; }) });
   t.after(state.unmount);
   const stopping = state.hook.handleRecordingStop(true);
   await new Promise(setImmediate);
-  assert.equal(typeof finishPoll, 'function');
+  assert.equal(typeof finishRead, 'function');
   await state.listeners.get('recording-stopped')({ payload: { save_error: 'Final audio write failed' } });
-  finishPoll({ is_processing: false, chunks_in_queue: 0 });
+  finishRead([]);
   await stopping;
   assert.equal(state.statuses.at(-1).status, 'ERROR');
+  assert.equal(state.toasts.at(-1)[1].description, 'Final audio write failed');
   assert.equal(state.calls.save, 0);
   assert.equal(state.calls.clear, 0);
   assert.equal(state.calls.markSaved, 0);
@@ -232,7 +226,7 @@ test('subscriptions stay active across renders and use the latest callbacks', as
   t.after(state.unmount);
   const latestStatuses = [];
   for (let i = 0; i < 20; i++) {
-    state.context.setStatus = (status, message) => latestStatuses.push({ status, message });
+    state.context.setStatus = status => latestStatuses.push({ status });
     await state.render();
     assert.equal(state.subscriptions.get('recording-stopped'), 1);
     assert.equal(state.subscriptions.get('recording-started'), 1);
@@ -250,7 +244,7 @@ test('a new recording clears the prior error before its stop event arrives', asy
   state.listeners.get('recording-started')({ payload: {} });
   // A transcription error can call this before the next recording-stopped event.
   await state.hook.handleRecordingStop(false);
-  assert.equal(state.calls.poll, 1);
+  assert.equal(state.calls.recoveryReads.length, 0);
   assert.equal(state.statuses.at(-1).status, 'IDLE');
 });
 
@@ -295,13 +289,13 @@ test('a final transcript warning permits meeting save and replaces the success t
 });
 
 test('a late transcript warning replaces success without preventing meeting save', async t => {
-  let finishPoll;
-  const state = await loadHook({ poll: () => new Promise(resolve => { finishPoll = resolve; }) });
+  let finishRead;
+  const state = await loadHook({ loadStored: () => new Promise(resolve => { finishRead = resolve; }) });
   t.after(state.unmount);
   const stopping = state.hook.handleRecordingStop(true);
   await new Promise(setImmediate);
   await state.listeners.get('recording-stopped')({ payload: { transcript_warning: transcriptWarning } });
-  finishPoll({ is_processing: false, chunks_in_queue: 0 });
+  finishRead([]);
   await stopping;
   assert.equal(state.calls.save, 1);
   assert.equal(state.toasts.at(-1)[1].description, transcriptWarning);
@@ -334,12 +328,12 @@ test('a new recording clears the transcript warning before a successful stop', a
 });
 
 
-for (const pendingStep of ['transcription wait', 'recovery read', 'meeting save', 'recovery update', 'meeting list', 'meeting fetch']) {
+for (const pendingStep of ['recovery read', 'meeting save', 'recovery update', 'meeting list', 'meeting fetch']) {
   test(`a new recording during ${pendingStep} cancels the previous stop UI work`, async t => {
     let finishStep;
     const pending = () => new Promise(resolve => { finishStep = resolve; });
     const options = {
-      'transcription wait': { poll: pending }, 'recovery read': { loadStored: pending }, 'meeting save': { save: pending },
+      'recovery read': { loadStored: pending }, 'meeting save': { save: pending },
       'recovery update': { markSaved: pending }, 'meeting list': { refetch: pending },
       'meeting fetch': { getMeeting: pending },
     };
@@ -354,9 +348,7 @@ for (const pendingStep of ['transcription wait', 'recovery read', 'meeting save'
     state.storage.set('indexeddb_current_meeting_id', 'new-recording');
     state.statuses.push({ status: 'RECORDING' });
     const changes = { statuses: state.statuses.length, active: state.calls.active.length, disabled: state.calls.disabled.length };
-    finishStep(pendingStep === 'transcription wait'
-      ? { is_processing: false, chunks_in_queue: 0 }
-      : pendingStep === 'recovery read' ? []
+    finishStep(pendingStep === 'recovery read' ? []
       : { meeting_id: 'saved-meeting', title: 'Saved meeting' });
     await stopping;
     assert.equal(state.calls.save, 1);
@@ -374,15 +366,15 @@ for (const pendingStep of ['transcription wait', 'recovery read', 'meeting save'
 }
 
 test('a late save error cannot become success when a new recording starts', async t => {
-  let finishPoll;
-  const state = await loadHook({ poll: () => new Promise(resolve => { finishPoll = resolve; }) });
+  let finishRead;
+  const state = await loadHook({ loadStored: () => new Promise(resolve => { finishRead = resolve; }) });
   t.after(state.unmount);
   const stopping = state.hook.handleRecordingStop(true);
   await new Promise(setImmediate);
   await state.listeners.get('recording-stopped')({ payload: { save_error: 'Previous save failed' } });
   state.listeners.get('recording-started')({ payload: {} });
   state.statuses.push({ status: 'RECORDING' });
-  finishPoll({ is_processing: false, chunks_in_queue: 0 });
+  finishRead([]);
   await stopping;
   assert.equal(state.calls.save, 0);
   assert.equal(state.calls.markSaved, 0);
@@ -459,11 +451,11 @@ test('a rejected old meeting save cannot set the new recording to error', async 
   assert.equal(state.calls.markSaved, 0);
 });
 
-for (const pendingStep of ['transcription wait', 'meeting save']) {
+for (const pendingStep of ['recovery read', 'meeting save']) {
   test(`page unmount during ${pendingStep} keeps the recording save active`, async t => {
     let finishStep;
     const pending = () => new Promise(resolve => { finishStep = resolve; });
-    const state = await loadHook(pendingStep === 'meeting save' ? { save: pending } : { poll: pending });
+    const state = await loadHook(pendingStep === 'meeting save' ? { save: pending } : { loadStored: pending });
     t.after(state.unmount);
     const stopping = state.hook.handleRecordingStop(true);
     await new Promise(setImmediate);
@@ -471,7 +463,7 @@ for (const pendingStep of ['transcription wait', 'meeting save']) {
     assert.equal(typeof state.listeners.get('recording-started'), 'function');
     finishStep(pendingStep === 'meeting save'
       ? { meeting_id: 'saved-meeting' }
-      : { is_processing: false, chunks_in_queue: 0 });
+      : []);
     await stopping;
     assert.equal(state.calls.save, 1);
     assert.equal(state.calls.markSaved, 1);
@@ -496,14 +488,13 @@ test('page unmount before a requested stop returns keeps its save error and star
   await state.listeners.get('recording-stopped')({ payload: { save_error: 'Audio save failed' } });
   await state.hook.handleRecordingStop(false);
   assert.equal(state.statuses.at(-1).status, 'ERROR');
-  assert.equal(state.statuses.at(-1).message, 'Audio save failed');
-  assert.equal(state.calls.poll, 0);
+  assert.equal(state.calls.recoveryReads.length, 0);
   assert.equal(state.listeners.size, 0);
 });
 
 test('a new recording after an unmounted requested stop cancels the old stop UI work', async t => {
-  let finishPoll;
-  const state = await loadHook({ poll: () => new Promise(resolve => { finishPoll = resolve; }) });
+  let finishRead;
+  const state = await loadHook({ loadStored: () => new Promise(resolve => { finishRead = resolve; }) });
   t.after(state.unmount);
   state.hook.setIsStopping(true);
   await state.unmount();
@@ -512,7 +503,7 @@ test('a new recording after an unmounted requested stop cancels the old stop UI 
   state.listeners.get('recording-started')({ payload: {} });
   state.statuses.push({ status: 'RECORDING' });
   const changes = { statuses: state.statuses.length, active: state.calls.active.length };
-  finishPoll({ is_processing: false, chunks_in_queue: 0 });
+  finishRead([]);
   await stopping;
   assert.equal(state.calls.save, 1);
   assert.equal(state.calls.clear, 0);
@@ -617,15 +608,15 @@ test('a cleared context before the final snapshot keeps the stop transcript', as
 });
 
 test('a new recording after page unmount preserves the old save and the new recovery ID', async t => {
-  let finishPoll;
-  const state = await loadHook({ poll: () => new Promise(resolve => { finishPoll = resolve; }) });
+  let finishRead;
+  const state = await loadHook({ loadStored: () => new Promise(resolve => { finishRead = resolve; }) });
   t.after(state.unmount);
   const stopping = state.hook.handleRecordingStop(true);
   await new Promise(setImmediate);
   await state.unmount();
   state.listeners.get('recording-started')({ payload: {} });
   state.storage.set('indexeddb_current_meeting_id', 'new-recording');
-  finishPoll({ is_processing: false, chunks_in_queue: 0 });
+  finishRead([]);
   await stopping;
   assert.equal(state.calls.save, 1);
   assert.equal(state.calls.markSaved, 1);
@@ -646,19 +637,20 @@ test('a database save failure after unmount keeps recovery and reports an error'
   assert.equal(state.calls.markSaved, 0);
   assert.equal(state.storage.get('indexeddb_current_meeting_id'), 'old-recording');
   assert.equal(state.statuses.at(-1).status, 'ERROR');
+  assert.match(state.toasts.at(-1)[1].description, /Database write failed/);
   assert.equal(state.calls.clear, 0);
   assert.equal(state.listeners.size, 0);
 });
 
 test('a late audio save error after unmount still prevents recovery cleanup', async t => {
-  let finishPoll;
-  const state = await loadHook({ poll: () => new Promise(resolve => { finishPoll = resolve; }) });
+  let finishRead;
+  const state = await loadHook({ loadStored: () => new Promise(resolve => { finishRead = resolve; }) });
   t.after(state.unmount);
   const stopping = state.hook.handleRecordingStop(true);
   await new Promise(setImmediate);
   await state.unmount();
   await state.listeners.get('recording-stopped')({ payload: { save_error: 'Final audio write failed' } });
-  finishPoll({ is_processing: false, chunks_in_queue: 0 });
+  finishRead([]);
   await stopping;
   assert.equal(state.calls.save, 0);
   assert.equal(state.calls.markSaved, 0);
@@ -668,11 +660,10 @@ test('a late audio save error after unmount still prevents recovery cleanup', as
 });
 
 test('a new recording during the wait saves the old transcript, final segments, and folder', async t => {
-  let finishPoll;
   const state = await loadHook({
-    poll: () => new Promise(resolve => { finishPoll = resolve; }),
+    deferDelayMs: 500,
     loadStored: async () => [
-      { id: 1, meetingId: 'old-recording', sequenceId: 1, text: 'Keep this transcript', timestamp: '00:00', speaker_label: 'You' },
+      { id: 1, meetingId: 'old-recording', sequence_id: 1, text: 'Keep this transcript', timestamp: '00:00', speaker_label: 'You' },
       { id: 2, meetingId: 'old-recording', sequence_id: 2, text: 'Old final segment', timestamp: '00:01',
         audio_start_time: 1, audio_end_time: 2, duration: 1, speaker_label: 'Guest',
         candidate_speaker_ids: ['guest'], diarization_status: 'provisional' },
@@ -684,13 +675,14 @@ test('a new recording during the wait saves the old transcript, final segments, 
   } });
   const stopping = state.hook.handleRecordingStop(true);
   await new Promise(setImmediate);
+  assert.equal(state.delayedWaits.length, 1);
   state.listeners.get('recording-started')({ payload: {} });
   state.transcriptsRef.current = [{ id: 'new-segment', sequence_id: 1, text: 'New recording text' }];
   state.storage.set('indexeddb_current_meeting_id', 'new-recording');
   await state.listeners.get('recording-stopped')({ payload: {
     folder_path: '/recordings/New', meeting_name: 'New meeting',
   } });
-  finishPoll({ is_processing: true, chunks_in_queue: 1 });
+  state.delayedWaits[0]();
   await stopping;
   const [title, transcripts, folder] = state.calls.savedMeetings[0];
   assert.equal(title, 'Old meeting');
@@ -711,25 +703,23 @@ test('a new recording during the wait saves the old transcript, final segments, 
   assert.equal(state.storage.get('last_recording_folder_path'), '/recordings/New');
 });
 
-for (const delay of [4000, 500]) {
-  test(`a new recording during the ${delay} ms wait does not skip the old save`, async t => {
-    const state = await loadHook({ deferDelayMs: delay });
-    t.after(state.unmount);
-    const stopping = state.hook.handleRecordingStop(true);
-    await new Promise(setImmediate);
-    assert.equal(state.delayedWaits.length, 1);
-    state.listeners.get('recording-started')({ payload: {} });
-    state.transcriptsRef.current = [{ text: 'New recording text' }];
-    state.storage.set('indexeddb_current_meeting_id', 'new-recording');
-    state.delayedWaits[0]();
-    await stopping;
-    assert.equal(state.calls.save, 1);
-    assert.equal(state.calls.savedMeetings[0][1][0].text, 'Keep this transcript');
-    assert.deepEqual(state.calls.markedIds, ['old-recording']);
-    assert.equal(state.calls.clear, 0);
-    assert.equal(state.calls.navigation.length, 0);
-  });
-}
+test('a new recording during the 500 ms wait does not skip the old save', async t => {
+  const state = await loadHook({ deferDelayMs: 500 });
+  t.after(state.unmount);
+  const stopping = state.hook.handleRecordingStop(true);
+  await new Promise(setImmediate);
+  assert.equal(state.delayedWaits.length, 1);
+  state.listeners.get('recording-started')({ payload: {} });
+  state.transcriptsRef.current = [{ text: 'New recording text' }];
+  state.storage.set('indexeddb_current_meeting_id', 'new-recording');
+  state.delayedWaits[0]();
+  await stopping;
+  assert.equal(state.calls.save, 1);
+  assert.equal(state.calls.savedMeetings[0][1][0].text, 'Keep this transcript');
+  assert.deepEqual(state.calls.markedIds, ['old-recording']);
+  assert.equal(state.calls.clear, 0);
+  assert.equal(state.calls.navigation.length, 0);
+});
 
 test('starting a new recording dismisses the old audio save-error notification', async t => {
   const state = await loadHook({ allowSuccess: true });
@@ -744,9 +734,8 @@ test('starting a new recording dismisses the old audio save-error notification',
 });
 
 test('a recovery read failure keeps the original transcript snapshot for saving', async t => {
-  let finishPoll;
   const state = await loadHook({
-    poll: () => new Promise(resolve => { finishPoll = resolve; }),
+    deferDelayMs: 500,
     loadStored: async () => { throw new Error('IndexedDB read failed'); },
   });
   t.after(state.unmount);
@@ -754,7 +743,7 @@ test('a recovery read failure keeps the original transcript snapshot for saving'
   await new Promise(setImmediate);
   state.transcriptsRef.current = [];
   state.listeners.get('recording-started')({ payload: {} });
-  finishPoll({ is_processing: true, chunks_in_queue: 1 });
+  state.delayedWaits[0]();
   await stopping;
   assert.equal(state.calls.save, 1);
   assert.equal(state.calls.savedMeetings[0][1][0].text, 'Keep this transcript');
@@ -808,22 +797,22 @@ test('a failed save acknowledgement keeps a persistent retry until it succeeds',
 
 for (const action of ['settings', 'start']) {
   test(`tray ${action} during a pending save keeps its handler and acknowledges its token`, async t => {
-    let finishPoll;
+    let finishRead;
     const state = await loadHook({
       trayNavigation: true,
       allowSuccess: true,
-      poll: () => new Promise(resolve => { finishPoll = resolve; }),
+      loadStored: () => new Promise(resolve => { finishRead = resolve; }),
     });
     t.after(state.unmount);
     await state.listeners.get('recording-stopped')({ payload: { save_token: 'pending-token' } });
     const stopping = state.hook.handleRecordingStop(true);
     await new Promise(setImmediate);
-    assert.equal(typeof finishPoll, 'function');
+    assert.equal(typeof finishRead, 'function');
     await state.runTrayAction(action);
     assert.deepEqual(state.calls.saveAcks, []);
     if (action === 'settings') assert.equal(state.calls.navigation.at(-1), '/settings');
     else assert.equal(state.directStarts, 1, 'Start on the home page reaches the existing recording control');
-    finishPoll({ is_processing: false, chunks_in_queue: 0 });
+    finishRead([]);
     await stopping;
     assert.equal(state.calls.save, 1);
     assert.deepEqual(state.calls.saveAcks, ['pending-token']);

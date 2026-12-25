@@ -1,6 +1,6 @@
 "use client";
 
-import { MeetingSpeaker, SpeakerProfile, Transcript, TranscriptSegmentData } from '@/types';
+import { MeetingSpeaker, SpeakerProfile, TranscriptSegmentData } from '@/types';
 import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptView';
 import { SpeakerAttributionIndicator } from '@/components/SpeakerAttributionIndicator';
 import { SpeakerColorPicker } from './SpeakerColorPicker';
@@ -45,12 +45,6 @@ interface TranscriptPanelProps {
   meetingId?: string;
   meetingFolderPath?: string | null;
   onRefetchTranscripts?: () => Promise<void>;
-
-  // Not read here. page-content.tsx still passes them; remove both together.
-  transcripts?: Transcript[];
-  isRecording?: boolean;
-  disableAutoScroll?: boolean;
-  usePagination?: boolean;
 }
 
 interface DiarizationStatus {

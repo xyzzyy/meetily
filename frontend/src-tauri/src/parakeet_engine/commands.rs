@@ -181,15 +181,6 @@ pub async fn parakeet_cancel_download(
         .map_err(|error| format!("Failed to cancel Parakeet download: {}", error))
 }
 
-/// The onboarding screens still use this name for a retry.
-#[command]
-pub async fn parakeet_retry_download<R: Runtime>(
-    app_handle: AppHandle<R>,
-    model_name: String,
-) -> Result<(), String> {
-    parakeet_download_model(app_handle, model_name).await
-}
-
 #[command]
 pub async fn parakeet_delete_corrupted_model(model_name: String) -> Result<String, String> {
     engine()?

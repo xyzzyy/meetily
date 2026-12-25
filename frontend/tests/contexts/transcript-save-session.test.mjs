@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 
 /** Run the provider's real recovery cleanup with a delayed IndexedDB write. */
-function loadMarkSaved({ contextMeetingId = 'old-recording' } = {}) {
+function loadMarkSaved() {
   const source = fs.readFileSync(new URL('../../src/contexts/TranscriptContext.tsx', import.meta.url), 'utf8');
   const file = ts.createSourceFile('TranscriptContext.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   let initializer;
@@ -26,7 +26,6 @@ function loadMarkSaved({ contextMeetingId = 'old-recording' } = {}) {
   }).outputText;
   const mark = vm.runInNewContext(compiled, {
     useCallback: fn => fn,
-    currentMeetingId: contextMeetingId,
     setCurrentMeetingId: value => { meetingId = typeof value === 'function' ? value(meetingId) : value; },
     indexedDBService: { markMeetingSaved: id => {
       saved.push(id);
@@ -50,7 +49,7 @@ function loadMarkSaved({ contextMeetingId = 'old-recording' } = {}) {
 
 test('completed recovery cleanup clears the saved recording ID', async () => {
   const state = loadMarkSaved();
-  const marking = state.mark();
+  const marking = state.mark('old-recording');
   state.finish();
   await marking;
   assert.deepEqual(state.saved, ['old-recording']);
@@ -60,7 +59,7 @@ test('completed recovery cleanup clears the saved recording ID', async () => {
 
 test('an old IndexedDB save preserves the new recording recovery ID', async () => {
   const state = loadMarkSaved();
-  const marking = state.mark();
+  const marking = state.mark('old-recording');
   state.startNew();
   state.finish();
   await marking;
@@ -70,7 +69,7 @@ test('an old IndexedDB save preserves the new recording recovery ID', async () =
 });
 
 test('a stop can mark its original recovery ID after the next recording starts', async () => {
-  const state = loadMarkSaved({ contextMeetingId: null });
+  const state = loadMarkSaved();
   state.startNew();
   const marking = state.mark('old-recording');
   state.finish();

@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { serveProductionApp } from './support/production-app';
 import { installUsageDesktop } from './support/usage-desktop';
 
-test('save a Nemotron enhancement default while Whisper stays selected for calls', async ({ page }, testInfo) => {
+test('save a Nemotron enhancement default while Whisper stays selected for calls', async ({ page }) => {
   await installUsageDesktop(page);
   await page.addInitScript(() => {
     const desktop = (window as any).__TAURI_INTERNALS__;
@@ -32,8 +32,6 @@ test('save a Nemotron enhancement default while Whisper stays selected for calls
   await page.getByRole('tab', { name: 'Transcription', exact: true }).click();
   await expect(model).toContainText('Nemotron: Nemotron Q2_0_M');
   await expect(auto).toBeChecked();
-  await auto.scrollIntoViewIfNeeded();
-  await page.screenshot({ path: testInfo.outputPath('enhancement-settings.png') });
   // A model removed or downloaded while Settings stays open appears on the next open.
   await page.evaluate(() => localStorage.setItem('testModelMissing', 'true'));
   await model.click();

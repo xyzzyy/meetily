@@ -1,25 +1,24 @@
-import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import test from 'node:test';
-import vm from 'node:vm';
-import ts from 'typescript';
+import { afterAll, expect, mock, test } from 'bun:test';
+
+const originalEvent = { ...await import('@tauri-apps/api/event') };
+const listeners = new Map();
+mock.module('@tauri-apps/api/event', () => ({
+  ...originalEvent,
+  listen: async (event, handler) => {
+    listeners.set(event, handler);
+    return () => listeners.delete(event);
+  },
+}));
+const { RecordingService } = await import('../../src/services/recordingService');
+
+afterAll(() => {
+  mock.module('@tauri-apps/api/event', () => originalEvent);
+});
 
 test('onRecordingStarted passes the event payload, including the recording folder', async () => {
-  const source = fs.readFileSync(new URL('../../src/services/recordingService.ts', import.meta.url), 'utf8');
-  const listeners = new Map();
-  const require = name => {
-    if (name === '@tauri-apps/api/event') {
-      return { listen: async (event, handler) => { listeners.set(event, handler); return () => {}; } };
-    }
-    return new Proxy({}, { get: () => () => {} });
-  };
-  const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } });
-  const module = { exports: {} };
-  vm.runInNewContext(compiled.outputText, { module, exports: module.exports, require, console, setTimeout, clearTimeout });
-
   const received = [];
-  await new module.exports.RecordingService().onRecordingStarted(payload => received.push(payload));
+  await new RecordingService().onRecordingStarted(payload => received.push(payload));
   listeners.get('recording-started')({ payload: { message: 'started', folder_path: '/recordings/Meeting' } });
 
-  assert.deepEqual(received, [{ message: 'started', folder_path: '/recordings/Meeting' }]);
+  expect(received).toEqual([{ message: 'started', folder_path: '/recordings/Meeting' }]);
 });

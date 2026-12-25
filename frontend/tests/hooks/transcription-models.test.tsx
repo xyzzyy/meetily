@@ -71,22 +71,25 @@ test('applies settings loaded after the dialog opens, but keeps a manual choice'
   expect(state.selectedModelKey).toBe('parakeet:test');
 });
 
-test('lists and restores the downloaded local Nemotron model', async () => {
-  respond = command => command.endsWith('_init') ? undefined : command.startsWith('nemotron_')
-    ? [{ name: 'nemotron-3.5-transcribe-q2_0_m', display_name: 'Nemotron 3.5 Transcribe', size_mb: 15242, status: 'Available' }]
+test.each([
+  {
+    provider: 'nemotron',
+    model: 'nemotron-3.5-transcribe-q2_0_m',
+    displayName: 'Nemotron 3.5 Transcribe',
+    sizeMb: 15242,
+  },
+  {
+    provider: 'cohere',
+    model: 'cohere-transcribe-2-nano-q8_0',
+    displayName: 'Cohere Transcribe 2 Nano · Q8_0',
+    sizeMb: 524,
+  },
+])('lists and restores the downloaded local $provider model', async ({ provider, model, displayName, sizeMb }) => {
+  respond = command => command.endsWith('_init') ? undefined : command.startsWith(`${provider}_`)
+    ? [{ name: model, display_name: displayName, size_mb: sizeMb, status: 'Available' }]
     : models;
-  await show({ provider: 'nemotron', model: 'nemotron-3.5-transcribe-q2_0_m' });
+  await show({ provider, model });
   await act(async () => { await state.fetchModels(); });
-  expect(state.selectedModelKey).toBe('nemotron:nemotron-3.5-transcribe-q2_0_m');
-  expect(state.availableModels.find(m => m.provider === 'nemotron')?.displayName).toContain('Nemotron 3.5 Transcribe');
-});
-
-test('lists and restores the downloaded local Cohere Transcribe 2 model', async () => {
-  respond = command => command.endsWith('_init') ? undefined : command.startsWith('cohere_')
-    ? [{ name: 'cohere-transcribe-2-nano-q8_0', display_name: 'Cohere Transcribe 2 Nano · Q8_0', size_mb: 524, status: 'Available' }]
-    : models;
-  await show({ provider: 'cohere', model: 'cohere-transcribe-2-nano-q8_0' });
-  await act(async () => { await state.fetchModels(); });
-  expect(state.selectedModelKey).toBe('cohere:cohere-transcribe-2-nano-q8_0');
-  expect(state.availableModels.find(m => m.provider === 'cohere')?.displayName).toContain('Cohere Transcribe 2 Nano');
+  expect(state.selectedModelKey).toBe(`${provider}:${model}`);
+  expect(state.availableModels.find(m => m.provider === provider)?.displayName).toContain(displayName.split(' ·')[0]);
 });

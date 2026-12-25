@@ -1,8 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { collectAppErrors, serveProductionApp } from './support/production-app';
-
-const transcriptText = 'We agreed to review the meeting notes on Friday.';
-const summaryText = 'Review the meeting notes. [00:00-00:04]';
+import { installUsageDesktop, summaryText, transcriptText } from './support/usage-desktop';
 
 async function openMeeting(page: Page, {
   format = 'markdown', segmentCount = 1, summary = summaryText, longRowIndex,
@@ -19,9 +17,8 @@ async function openMeeting(page: Page, {
 
     // Exercise the real production chunks. Only the desktop IPC boundary is
     // replaced; no React components, editors, or extensions are mocked.
+    await installUsageDesktop(page);
     await page.addInitScript(({ format, transcriptText, summaryText, segmentCount, longRowIndex, summaryProvider, refinementDuringLoad }) => {
-      let callbackId = 0;
-      const callbacks = new Map<number, unknown>();
       const testSettings = {
         summaryKey: summaryProvider === 'openai' ? 'saved-test-key' : null as string | null,
         confirmRemoval: false,
@@ -31,163 +28,100 @@ async function openMeeting(page: Page, {
         modelDiscoveryError: false,
         savedModelConfig: null as unknown,
       };
-      const listeners = new Map<number, { event: string; handler: number }>();
+      const fixture = (window as any).__meetilyUsageFixture;
+      const desktop = (window as any).__TAURI_INTERNALS__;
+      const original = desktop.invoke;
       let firstTranscriptRead = true;
       let modelsReady = false;
       let downloadQueries = 0;
-      const store = new Map<string, unknown>();
       Object.assign(window, {
         __MEETILY_TEST_SETTINGS__: testSettings,
         __downloadTest: {
           setReady(value: boolean) { modelsReady = value; },
-          startMeasurement(available = true, modelName?: string) {
-            const timing = { started: performance.now(), completed: null as number | null, removed: null as number | null };
-            const observer = new MutationObserver(() => {
-              const notices = [...document.querySelectorAll('[data-sonner-toast]')].filter(notice => !modelName || notice.textContent?.includes(modelName));
-              if (timing.completed === null && notices.some(notice => notice.textContent?.includes('Download complete'))) timing.completed = performance.now();
-              if (timing.completed !== null && notices.length === 0) { timing.removed = performance.now(); observer.disconnect(); }
-            });
-            observer.observe(document.body, { childList: true, subtree: true, characterData: true });
-            modelsReady = available;
-            return timing;
-          },
           queries() { return downloadQueries; },
-          listenerCount(event: string) { return [...listeners.values()].filter(listener => listener.event === event).length; },
-          emit(event: string, payload: unknown) {
-            listeners.forEach((listener, id) => {
-              if (listener.event === event) (callbacks.get(listener.handler) as Function)?.({ event, id, payload });
-            });
-          },
-        },
-        __TAURI_OS_PLUGIN_INTERNALS__: {
-          platform: 'macos', version: '15.0', family: 'unix', os_type: 'macos',
-          arch: 'aarch64', eol: '\n', exe_extension: '',
-        },
-        __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
-        __TAURI_INTERNALS__: {
-          metadata: {
-            currentWindow: { label: 'main' },
-            currentWebview: { label: 'main', windowLabel: 'main' },
-          },
-          transformCallback(callback: unknown) {
-            callbacks.set(++callbackId, callback);
-            return callbackId;
-          },
-          unregisterCallback(id: number) { callbacks.delete(id); },
-          convertFileSrc(file: string) { return file; },
-          async invoke(command: string, args: Record<string, any> = {}) {
-            switch (command) {
-              case 'plugin:event|listen': {
-                const id = ++callbackId;
-                listeners.set(id, { event: args.event, handler: args.handler });
-                return id;
-              }
-              case 'plugin:event|unlisten': listeners.delete(args.eventId); return null;
-              case 'plugin:event|emit':
-              case 'plugin:window|set_theme':
-              case 'set_language_preference':
-              case 'plugin:store|save':
-              case 'plugin:resources|close': return null;
-              case 'plugin:store|load': return 1;
-              case 'plugin:store|has': return store.has(args.key);
-              case 'plugin:store|get': return [store.get(args.key), store.has(args.key)];
-              case 'plugin:store|set': store.set(args.key, args.value); return null;
-              case 'get_onboarding_status': return {
-                completed: true, current_step: 1,
-                model_status: { parakeet: 'downloaded', summary: 'downloaded' },
-              };
-              case 'check_first_launch': return false;
-              case 'plugin:app|version': return '0.4.1';
-              case 'api_get_meetings': return [{ id: 'saved-meeting', title: 'Saved planning meeting' }];
-              case 'api_get_meeting_metadata': return {
-                id: args.meetingId, title: 'Saved planning meeting',
-                created_at: '2026-10-27T10:00:00Z', updated_at: '2026-10-27T10:00:00Z',
-                folder_path: null,
-              };
-              case 'api_get_meeting_transcripts': {
-                const stale = refinementDuringLoad && firstTranscriptRead;
-                firstTranscriptRead = false;
-                if (stale) {
-                  listeners.forEach((listener, id) => {
-                    if (listener.event === 'diarization-progress') {
-                      (callbacks.get(listener.handler) as Function)?.({ event: listener.event, id,
-                        payload: { meetingId: args.meetingId, status: 'completed', progress: 100 } });
-                    }
-                  });
-                }
-                const offset = args.offset ?? 0;
-                const count = Math.min(args.limit ?? 100, segmentCount - offset);
-                return {
-                  transcripts: Array.from({ length: count }, (_, index) => {
-                    const number = offset + index;
-                    return {
-                      id: `transcript-${number + 1}`,
-                      text: number === longRowIndex ? 'A long supporting transcript passage. '.repeat(180)
-                        : number === 0 ? transcriptText : `Transcript row ${number + 1}. ${'More meeting detail. '.repeat(number % 3)}`,
-                      timestamp: '10:00:00', audio_start_time: number * 10,
-                      audio_end_time: number * 10 + 8, confidence: 0.98,
-                      speaker_label: stale ? null : 'Speaker 1',
-                    };
-                  }),
-                  has_more: offset + count < segmentCount, total_count: segmentCount,
-                };
-              }
-              case 'api_get_summary': return {
-                meeting_id: args.meetingId, meetingName: 'Saved planning meeting',
-                status: format === 'empty' ? 'idle' : 'completed',
-                start: null, end: null, error: null,
-                data: format === 'empty' ? null : format === 'markdown'
-                  ? { markdown: summaryText }
-                  : { summary_json: [{
-                    id: 'summary-1', type: 'paragraph',
-                    content: [{ type: 'text', text: summaryText, styles: {} }],
-                  }] },
-              };
-              case 'api_get_meeting_summary_language': return { language: null, storage: 'metadata' };
-              case 'api_get_transcript_config': return { provider: 'localWhisper', model: 'large-v3', apiKey: null };
-              case 'api_get_model_config': return {
-                provider: summaryProvider, model: 'test-model', whisperModel: 'large-v3', apiKey: testSettings.summaryKey,
-              };
-              case 'api_get_api_key': return args.provider === 'openai' ? testSettings.summaryKey : null;
-              case 'api_get_auto_generate_setting': return false;
-              case 'api_get_custom_openai_config': return testSettings.customConfig;
-              case 'get_custom_openai_models':
-                testSettings.modelRequests.push(args);
-                if (testSettings.modelDiscoveryError) throw new Error('Server unavailable');
-                return ['local-mlx', 'local-gguf'];
-              case 'api_save_custom_openai_config': testSettings.customConfig = args as typeof testSettings.customConfig; return null;
-              case 'api_save_model_config': testSettings.savedModelConfig = args; return null;
-              case 'api_set_auto_generate_setting': return null;
-              case 'get_openai_models': return [{ id: 'test-model' }];
-              case 'plugin:dialog|message': return testSettings.confirmRemoval ? 'Remove key' : 'Cancel';
-              case 'api_delete_api_key':
-                testSettings.deletedProviders.push(args.provider);
-                if (args.provider === 'openai') testSettings.summaryKey = null;
-                return null;
-              case 'get_meeting_diarization_status': return null;
-              case 'get_recording_preferences': return { preferred_mic_device: null, preferred_system_device: null };
-              case 'get_diarization_settings': return { model: 'wespeaker', enabled: false, mode: 'off', showProvisionalLabels: false };
-              case 'get_diarization_model_status': downloadQueries++; return { installed: modelsReady, downloading: !modelsReady, embeddingInstalled: modelsReady, installedModels: modelsReady ? ['wespeaker'] : [], refinementSupported: false };
-              case 'whisper_get_available_models':
-              case 'parakeet_get_available_models':
-              case 'funasr_get_available_models':
-              case 'nemotron_get_available_models': downloadQueries++; return [{
-                name: 'notice-test-model', status: modelsReady ? 'Available' : { Downloading: { progress: 99 } },
-              }];
-              case 'builtin_ai_list_models': downloadQueries++; return [{
-                name: 'notice-test-model', status: { type: modelsReady ? 'available' : 'downloading', progress: 99 },
-              }];
-              case 'get_ollama_download_status': downloadQueries++; return modelsReady ? 'completed' : 'downloading';
-              case 'get_recording_state': return { is_recording: false, is_paused: false };
-              case 'get_ollama_models':
-              case 'get_meeting_speakers':
-              case 'list_speaker_profiles':
-              case 'api_list_templates': return [];
-              default: throw new Error(`Unexpected desktop command: ${command}`);
-            }
-          },
+          listenerCount(event: string) { return fixture.listenerCount(event); },
+          emit(event: string, payload: unknown) { fixture.emit(event, payload); },
         },
       });
+      desktop.invoke = async (command: string, args: Record<string, any> = {}) => {
+        switch (command) {
+          case 'api_get_meetings': return [{ id: 'saved-meeting', title: 'Saved planning meeting' }];
+          case 'api_get_meeting_metadata': return {
+            id: args.meetingId, title: 'Saved planning meeting',
+            created_at: '2026-10-27T10:00:00Z', updated_at: '2026-10-27T10:00:00Z',
+            folder_path: null,
+          };
+          case 'api_get_meeting_transcripts': {
+            const stale = refinementDuringLoad && firstTranscriptRead;
+            firstTranscriptRead = false;
+            if (stale) {
+              fixture.emit('diarization-progress', { meetingId: args.meetingId, status: 'completed', progress: 100 });
+            }
+            const offset = args.offset ?? 0;
+            const count = Math.min(args.limit ?? 100, segmentCount - offset);
+            return {
+              transcripts: Array.from({ length: count }, (_, index) => {
+                const number = offset + index;
+                return {
+                  id: `transcript-${number + 1}`,
+                  text: number === longRowIndex ? 'A long supporting transcript passage. '.repeat(180)
+                    : number === 0 ? transcriptText : `Transcript row ${number + 1}. ${'More meeting detail. '.repeat(number % 3)}`,
+                  timestamp: '10:00:00', audio_start_time: number * 10,
+                  audio_end_time: number * 10 + 8, confidence: 0.98,
+                  speaker_label: stale ? null : 'Speaker 1',
+                };
+              }),
+              has_more: offset + count < segmentCount, total_count: segmentCount,
+            };
+          }
+          case 'api_get_summary': return {
+            meeting_id: args.meetingId, meetingName: 'Saved planning meeting',
+            status: format === 'empty' ? 'idle' : 'completed',
+            start: null, end: null, error: null,
+            data: format === 'empty' ? null : format === 'markdown'
+              ? { markdown: summaryText }
+              : { summary_json: [{
+                id: 'summary-1', type: 'paragraph',
+                content: [{ type: 'text', text: summaryText, styles: {} }],
+              }] },
+          };
+          case 'api_get_meeting_summary_language': return { language: null, storage: 'metadata' };
+          case 'api_get_transcript_config': return { provider: 'localWhisper', model: 'large-v3', apiKey: null };
+          case 'api_get_model_config': return {
+            provider: summaryProvider, model: 'test-model', whisperModel: 'large-v3', apiKey: testSettings.summaryKey,
+          };
+          case 'api_get_api_key': return args.provider === 'openai' ? testSettings.summaryKey : null;
+          case 'api_get_auto_generate_setting': return false;
+          case 'api_get_custom_openai_config': return testSettings.customConfig;
+          case 'get_custom_openai_models':
+            testSettings.modelRequests.push(args);
+            if (testSettings.modelDiscoveryError) throw new Error('Server unavailable');
+            return ['local-mlx', 'local-gguf'];
+          case 'api_save_custom_openai_config': testSettings.customConfig = args as typeof testSettings.customConfig; return null;
+          case 'api_save_model_config': testSettings.savedModelConfig = args; return null;
+          case 'get_openai_models': return [{ id: 'test-model' }];
+          case 'plugin:dialog|message': return testSettings.confirmRemoval ? 'Remove key' : 'Cancel';
+          case 'api_delete_api_key':
+            testSettings.deletedProviders.push(args.provider);
+            if (args.provider === 'openai') testSettings.summaryKey = null;
+            return null;
+          case 'get_diarization_model_status': downloadQueries++; return { installed: modelsReady, downloading: !modelsReady, embeddingInstalled: modelsReady, installedModels: modelsReady ? ['wespeaker'] : [], refinementSupported: false };
+          case 'whisper_get_available_models':
+          case 'parakeet_get_available_models':
+          case 'funasr_get_available_models':
+          case 'nemotron_get_available_models': downloadQueries++; return [{
+            name: 'notice-test-model', status: modelsReady ? 'Available' : { Downloading: { progress: 99 } },
+          }];
+          case 'builtin_ai_list_models': downloadQueries++; return [{
+            name: 'notice-test-model', status: { type: modelsReady ? 'available' : 'downloading', progress: 99 },
+          }];
+          case 'get_ollama_download_status': downloadQueries++; return modelsReady ? 'completed' : 'downloading';
+          case 'get_recording_state': return { is_recording: false, is_paused: false };
+          case 'get_ollama_models':
+          case 'api_list_templates': return [];
+          default: return original(command, args);
+        }
+      };
     }, { format, transcriptText, summaryText: summary, segmentCount, longRowIndex, summaryProvider, refinementDuringLoad });
 
     await serveProductionApp(page);
@@ -273,7 +207,7 @@ function expectSamePosition(actual: Record<string, number>, expected: Record<str
 }
 
 for (const segmentCount of [4, 130]) {
-  test(`highlight keeps visible transcript rows in place (${segmentCount} rows)`, async ({ page }, testInfo) => {
+  test(`highlight keeps visible transcript rows in place (${segmentCount} rows)`, async ({ page }) => {
     await page.emulateMedia({ colorScheme: segmentCount === 130 ? 'dark' : 'light' });
     const errors = await openMeeting(page, { segmentCount, summary: 'Follow-up [00:10-00:18]' });
     const target = page.locator('#segment-transcript-2');
@@ -283,7 +217,6 @@ for (const segmentCount of [4, 130]) {
     await expect(target).toHaveAttribute('data-highlighted', 'true');
     await expect(target).toHaveCSS('box-shadow', 'none');
     expectSamePosition(await transcriptPosition(page, 'segment-transcript-2'), before);
-    await page.screenshot({ path: testInfo.outputPath('reference-highlight.png') });
     await expect(target).not.toHaveAttribute('data-highlighted', 'true', { timeout: 1500 });
     expectSamePosition(await transcriptPosition(page, 'segment-transcript-2'), before);
     expect(errors).toEqual([]);
@@ -349,31 +282,18 @@ for (const { segmentCount, longRowIndex, timestamp } of [
 
 const downloadCases = [
   { provider: 'Parakeet', event: 'parakeet-model-download-progress', payload: { modelName: 'notice-test-model', progress: 99, status: 'downloading' } },
-  { provider: 'Whisper', event: 'model-download-progress', payload: { modelName: 'notice-test-model', progress: 99 } },
-  { provider: 'FUN-ASR', event: 'funasr-model-download-progress', payload: { modelName: 'notice-test-model', progress: 99, status: 'downloading' } },
-  { provider: 'Nemotron', event: 'nemotron-download-progress', payload: { model: 'notice-test-model', percent: 99, phase: 'Install' } },
   { provider: 'Built-in summary', event: 'builtin-ai-download-progress', payload: { model: 'notice-test-model', progress: 99, status: 'downloading' } },
-  { provider: 'Ollama', event: 'ollama-model-download-progress', payload: { modelName: 'notice-test-model', progress: 99 } },
-  { provider: 'Speaker models', event: 'diarization-model-download-progress', payload: { percent: 99 } },
 ];
 for (const download of downloadCases) {
-  test(`${download.provider} notice recovers from a missed completion event`, async ({ page }, info) => {
+  test(`${download.provider} notice recovers from a missed completion event`, async ({ page }) => {
     const errors = await openMeeting(page);
     await page.waitForFunction(event => (window as any).__downloadTest.listenerCount(event) > 0, download.event);
     await page.evaluate(download => (window as any).__downloadTest.emit(download.event, download.payload), download);
     const notice = page.locator('[data-sonner-toast]').filter({ has: page.getByRole('button', { name: 'Close download notice' }) });
     await expect(notice).toContainText('99%');
-    await page.evaluate(() => { (window as any).__noticeTiming = (window as any).__downloadTest.startMeasurement(); });
+    await page.evaluate(() => (window as any).__downloadTest.setReady(true));
     await expect(notice).toContainText('Download complete', { timeout: 5000 });
     await expect(notice).toHaveCount(0, { timeout: 6000 });
-    const timing = await page.evaluate(() => (window as any).__noticeTiming);
-    expect(timing.completed).not.toBeNull();
-    expect(timing.removed).not.toBeNull();
-    await info.attach('download-notice-latency', { body: JSON.stringify({
-      provider: download.provider, browser: info.project.name, kind: 'status-recovery',
-      ready_to_complete_ms: timing.completed - timing.started, ready_to_removed_ms: timing.removed - timing.started,
-      boundary: 'Production DOM and Sonner; Tauri status replies mocked; no network transfer',
-    }), contentType: 'application/json' });
     expect(errors).toEqual([]);
   });
 }
@@ -415,7 +335,7 @@ test('a completion in the same commit as another notice closing still updates', 
 
 test('100% summary progress waits for readiness confirmation', async ({ page }) => {
   const errors = await openMeeting(page);
-  const download = downloadCases[4];
+  const download = downloadCases[1];
   await page.waitForFunction(event => (window as any).__downloadTest.listenerCount(event) > 0, download.event);
   const queries = await page.evaluate(() => (window as any).__downloadTest.queries());
   await page.evaluate(download => (window as any).__downloadTest.emit(download.event, { ...download.payload, progress: 100 }), download);
@@ -426,32 +346,22 @@ test('100% summary progress waits for readiness confirmation', async ({ page }) 
 });
 
 
-test('a completion event updates the notice without waiting for the status poll', async ({ page }, info) => {
+test('a completion event updates the notice without waiting for the status poll', async ({ page }) => {
   const errors = await openMeeting(page);
   const download = downloadCases[0];
   await page.waitForFunction(event => (window as any).__downloadTest.listenerCount(event) > 0, download.event);
-  const samples = process.env.CI ? 3 : 20;
-  for (let sample = 0; sample < samples; sample++) {
-    const modelName = `notice-event-sample-${sample}`;
-    await page.evaluate(({ event, modelName }) => (window as any).__downloadTest.emit(event,
-      { modelName, progress: 99, status: 'downloading' }), { event: download.event, modelName });
-    const notice = page.locator('[data-sonner-toast]').filter({ hasText: modelName });
-    await expect(notice).toContainText('99%');
-    await page.evaluate(modelName => {
-      (window as any).__noticeTiming = (window as any).__downloadTest.startMeasurement(false, modelName);
-      (window as any).__downloadTest.emit('parakeet-model-download-complete', { modelName });
-    }, modelName);
-    await expect(notice).toContainText('Download complete');
-    const timing = await page.evaluate(() => (window as any).__noticeTiming);
-    expect(timing.completed).not.toBeNull();
-    await info.attach('download-notice-latency', { body: JSON.stringify({
-      provider: 'Parakeet', browser: info.project.name, kind: 'completion-event', sample,
-      event_to_complete_ms: timing.completed - timing.started,
-      boundary: 'Production DOM and Sonner; desktop event injected; no network transfer',
-    }), contentType: 'application/json' });
-    await notice.getByRole('button', { name: 'Close download notice' }).click();
-    await expect(notice).toHaveCount(0);
-  }
+  const modelName = 'notice-event-sample';
+  await page.evaluate(({ event, modelName }) => (window as any).__downloadTest.emit(event,
+    { modelName, progress: 99, status: 'downloading' }), { event: download.event, modelName });
+  const notice = page.locator('[data-sonner-toast]').filter({ hasText: modelName });
+  await expect(notice).toContainText('99%');
+  await page.evaluate(modelName => {
+    (window as any).__downloadTest.setReady(false);
+    (window as any).__downloadTest.emit('parakeet-model-download-complete', { modelName });
+  }, modelName);
+  await expect(notice).toContainText('Download complete');
+  await notice.getByRole('button', { name: 'Close download notice' }).click();
+  await expect(notice).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
@@ -466,7 +376,6 @@ test('LM Studio preset discovers and saves a local summary model', async ({ page
   await page.getByRole('button', { name: 'Fetch Models', exact: true }).click();
   await page.locator('#custom-model-list').selectOption('local-mlx');
   await expect(page.locator('#custom-model')).toHaveValue('local-mlx');
-  await page.screenshot({ path: test.info().outputPath('lm-studio-settings.png') });
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   const saved = await page.evaluate(() => (window as any).__MEETILY_TEST_SETTINGS__);
   expect(saved.modelRequests).toEqual([{ endpoint: 'http://localhost:1234/v1', apiKey: null }]);

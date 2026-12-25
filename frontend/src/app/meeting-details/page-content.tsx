@@ -89,6 +89,7 @@ export default function PageContent({
     } catch (error) {
       console.error('Failed to save model config:', error);
       toast.error('Failed to save model settings');
+      throw error;
     }
   };
 

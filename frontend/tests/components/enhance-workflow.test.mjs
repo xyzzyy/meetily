@@ -1,36 +1,19 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
-import ts from 'typescript';
+import { createFakeHooks, extractUseStateNames, loadTsModule, nodes } from '../helpers/load-ts-module.mjs';
 
-const source = fs.readFileSync(new URL('../../src/components/MeetingDetails/RetranscribeDialog.tsx', import.meta.url), 'utf8');
-const ast = ts.createSourceFile('RetranscribeDialog.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const names = [];
-function visit(node) {
-  if (ts.isVariableDeclaration(node) && ts.isArrayBindingPattern(node.name)
-    && node.initializer && ts.isCallExpression(node.initializer)
-    && node.initializer.expression.getText(ast) === 'useState') names.push(node.name.elements[0].name.getText(ast));
-  ts.forEachChild(node, visit);
-}
-visit(ast);
+const sourcePath = new URL('../../src/components/MeetingDetails/RetranscribeDialog.tsx', import.meta.url);
+const names = extractUseStateNames(sourcePath, 'RetranscribeDialog.tsx');
 function dialog(provider, loading = false, selected = true, supported = true, checking = false, review = null, options = {}) {
-  let cursor = 0;
-  const states = new Map();
   const calls = [];
-  const effects = [];
   const listeners = new Map();
   const runCalls = [];
   const openChanges = [];
   const model = { provider, name: `${provider}-selected`, displayName: provider, size_mb: 100 };
   const jsx = (type, props) => ({ type, props: props || {} });
-  const hooks = { useState(initial) {
-    const name = names[cursor++];
-    if (!states.has(name)) states.set(name, name === 'review' ? review : initial);
-    return [states.get(name), value => states.set(name, typeof value === 'function' ? value(states.get(name)) : value)];
-  }, useEffect(effect) { effects.push(effect); }, useRef: value => ({ current: value }), useMemo: fn => fn() };
+  const fakeHooks = createFakeHooks(names, { review });
   const require = name => {
     if (name === '@/lib/enhancement-preferences') return { readEnhancementPreferences: () => ({ model: '' }) };
-    if (name === 'react') return hooks;
+    if (name === 'react') return fakeHooks.hooks;
     if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
     if (name === '@/contexts/ConfigContext') return { useConfig: () => ({ selectedLanguage: 'en', transcriptModelConfig: {},
       diarizationSettings: { enabled: true }, isLoadingDiarizationSettings: false }) };
@@ -38,19 +21,9 @@ function dialog(provider, loading = false, selected = true, supported = true, ch
     if (name === '@/hooks/useTranscriptionModels') return { useTranscriptionModels: () => ({ availableModels: [model],
       selectedModelKey: selected ? `${provider}:${model.name}` : '', loadingModels: loading,
       setSelectedModelKey() {}, fetchModels() {}, resetSelection() {} }) };
-    if (name === '@/lib/transcript-comparison') {
-      const helper = { exports: {} };
-      const helperSource = fs.readFileSync(new URL('../../src/lib/transcript-comparison.ts', import.meta.url), 'utf8');
-      const compiledHelper = ts.transpileModule(helperSource, { compilerOptions: { module: ts.ModuleKind.CommonJS } });
-      vm.runInNewContext(compiledHelper.outputText, { module: helper, exports: helper.exports });
-      return helper.exports;
-    }
-    if (name === '@/lib/funasr') {
-      const helper = { exports: {} };
-      const helperSource = fs.readFileSync(new URL('../../src/lib/funasr.ts', import.meta.url), 'utf8');
-      const compiledHelper = ts.transpileModule(helperSource, { compilerOptions: { module: ts.ModuleKind.CommonJS } });
-      vm.runInNewContext(compiledHelper.outputText, { require, module: helper, exports: helper.exports });
-      return helper.exports;
+    if (name === '@/lib/transcript-comparison' || name === '@/lib/funasr') {
+      const file = name === '@/lib/funasr' ? '../../src/lib/funasr.ts' : '../../src/lib/transcript-comparison.ts';
+      return loadTsModule(new URL(file, import.meta.url), require);
     }
     if (name === '@/constants/languages') return { LANGUAGES: [] };
     if (name === '@/contexts/EnhancementRunContext') return { useEnhancementRun: () => ({ run: options.run ?? null,
@@ -65,25 +38,17 @@ function dialog(provider, loading = false, selected = true, supported = true, ch
     if (name === 'sonner') return { toast: { success() {}, warning() {}, info() {} } };
     return new Proxy({}, { get: (_, key) => String(key) });
   };
-  const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS,
-    target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX } });
-  const module = { exports: {} };
-  vm.runInNewContext(compiled.outputText, { module, exports: module.exports, require, console });
+  const { RetranscribeDialog } = loadTsModule(sourcePath, require, { console });
   const render = () => {
-    cursor = 0;
-    return module.exports.RetranscribeDialog({ open: true, meetingId: 'meeting', meetingFolderPath: '/audio',
+    fakeHooks.reset();
+    return RetranscribeDialog({ open: true, meetingId: 'meeting', meetingFolderPath: '/audio',
       onOpenChange: open => openChanges.push(open) });
   };
   const tree = render();
-  return { tree, states, calls, runCalls, openChanges, render, listeners, async mount() {
-    for (const effect of effects.splice(0)) effect();
+  return { tree, states: fakeHooks.states, calls, runCalls, openChanges, render, listeners, async mount() {
+    for (const effect of fakeHooks.effects.splice(0)) effect();
     await new Promise(resolve => setImmediate(resolve));
   } };
-}
-function nodes(node) {
-  if (!node || typeof node !== 'object') return [];
-  if (Array.isArray(node)) return node.flatMap(nodes);
-  return [node, ...nodes(node.props?.children)];
 }
 const start = tree => nodes(tree).find(node => node.type === 'Button' && node.props.className === 'bg-blue-600 hover:bg-blue-700');
 for (const provider of ['parakeet', 'whisper', 'funasr', 'nemotron']) {
@@ -119,7 +84,6 @@ for (const [loading, selected] of [[true, true], [false, false]]) {
   await start(instance.tree).props.onClick();
   assert.equal(instance.calls.length, 0);
 }
-console.log('Enhance workflow: all checks passed');
 
 // Speaker and timestamp boundaries can split a sentence into several rows.
 {
@@ -265,4 +229,3 @@ for (const action of ['Keep saved transcript', 'Apply proposed transcript']) {
   assert.equal(instance.states.get('review'), null);
   assert.equal(instance.states.get('error'), 'Model crashed');
 }
-console.log('Enhance background run checks passed');

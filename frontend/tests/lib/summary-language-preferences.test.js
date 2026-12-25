@@ -6,6 +6,8 @@ mock.module("@tauri-apps/api/core", () => ({
   invoke: invokeMock,
 }));
 
+const prefs = await import("../../src/lib/summary-language-preferences");
+
 function installLocalStorage() {
   const values = new Map();
 
@@ -19,9 +21,6 @@ function installLocalStorage() {
         },
         removeItem: (key) => {
           values.delete(key);
-        },
-        clear: () => {
-          values.clear();
         },
       },
     },
@@ -39,8 +38,6 @@ function installFailingLocalStorage() {
         setItem: () => {
           throw new Error("quota exceeded");
         },
-        removeItem: () => {},
-        clear: () => {},
       },
     },
   });
@@ -55,7 +52,6 @@ describe("summary language local fallback", () => {
   });
 
   test("reads summary language from local fallback when meeting has no folder", async () => {
-    const prefs = await import("../../src/lib/summary-language-preferences");
     storageValues.set("summaryLanguageFallback:meeting-1", "fr");
     invokeMock.mockResolvedValueOnce({
       language: null,
@@ -69,7 +65,6 @@ describe("summary language local fallback", () => {
   });
 
   test("saves summary language locally when command reports no folder", async () => {
-    const prefs = await import("../../src/lib/summary-language-preferences");
     invokeMock.mockResolvedValueOnce({
       language: null,
       storage: "local_fallback",
@@ -86,7 +81,6 @@ describe("summary language local fallback", () => {
   });
 
   test("clears local fallback when Auto is saved for a folderless meeting", async () => {
-    const prefs = await import("../../src/lib/summary-language-preferences");
     storageValues.set("summaryLanguageFallback:meeting-1", "de");
     invokeMock.mockResolvedValueOnce({
       language: null,
@@ -104,7 +98,6 @@ describe("summary language local fallback", () => {
   });
 
   test("caches detected language locally when meeting has no folder", async () => {
-    const prefs = await import("../../src/lib/summary-language-preferences");
     invokeMock.mockResolvedValueOnce({
       language: null,
       storage: "local_fallback",
@@ -116,7 +109,6 @@ describe("summary language local fallback", () => {
   });
 
   test("rejects when folderless summary language cannot be persisted locally", async () => {
-    const prefs = await import("../../src/lib/summary-language-preferences");
     installFailingLocalStorage();
     invokeMock.mockResolvedValueOnce({
       language: null,

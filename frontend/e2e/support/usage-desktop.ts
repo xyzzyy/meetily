@@ -43,6 +43,10 @@ export async function installUsageDesktop(page: Page, provider = 'localWhisper')
         save();
         emit('transcript-update', segment);
       },
+      emit,
+      listenerCount(event: string) {
+        return [...listeners.values()].filter(listener => listener.event === event).length;
+      },
     };
     Object.assign(window, {
       __meetilyUsageFixture: fixture,
@@ -135,7 +139,6 @@ export async function installUsageDesktop(page: Page, provider = 'localWhisper')
               return null;
             case 'api_get_model_config': return { provider: 'ollama', model: 'fixture-model', whisperModel: 'large-v3' };
             case 'get_ollama_models': return [{ name: 'fixture-model' }];
-            case 'get_meeting_folder_path':
             case 'api_get_api_key':
             case 'get_enhancement_review':
             case 'get_meeting_diarization_status': return null;
@@ -190,7 +193,6 @@ export async function installUsageDesktop(page: Page, provider = 'localWhisper')
             case 'api_detect_transcript_summary_language': return { language: 'en', reason: 'detected' };
             case 'get_meeting_speakers':
             case 'list_speaker_profiles': return [];
-            case 'get_enhancement_review': return null;
             case 'api_list_templates': return [{ id: 'standard_meeting', name: 'Standard meeting', description: 'Meeting notes' }];
             case 'api_process_transcript':
               state.summary = { markdown: summaryText };

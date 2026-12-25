@@ -52,10 +52,6 @@ interface SummaryPanelProps {
   isModelConfigLoading?: boolean;
   onOpenModelSettings?: (openFn: () => void) => void;
   onTranscriptRefClick?: (startTime: number, endTime: number) => void;
-
-  // Not read here. page-content.tsx still passes them; remove both together.
-  meetingTitle?: string;
-  onRegenerateSummary?: () => Promise<void>;
 }
 
 export function SummaryPanel({
@@ -213,6 +209,20 @@ export function SummaryPanel({
 
   const isSummaryLoading = summaryStatus === 'processing' || summaryStatus === 'summarizing' || summaryStatus === 'regenerating';
   const hasSummary = hasVisibleSummaryContent(aiSummary);
+  // Keep legacy editor mounted while dirty so clearing the last block to retype preserves undo history.
+  const isEditingEmptyLegacySummary = isSummaryDirty
+    && aiSummary !== null
+    && !('markdown' in aiSummary)
+    && !('summary_json' in aiSummary)
+    && Object.entries(aiSummary).some(([key, section]) =>
+      key !== 'MeetingName'
+      && key !== '_section_order'
+      && section !== null
+      && typeof section === 'object'
+      && 'blocks' in section
+      && Array.isArray((section as { blocks?: unknown }).blocks)
+    );
+  const showSummaryEditor = hasSummary || isEditingEmptyLegacySummary;
 
   const languageSlot = (
     <Popover open={langPickerOpen} onOpenChange={setLangPickerOpen}>
@@ -267,7 +277,7 @@ export function SummaryPanel({
             />
           </div>
 
-          {hasSummary && !isSummaryLoading && (
+          {showSummaryEditor && !isSummaryLoading && (
             <div className="flex-shrink-0">
               <SummaryUpdaterButtonGroup
                 isSaving={isSaving}
@@ -287,7 +297,7 @@ export function SummaryPanel({
             <p className="text-gray-600 dark:text-ink-300">Generating AI Summary...</p>
           </div>
         </div>
-      ) : !hasSummary ? (
+      ) : !showSummaryEditor ? (
         <EmptyStateSummary
           onGenerate={() => onGenerateSummary(customPrompt)}
           hasModel={Boolean(modelConfig.provider && modelConfig.model)}

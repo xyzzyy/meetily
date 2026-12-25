@@ -223,7 +223,6 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
         status={status}
         error={error}
         onSummaryChange={onSummaryChange || (() => { })}
-        onRegenerateSummary={() => { }}
       />
     );
   }

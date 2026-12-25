@@ -122,14 +122,6 @@ pub async fn start_final_diarization<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn retry_final_diarization<R: Runtime>(
-    app: AppHandle<R>,
-    request: StartFinalDiarizationRequest,
-) -> Result<(), String> {
-    start_final_diarization(app, request).await
-}
-
-#[tauri::command]
 pub async fn cancel_final_diarization() -> Result<(), String> {
     super::finalize::cancel();
     Ok(())
