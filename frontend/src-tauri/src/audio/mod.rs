@@ -10,8 +10,6 @@ pub mod capture;
 pub mod devices;
 pub mod permissions;
 
-pub mod device_detection;
-pub mod buffer_pool;
 pub mod device_monitor; // Device disconnect/reconnect monitoring
 pub mod diarization_stems;
 pub mod hardware_detector;
@@ -23,7 +21,6 @@ pub mod recording_manager;
 pub mod recording_preferences;
 pub mod recording_saver;
 pub mod recording_state;
-pub mod simple_level_monitor;
 pub(crate) mod source_gate;
 pub mod stream;
 

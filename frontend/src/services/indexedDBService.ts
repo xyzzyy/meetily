@@ -21,7 +21,6 @@ export interface StoredTranscript {
   text: string;               // Transcript text
   timestamp: string;          // ISO 8601 timestamp
   confidence: number;         // Whisper confidence score
-  sequenceId: number;         // Sequence number for ordering
   storedAt: number;           // Unix timestamp when saved
   audio_start_time?: number;  // Recording-relative start time in seconds
   audio_end_time?: number;    // Recording-relative end time in seconds
@@ -41,58 +40,42 @@ class IndexedDBService {
   private readonly BATCH_FLUSH_DELAY_MS = 1000;
   private readonly BATCH_FLUSH_SIZE = 20;
 
-  /**
-   * Initialize database connection
-   */
   async init(): Promise<void> {
-    // Return existing promise if initialization is in progress
     if (this.initPromise) {
       return this.initPromise;
     }
 
-    // Return immediately if already initialized
-    if (this.db) {
-      return Promise.resolve();
-    }
-
     this.initPromise = new Promise<void>((resolve, reject) => {
-      try {
-        const request = indexedDB.open(this.DB_NAME, this.DB_VERSION);
+      const request = indexedDB.open(this.DB_NAME, this.DB_VERSION);
 
-        request.onerror = () => {
-          console.error('Failed to open IndexedDB:', request.error);
-          reject(request.error);
-        };
+      request.onerror = () => {
+        console.error('Failed to open IndexedDB:', request.error);
+        reject(request.error);
+      };
 
-        request.onsuccess = () => {
-          this.db = request.result;
-          resolve();
-        };
+      request.onsuccess = () => {
+        this.db = request.result;
+        resolve();
+      };
 
-        request.onupgradeneeded = (event) => {
-          const db = (event.target as IDBOpenDBRequest).result;
+      request.onupgradeneeded = (event) => {
+        const db = (event.target as IDBOpenDBRequest).result;
 
-          // Create meetings store
-          if (!db.objectStoreNames.contains('meetings')) {
-            const meetingsStore = db.createObjectStore('meetings', { keyPath: 'meetingId' });
-            meetingsStore.createIndex('lastUpdated', 'lastUpdated', { unique: false });
-            meetingsStore.createIndex('savedToSQLite', 'savedToSQLite', { unique: false });
-          }
+        if (!db.objectStoreNames.contains('meetings')) {
+          const meetingsStore = db.createObjectStore('meetings', { keyPath: 'meetingId' });
+          meetingsStore.createIndex('lastUpdated', 'lastUpdated', { unique: false });
+          meetingsStore.createIndex('savedToSQLite', 'savedToSQLite', { unique: false });
+        }
 
-          // Create transcripts store
-          if (!db.objectStoreNames.contains('transcripts')) {
-            const transcriptsStore = db.createObjectStore('transcripts', {
-              keyPath: 'id',
-              autoIncrement: true
-            });
-            transcriptsStore.createIndex('meetingId', 'meetingId', { unique: false });
-            transcriptsStore.createIndex('storedAt', 'storedAt', { unique: false });
-          }
-        };
-      } catch (error) {
-        console.error('Exception during IndexedDB initialization:', error);
-        reject(error);
-      }
+        if (!db.objectStoreNames.contains('transcripts')) {
+          const transcriptsStore = db.createObjectStore('transcripts', {
+            keyPath: 'id',
+            autoIncrement: true
+          });
+          transcriptsStore.createIndex('meetingId', 'meetingId', { unique: false });
+          transcriptsStore.createIndex('storedAt', 'storedAt', { unique: false });
+        }
+      };
     }).catch((error) => {
       // Share an open attempt, but let a later call retry after failure.
       this.initPromise = null;
@@ -102,11 +85,6 @@ class IndexedDBService {
     return this.initPromise;
   }
 
-  // Meeting operations
-
-  /**
-   * Save or update meeting metadata
-   */
   async saveMeetingMetadata(metadata: MeetingMetadata): Promise<void> {
     try {
       if (!this.db) await this.init();
@@ -362,9 +340,6 @@ class IndexedDBService {
     }
   }
 
-  /**
-   * Get all transcripts for a meeting
-   */
   async getTranscripts(meetingId: string): Promise<StoredTranscript[]> {
     try {
       await this.flushPendingTranscripts();
@@ -378,8 +353,7 @@ class IndexedDBService {
         const request = index.getAll(meetingId);
         request.onsuccess = () => {
           const transcripts = request.result as StoredTranscript[];
-          // Sort by sequence ID
-          transcripts.sort((a, b) => a.sequenceId - b.sequenceId);
+          transcripts.sort((a, b) => (a.sequence_id ?? a.sequenceId ?? 0) - (b.sequence_id ?? b.sequenceId ?? 0));
           resolve(transcripts);
         };
         request.onerror = () => reject(request.error);
@@ -389,31 +363,6 @@ class IndexedDBService {
       return [];
     }
   }
-
-  /**
-   * Get transcript count for a meeting
-   */
-  async getTranscriptCount(meetingId: string): Promise<number> {
-    try {
-      await this.flushPendingTranscripts();
-      if (!this.db) await this.init();
-
-      const transaction = this.db!.transaction(['transcripts'], 'readonly');
-      const store = transaction.objectStore('transcripts');
-      const index = store.index('meetingId');
-
-      return new Promise((resolve, reject) => {
-        const request = index.count(meetingId);
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-      });
-    } catch (error) {
-      console.error('Failed to get transcript count from IndexedDB:', error);
-      return 0;
-    }
-  }
-
-  // Cleanup operations
 
   /**
    * Delete meetings older than cutoffTime using the lastUpdated index.
@@ -446,9 +395,6 @@ class IndexedDBService {
     return deletedCount;
   }
 
-  /**
-   * Delete meetings older than specified days
-   */
   async deleteOldMeetings(daysOld: number): Promise<number> {
     try {
       const cutoffTime = Date.now() - (daysOld * 24 * 60 * 60 * 1000);
@@ -459,9 +405,6 @@ class IndexedDBService {
     }
   }
 
-  /**
-   * Delete saved meetings older than specified hours
-   */
   async deleteSavedMeetings(hoursOld: number): Promise<number> {
     try {
       const cutoffTime = Date.now() - (hoursOld * 60 * 60 * 1000);
@@ -472,9 +415,6 @@ class IndexedDBService {
     }
   }
 
-  /**
-   * Helper to delete all transcripts for a meeting
-   */
   private async deleteTranscriptsForMeetingInternal(
     transcriptsStore: IDBObjectStore,
     meetingId: string
@@ -499,5 +439,4 @@ class IndexedDBService {
   }
 }
 
-// Export singleton instance
 export const indexedDBService = new IndexedDBService();

@@ -1,5 +1,5 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
-import { MeetingSummary, Summary, Transcript } from '@/types';
+import { MeetingSummary, Summary } from '@/types';
 import { BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummaryView';
 import { CurrentMeeting, useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
@@ -9,11 +9,11 @@ import { hasVisibleSummaryContent } from '@/lib/summary-content';
 interface UseMeetingDataProps {
   meeting: any;
   summaryData: MeetingSummary | null;
+  /** @deprecated Unused; kept until page-content.tsx stops passing it. */
   onMeetingUpdated?: () => Promise<void>;
 }
 
-export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMeetingDataProps) {
-  // State
+export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
   // Use prop directly since summary generation fetches transcripts independently
   const transcripts = meeting.transcripts;
   const [meetingTitle, setMeetingTitle] = useState(meeting.title || '+ New Call');
@@ -21,12 +21,17 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
   const [isSaving, setIsSaving] = useState(false);
   const [isSummaryDirty, setIsSummaryDirty] = useState(false);
   const legacyEditVersionRef = useRef(0);
-
-  // Ref for BlockNoteSummaryView
   const blockNoteSummaryRef = useRef<BlockNoteSummaryViewRef>(null);
-
-  // Sidebar context
   const { setCurrentMeeting, setMeetings, meetings: sidebarMeetings } = useSidebar();
+
+  // Follow a rename made in the sidebar. The list can be older than this meeting's
+  // own record when the page opens, so only a later change replaces the title.
+  const sidebarTitle = sidebarMeetings.find((m: CurrentMeeting) => m.id === meeting.id)?.title;
+  const lastSidebarTitleRef = useRef(sidebarTitle);
+  useEffect(() => {
+    if (sidebarTitle && sidebarTitle !== lastSidebarTitleRef.current) setMeetingTitle(sidebarTitle);
+    lastSidebarTitleRef.current = sidebarTitle;
+  }, [sidebarTitle]);
 
   // Backend replacements are saved content. User edits use handleSummaryChange.
   const setAiSummary = useCallback((summary: MeetingSummary | null) => {
@@ -37,7 +42,6 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
 
   // Sync aiSummary state when summaryData prop changes (fixes display of fetched summaries)
   useEffect(() => {
-    console.log('[useMeetingData] Syncing summary data from prop:', summaryData ? 'present' : 'null');
     setAiSummary(summaryData);
   }, [summaryData, setAiSummary]); // Only trigger when parent prop changes, not when aiSummary changes
 
@@ -47,8 +51,6 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
     setIsSummaryDirty(true);
   }, []);
 
-
-
   const handleSaveSummary = useCallback(async (summary: MeetingSummary) => {
     if (!hasVisibleSummaryContent(summary)) {
       throw new Error('Summary contains no visible content to save.');
@@ -57,19 +59,22 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
     const formattedSummary = 'markdown' in summary || 'summary_json' in summary
       ? summary
       : { MeetingName: meetingTitle, ...summary };
+    const editVersion = legacyEditVersionRef.current;
     await invokeTauri('api_save_meeting_summary', {
       meetingId: meeting.id,
       summary: formattedSummary,
     });
+    // Keep the saved text. Otherwise the next Save, or an editor that mounts again,
+    // brings back the summary from before the edit. A summary that arrived during
+    // the save is newer and stays.
+    if (legacyEditVersionRef.current === editVersion) setAiSummaryContent(summary);
   }, [meeting.id, meetingTitle]);
 
   const saveAllChanges = useCallback(async () => {
     setIsSaving(true);
     const editVersion = legacyEditVersionRef.current;
     try {
-      // Save BlockNote editor changes if dirty
       if (blockNoteSummaryRef.current?.isDirty) {
-        console.log('💾 Saving BlockNote editor changes...');
         await blockNoteSummaryRef.current.saveSummary();
       } else if (aiSummary) {
         await handleSaveSummary(aiSummary);
@@ -85,9 +90,7 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
     }
   }, [aiSummary, handleSaveSummary]);
 
-  // Update meeting title from external source (e.g., AI summary)
   const updateMeetingTitle = useCallback((newTitle: string) => {
-    console.log('📝 Updating meeting title to:', newTitle);
     setMeetingTitle(newTitle);
     const updatedMeetings = sidebarMeetings.map((m: CurrentMeeting) =>
       m.id === meeting.id ? { id: m.id, title: newTitle } : m
@@ -97,20 +100,14 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
   }, [meeting.id, sidebarMeetings, setMeetings, setCurrentMeeting]);
 
   return {
-    // State
     transcripts,
     meetingTitle,
     aiSummary,
     isSaving,
     isSummaryDirty,
     blockNoteSummaryRef,
-
-    // Setters
-    setMeetingTitle,
     setAiSummary,
     setIsSummaryDirty,
-
-    // Handlers
     handleSummaryChange,
     handleSaveSummary,
     saveAllChanges,

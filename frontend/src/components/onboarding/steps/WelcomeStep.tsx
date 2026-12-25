@@ -30,10 +30,8 @@ export function WelcomeStep() {
       hideProgress={true}
     >
       <div className="flex flex-col items-center space-y-10">
-        {/* Divider */}
         <div className="w-16 h-px bg-gray-300 dark:bg-ink-700" />
 
-        {/* Features Card */}
         <div className="w-full max-w-md bg-white dark:bg-ink-900 rounded-lg border border-gray-200 dark:border-ink-800 shadow-sm p-6 space-y-4">
           {features.map((feature, index) => {
             const Icon = feature.icon;
@@ -50,7 +48,6 @@ export function WelcomeStep() {
           })}
         </div>
 
-        {/* CTA Section */}
         <div className="w-full max-w-xs space-y-3">
           <Button
             onClick={goNext}

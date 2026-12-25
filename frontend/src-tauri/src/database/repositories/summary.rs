@@ -59,14 +59,6 @@ impl SummaryProcessesRepository {
         Ok(true)
     }
 
-    /// Same as [`Self::get_summary_data`], which `api_get_summary` can call instead.
-    pub async fn get_summary_data_for_meeting(
-        pool: &SqlitePool,
-        meeting_id: &str,
-    ) -> Result<Option<SummaryProcess>, sqlx::Error> {
-        Self::get_summary_data(pool, meeting_id).await
-    }
-
     pub async fn create_or_reset_process(
         pool: &SqlitePool,
         meeting_id: &str,

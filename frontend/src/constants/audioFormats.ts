@@ -17,25 +17,9 @@ export const isAudioExtension = (ext: string): ext is AudioExtension =>{
 }
 
 /**
- * Human-readable format names for display
- */
-export const AUDIO_FORMAT_DISPLAY_NAMES: Record<AudioExtension, string> = {
-  mp4: 'MP4',
-  m4a: 'M4A',
-  wav: 'WAV',
-  mp3: 'MP3',
-  flac: 'FLAC',
-  ogg: 'OGG',
-  aac: 'AAC',
-  mkv: 'MKV',
-  webm: 'WebM',
-  wma: 'WMA',
-};
-
-/**
  * Get comma-separated list for UI display
  * Example: "MP4, M4A, WAV, MP3, FLAC, OGG, AAC, MKV, WebM, WMA"
  */
 export function getAudioFormatsDisplayList(): string {
-  return AUDIO_EXTENSIONS.map(ext => AUDIO_FORMAT_DISPLAY_NAMES[ext]).join(', ');
+  return AUDIO_EXTENSIONS.map(ext => ext === 'webm' ? 'WebM' : ext.toUpperCase()).join(', ');
 }

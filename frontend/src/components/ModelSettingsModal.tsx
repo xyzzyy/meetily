@@ -1,5 +1,4 @@
 import { useState, useEffect, useRef } from 'react';
-import { useSidebar } from './Sidebar/SidebarProvider';
 import { invoke } from '@tauri-apps/api/core';
 import { confirm } from '@tauri-apps/plugin-dialog';
 import { Button } from '@/components/ui/button';
@@ -8,6 +7,7 @@ import { BuiltInModelManager } from '@/components/BuiltInModelManager';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useConfig } from '@/contexts/ConfigContext';
+import type { ModelConfig } from '@/services/configService';
 import {
   Select,
   SelectContent,
@@ -17,7 +17,6 @@ import {
 } from '@/components/ui/select';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Switch } from '@/components/ui/switch';
 import { Lock, Unlock, Eye, EyeOff, RefreshCw, CheckCircle2, XCircle, ChevronDown, ChevronUp, Download, ExternalLink, Check, ChevronsUpDown } from 'lucide-react';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import {
@@ -31,20 +30,7 @@ import {
 import { cn, isOllamaNotInstalledError } from '@/lib/utils';
 import { toast } from 'sonner';
 
-export interface ModelConfig {
-  provider: 'ollama' | 'groq' | 'claude' | 'openai' | 'openrouter' | 'builtin-ai' | 'custom-openai';
-  model: string;
-  whisperModel: string;
-  apiKey?: string | null;
-  ollamaEndpoint?: string | null;
-  // Custom OpenAI fields
-  customOpenAIEndpoint?: string | null;
-  customOpenAIModel?: string | null;
-  customOpenAIApiKey?: string | null;
-  maxTokens?: number | null;
-  temperature?: number | null;
-  topP?: number | null;
-}
+export type { ModelConfig };
 
 interface OllamaModel {
   name: string;
@@ -61,29 +47,28 @@ interface OpenRouterModel {
   completion_price?: string;
 }
 
-interface OpenAIModel {
-  id: string;
+type CloudProvider = 'openai' | 'claude' | 'groq';
+
+const CLOUD_MODEL_COMMANDS: Record<CloudProvider, string> = {
+  openai: 'get_openai_models',
+  claude: 'get_anthropic_models',
+  groq: 'get_groq_models',
+};
+
+function isCloudProvider(provider: ModelConfig['provider']): provider is CloudProvider {
+  return provider in CLOUD_MODEL_COMMANDS;
 }
 
-interface AnthropicModel {
-  id: string;
-  display_name?: string;
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === 'string' && err.trim()) return err;
+  if (err instanceof Error && err.message) return err.message;
+  return fallback;
 }
 
-interface GroqModel {
-  id: string;
-  owned_by?: string;
-}
-
-// Fallback models for when API fetch fails or no API key provided
 const OPENAI_FALLBACK_MODELS = [
   'gpt-4o',
   'gpt-4o-mini',
-  'gpt-4-turbo',
-  'gpt-4',
-  'gpt-3.5-turbo',
   'o1',
-  'o1-mini',
   'o3',
   'o3-mini',
 ];
@@ -92,22 +77,37 @@ const CLAUDE_FALLBACK_MODELS = [
   'claude-sonnet-4-5-20250929',
   'claude-haiku-4-5-20251001',
   'claude-opus-4-5-20251101',
-  'claude-3-5-sonnet-latest',
 ];
 
 const GROQ_FALLBACK_MODELS = [
   'llama-3.3-70b-versatile',
-  'llama-3.1-70b-versatile',
-  'mixtral-8x7b-32768',
-  'gemma2-9b-it',
 ];
 
 interface ModelSettingsModalProps {
   modelConfig: ModelConfig;
   setModelConfig: (config: ModelConfig | ((prev: ModelConfig) => ModelConfig)) => void;
   onSave: (config: ModelConfig) => Promise<void> | void;
-  skipInitialFetch?: boolean; // Optional: skip fetching config from backend if parent manages it
+  skipInitialFetch?: boolean;
   layout?: 'inline' | 'dialog';
+}
+
+function OllamaDownloadProgress({ label, progress }: { label: string; progress: number }) {
+  return (
+    <>
+      <div className="flex items-center justify-between mb-2">
+        <span className="text-sm font-medium text-blue-600 dark:text-blue-400">{label}</span>
+        <span className="text-sm font-semibold text-blue-600 dark:text-blue-400">
+          {Math.round(progress)}%
+        </span>
+      </div>
+      <div className="w-full h-2 bg-gray-200 dark:bg-ink-800 rounded-full overflow-hidden">
+        <div
+          className="h-full bg-gradient-to-r from-blue-500 to-blue-600 rounded-full transition-all duration-300"
+          style={{ width: `${progress}%` }}
+        />
+      </div>
+    </>
+  );
 }
 
 async function openOllamaDownload() {
@@ -123,28 +123,41 @@ export function ModelSettingsModal({
   modelConfig: propsModelConfig,
   setModelConfig: propsSetModelConfig,
   onSave,
-  skipInitialFetch = false,
   layout = 'inline',
 }: ModelSettingsModalProps) {
-  // Use ConfigContext if available, fallback to props for backward compatibility
   const configContext = useConfig();
   const modelConfig = configContext?.modelConfig || propsModelConfig;
   const setModelConfig = configContext?.setModelConfig || propsSetModelConfig;
   const providerApiKeys = configContext?.providerApiKeys;
   const updateProviderApiKey = configContext?.updateProviderApiKey;
-  const modelProviderRef = useRef(modelConfig.provider);
-  modelProviderRef.current = modelConfig.provider;
+
+  // Keep provider/model edits local until the user saves so closing the dialog discards unsaved changes.
+  const [draftProvider, setDraftProvider] = useState<ModelConfig['provider']>(modelConfig.provider);
+  const [draftModel, setDraftModel] = useState<string>(modelConfig.model ?? '');
+  const draftModelsRef = useRef<Partial<Record<ModelConfig['provider'], string>>>({});
 
   const [models, setModels] = useState<OllamaModel[]>([]);
   const [error, setError] = useState<string>('');
-  const [apiKey, setApiKey] = useState<string | null>(modelConfig.apiKey || null);
+  // Tag the API key draft with its owning provider so switching providers never sends a stale key.
+  const [apiKeyEntry, setApiKeyEntry] = useState<{
+    provider: ModelConfig['provider'];
+    value: string | null;
+  }>({
+    provider: modelConfig.provider,
+    value: modelConfig.apiKey || null,
+  });
+  const apiKey = apiKeyEntry.provider === draftProvider
+    ? apiKeyEntry.value
+    : (providerApiKeys?.[draftProvider as keyof typeof providerApiKeys] ?? null);
+  const setApiKey = (value: string | null) => {
+    setApiKeyEntry({ provider: draftProvider, value });
+  };
+
   const [showApiKey, setShowApiKey] = useState<boolean>(false);
-  const [isApiKeyLocked, setIsApiKeyLocked] = useState<boolean>(!!modelConfig.apiKey?.trim());
+  const [isApiKeyLocked, setIsApiKeyLocked] = useState<boolean>(!!apiKey?.trim());
   const [isRemovingApiKey, setIsRemovingApiKey] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
-  const [isLoadingInitialModelConfig, setIsLoadingInitialModelConfig] = useState(!skipInitialFetch);
   const [isLockButtonVibrating, setIsLockButtonVibrating] = useState<boolean>(false);
-  const { serverAddress } = useSidebar();
   const [openRouterModels, setOpenRouterModels] = useState<OpenRouterModel[]>([]);
   const [openRouterError, setOpenRouterError] = useState<string>('');
   const [isLoadingOpenRouter, setIsLoadingOpenRouter] = useState<boolean>(false);
@@ -152,15 +165,10 @@ export function ModelSettingsModal({
   const [isLoadingOllama, setIsLoadingOllama] = useState<boolean>(false);
   const [lastFetchedEndpoint, setLastFetchedEndpoint] = useState<string>(modelConfig.ollamaEndpoint || '');
   const [endpointValidationState, setEndpointValidationState] = useState<'valid' | 'invalid' | 'none'>('none');
-  const [hasAutoFetched, setHasAutoFetched] = useState<boolean>(false);
-  const hasSyncedFromParent = useRef<boolean>(false);
-  const hasLoadedInitialConfig = useRef<boolean>(false);
-  const [autoGenerateEnabled, setAutoGenerateEnabled] = useState<boolean>(true); // Default to true
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [isEndpointSectionCollapsed, setIsEndpointSectionCollapsed] = useState<boolean>(true); // Collapsed by default
-  const [ollamaNotInstalled, setOllamaNotInstalled] = useState<boolean>(false); // Track if Ollama is not installed
+  const [isEndpointSectionCollapsed, setIsEndpointSectionCollapsed] = useState<boolean>(true);
+  const [ollamaNotInstalled, setOllamaNotInstalled] = useState<boolean>(false);
 
-  // Custom OpenAI state
   const [customOpenAIEndpoint, setCustomOpenAIEndpoint] = useState<string>(modelConfig.customOpenAIEndpoint || '');
   const [customOpenAIModel, setCustomOpenAIModel] = useState<string>(modelConfig.customOpenAIModel || '');
   const [customOpenAIApiKey, setCustomOpenAIApiKey] = useState<string>(modelConfig.customOpenAIApiKey || '');
@@ -181,7 +189,7 @@ export function ModelSettingsModal({
     setCustomModels([]);
     setCustomModelsError('');
     setIsLoadingCustomModels(false);
-  }, [customOpenAIEndpoint, customOpenAIApiKey, modelConfig.provider]);
+  }, [customOpenAIEndpoint, customOpenAIApiKey, draftProvider]);
 
   const fetchCustomModels = async () => {
     const request = ++customModelsRequest.current;
@@ -204,29 +212,26 @@ export function ModelSettingsModal({
     }
   };
 
-  // Combobox state
   const [modelComboboxOpen, setModelComboboxOpen] = useState<boolean>(false);
 
-  // Dynamic model fetching state for OpenAI, Claude, and Groq
-  const [openaiModels, setOpenaiModels] = useState<string[]>([]);
-  const [claudeModels, setClaudeModels] = useState<string[]>([]);
-  const [groqModels, setGroqModels] = useState<string[]>([]);
-  const [isLoadingOpenAI, setIsLoadingOpenAI] = useState<boolean>(false);
-  const [isLoadingClaude, setIsLoadingClaude] = useState<boolean>(false);
-  const [isLoadingGroq, setIsLoadingGroq] = useState<boolean>(false);
+  const [cloudModels, setCloudModels] = useState<Record<CloudProvider, string[]>>({
+    openai: [],
+    claude: [],
+    groq: [],
+  });
+  const [loadingCloudProvider, setLoadingCloudProvider] = useState<Record<CloudProvider, boolean>>({
+    openai: false,
+    claude: false,
+    groq: false,
+  });
+  const cloudRequestId = useRef(0);
 
-  // Use global download context instead of local state
   const { isDownloading, getProgress, downloadingModels } = useOllamaDownload();
-
-  // Built-in AI models state
   const [builtinAiModels, setBuiltinAiModels] = useState<any[]>([]);
-
-  // Cache models by endpoint to avoid refetching when reverting endpoint changes
   const modelsCache = useRef<Map<string, OllamaModel[]>>(new Map());
 
-  // URL validation helper
   const validateOllamaEndpoint = (url: string): boolean => {
-    if (!url.trim()) return true; // Empty is valid (uses default)
+    if (!url.trim()) return true;
     try {
       const parsed = new URL(url);
       return parsed.protocol === 'http:' || parsed.protocol === 'https:';
@@ -235,7 +240,6 @@ export function ModelSettingsModal({
     }
   };
 
-  // Debounced URL validation with visual feedback
   useEffect(() => {
     const timer = setTimeout(() => {
       const trimmed = ollamaEndpoint.trim();
@@ -247,185 +251,71 @@ export function ModelSettingsModal({
       } else {
         setEndpointValidationState('invalid');
       }
-    }, 500); // 500ms debounce
+    }, 500);
 
     return () => clearTimeout(timer);
   }, [ollamaEndpoint]);
 
-  const fetchApiKey = async (provider: string) => {
-    try {
-      const data = (await invoke('api_get_api_key', {
-        provider,
-      })) as string;
-      setApiKey(data || '');
-    } catch (err) {
-      console.error('Error fetching API key:', err);
-      setApiKey(null);
-    }
-  };
-
-  // Auto-unlock when API key becomes empty, 
+  // Sync local draft when ConfigContext/parent modelConfig changes externally.
   useEffect(() => {
-    const hasContent = !!apiKey?.trim();
-    if (!hasContent) {
+    setDraftProvider(modelConfig.provider);
+    setDraftModel(modelConfig.model ?? '');
+  }, [modelConfig.provider, modelConfig.model]);
+
+  useEffect(() => {
+    if (!apiKey?.trim()) {
       setIsApiKeyLocked(false);
     }
   }, [apiKey]);
 
-  const modelOptions: Record<string, string[]> = {
+  const modelOptions: Record<ModelConfig['provider'], string[]> = {
     ollama: models.map((model) => model.name),
-    claude: claudeModels.length > 0 ? claudeModels : CLAUDE_FALLBACK_MODELS,
-    groq: groqModels.length > 0 ? groqModels : GROQ_FALLBACK_MODELS,
-    openai: openaiModels.length > 0 ? openaiModels : OPENAI_FALLBACK_MODELS,
+    claude: cloudModels.claude.length > 0 ? cloudModels.claude : CLAUDE_FALLBACK_MODELS,
+    groq: cloudModels.groq.length > 0 ? cloudModels.groq : GROQ_FALLBACK_MODELS,
+    openai: cloudModels.openai.length > 0 ? cloudModels.openai : OPENAI_FALLBACK_MODELS,
     openrouter: openRouterModels.map((m) => m.id),
     'builtin-ai': builtinAiModels.map((m) => m.name),
-    'custom-openai': customOpenAIModel ? [customOpenAIModel] : [], // User specifies model manually
+    'custom-openai': customOpenAIModel ? [customOpenAIModel] : [],
   };
 
   const requiresApiKey =
-    modelConfig.provider === 'claude' ||
-    modelConfig.provider === 'groq' ||
-    modelConfig.provider === 'openai' ||
-    modelConfig.provider === 'openrouter';
-  const storedApiKey = providerApiKeys?.[modelConfig.provider as keyof typeof providerApiKeys];
+    draftProvider === 'claude' ||
+    draftProvider === 'groq' ||
+    draftProvider === 'openai' ||
+    draftProvider === 'openrouter';
+  const storedApiKey = requiresApiKey
+    ? providerApiKeys?.[draftProvider as keyof typeof providerApiKeys]
+    : null;
 
-  // Check if Ollama endpoint has changed but models haven't been fetched yet
-  const ollamaEndpointChanged = modelConfig.provider === 'ollama' &&
+  const ollamaEndpointChanged = draftProvider === 'ollama' &&
     ollamaEndpoint.trim() !== lastFetchedEndpoint.trim();
 
-  // Custom OpenAI validation
-  const isCustomOpenAIInvalid = modelConfig.provider === 'custom-openai' && (
+  const isCustomOpenAIInvalid = draftProvider === 'custom-openai' && (
     !customOpenAIEndpoint.trim() ||
     !customOpenAIModel.trim()
   );
 
   const isSettingsBusy = configContext.isModelSettingsBusy;
-  const selectedModel = (modelConfig.provider === 'custom-openai'
+  const selectedModel = (draftProvider === 'custom-openai'
     ? customOpenAIModel
-    : modelConfig.model ?? '').trim();
+    : draftModel).trim();
 
   const isDoneDisabled =
     isSettingsBusy ||
     !selectedModel ||
-    (requiresApiKey && (!apiKey || (typeof apiKey === 'string' && !apiKey.trim()))) ||
-    (modelConfig.provider === 'ollama' && ollamaEndpointChanged) ||
+    (requiresApiKey && (!apiKey || !apiKey.trim())) ||
+    (draftProvider === 'ollama' && ollamaEndpointChanged) ||
     isCustomOpenAIInvalid;
 
-  useEffect(() => {
-    const fetchModelConfig = async () => {
-      // If parent component manages config, skip fetch and just mark as loaded
-      if (skipInitialFetch) {
-        hasLoadedInitialConfig.current = true;
-        return;
-      }
-
-      const providers = ['claude', 'groq', 'openai', 'openrouter'];
-      const versions = Object.fromEntries(providers.map(provider => [
-        provider, configContext.getProviderApiKeyChange(provider).version,
-      ]));
-      const changedKey = (provider: string) => {
-        const change = configContext.getProviderApiKeyChange(provider);
-        return change.version !== (versions[provider] ?? 0) ? change : null;
-      };
-
-      try {
-        let data = (await invoke('api_get_model_config')) as any;
-        if (data && data.provider !== null) {
-          const latestChange = changedKey(data.provider);
-          if (latestChange) data = { ...data, apiKey: latestChange.value };
-          setModelConfig(data);
-
-          // Fetch API key if not included in response and provider requires it
-          if (data.provider !== 'ollama' && !data.apiKey && !latestChange) {
-            try {
-              const apiKeyData = await invoke('api_get_api_key', {
-                provider: data.provider
-              }) as string;
-              const change = changedKey(data.provider);
-              const key = change ? change.value : apiKeyData;
-              if (modelProviderRef.current === data.provider) setApiKey(key || '');
-              setModelConfig((current: ModelConfig) => current.provider === data.provider
-                ? { ...current, apiKey: key || null }
-                : current);
-            } catch (err) {
-              console.error('Failed to fetch API key:', err);
-            }
-          }
-
-          // Sync ollamaEndpoint state with fetched config
-          if (data.ollamaEndpoint) {
-            setOllamaEndpoint(data.ollamaEndpoint);
-            // Don't set lastFetchedEndpoint here - it will be set after successful model fetch
-          }
-          hasLoadedInitialConfig.current = true; // Mark that initial config is loaded
-
-          // Fetch Custom OpenAI config if that's the active provider
-          if (data.provider === 'custom-openai') {
-            try {
-              const customConfig = (await invoke('api_get_custom_openai_config')) as any;
-              if (customConfig) {
-                setCustomOpenAIEndpoint(customConfig.endpoint || '');
-                setCustomOpenAIModel(customConfig.model || '');
-                setCustomOpenAIApiKey(customConfig.apiKey || '');
-                setCustomMaxTokens(customConfig.maxTokens?.toString() || '');
-                setCustomTemperature(customConfig.temperature?.toString() || '');
-                setCustomTopP(customConfig.topP?.toString() || '');
-              }
-            } catch (err) {
-              console.error('Failed to fetch custom OpenAI config:', err);
-            }
-          }
-        }
-      } catch (error) {
-        console.error('Failed to fetch model config:', error);
-        hasLoadedInitialConfig.current = true; // Mark as loaded even on error
-      } finally {
-        setIsLoadingInitialModelConfig(false);
-      }
-    };
-
-    fetchModelConfig();
-  }, [skipInitialFetch]);
-
-  // Fetch auto-generate setting on mount
-  useEffect(() => {
-    const fetchAutoGenerateSetting = async () => {
-      try {
-        const enabled = (await invoke('api_get_auto_generate_setting')) as boolean;
-        setAutoGenerateEnabled(enabled);
-        console.log('Auto-generate setting loaded:', enabled);
-      } catch (err) {
-        console.error('Failed to fetch auto-generate setting:', err);
-        // Keep default value (true) on error
-      }
-    };
-
-    fetchAutoGenerateSetting();
-  }, []);
-
-  // Sync ollamaEndpoint state when modelConfig.ollamaEndpoint changes from parent
   useEffect(() => {
     const endpoint = modelConfig.ollamaEndpoint || '';
     if (endpoint !== ollamaEndpoint) {
       setOllamaEndpoint(endpoint);
-      // Don't set lastFetchedEndpoint here - only after successful model fetch
     }
-    // Only mark as synced if we have a valid provider (prevents race conditions during init)
-    if (modelConfig.provider) {
-      hasSyncedFromParent.current = true; // Mark that we've received prop value
-    }
-  }, [modelConfig.ollamaEndpoint, modelConfig.provider]);
+  }, [modelConfig.ollamaEndpoint]);
 
-  // Sync custom OpenAI state from modelConfig (context or props)
   useEffect(() => {
-    if (modelConfig.provider === 'custom-openai') {
-      console.log('Syncing custom OpenAI fields from ConfigContext:', {
-        model: modelConfig.customOpenAIModel,
-        hasEndpoint: !!modelConfig.customOpenAIEndpoint,
-        hasApiKey: !!modelConfig.customOpenAIApiKey,
-      });
-
-      // Always sync from modelConfig (which comes from context if available)
+    if (draftProvider === 'custom-openai') {
       setCustomOpenAIEndpoint(modelConfig.customOpenAIEndpoint || '');
       setCustomOpenAIModel(modelConfig.customOpenAIModel || '');
       setCustomOpenAIApiKey(modelConfig.customOpenAIApiKey || '');
@@ -434,63 +324,50 @@ export function ModelSettingsModal({
       setCustomTopP(modelConfig.topP?.toString() || '');
     }
   }, [
-    modelConfig.provider,
+    draftProvider,
     modelConfig.customOpenAIEndpoint,
     modelConfig.customOpenAIModel,
     modelConfig.customOpenAIApiKey,
     modelConfig.maxTokens,
     modelConfig.temperature,
-    modelConfig.topP
+    modelConfig.topP,
   ]);
 
-  // Reset hasAutoFetched flag and clear models when switching away from Ollama
   useEffect(() => {
-    if (modelConfig.provider !== 'ollama') {
-      setHasAutoFetched(false); // Reset flag so it can auto-fetch again if user switches back
-      setModels([]); // Clear models list
-      setError(''); // Clear any error state
-      setOllamaNotInstalled(false); // Reset installation status
+    if (draftProvider !== 'ollama') {
+      setModels([]);
+      setError('');
+      setOllamaNotInstalled(false);
     }
-  }, [modelConfig.provider]);
+  }, [draftProvider]);
 
-  // Handle endpoint changes - restore cached models or clear
   useEffect(() => {
-    if (modelConfig.provider === 'ollama' &&
+    if (draftProvider === 'ollama' &&
       ollamaEndpoint.trim() !== lastFetchedEndpoint.trim()) {
-
-      // Check if we have cached models for this endpoint (including empty endpoint = default)
       const cachedModels = modelsCache.current.get(ollamaEndpoint.trim());
 
       if (cachedModels && cachedModels.length > 0) {
-        // Restore cached models and update tracking
         setModels(cachedModels);
         setLastFetchedEndpoint(ollamaEndpoint.trim());
         setError('');
       } else {
-        // No cache - clear models and allow refetch
-        setHasAutoFetched(false);
         setModels([]);
         setError('');
       }
     }
-  }, [ollamaEndpoint, lastFetchedEndpoint, modelConfig.provider]);
+  }, [ollamaEndpoint, lastFetchedEndpoint, draftProvider]);
 
-  // Sync local apiKey state when provider changes
   useEffect(() => {
-    if (providerApiKeys && requiresApiKey && modelConfig.provider !== 'custom-openai') {
-      const correctKey = providerApiKeys[modelConfig.provider as keyof typeof providerApiKeys];
-      if (correctKey !== apiKey) {
-        setApiKey(correctKey || '');
-        setIsApiKeyLocked(!!correctKey?.trim());
-      }
+    if (providerApiKeys && requiresApiKey) {
+      const correctKey = providerApiKeys[draftProvider as keyof typeof providerApiKeys];
+      setApiKeyEntry({ provider: draftProvider, value: correctKey || '' });
+      setIsApiKeyLocked(!!correctKey?.trim());
     }
-  }, [modelConfig.provider, providerApiKeys, requiresApiKey]);
+  }, [draftProvider, modelConfig.provider, providerApiKeys, requiresApiKey]);
 
-  // Manual fetch function for Ollama models
   const fetchOllamaModels = async (silent = false) => {
     const trimmedEndpoint = ollamaEndpoint.trim();
 
-    // Validate URL if provided
     if (trimmedEndpoint && !validateOllamaEndpoint(trimmedEndpoint)) {
       const errorMsg = 'Invalid Ollama endpoint URL. Must start with http:// or https://';
       setError(errorMsg);
@@ -501,29 +378,21 @@ export function ModelSettingsModal({
     }
 
     setIsLoadingOllama(true);
-    setError(''); // Clear previous errors
+    setError('');
 
     try {
       const endpoint = trimmedEndpoint || null;
       const modelList = (await invoke('get_ollama_models', { endpoint })) as OllamaModel[];
       setModels(modelList);
-      setLastFetchedEndpoint(trimmedEndpoint); // Track successful fetch
-
-      // Cache the fetched models for this endpoint
+      setLastFetchedEndpoint(trimmedEndpoint);
       modelsCache.current.set(trimmedEndpoint, modelList);
 
       // Successfully fetched models, Ollama is installed
       setOllamaNotInstalled(false);
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : 'Failed to load Ollama models';
+      const errorMsg = getErrorMessage(err, 'Failed to load Ollama models');
       setError(errorMsg);
-
-      // Check if error indicates Ollama is not installed
-      if (isOllamaNotInstalledError(errorMsg)) {
-        setOllamaNotInstalled(true);
-      } else {
-        setOllamaNotInstalled(false);
-      }
+      setOllamaNotInstalled(isOllamaNotInstalledError(errorMsg));
 
       if (!silent) {
         toast.error(errorMsg);
@@ -534,33 +403,14 @@ export function ModelSettingsModal({
     }
   };
 
-  // Auto-fetch models on initial load only (not on endpoint changes)
   useEffect(() => {
-    let mounted = true;
+    if (draftProvider === 'ollama') {
+      fetchOllamaModels(true);
+    }
+  }, [draftProvider]);
 
-    const initialLoad = async () => {
-      // Only auto-fetch on initial load if:
-      // 1. Provider is ollama
-      // 2. Haven't fetched yet
-      // 3. Component is still mounted
-      // If skipInitialFetch is true, fetch silently (no error toasts)
-      if (modelConfig.provider === 'ollama' &&
-        !hasAutoFetched &&
-        mounted) {
-        await fetchOllamaModels(skipInitialFetch); // Silent if skipInitialFetch=true
-        setHasAutoFetched(true);
-      }
-    };
-
-    initialLoad();
-
-    return () => {
-      mounted = false;
-    };
-  }, [modelConfig.provider]); // Only depend on provider, NOT endpoint
-
-  const loadOpenRouterModels = async () => {
-    if (openRouterModels.length > 0) return; // Already loaded
+  const loadOpenRouterModels = async (force = false) => {
+    if (!force && openRouterModels.length > 0) return;
 
     try {
       setIsLoadingOpenRouter(true);
@@ -569,26 +419,23 @@ export function ModelSettingsModal({
       setOpenRouterModels(data);
     } catch (err) {
       console.error('Error loading OpenRouter models:', err);
-      setOpenRouterError(
-        err instanceof Error ? err.message : 'Failed to load OpenRouter models'
-      );
+      setOpenRouterError(getErrorMessage(err, 'Failed to load OpenRouter models'));
     } finally {
       setIsLoadingOpenRouter(false);
     }
   };
 
   const loadBuiltinAiModels = async () => {
-    if (builtinAiModels.length > 0) return; // Already loaded
+    if (builtinAiModels.length > 0) return;
 
     try {
       const data = (await invoke('builtin_ai_list_models')) as any[];
       setBuiltinAiModels(data);
 
-      // Auto-select first available model if none selected
-      if (data.length > 0 && !modelConfig.model) {
+      if (data.length > 0 && !draftModel) {
         const firstAvailable = data.find((m: any) => m.status?.type === 'available');
         if (firstAvailable) {
-          setModelConfig((prev: ModelConfig) => ({ ...prev, model: firstAvailable.name }));
+          setDraftModel(firstAvailable.name);
         }
       }
     } catch (err) {
@@ -597,109 +444,67 @@ export function ModelSettingsModal({
     }
   };
 
-  // Fetch OpenAI models from API
-  const loadOpenAIModels = async (key: string | null) => {
-    if (!key?.trim()) {
-      setOpenaiModels([]); // Will use fallback via modelOptions
-      return;
-    }
-    setIsLoadingOpenAI(true);
-    try {
-      const data = (await invoke('get_openai_models', { apiKey: key })) as OpenAIModel[];
-      setOpenaiModels(data.map((m) => m.id));
-    } catch (err) {
-      console.error('Error loading OpenAI models:', err);
-      setOpenaiModels([]); // Will use fallback via modelOptions
-    } finally {
-      setIsLoadingOpenAI(false);
-    }
-  };
-
-  // Fetch Anthropic (Claude) models from API
-  const loadClaudeModels = async (key: string | null) => {
-    if (!key?.trim()) {
-      setClaudeModels([]); // Will use fallback via modelOptions
-      return;
-    }
-    setIsLoadingClaude(true);
-    try {
-      const data = (await invoke('get_anthropic_models', { apiKey: key })) as AnthropicModel[];
-      setClaudeModels(data.map((m) => m.id));
-    } catch (err) {
-      console.error('Error loading Claude models:', err);
-      setClaudeModels([]); // Will use fallback via modelOptions
-    } finally {
-      setIsLoadingClaude(false);
-    }
-  };
-
-  // Fetch Groq models from API
-  const loadGroqModels = async (key: string | null) => {
-    if (!key?.trim()) {
-      setGroqModels([]); // Will use fallback via modelOptions
-      return;
-    }
-    setIsLoadingGroq(true);
-    try {
-      const data = (await invoke('get_groq_models', { apiKey: key })) as GroqModel[];
-      setGroqModels(data.map((m) => m.id));
-    } catch (err) {
-      console.error('Error loading Groq models:', err);
-      setGroqModels([]); // Will use fallback via modelOptions
-    } finally {
-      setIsLoadingGroq(false);
-    }
-  };
-
-  // Auto-fetch OpenAI models when provider is openai and we have an API key
   useEffect(() => {
-    if (modelConfig.provider === 'openai' && apiKey?.trim()) {
-      loadOpenAIModels(apiKey);
-    }
-  }, [modelConfig.provider, apiKey]);
+    if (!isCloudProvider(draftProvider)) return;
+    const trimmedKey = apiKey?.trim();
+    if (!trimmedKey) return;
 
-  // Auto-fetch Claude models when provider is claude and we have an API key
-  useEffect(() => {
-    if (modelConfig.provider === 'claude' && apiKey?.trim()) {
-      loadClaudeModels(apiKey);
-    }
-  }, [modelConfig.provider, apiKey]);
+    const provider = draftProvider;
+    const requestId = ++cloudRequestId.current;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setLoadingCloudProvider((prev) => ({ ...prev, [provider]: true }));
+      try {
+        const data = (await invoke(CLOUD_MODEL_COMMANDS[provider], {
+          apiKey: trimmedKey,
+        })) as { id: string }[];
+        if (!cancelled && requestId === cloudRequestId.current) {
+          setCloudModels((prev) => ({ ...prev, [provider]: data.map((m) => m.id) }));
+        }
+      } catch (err) {
+        console.error(`Error loading ${provider} models:`, err);
+        if (!cancelled && requestId === cloudRequestId.current) {
+          setCloudModels((prev) => ({ ...prev, [provider]: [] }));
+        }
+      } finally {
+        if (!cancelled && requestId === cloudRequestId.current) {
+          setLoadingCloudProvider((prev) => ({ ...prev, [provider]: false }));
+        }
+      }
+    }, 400);
 
-  // Auto-fetch Groq models when provider is groq and we have an API key
-  useEffect(() => {
-    if (modelConfig.provider === 'groq' && apiKey?.trim()) {
-      loadGroqModels(apiKey);
-    }
-  }, [modelConfig.provider, apiKey]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      setLoadingCloudProvider((prev) => (prev[provider] ? { ...prev, [provider]: false } : prev));
+    };
+  }, [draftProvider, apiKey]);
 
   // Load OpenRouter models whenever OpenRouter is the active provider, including
   // when it was already configured on open (not only when it is selected here)
   useEffect(() => {
-    if (modelConfig.provider === 'openrouter') {
+    if (draftProvider === 'openrouter') {
       loadOpenRouterModels();
     }
-  }, [modelConfig.provider]);
+  }, [draftProvider]);
 
-  // Restore cached model when async model lists become available
   useEffect(() => {
-    const providerModels = modelOptions[modelConfig.provider];
+    const providerModels = modelOptions[draftProvider];
     if (!providerModels || providerModels.length === 0) return;
 
-    // If current model is already valid, nothing to do
-    if (modelConfig.model && providerModels.includes(modelConfig.model)) return;
+    if (draftModel && providerModels.includes(draftModel)) return;
 
-    // Try to restore from localStorage cache
     const map = JSON.parse(localStorage.getItem('providerModelMap') || '{}');
-    const cachedModel = map[modelConfig.provider];
+    const cachedModel = draftModelsRef.current[draftProvider] || map[draftProvider];
     if (cachedModel && providerModels.includes(cachedModel)) {
-      setModelConfig((prev: ModelConfig) => ({ ...prev, model: cachedModel }));
+      setDraftModel(cachedModel);
     }
-  }, [models, openRouterModels, builtinAiModels, openaiModels, claudeModels, groqModels, modelConfig.provider]);
+  }, [models, openRouterModels, builtinAiModels, cloudModels, draftProvider]);
 
   const handleRemoveApiKey = async () => {
-    if (!requiresApiKey || !storedApiKey?.trim() || isLoadingInitialModelConfig) return;
+    if (!requiresApiKey || !storedApiKey?.trim()) return;
 
-    const provider = modelConfig.provider;
+    const provider = draftProvider;
     await configContext.runModelSettingsOperation(async () => {
       setIsRemovingApiKey(true);
       try {
@@ -728,8 +533,7 @@ export function ModelSettingsModal({
   const handleSave = async () => {
     if (isDoneDisabled) return;
 
-    // For custom-openai provider, save the custom config first
-    if (modelConfig.provider === 'custom-openai') {
+    if (draftProvider === 'custom-openai') {
       try {
         await invoke('api_save_custom_openai_config', {
           endpoint: customOpenAIEndpoint.trim(),
@@ -739,7 +543,6 @@ export function ModelSettingsModal({
           temperature: customTemperature ? parseFloat(customTemperature) : null,
           topP: customTopP ? parseFloat(customTopP) : null,
         });
-        console.log('Custom OpenAI config saved successfully');
       } catch (err) {
         console.error('Failed to save custom OpenAI config:', err);
         toast.error('Failed to save custom OpenAI configuration');
@@ -747,38 +550,34 @@ export function ModelSettingsModal({
       }
     }
 
-    const updatedConfig = {
+    const updatedConfig: ModelConfig = {
       ...modelConfig,
-      apiKey: typeof apiKey === 'string' ? apiKey.trim() || null : null,
-      ollamaEndpoint: modelConfig.provider === 'ollama'
+      provider: draftProvider,
+      apiKey: requiresApiKey && typeof apiKey === 'string' ? apiKey.trim() || null : null,
+      ollamaEndpoint: draftProvider === 'ollama'
         ? (ollamaEndpoint.trim() || null)
         : (modelConfig.ollamaEndpoint || null),
-      // Include custom OpenAI fields
-      customOpenAIEndpoint: modelConfig.provider === 'custom-openai' ? customOpenAIEndpoint.trim() : null,
-      customOpenAIModel: modelConfig.provider === 'custom-openai' ? customOpenAIModel.trim() : null,
-      customOpenAIApiKey: modelConfig.provider === 'custom-openai' && customOpenAIApiKey.trim() ? customOpenAIApiKey.trim() : null,
-      maxTokens: modelConfig.provider === 'custom-openai' && customMaxTokens ? parseInt(customMaxTokens, 10) : null,
-      temperature: modelConfig.provider === 'custom-openai' && customTemperature ? parseFloat(customTemperature) : null,
-      topP: modelConfig.provider === 'custom-openai' && customTopP ? parseFloat(customTopP) : null,
-      // Use the validated model name, including the custom model input.
+      customOpenAIEndpoint: draftProvider === 'custom-openai' ? customOpenAIEndpoint.trim() : null,
+      customOpenAIModel: draftProvider === 'custom-openai' ? customOpenAIModel.trim() : null,
+      customOpenAIApiKey: draftProvider === 'custom-openai' && customOpenAIApiKey.trim() ? customOpenAIApiKey.trim() : null,
+      maxTokens: draftProvider === 'custom-openai' && customMaxTokens ? parseInt(customMaxTokens, 10) : null,
+      temperature: draftProvider === 'custom-openai' && customTemperature ? parseFloat(customTemperature) : null,
+      topP: draftProvider === 'custom-openai' && customTopP ? parseFloat(customTopP) : null,
       model: selectedModel,
     };
-    setModelConfig(updatedConfig);
-    console.log('ModelSettingsModal - handleSave - Updated ModelConfig:', updatedConfig.provider, updatedConfig.model);
 
-    // Persist confirmed model choice to per-provider cache
+    await onSave(updatedConfig);
+    setModelConfig(updatedConfig);
+
     if (updatedConfig.model) {
       const map = JSON.parse(localStorage.getItem('providerModelMap') || '{}');
       map[updatedConfig.provider] = updatedConfig.model;
       localStorage.setItem('providerModelMap', JSON.stringify(map));
     }
 
-    // Update provider-specific key in context
     if (updateProviderApiKey && updatedConfig.apiKey && updatedConfig.provider !== 'custom-openai') {
       updateProviderApiKey(updatedConfig.provider, updatedConfig.apiKey);
     }
-
-    await onSave(updatedConfig);
   };
 
   // A pending save can otherwise write the old key after it is removed.
@@ -797,7 +596,6 @@ export function ModelSettingsModal({
     });
   };
 
-  // Test custom OpenAI connection
   const testCustomOpenAIConnection = async () => {
     if (!customOpenAIEndpoint.trim() || !customOpenAIModel.trim()) {
       toast.error('Please enter endpoint URL and model name first');
@@ -813,8 +611,7 @@ export function ModelSettingsModal({
       });
       toast.success(result.message || 'Connection successful!');
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      toast.error(errorMsg);
+      toast.error(getErrorMessage(err, 'Connection test failed'));
     } finally {
       setIsTestingConnection(false);
     }
@@ -827,11 +624,9 @@ export function ModelSettingsModal({
     }
   };
 
-  // Function to download recommended model
   const downloadRecommendedModel = async () => {
     const recommendedModel = 'gemma3:1b';
 
-    // Prevent duplicate downloads (defense in depth - backend also checks)
     if (isDownloading(recommendedModel)) {
       toast.info(`${recommendedModel} is already downloading`, {
         description: `Progress: ${Math.round(getProgress(recommendedModel) || 0)}%`
@@ -842,23 +637,16 @@ export function ModelSettingsModal({
     try {
       const endpoint = ollamaEndpoint.trim() || null;
 
-      // The download will be tracked by the global context via events
-      // Progress toasts are shown automatically by OllamaDownloadContext
       await invoke('pull_ollama_model', {
         modelName: recommendedModel,
         endpoint
       });
 
-      // Refresh the models list after successful download
       await fetchOllamaModels(true);
-
-      // Note: Model is NOT auto-selected - user must explicitly choose it
-      // This respects the database as the single source of truth
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : 'Failed to download model';
+      const errorMsg = getErrorMessage(err, 'Failed to download model');
       console.error('Error downloading model:', err);
 
-      // Check if Ollama is not installed and show appropriate error
       if (isOllamaNotInstalledError(errorMsg)) {
         toast.error('Ollama is not installed', {
           description: 'Please download and install Ollama before downloading models.',
@@ -868,59 +656,32 @@ export function ModelSettingsModal({
             onClick: openOllamaDownload
           }
         });
-        // Update the installation status flag
         setOllamaNotInstalled(true);
       }
-      // Other errors are handled by the context
     }
   };
 
-  // Function to delete Ollama model
-  const deleteOllamaModel = async (modelName: string) => {
-    try {
-      const endpoint = ollamaEndpoint.trim() || null;
-      await invoke('delete_ollama_model', {
-        modelName,
-        endpoint
-      });
-
-      toast.success(`Model ${modelName} deleted`);
-      await fetchOllamaModels(true); // Refresh list
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : 'Failed to delete model';
-      toast.error(errorMsg);
-      console.error('Error deleting model:', err);
-    }
-  };
-
-  // Track previous downloading models to detect completions
   const previousDownloadingRef = useRef<Set<string>>(new Set());
 
-  // Refresh models list when download completes
   useEffect(() => {
     const current = downloadingModels;
     const previous = previousDownloadingRef.current;
 
-    // Check if any downloads completed (were in previous, not in current)
     for (const modelName of previous) {
       if (!current.has(modelName)) {
-        // Download completed, refresh models list
-        console.log(`[ModelSettingsModal] Download completed for ${modelName}, refreshing list`);
         fetchOllamaModels(true);
-        break; // Only refresh once even if multiple completed
+        break;
       }
     }
 
-    // Update ref for next comparison
     previousDownloadingRef.current = new Set(current);
   }, [downloadingModels]);
 
-  // Filter Ollama models based on search query
   const filteredModels = models.filter((model) => {
     if (!searchQuery.trim()) return true;
 
     const query = searchQuery.toLowerCase();
-    const isLoaded = modelConfig.model === model.name;
+    const isLoaded = draftModel === model.name;
     const loadedText = isLoaded ? 'loaded' : '';
 
     return (
@@ -929,6 +690,10 @@ export function ModelSettingsModal({
       loadedText.includes(query)
     );
   });
+
+  const isLoadingSelectedProviderModels =
+    (draftProvider === 'openrouter' && isLoadingOpenRouter) ||
+    (isCloudProvider(draftProvider) && loadingCloudProvider[draftProvider]);
 
   return (
     <div>
@@ -941,23 +706,19 @@ export function ModelSettingsModal({
           <Label>Summarization Model</Label>
           <div className="flex space-x-2 mt-1">
             <Select
-              value={modelConfig.provider}
+              value={draftProvider}
               disabled={isSettingsBusy}
               onValueChange={(value) => {
                 const provider = value as ModelConfig['provider'];
 
-                // Clear error state when switching providers
                 setError('');
 
-                // Save current provider's model to localStorage before switching
-                const map = JSON.parse(localStorage.getItem('providerModelMap') || '{}');
-                if (modelConfig.model) {
-                  map[modelConfig.provider] = modelConfig.model;
-                  localStorage.setItem('providerModelMap', JSON.stringify(map));
+                if (draftModel) {
+                  draftModelsRef.current[draftProvider] = draftModel;
                 }
 
-                // Try to restore cached model for the new provider
-                const savedModel = map[provider];
+                const map = JSON.parse(localStorage.getItem('providerModelMap') || '{}');
+                const savedModel = draftModelsRef.current[provider] || map[provider];
                 const providerModels = modelOptions[provider];
                 const defaultModel = providerModels && providerModels.length > 0
                   ? providerModels[0]
@@ -966,21 +727,18 @@ export function ModelSettingsModal({
                   ? savedModel
                   : defaultModel;
 
-                setModelConfig({
-                  ...modelConfig,
+                setDraftProvider(provider);
+                setDraftModel(model);
+                setApiKeyEntry({
                   provider,
-                  model,
+                  value: providerApiKeys?.[provider as keyof typeof providerApiKeys] ?? null,
                 });
-                // API key is now synced automatically via useEffect watching providerApiKeys
 
-                // OpenRouter models load from the effect watching modelConfig.provider
-
-                // Load Built-in AI models when selected
+                // OpenRouter models load from the effect watching draftProvider.
                 if (provider === 'builtin-ai') {
                   loadBuiltinAiModels();
                 }
 
-                // Load custom OpenAI config when selected
                 if (provider === 'custom-openai') {
                   invoke<any>('api_get_custom_openai_config').then((config) => {
                     if (config) {
@@ -1011,7 +769,7 @@ export function ModelSettingsModal({
               </SelectContent>
             </Select>
 
-            {modelConfig.provider !== 'builtin-ai' && modelConfig.provider !== 'custom-openai' && (
+            {draftProvider !== 'builtin-ai' && draftProvider !== 'custom-openai' && (
               <Popover open={modelComboboxOpen} onOpenChange={setModelComboboxOpen} modal={true}>
                 <PopoverTrigger asChild>
                   <Button
@@ -1021,7 +779,7 @@ export function ModelSettingsModal({
                     className="flex-1 max-w-[200px] justify-between font-normal"
                   >
                     <span className="truncate">
-                      {modelConfig.model || "Select model..."}
+                      {draftModel || "Select model..."}
                     </span>
                     <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
                   </Button>
@@ -1030,31 +788,40 @@ export function ModelSettingsModal({
                   <Command>
                     <CommandInput placeholder="Search models..." />
                     <CommandList className="max-h-[300px]">
-                      {(modelConfig.provider === 'openrouter' && isLoadingOpenRouter) ||
-                       (modelConfig.provider === 'openai' && isLoadingOpenAI) ||
-                       (modelConfig.provider === 'claude' && isLoadingClaude) ||
-                       (modelConfig.provider === 'groq' && isLoadingGroq) ? (
+                      {isLoadingSelectedProviderModels ? (
                         <div className="py-6 text-center text-sm text-muted-foreground">
                           <RefreshCw className="mx-auto h-4 w-4 animate-spin mb-2" />
                           Loading models...
+                        </div>
+                      ) : draftProvider === 'openrouter' && openRouterError ? (
+                        <div className="p-3 text-center text-sm text-muted-foreground space-y-2">
+                          <p className="text-red-600 dark:text-red-400">{openRouterError}</p>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => loadOpenRouterModels(true)}
+                          >
+                            Retry
+                          </Button>
                         </div>
                       ) : (
                         <>
                           <CommandEmpty>No models found.</CommandEmpty>
                           <CommandGroup>
-                            {modelOptions[modelConfig.provider]?.map((model) => (
+                            {modelOptions[draftProvider]?.map((model) => (
                               <CommandItem
                                 key={model}
                                 value={model}
                                 onSelect={(currentValue) => {
-                                  setModelConfig((prev: ModelConfig) => ({ ...prev, model: currentValue }));
+                                  setDraftModel(currentValue);
                                   setModelComboboxOpen(false);
                                 }}
                               >
                                 <Check
                                   className={cn(
                                     "mr-2 h-4 w-4",
-                                    modelConfig.model === model ? "opacity-100" : "opacity-0"
+                                    draftModel === model ? "opacity-100" : "opacity-0"
                                   )}
                                 />
                                 <span className="truncate">{model}</span>
@@ -1071,8 +838,7 @@ export function ModelSettingsModal({
           </div>
         </div>
 
-        {/* Custom OpenAI Configuration Section */}
-        {modelConfig.provider === 'custom-openai' && (
+        {draftProvider === 'custom-openai' && (
           <div className="space-y-4 border-t pt-4">
             <div>
               <Button type="button" variant="outline" size="sm" onClick={() => {
@@ -1141,7 +907,6 @@ export function ModelSettingsModal({
               />
             </div>
 
-            {/* Advanced Options (Collapsible) */}
             <div>
               <div
                 className="flex items-center justify-between cursor-pointer py-2"
@@ -1200,7 +965,6 @@ export function ModelSettingsModal({
               )}
             </div>
 
-            {/* Test Connection Button */}
             <Button
               type="button"
               variant="outline"
@@ -1273,7 +1037,7 @@ export function ModelSettingsModal({
                 variant="outline"
                 size="sm"
                 className="mt-2"
-                disabled={isSettingsBusy || isLoadingInitialModelConfig}
+                disabled={isSettingsBusy}
                 onClick={handleRemoveApiKey}
               >
                 {isRemovingApiKey ? 'Removing key...' : 'Remove saved API key'}
@@ -1282,7 +1046,7 @@ export function ModelSettingsModal({
           </div>
         )}
 
-        {modelConfig.provider === 'ollama' && (
+        {draftProvider === 'ollama' && (
           <div>
             <div
               className="flex items-center justify-between cursor-pointer py-2"
@@ -1308,10 +1072,9 @@ export function ModelSettingsModal({
                       value={ollamaEndpoint}
                       onChange={(e) => {
                         setOllamaEndpoint(e.target.value);
-                        // Clear models and errors when endpoint changes to avoid showing stale data
                         if (e.target.value.trim() !== lastFetchedEndpoint.trim()) {
                           setModels([]);
-                          setError(''); // Clear error state
+                          setError('');
                         }
                       }}
                       placeholder="http://localhost:11434"
@@ -1360,7 +1123,7 @@ export function ModelSettingsModal({
           </div>
         )}
 
-        {modelConfig.provider === 'ollama' && (
+        {draftProvider === 'ollama' && (
           <div>
             <div className="flex items-center justify-between mb-4">
               <h4 className="text-sm font-bold">Available Ollama Models</h4>
@@ -1391,7 +1154,6 @@ export function ModelSettingsModal({
             ) : models.length === 0 ? (
               <div className="space-y-3">
                 {ollamaNotInstalled ? (
-                  /* Show Ollama download link when not installed */
                   <div className="space-y-4">
                     <Alert className="border-orange-500 bg-orange-50 dark:bg-orange-500/10">
                       <AlertDescription className="text-orange-800 dark:text-orange-200">
@@ -1412,7 +1174,6 @@ export function ModelSettingsModal({
                     </div>
                   </div>
                 ) : (
-                  /* Show model download option when Ollama is installed but no models */
                   <>
                     <Alert className="mb-4">
                       <AlertDescription>
@@ -1443,21 +1204,12 @@ export function ModelSettingsModal({
                           )}
                         </Button>
 
-                        {/* Show progress for gemma3:1b download */}
                         {isDownloading('gemma3:1b') && getProgress('gemma3:1b') !== undefined && (
                           <div className="bg-white dark:bg-ink-900 rounded-md border p-3">
-                            <div className="flex items-center justify-between mb-2">
-                              <span className="text-sm font-medium text-blue-600 dark:text-blue-400">Downloading gemma3:1b</span>
-                              <span className="text-sm font-semibold text-blue-600 dark:text-blue-400">
-                                {Math.round(getProgress('gemma3:1b')!)}%
-                              </span>
-                            </div>
-                            <div className="w-full h-2 bg-gray-200 dark:bg-ink-800 rounded-full overflow-hidden">
-                              <div
-                                className="h-full bg-gradient-to-r from-blue-500 to-blue-600 rounded-full transition-all duration-300"
-                                style={{ width: `${getProgress('gemma3:1b')}%` }}
-                              />
-                            </div>
+                            <OllamaDownloadProgress
+                              label="Downloading gemma3:1b"
+                              progress={getProgress('gemma3:1b')!}
+                            />
                           </div>
                         )}
                       </div>
@@ -1484,14 +1236,14 @@ export function ModelSettingsModal({
                           key={model.id}
                           className={cn(
                             'bg-card p-2 m-0 rounded-md border transition-colors',
-                            modelConfig.model === model.name
+                            draftModel === model.name
                               ? 'ring-1 ring-blue-500 border-blue-500 background-blue-100'
                               : 'hover:bg-muted/50',
                             !modelIsDownloading && 'cursor-pointer'
                           )}
                           onClick={() => {
                             if (!modelIsDownloading) {
-                              setModelConfig((prev: ModelConfig) => ({ ...prev, model: model.name }))
+                              setDraftModel(model.name);
                             }
                           }}
                         >
@@ -1501,19 +1253,12 @@ export function ModelSettingsModal({
                             <span className="font-mono font-bold text-sm">{model.size}</span>
                           </div>
 
-                          {/* Progress bar for downloading models */}
                           {modelIsDownloading && progress !== undefined && (
                             <div className="mt-3 pt-3 border-t border-gray-200 dark:border-ink-800">
-                              <div className="flex items-center justify-between mb-2">
-                                <span className="text-sm font-medium text-blue-600 dark:text-blue-400">Downloading...</span>
-                                <span className="text-sm font-semibold text-blue-600 dark:text-blue-400">{Math.round(progress)}%</span>
-                              </div>
-                              <div className="w-full h-2 bg-gray-200 dark:bg-ink-800 rounded-full overflow-hidden">
-                                <div
-                                  className="h-full bg-gradient-to-r from-blue-500 to-blue-600 rounded-full transition-all duration-300"
-                                  style={{ width: `${progress}%` }}
-                                />
-                              </div>
+                              <OllamaDownloadProgress
+                                label="Downloading..."
+                                progress={progress}
+                              />
                             </div>
                           )}
                         </div>
@@ -1526,38 +1271,16 @@ export function ModelSettingsModal({
           </div>
         )}
 
-        {/* Built-in AI Models Section */}
-        {modelConfig.provider === 'builtin-ai' && (
+        {draftProvider === 'builtin-ai' && (
           <div className="mt-6">
             <BuiltInModelManager
-              selectedModel={modelConfig.model}
+              selectedModel={draftModel}
               layout={layout}
-              onModelSelect={(model) =>
-                setModelConfig((prev: ModelConfig) => ({ ...prev, model }))
-              }
+              onModelSelect={(model) => setDraftModel(model)}
             />
           </div>
         )}
       </div>
-
-      {/* Auto-generate summaries toggle */}
-      {/* <div className="mt-6 pt-6 border-t border-gray-200">
-        <div className="flex items-center justify-between">
-          <div className="flex-1">
-            <Label htmlFor="auto-generate" className="text-base font-medium">
-              Auto-generate summaries
-            </Label>
-            <p className="text-sm text-muted-foreground mt-1">
-              Automatically generate summary when opening meetings without one
-            </p>
-          </div>
-          <Switch
-            id="auto-generate"
-            checked={autoGenerateEnabled}
-            onCheckedChange={setAutoGenerateEnabled}
-          />
-        </div>
-      </div> */}
 
       <div className="mt-6 flex justify-end">
         <Button

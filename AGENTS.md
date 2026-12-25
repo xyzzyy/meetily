@@ -39,8 +39,7 @@ See [build and platform setup](docs/BUILDING.md), [development commands and debu
 - Preserve both audio outputs: recordings receive mixed audio, while transcription receives VAD-selected speech. A change to one path must not silently break the other.
 - Preserve sample-rate conversions and the channel-drain/flush behavior during recording shutdown. Read the current pipeline and VAD implementation rather than assuming timing constants.
 - Follow existing shared-state synchronization and async boundaries. Do not block async tasks or audio callbacks with expensive work.
-- Use `perf_debug!()` and `perf_trace!()` for hot-path logging that should disappear in release builds. Keep pipeline and worker diagnostics aggregated rather than adding per-chunk logs.
-- Reuse `AudioBufferPool` where applicable instead of adding avoidable audio-buffer allocations.
+- Use `perf_debug!()` for hot-path logging that should disappear in release builds. Keep pipeline and worker diagnostics aggregated rather than adding per-chunk logs.
 - Use Tauri path APIs for application files; do not hardcode platform-specific paths. Preserve platform permission handling.
 - Use "microphone" and "system" consistently for audio-device roles. Keep errors user-friendly and logs diagnostic without exposing private meeting content.
 

@@ -89,6 +89,23 @@ export function FunAsrModelManager({
       .finally(() => setLoading(false));
   }, [refresh]);
 
+  const clearCancelling = useCallback((modelName: string) => {
+    setCancelling((current) => {
+      const next = new Set(current);
+      next.delete(modelName);
+      return next;
+    });
+  }, []);
+
+  const clearDownload = useCallback((modelName: string) => {
+    clearCancelling(modelName);
+    setDownloadDetails((current) => {
+      const next = { ...current };
+      delete next[modelName];
+      return next;
+    });
+  }, [clearCancelling]);
+
   useEffect(() => {
     const unlisteners: Array<() => void> = [];
     let disposed = false;
@@ -121,16 +138,7 @@ export function FunAsrModelManager({
       const complete = await listen<{ modelName: string }>(
         'funasr-model-download-complete',
         async (event) => {
-          setCancelling((current) => {
-            const next = new Set(current);
-            next.delete(event.payload.modelName);
-            return next;
-          });
-          setDownloadDetails((current) => {
-            const next = { ...current };
-            delete next[event.payload.modelName];
-            return next;
-          });
+          clearDownload(event.payload.modelName);
           await refresh().catch((error) => toast.error('Could not refresh FUN-ASR models', { description: String(error) }));
           // Keep the saved model until the user chooses the new one.
           toast.success(`${displayName(event.payload.modelName)} is ready`, {
@@ -147,16 +155,7 @@ export function FunAsrModelManager({
       }>(
         'funasr-model-download-error',
         (event) => {
-          setCancelling((current) => {
-            const next = new Set(current);
-            next.delete(event.payload.modelName);
-            return next;
-          });
-          setDownloadDetails((current) => {
-            const next = { ...current };
-            delete next[event.payload.modelName];
-            return next;
-          });
+          clearDownload(event.payload.modelName);
           // A rejected duplicate request can arrive while the first download
           // still runs. Read the backend state instead of hiding that download.
           refresh().catch((error) => toast.error('Could not refresh FUN-ASR models', { description: String(error) }));
@@ -176,15 +175,7 @@ export function FunAsrModelManager({
       disposed = true;
       unlisteners.forEach((unlisten) => unlisten());
     };
-  }, [refresh, reportDownloadError, displayName]);
-
-  const clearCancelling = (modelName: string) => {
-    setCancelling(current => {
-      const next = new Set(current);
-      next.delete(modelName);
-      return next;
-    });
-  };
+  }, [refresh, reportDownloadError, displayName, clearDownload]);
 
   const downloadModel = async (modelName: string) => {
     downloadErrors.current.delete(modelName);

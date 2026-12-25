@@ -279,7 +279,7 @@ pub(crate) async fn resolve_configured_model<R: Runtime>(
     match requested {
         Some(s) => Ok(s.to_string()),
         None => {
-            let config = crate::api::api::api_get_transcript_config(app.clone(), app.state(), None)
+            let config = crate::api::api::api_get_transcript_config(app.state())
                 .await?
                 .ok_or("Select a transcription model.")?;
             if config.provider != provider_id {

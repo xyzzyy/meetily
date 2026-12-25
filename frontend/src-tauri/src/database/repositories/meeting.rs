@@ -75,8 +75,8 @@ impl MeetingsRepository {
         Ok(Some(MeetingDetails {
             id: meeting.id,
             title: meeting.title,
-            created_at: meeting.created_at.0.to_rfc3339(),
-            updated_at: meeting.updated_at.0.to_rfc3339(),
+            created_at: meeting.created_at.to_rfc3339(),
+            updated_at: meeting.updated_at.to_rfc3339(),
             transcripts: transcripts.into_iter().map(Into::into).collect(),
         }))
     }

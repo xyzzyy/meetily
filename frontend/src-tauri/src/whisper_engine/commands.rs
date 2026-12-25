@@ -82,7 +82,7 @@ pub async fn whisper_validate_model_ready_with_config<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<String, String> {
     let engine = engine()?;
-    let configured = crate::api::api::api_get_transcript_config(app.clone(), app.state(), None)
+    let configured = crate::api::api::api_get_transcript_config(app.state())
         .await
         .map_err(|e| format!("Could not load transcription settings: {e}. Select a transcription model in Settings and try again."))?
         .filter(|config| config.provider == "localWhisper" && !config.model.is_empty())

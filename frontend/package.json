@@ -3,13 +3,10 @@
     "version": "0.5.0",
     "private": true,
     "packageManager": "pnpm@9.15.9",
-    "main": "electron/main.js",
     "scripts": {
         "dev": "next dev -p 3118",
         "build": "next build",
         "test:release": "playwright test --config playwright.release.config.ts",
-        "export": "next export",
-        "start": "next start -p 3118",
         "tauri": "tauri",
         "tauri:dev": "node scripts/tauri-auto.js dev",
         "tauri:build": "node scripts/tauri-auto.js build",
@@ -26,8 +23,7 @@
         "tauri:build:metal": "tauri build -- --features metal",
         "tauri:build:coreml": "tauri build -- --features coreml",
         "tauri:build:openblas": "tauri build -- --features openblas",
-        "tauri:build:hipblas": "tauri build -- --features hipblas",
-        "lint": "next lint"
+        "tauri:build:hipblas": "tauri build -- --features hipblas"
     },
     "dependencies": {
         "@blocknote/core": "0.36.0",

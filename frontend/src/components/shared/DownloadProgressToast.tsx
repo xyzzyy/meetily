@@ -16,7 +16,6 @@ interface DownloadProgress {
   totalMb: number;
   speedMbps: number;
   status: DownloadStatus;
-  unitLabel?: string;
   error?: string;
 }
 
@@ -60,13 +59,10 @@ function DownloadToastContent({
   const isComplete = download.status === 'completed';
   const hasError = download.status === 'error';
   const isCancelled = download.status === 'cancelled';
-  const unitLabel = download.unitLabel ?? 'MiB';
   const percent = Number.isFinite(download.progress) ? Math.min(100, Math.max(0, download.progress)) : 0;
 
   return (
     <div className="flex items-center gap-3 w-full max-w-sm bg-white dark:bg-ink-900 rounded-lg shadow-lg border border-gray-200 dark:border-ink-800 p-3 relative">
-
-      {/* Icon */}
       <div className={`flex-shrink-0 w-8 h-8 rounded-full flex items-center justify-center ${isComplete ? 'bg-green-100 dark:bg-green-500/15' : hasError ? 'bg-red-100 dark:bg-red-500/15' : isCancelled ? 'bg-gray-100 dark:bg-ink-800' : 'bg-gray-100 dark:bg-ink-800'
         }`}>
         {isComplete ? (
@@ -80,7 +76,6 @@ function DownloadToastContent({
         )}
       </div>
 
-      {/* Content */}
       <div className="flex-1 min-w-0">
         <div className="flex items-center justify-between gap-2 mb-1">
           <p className="text-sm font-medium text-gray-900 dark:text-ink-100 truncate">
@@ -100,7 +95,6 @@ function DownloadToastContent({
           <p className="text-xs text-gray-600 dark:text-ink-300">Download cancelled</p>
         ) : (
           <>
-            {/* Progress bar */}
             <div role="progressbar" aria-label={`${download.displayName} download`}
               aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}
               className="w-full h-1.5 bg-gray-200 dark:bg-ink-800 rounded-full overflow-hidden mb-1.5">
@@ -110,14 +104,13 @@ function DownloadToastContent({
               />
             </div>
 
-            {/* Progress text */}
             <div className="flex items-center justify-between text-xs text-gray-500 dark:text-ink-400">
               <span>
-                {download.totalMb > 0 ? `${download.downloadedMb.toFixed(1)} / ${download.totalMb.toFixed(1)} ${unitLabel}` : 'Download in progress'}
+                {download.totalMb > 0 ? `${download.downloadedMb.toFixed(1)} / ${download.totalMb.toFixed(1)} MiB` : 'Download in progress'}
               </span>
               <span className="flex items-center gap-1">
                 {download.speedMbps > 0 && (
-                  <span>{download.speedMbps.toFixed(1)} {unitLabel}/s</span>
+                  <span>{download.speedMbps.toFixed(1)} MiB/s</span>
                 )}
                 <span className="text-gray-900 dark:text-ink-100 font-medium">
                   {Math.round(percent)}%
@@ -132,7 +125,7 @@ function DownloadToastContent({
 }
 
 // One lifecycle for all model notices: events, status checks, dismissal, and cleanup.
-export function useDownloadProgressToast() {
+export function DownloadProgressToastProvider() {
   const [downloads, setDownloads] = useState<Map<string, DownloadProgress>>(new Map());
   const current = useRef(downloads);
   const dismissed = useRef(new Set<string>());
@@ -297,10 +290,5 @@ export function useDownloadProgressToast() {
     };
   }, [hasActiveDownloads, updateDownload]);
 
-  return { downloads };
-}
-
-export function DownloadProgressToastProvider() {
-  useDownloadProgressToast();
   return null;
 }

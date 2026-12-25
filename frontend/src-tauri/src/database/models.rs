@@ -6,14 +6,10 @@ use sqlx::FromRow;
 pub struct MeetingModel {
     pub id: String,
     pub title: String,
-    pub created_at: DateTimeUtc,
-    pub updated_at: DateTimeUtc,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
     pub folder_path: Option<String>,
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(transparent)]
-pub struct DateTimeUtc(pub DateTime<Utc>);
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct Transcript {

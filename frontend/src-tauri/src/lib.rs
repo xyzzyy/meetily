@@ -1,8 +1,7 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex as StdMutex;
-// Removed unused import
 
 // Performance optimization: Conditional logging macros for hot paths
 #[cfg(debug_assertions)]
@@ -17,33 +16,15 @@ macro_rules! perf_debug {
     ($($arg:tt)*) => {};
 }
 
-#[cfg(debug_assertions)]
-macro_rules! perf_trace {
-    ($($arg:tt)*) => {
-        log::trace!($($arg)*)
-    };
-}
-
-#[cfg(not(debug_assertions))]
-macro_rules! perf_trace {
-    ($($arg:tt)*) => {};
-}
-
-// Make these macros available to other modules
 pub(crate) use perf_debug;
-pub(crate) use perf_trace;
 
-// Re-export async logging macros for external use (removed due to macro conflicts)
-
-// Declare audio module
-pub mod anthropic;
 pub mod api;
 pub mod audio;
+pub mod cloud_models;
 pub mod config;
 pub mod custom_openai;
 pub mod database;
 pub mod diarization;
-pub mod groq;
 pub(crate) mod http_error;
 pub mod model_storage;
 pub mod doodle;
@@ -52,7 +33,6 @@ pub mod http;
 mod gguf_server;
 pub mod ollama;
 pub mod onboarding;
-pub mod openai;
 pub mod openrouter;
 pub mod parakeet_engine;
 pub mod funasr_engine;
@@ -80,15 +60,11 @@ enum StartupLogDestination {
 }
 
 fn startup_log_directory(app_data_dir: &Path) -> PathBuf {
-    #[cfg(debug_assertions)]
-    {
-        app_data_dir.join("logs-dev")
-    }
-
-    #[cfg(not(debug_assertions))]
-    {
-        app_data_dir.join("logs")
-    }
+    app_data_dir.join(if cfg!(debug_assertions) {
+        "logs-dev"
+    } else {
+        "logs"
+    })
 }
 
 fn acquire_startup_logger<T, E>(
@@ -112,16 +88,9 @@ fn meetily_log_builder(
 ) -> tauri_plugin_log::Builder {
     let builder = tauri_plugin_log::Builder::new()
         .targets(targets)
-        .rotation_strategy({
-            #[cfg(debug_assertions)]
-            {
-                tauri_plugin_log::RotationStrategy::KeepSome(10)
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                tauri_plugin_log::RotationStrategy::KeepSome(5)
-            }
-        })
+        .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(
+            if cfg!(debug_assertions) { 10 } else { 5 },
+        ))
         .max_file_size(10_000_000)
         .timezone_strategy(tauri_plugin_log::TimezoneStrategy::UseLocal)
         .format(|out, message, record| {
@@ -156,47 +125,33 @@ fn split_startup_logger<R: Runtime>(
     acquire_startup_logger(app_data_dir, |destination| {
         let targets = match destination {
             StartupLogDestination::Persistent(path) => {
-                #[cfg(debug_assertions)]
-                {
-                    vec![
+                let mut targets = vec![tauri_plugin_log::Target::new(
+                    tauri_plugin_log::TargetKind::Folder {
+                        path,
+                        file_name: None,
+                    },
+                )];
+                if cfg!(debug_assertions) {
+                    targets.insert(
+                        0,
                         tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
-                        tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Folder {
-                            path,
-                            file_name: None,
-                        }),
-                    ]
+                    );
                 }
-                #[cfg(not(debug_assertions))]
-                {
-                    vec![tauri_plugin_log::Target::new(
-                        tauri_plugin_log::TargetKind::Folder {
-                            path,
-                            file_name: None,
-                        },
-                    )]
-                }
+                targets
             }
             StartupLogDestination::Stream => {
-                #[cfg(debug_assertions)]
-                {
-                    vec![tauri_plugin_log::Target::new(
-                        tauri_plugin_log::TargetKind::Stdout,
-                    )]
-                }
-                #[cfg(not(debug_assertions))]
-                {
-                    vec![tauri_plugin_log::Target::new(
-                        tauri_plugin_log::TargetKind::Stderr,
-                    )]
-                }
+                let kind = if cfg!(debug_assertions) {
+                    tauri_plugin_log::TargetKind::Stdout
+                } else {
+                    tauri_plugin_log::TargetKind::Stderr
+                };
+                vec![tauri_plugin_log::Target::new(kind)]
             }
         };
         let (_, level, logger) = meetily_log_builder(targets, verbose).split(app)?;
         Ok((level, logger))
     })
 }
-static RECORDING_FLAG: AtomicBool = AtomicBool::new(false);
-
 #[cfg(target_os = "windows")]
 static ONNX_RUNTIME_INIT_ERROR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -268,11 +223,6 @@ fn show_startup_error<R: Runtime>(app: &AppHandle<R>, title: &str, message: &str
 static LANGUAGE_PREFERENCE: std::sync::LazyLock<StdMutex<String>> =
     std::sync::LazyLock::new(|| StdMutex::new("auto-translate".to_string()));
 
-#[derive(Debug, Deserialize)]
-struct RecordingArgs {
-    save_path: String,
-}
-
 #[derive(Debug, Serialize, Clone)]
 struct TranscriptionStatus {
     chunks_in_queue: usize,
@@ -280,115 +230,24 @@ struct TranscriptionStatus {
     last_activity_ms: u64,
 }
 
-#[tauri::command]
-async fn start_recording<R: Runtime>(
-    app: AppHandle<R>,
-    mic_device_name: Option<String>,
-    system_device_name: Option<String>,
-    meeting_name: Option<String>,
-) -> Result<(), String> {
-    log_info!(
-        "Recording start requested; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
-        mic_device_name.is_some(),
-        system_device_name.is_some(),
-        meeting_name.is_some()
-    );
-
-    if is_recording().await {
-        return Err("Recording already in progress".to_string());
-    }
-
-    // Call the actual audio recording system with meeting name
-    match audio::recording_commands::start_recording_with_devices_and_meeting(
-        app.clone(),
-        mic_device_name,
-        system_device_name,
-        meeting_name.clone(),
-    )
-    .await
-    {
-        Ok(_) => {
-            RECORDING_FLAG.store(true, Ordering::SeqCst);
-            tray::update_tray_menu(&app);
-
-            log_info!("Recording started successfully");
-
-            // Show recording started notification through NotificationManager
-            // This respects user's notification preferences
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_started_notification(
-                &app,
-                &notification_manager_state,
-                meeting_name.clone(),
-            )
-            .await
-            {
-                log_error!("Failed to show recording started notification: {}", e);
-            } else {
-                log_info!("Successfully showed recording started notification");
-            }
-
-            Ok(())
-        }
-        Err(e) => {
-            log_error!("Failed to start audio recording: {}", e);
-            Err(format!("Failed to start recording: {}", e))
-        }
-    }
-}
-
 /// Stop one recording. Only the `Stopped` outcome owns the stop; callers must
 /// not repeat notifications or post-processing for the other outcomes.
 #[tauri::command]
-async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> Result<audio::recording_commands::StopOutcome, String> {
+async fn stop_recording<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<audio::recording_commands::StopOutcome, String> {
     log_info!("Attempting to stop recording...");
 
     // Call the actual audio recording system to stop
-    match audio::recording_commands::stop_recording(
-        app.clone(),
-        audio::recording_commands::RecordingArgs {
-            save_path: args.save_path.clone(),
-        },
-    )
-    .await
-    {
+    match audio::recording_commands::stop_recording(app.clone()).await {
         Ok(audio::recording_commands::StopOutcome::Stopped) => {
-            RECORDING_FLAG.store(false, Ordering::SeqCst);
             tray::update_tray_menu(&app);
-
-            // Create the save directory if it doesn't exist
-            if let Some(parent) = std::path::Path::new(&args.save_path).parent() {
-                if !parent.exists() {
-                    log_info!("Creating directory: {:?}", parent);
-                    if let Err(e) = std::fs::create_dir_all(parent) {
-                        let err_msg = format!("Failed to create save directory: {}", e);
-                        log_error!("{}", err_msg);
-                        return Err(err_msg);
-                    }
-                }
-            }
-
-            // Show recording stopped notification through NotificationManager
-            // This respects user's notification preferences
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_stopped_notification(
-                &app,
-                &notification_manager_state,
-            )
-            .await
-            {
-                log_error!("Failed to show recording stopped notification: {}", e);
-            } else {
-                log_info!("Successfully showed recording stopped notification");
-            }
-
+            notifications::commands::show_recording_stopped_notification(&app).await;
             Ok(audio::recording_commands::StopOutcome::Stopped)
         }
         Ok(outcome) => Ok(outcome),
         Err(e) => {
             log_error!("Failed to stop audio recording: {}", e);
-            // Still update the flag even if stopping failed
-            RECORDING_FLAG.store(false, Ordering::SeqCst);
             tray::update_tray_menu(&app);
             Err(format!("Failed to stop recording: {}", e))
         }
@@ -408,66 +267,6 @@ fn get_transcription_status() -> TranscriptionStatus {
         last_activity_ms: 0,
     }
 }
-
-#[tauri::command]
-fn read_audio_file(file_path: String) -> Result<Vec<u8>, String> {
-    match std::fs::read(&file_path) {
-        Ok(data) => Ok(data),
-        Err(e) => Err(format!("Failed to read audio file: {}", e)),
-    }
-}
-
-#[tauri::command]
-async fn save_transcript(file_path: String, content: String) -> Result<(), String> {
-    log_info!("Saving transcript");
-
-    // Ensure parent directory exists
-    if let Some(parent) = std::path::Path::new(&file_path).parent() {
-        if !parent.exists() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create directory: {}", e))?;
-        }
-    }
-
-    // Write content to file
-    std::fs::write(&file_path, content)
-        .map_err(|e| format!("Failed to write transcript: {}", e))?;
-
-    log_info!("Transcript saved successfully");
-    Ok(())
-}
-
-// Audio level monitoring commands
-#[tauri::command]
-async fn start_audio_level_monitoring<R: Runtime>(
-    app: AppHandle<R>,
-    device_names: Vec<String>,
-) -> Result<(), String> {
-    log_info!(
-        "Starting audio level monitoring for devices: {:?}",
-        device_names
-    );
-
-    audio::simple_level_monitor::start_monitoring(app, device_names)
-        .await
-        .map_err(|e| format!("Failed to start audio level monitoring: {}", e))
-}
-
-#[tauri::command]
-async fn stop_audio_level_monitoring() -> Result<(), String> {
-    log_info!("Stopping audio level monitoring");
-
-    audio::simple_level_monitor::stop_monitoring()
-        .await
-        .map_err(|e| format!("Failed to stop audio level monitoring: {}", e))
-}
-
-#[tauri::command]
-async fn is_audio_level_monitoring() -> bool {
-    audio::simple_level_monitor::is_monitoring()
-}
-
-// Whisper commands are now handled by whisper_engine::commands module
 
 #[tauri::command]
 async fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
@@ -495,15 +294,6 @@ async fn trigger_microphone_permission() -> Result<bool, String> {
         audio::trigger_audio_permission()
             .map_err(|error| format!("Could not check microphone access: {error}"))
     }
-}
-
-#[tauri::command]
-async fn start_recording_with_devices<R: Runtime>(
-    app: AppHandle<R>,
-    mic_device_name: Option<String>,
-    system_device_name: Option<String>,
-) -> Result<(), String> {
-    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None).await
 }
 
 #[tauri::command]
@@ -536,20 +326,11 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
     match recording_result {
         Ok(_) => {
             log_info!("Recording started successfully via tauri command");
-
-            // Show recording started notification through NotificationManager
-            // This respects user's notification preferences
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_started_notification(
+            notifications::commands::show_recording_started_notification(
                 &app,
-                &notification_manager_state,
-                meeting_name_for_notification.clone(),
+                meeting_name_for_notification,
             )
-            .await
-            {
-                log_error!("Failed to show recording started notification: {}", e);
-            }
-
+            .await;
             Ok(())
         }
         Err(e) => {
@@ -575,11 +356,8 @@ pub fn get_language_preference_internal() -> Option<String> {
 }
 
 pub fn run() {
-    let mut builder = tauri::Builder::default();
-
-    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
-    {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             log_info!(
                 "Second app instance requested; argument_count={}, cwd_present={}",
                 args.len(),
@@ -587,16 +365,12 @@ pub fn run() {
             );
 
             tray::focus_main_window(app);
-        }));
-    }
-
-    builder
+        }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_log::Builder::new().skip_logger().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
-        .manage(whisper_engine::parallel_commands::ParallelProcessorState::new())
         .manage(Arc::new(RwLock::new(
             None::<notifications::manager::NotificationManager<tauri::Wry>>,
         )) as NotificationManagerState<tauri::Wry>)
@@ -656,14 +430,8 @@ pub fn run() {
             let app_for_notif = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let notif_state = app_for_notif.state::<NotificationManagerState<tauri::Wry>>();
-                match notifications::commands::initialize_notification_manager(app_for_notif.clone()).await {
+                match notifications::manager::NotificationManager::new(app_for_notif.clone()).await {
                     Ok(manager) => {
-                        if let Err(e) = manager.set_consent(true).await {
-                            log::error!("Failed to set initial notification consent: {e}");
-                        }
-                        if let Err(e) = manager.request_permission().await {
-                            log::error!("Failed to request initial notification permission: {e}");
-                        }
                         *notif_state.write().await = Some(manager);
                     }
                     Err(e) => log::error!("Failed to initialize notification manager: {e}"),
@@ -728,21 +496,13 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            start_recording,
             stop_recording,
             is_recording,
             get_transcription_status,
-            read_audio_file,
-            save_transcript,
             doodle::doodle_sync,
             whisper_engine::commands::whisper_init,
             whisper_engine::commands::whisper_get_available_models,
-            whisper_engine::commands::whisper_load_model,
-            whisper_engine::commands::whisper_get_current_model,
-            whisper_engine::commands::whisper_is_model_loaded,
             whisper_engine::commands::whisper_has_available_models,
-            whisper_engine::commands::whisper_validate_model_ready,
-            whisper_engine::commands::whisper_transcribe_audio,
             whisper_engine::commands::whisper_get_models_directory,
             whisper_engine::commands::whisper_download_model,
             whisper_engine::commands::whisper_cancel_download,
@@ -750,18 +510,11 @@ pub fn run() {
             // Parakeet engine commands
             parakeet_engine::commands::parakeet_init,
             parakeet_engine::commands::parakeet_get_available_models,
-            parakeet_engine::commands::parakeet_load_model,
-            parakeet_engine::commands::parakeet_get_current_model,
-            parakeet_engine::commands::parakeet_is_model_loaded,
             parakeet_engine::commands::parakeet_has_available_models,
-            parakeet_engine::commands::parakeet_validate_model_ready,
-            parakeet_engine::commands::parakeet_transcribe_audio,
-            parakeet_engine::commands::parakeet_get_models_directory,
             parakeet_engine::commands::parakeet_download_model,
             parakeet_engine::commands::parakeet_retry_download,
             parakeet_engine::commands::parakeet_cancel_download,
             parakeet_engine::commands::parakeet_delete_corrupted_model,
-            parakeet_engine::commands::open_parakeet_models_folder,
             // Nemotron local runtime commands
             nemotron::nemotron_download_model,
             nemotron::nemotron_cancel_download,
@@ -779,43 +532,18 @@ pub fn run() {
             // FUN-ASR engine commands
             funasr_engine::commands::funasr_init,
             funasr_engine::commands::funasr_get_available_models,
-            funasr_engine::commands::funasr_get_current_model,
-            funasr_engine::commands::funasr_is_model_loaded,
             funasr_engine::commands::funasr_has_available_models,
-            funasr_engine::commands::funasr_load_model,
-            funasr_engine::commands::funasr_unload_model,
-            funasr_engine::commands::funasr_validate_model_ready,
-            funasr_engine::commands::funasr_get_models_directory,
             funasr_engine::commands::funasr_download_model,
             funasr_engine::commands::funasr_cancel_download,
             funasr_engine::commands::funasr_delete_model,
-            funasr_engine::commands::funasr_transcribe_audio,
-            // Parallel processing commands
-            whisper_engine::parallel_commands::initialize_parallel_processor,
-            whisper_engine::parallel_commands::start_parallel_processing,
-            whisper_engine::parallel_commands::pause_parallel_processing,
-            whisper_engine::parallel_commands::resume_parallel_processing,
-            whisper_engine::parallel_commands::stop_parallel_processing,
-            whisper_engine::parallel_commands::get_parallel_processing_status,
-            whisper_engine::parallel_commands::get_system_resources,
-            whisper_engine::parallel_commands::check_resource_constraints,
-            whisper_engine::parallel_commands::calculate_optimal_workers,
-            whisper_engine::parallel_commands::prepare_audio_chunks,
-            whisper_engine::parallel_commands::test_parallel_processing_setup,
             get_audio_devices,
             trigger_microphone_permission,
-            start_recording_with_devices,
             start_recording_with_devices_and_meeting,
-            start_audio_level_monitoring,
-            stop_audio_level_monitoring,
-            is_audio_level_monitoring,
             // Recording pause/resume commands
             audio::recording_commands::pause_recording,
             audio::recording_commands::resume_recording,
-            audio::recording_commands::is_recording_paused,
             audio::recording_commands::complete_recording_save,
             audio::recording_commands::get_recording_state,
-            audio::recording_commands::get_meeting_folder_path,
             // Reload sync commands (retrieve transcript history and meeting name)
             audio::recording_commands::get_transcript_history,
             audio::recording_commands::get_recording_meeting_name,
@@ -827,21 +555,15 @@ pub fn run() {
             ollama::get_ollama_download_status,
             ollama::pull_ollama_model,
             ollama::delete_ollama_model,
-            ollama::get_ollama_model_context,
-            openai::openai::get_openai_models,
-            anthropic::anthropic::get_anthropic_models,
-            groq::groq::get_groq_models,
+            cloud_models::get_openai_models,
+            cloud_models::get_anthropic_models,
+            cloud_models::get_groq_models,
             api::api_get_meetings,
             api::api_search_transcripts,
-            api::api_get_profile,
-            api::api_save_profile,
-            api::api_update_profile,
             api::api_get_model_config,
             api::api_save_model_config,
             api::api_get_api_key,
             api::api_delete_api_key,
-            // api::api_get_auto_generate_setting,
-            // api::api_save_auto_generate_setting,
             api::api_get_transcript_config,
             api::api_save_transcript_config,
             api::api_get_transcript_api_key,
@@ -856,8 +578,6 @@ pub fn run() {
             diarization::commands::cancel_final_diarization,
             diarization::commands::get_meeting_diarization_status,
             diarization::commands::get_meeting_speakers,
-            diarization::commands::get_transcript_speaker_metadata,
-            diarization::commands::rename_speaker,
             diarization::commands::set_speaker_color,
             diarization::commands::merge_speakers,
             diarization::commands::reassign_transcripts,
@@ -874,8 +594,6 @@ pub fn run() {
             api::api_save_meeting_title,
             api::api_save_transcript,
             api::open_meeting_folder,
-            api::test_backend_connection,
-            api::debug_backend_connection,
             api::open_external_url,
             // Custom OpenAI commands
             api::api_save_custom_openai_config,
@@ -894,52 +612,27 @@ pub fn run() {
             summary::commands::api_cancel_summary,
             // Template commands
             summary::template_commands::api_list_templates,
-            summary::template_commands::api_get_template_details,
-            summary::template_commands::api_validate_template,
             // Built-in AI commands
             summary::summary_engine::commands::builtin_ai_list_models,
-            summary::summary_engine::commands::builtin_ai_get_model_info,
             summary::summary_engine::commands::builtin_ai_download_model,
             summary::summary_engine::commands::builtin_ai_cancel_download,
             summary::summary_engine::commands::builtin_ai_delete_model,
             summary::summary_engine::commands::builtin_ai_is_model_ready,
-            summary::summary_engine::commands::builtin_ai_get_available_summary_model,
             summary::summary_engine::commands::builtin_ai_get_recommended_model,
             openrouter::get_openrouter_models,
             audio::recording_preferences::get_recording_preferences,
             audio::recording_preferences::set_recording_preferences,
             audio::recording_preferences::get_default_recordings_folder_path,
             audio::recording_preferences::open_recordings_folder,
-            audio::recording_preferences::select_recording_folder,
-            audio::recording_preferences::get_available_audio_backends,
-            audio::recording_preferences::get_current_audio_backend,
-            audio::recording_preferences::set_audio_backend,
-            audio::recording_preferences::get_audio_backend_info,
             // Language preference commands
             set_language_preference,
             // Notification system commands
             notifications::commands::get_notification_settings,
             notifications::commands::set_notification_settings,
-            notifications::commands::request_notification_permission,
-            notifications::commands::show_notification,
-            notifications::commands::show_test_notification,
-            notifications::commands::is_dnd_active,
-            notifications::commands::get_system_dnd_status,
-            notifications::commands::set_manual_dnd,
-            notifications::commands::set_notification_consent,
-            notifications::commands::clear_notifications,
-            notifications::commands::is_notification_system_ready,
-            notifications::commands::initialize_notification_manager_manual,
-            notifications::commands::test_notification_with_auto_consent,
-            notifications::commands::get_notification_stats,
-            // Screen Recording permission commands
-            audio::permissions::check_screen_recording_permission_command,
-            audio::permissions::request_screen_recording_permission_command,
+            // System audio permission command
             audio::permissions::trigger_system_audio_permission_command,
             // Database import commands
             database::commands::check_first_launch,
-            database::commands::select_legacy_database_path,
-            database::commands::detect_legacy_database,
             database::commands::check_default_legacy_database,
             database::commands::check_homebrew_database,
             database::commands::import_and_initialize_database,
@@ -951,7 +644,6 @@ pub fn run() {
             // Onboarding commands
             onboarding::get_onboarding_status,
             onboarding::save_onboarding_status_cmd,
-            onboarding::reset_onboarding_status_cmd,
             onboarding::complete_onboarding,
             // System settings commands
             #[cfg(target_os = "macos")]
@@ -963,14 +655,12 @@ pub fn run() {
             audio::retranscription::apply_enhancement_review,
             audio::retranscription::undo_enhancement,
             audio::retranscription::discard_enhancement_review,
-            audio::retranscription::is_retranscription_in_progress_command,
             audio::retranscription::get_retranscription_outcome,
             // Import audio commands
             audio::import::select_and_validate_audio_command,
             audio::import::validate_audio_file_command,
             audio::import::start_import_audio_command,
             audio::import::cancel_import_command,
-            audio::import::is_import_in_progress_command,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -993,15 +683,13 @@ pub fn run() {
                 }
                 tauri::RunEvent::Exit => {
                     log::info!("Application exiting, cleaning up resources...");
+                    gguf_server::shutdown_servers();
                     tauri::async_runtime::block_on(async {
                         // Clean up database connection and checkpoint WAL
                         if let Some(app_state) = _app_handle.try_state::<state::AppState>() {
                             log::info!("Starting database cleanup...");
-                            if let Err(e) = app_state.db_manager.cleanup().await {
-                                log::error!("Failed to cleanup database: {}", e);
-                            } else {
-                                log::info!("Database cleanup completed successfully");
-                            }
+                            app_state.db_manager.cleanup().await;
+                            log::info!("Database cleanup completed successfully");
                         } else {
                             log::warn!(
                                 "AppState not available for database cleanup (likely first launch)"
@@ -1012,14 +700,19 @@ pub fn run() {
                         // transcription in progress can hold the engine for up to its
                         // 120 s request timeout, so don't let that delay exit. If this
                         // times out, the helper exits by itself once its stdin closes.
-                        if tokio::time::timeout(
+                        match tokio::time::timeout(
                             std::time::Duration::from_secs(5),
-                            funasr_engine::commands::shutdown(),
+                            funasr_engine::commands::funasr_unload_model(),
                         )
                         .await
-                        .is_err()
                         {
-                            log::warn!("FUN-ASR helper shutdown timed out; it will exit when the app closes");
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => {
+                                log::warn!("FUN-ASR helper unload skipped on exit: {e}");
+                            }
+                            Err(_) => {
+                                log::warn!("FUN-ASR helper shutdown timed out; it will exit when the app closes");
+                            }
                         }
 
                         // Clean up sidecar
@@ -1071,22 +764,8 @@ fn block_exit_if_recording<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) 
 
                         audio::recording_commands::request_quit_after_save();
                         tauri::async_runtime::spawn(async move {
-                            let data_dir = match handle.path().app_data_dir() {
-                                Ok(dir) => dir,
-                                Err(error) => {
-                                    log::error!("Failed to get app data dir before quit: {error}");
-                                    audio::recording_commands::cancel_pending_quit();
-                                    return;
-                                }
-                            };
-                            let timestamp =
-                                chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
-                            let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
                             match audio::recording_commands::stop_recording_from_tray(
                                 handle.clone(),
-                                audio::recording_commands::RecordingArgs {
-                                    save_path: save_path.to_string_lossy().to_string(),
-                                },
                             )
                             .await
                             {

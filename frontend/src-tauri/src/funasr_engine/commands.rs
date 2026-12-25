@@ -86,7 +86,7 @@ pub async fn validate_model_ready_with_config<R: Runtime>(
     funasr_init().await?;
     let engine = engine()?;
     let selected = configured_funasr_model(
-        crate::api::api::api_get_transcript_config(app.clone(), app.state(), None).await,
+        crate::api::api::api_get_transcript_config(app.state()).await,
     )?;
     engine
         .load_selected_model(&selected)

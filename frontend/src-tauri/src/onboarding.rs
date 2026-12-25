@@ -33,7 +33,7 @@ impl Default for OnboardingStatus {
             current_step: 1,
             model_status: ModelStatus {
                 parakeet: "not_downloaded".to_string(),
-                summary: "not_downloaded".to_string(),  // Changed from gemma
+                summary: "not_downloaded".to_string(),
                 selected_summary_model: None,
             },
             last_updated: chrono::Utc::now().to_rfc3339(),
@@ -42,21 +42,17 @@ impl Default for OnboardingStatus {
 }
 
 
-/// Load onboarding status from store
-pub async fn load_onboarding_status<R: Runtime>(
-    app: &AppHandle<R>,
-) -> Result<OnboardingStatus> {
-    // Try to load from Tauri store
+/// The saved onboarding status, or the defaults if it cannot be read.
+pub fn load_onboarding_status<R: Runtime>(app: &AppHandle<R>) -> OnboardingStatus {
     let store = match app.store("onboarding-status.json") {
         Ok(store) => store,
         Err(e) => {
             warn!("Failed to access onboarding store: {}, using defaults", e);
-            return Ok(OnboardingStatus::default());
+            return OnboardingStatus::default();
         }
     };
 
-    // Try to get the status from store
-    let status = if let Some(value) = store.get("status") {
+    if let Some(value) = store.get("status") {
         match serde_json::from_value::<OnboardingStatus>(value.clone()) {
             Ok(s) => {
                 info!("Loaded onboarding status from store - Step: {}, Completed: {}",
@@ -71,71 +67,34 @@ pub async fn load_onboarding_status<R: Runtime>(
     } else {
         info!("No stored onboarding status found, using defaults");
         OnboardingStatus::default()
-    };
-
-    Ok(status)
+    }
 }
 
-/// Save onboarding status to store
 pub async fn save_onboarding_status<R: Runtime>(
     app: &AppHandle<R>,
     status: &OnboardingStatus,
 ) -> Result<()> {
-    info!("Saving onboarding status: step={}, completed={}",
-          status.current_step, status.completed);
-
-    // Get or create store
     let store = app.store("onboarding-status.json")
         .map_err(|e| anyhow::anyhow!("Failed to access onboarding store: {}", e))?;
 
-    // Update last_updated timestamp
     let mut status = status.clone();
     status.last_updated = chrono::Utc::now().to_rfc3339();
 
-    // Serialize status to JSON value
     let status_value = serde_json::to_value(&status)
         .map_err(|e| anyhow::anyhow!("Failed to serialize onboarding status: {}", e))?;
 
-    // Save to store
     store.set("status", status_value);
 
-    // Persist to disk
     store.save()
         .map_err(|e| anyhow::anyhow!("Failed to save onboarding store to disk: {}", e))?;
 
-    info!("Successfully persisted onboarding status to disk");
     Ok(())
 }
 
-/// Reset onboarding status (delete from store)
-pub async fn reset_onboarding_status<R: Runtime>(
-    app: &AppHandle<R>,
-) -> Result<()> {
-    info!("Resetting onboarding status");
-
-    let store = app.store("onboarding-status.json")
-        .map_err(|e| anyhow::anyhow!("Failed to access onboarding store: {}", e))?;
-
-    // Clear the status key
-    store.delete("status");
-
-    // Persist deletion to disk
-    store.save()
-        .map_err(|e| anyhow::anyhow!("Failed to save onboarding store after reset: {}", e))?;
-
-    info!("Successfully reset onboarding status");
-    Ok(())
-}
-
-/// Tauri commands for onboarding status
 #[tauri::command]
 pub async fn get_onboarding_status<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<Option<OnboardingStatus>, String> {
-    let status = load_onboarding_status(&app)
-        .await
-        .map_err(|e| format!("Failed to load onboarding status: {}", e))?;
-
     // Return None if it's the default (never saved before)
     // Check if we have any saved data by seeing if the store has the key
     let store = app.store("onboarding-status.json")
@@ -144,7 +103,7 @@ pub async fn get_onboarding_status<R: Runtime>(
     if store.get("status").is_none() {
         Ok(None)
     } else {
-        Ok(Some(status))
+        Ok(Some(load_onboarding_status(&app)))
     }
 }
 
@@ -156,15 +115,6 @@ pub async fn save_onboarding_status_cmd<R: Runtime>(
     save_onboarding_status(&app, &status)
         .await
         .map_err(|e| format!("Failed to save onboarding status: {}", e))
-}
-
-#[tauri::command]
-pub async fn reset_onboarding_status_cmd<R: Runtime>(
-    app: AppHandle<R>,
-) -> Result<(), String> {
-    reset_onboarding_status(&app)
-        .await
-        .map_err(|e| format!("Failed to reset onboarding status: {}", e))
 }
 
 #[tauri::command]
@@ -189,7 +139,6 @@ pub async fn complete_onboarding<R: Runtime>(
         error!("Failed to save builtin-ai model config: {}", e);
         return Err(format!("Failed to save builtin-ai model config: {}", e));
     }
-    info!("Saved builtin-ai model config: model={}", model);
 
     // Save transcription model config (parakeet provider) - always parakeet
     if let Err(e) = SettingsRepository::save_transcript_config(
@@ -200,13 +149,9 @@ pub async fn complete_onboarding<R: Runtime>(
         error!("Failed to save transcription model config: {}", e);
         return Err(format!("Failed to save transcription model config: {}", e));
     }
-    info!("Saved transcription model config: provider=parakeet, model={}", crate::config::DEFAULT_PARAKEET_MODEL);
 
     // Step 2: Only NOW mark onboarding as complete (after DB operations succeed)
-    let mut status = load_onboarding_status(&app)
-        .await
-        .map_err(|e| format!("Failed to load onboarding status: {}", e))?;
-
+    let mut status = load_onboarding_status(&app);
     status.completed = true;
     status.current_step = 4; // Max step (4 on macOS with permissions, 3 on other platforms)
     status.model_status.parakeet = "downloaded".to_string();

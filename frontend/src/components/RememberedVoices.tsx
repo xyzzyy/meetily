@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { invoke } from '@tauri-apps/api/core';
 import { confirm, message } from '@tauri-apps/plugin-dialog';
@@ -17,9 +17,12 @@ function initials(name: string): string {
 }
 
 function formatSeconds(seconds: number): string {
-  if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
-  const minutes = Math.floor(seconds / 60);
-  const rest = Math.round(seconds % 60);
+  const totalSeconds = Math.round(seconds);
+  if (totalSeconds < 60) {
+    return `${seconds < 10 ? seconds.toFixed(1) : totalSeconds}s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const rest = totalSeconds % 60;
   return rest ? `${minutes}m ${rest}s` : `${minutes}m`;
 }
 
@@ -40,6 +43,7 @@ function matchesSearch(name: string, query: string): boolean {
 export function RememberedVoices() {
   const router = useRouter();
   const [profiles, setProfiles] = useState<SpeakerProfile[]>([]);
+  const [profilesError, setProfilesError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [expandedProfileId, setExpandedProfileId] = useState<string | null>(null);
   const [samples, setSamples] = useState<SpeakerProfileSample[]>([]);
@@ -48,12 +52,17 @@ export function RememberedVoices() {
   const [renamingProfile, setRenamingProfile] = useState<SpeakerProfile | null>(null);
   const [newName, setNewName] = useState('');
   const [renameError, setRenameError] = useState<string | null>(null);
+  const samplesRequestRef = useRef(0);
+  const expandedProfileIdRef = useRef<string | null>(null);
+  expandedProfileIdRef.current = expandedProfileId;
 
   const loadProfiles = async () => {
     try {
+      setProfilesError(null);
       setProfiles(await invoke<SpeakerProfile[]>('list_speaker_profiles'));
     } catch (error) {
       console.error('[RememberedVoices] Profile list failed:', error);
+      setProfilesError(String(error));
     }
   };
 
@@ -62,20 +71,30 @@ export function RememberedVoices() {
   }, []);
 
   const loadSamples = async (profileId: string) => {
+    const requestId = ++samplesRequestRef.current;
     setSamplesLoading(true);
     try {
-      setSamples(await invoke<SpeakerProfileSample[]>('list_speaker_profile_samples', { profileId }));
+      const result = await invoke<SpeakerProfileSample[]>('list_speaker_profile_samples', { profileId });
+      if (requestId === samplesRequestRef.current && expandedProfileIdRef.current === profileId) {
+        setSamples(result);
+      }
     } catch (error) {
-      setSamples([]);
-      await message(String(error), { title: 'Could not load recordings', kind: 'error' });
+      if (requestId === samplesRequestRef.current && expandedProfileIdRef.current === profileId) {
+        setSamples([]);
+        await message(String(error), { title: 'Could not load recordings', kind: 'error' });
+      }
     } finally {
-      setSamplesLoading(false);
+      if (requestId === samplesRequestRef.current) {
+        setSamplesLoading(false);
+      }
     }
   };
 
   const toggleSamples = (profileId: string) => {
     if (expandedProfileId === profileId) {
+      samplesRequestRef.current += 1;
       setExpandedProfileId(null);
+      setSamplesLoading(false);
       return;
     }
     setExpandedProfileId(profileId);
@@ -187,7 +206,14 @@ export function RememberedVoices() {
         )}
       </div>
 
-      {profiles.length === 0 ? (
+      {profilesError ? (
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/40 p-4 text-sm text-destructive">
+          <span>Could not load remembered voices: {profilesError}</span>
+          <Button type="button" variant="outline" size="sm" onClick={() => void loadProfiles()}>
+            Retry
+          </Button>
+        </div>
+      ) : profiles.length === 0 ? (
         <p className="rounded-lg border border-dashed border-border p-4 text-sm text-muted-foreground">
           No remembered voices yet. Open a meeting, then use Attribute on a speaker and type their name.
         </p>

@@ -26,14 +26,12 @@ const RECOMMENDED_MODEL = 'parakeet-tdt-0.6b-v3-int8';
 interface ParakeetModelManagerProps {
   selectedModel?: string;
   onModelSelect?: (modelName: string) => void;
-  className?: string;
   autoSave?: boolean;
 }
 
 export function ParakeetModelManager({
   selectedModel,
   onModelSelect,
-  className = '',
   autoSave = false
 }: ParakeetModelManagerProps) {
   const [models, setModels] = useState<ParakeetModelInfo[]>([]);
@@ -83,9 +81,10 @@ export function ParakeetModelManager({
         setInitialized(true);
       } catch (err) {
         console.error('Failed to initialize Parakeet:', err);
-        setError(err instanceof Error ? err.message : 'Failed to load models');
+        const msg = errorMessage(err);
+        setError(msg || 'Failed to load models');
         toast.error('Failed to load transcription models', {
-          description: err instanceof Error ? err.message : 'Unknown error',
+          description: msg || 'Unknown error',
           duration: 5000
         });
       } finally {
@@ -289,7 +288,7 @@ export function ParakeetModelManager({
       clearCancellingModel(modelName);
       console.error('Failed to cancel download:', err);
       toast.error('Failed to cancel download', {
-        description: err instanceof Error ? err.message : 'Unknown error',
+        description: errorMessage(err) || 'Unknown error',
         duration: 4000
       });
     }
@@ -363,7 +362,7 @@ export function ParakeetModelManager({
     } catch (err) {
       console.error('Failed to delete model:', err);
       toast.error(`Failed to delete ${displayName}`, {
-        description: err instanceof Error ? err.message : 'Delete failed',
+        description: errorMessage(err) || 'Delete failed',
         duration: 4000
       });
     } finally {
@@ -372,11 +371,11 @@ export function ParakeetModelManager({
   };
 
   if (loading) {
-    return <div className={className}><ModelListSkeleton rows={2} /></div>;
+    return <ModelListSkeleton rows={2} />;
   }
 
   if (error) {
-    return <div className={className}><ModelListError message={error} /></div>;
+    return <ModelListError message={error} />;
   }
 
   // Recommended model first, then the others in engine order.
@@ -386,7 +385,7 @@ export function ParakeetModelManager({
   ];
 
   return (
-    <div className={`space-y-3 ${className}`}>
+    <div className="space-y-3">
       {orderedModels.map(model => {
         const displayInfo = getModelDisplayInfo(model.name);
         return (

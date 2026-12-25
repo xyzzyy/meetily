@@ -1,11 +1,5 @@
-/**
- * TranscriptRecovery Component
- *
- * Modal dialog for recovering interrupted meetings from IndexedDB.
- * Displays recoverable meetings, allows preview, and enables recovery or deletion.
- */
-
 import React, { useState, useEffect } from 'react';
+import { confirm } from '@tauri-apps/plugin-dialog';
 import { formatDistanceToNow } from 'date-fns';
 import { AlertCircle, CheckCircle2, Clock, FileText, Trash2, XCircle } from 'lucide-react';
 import {
@@ -95,12 +89,15 @@ export function TranscriptRecovery({
   const handleDelete = async () => {
     if (!selectedMeetingId) return;
 
-    if (!confirm('Are you sure you want to delete this meeting? This cannot be undone.')) {
-      return;
-    }
-
-    setIsDeleting(true);
     try {
+      // Not window.confirm: Tauri replaces it with an async call, so its result is always truthy.
+      const confirmed = await confirm(
+        'Are you sure you want to delete this meeting? This cannot be undone.',
+        { title: 'Delete interrupted meeting?', kind: 'warning', okLabel: 'Delete', cancelLabel: 'Cancel' }
+      );
+      if (!confirmed) return;
+
+      setIsDeleting(true);
       await onDelete(selectedMeetingId);
       setSelectedMeetingId(null);
       setPreviewTranscripts([]);
@@ -125,7 +122,6 @@ export function TranscriptRecovery({
         </DialogHeader>
 
         <div className="flex-1 flex gap-4 px-6 pb-6 overflow-hidden">
-          {/* Meeting List */}
           <div className="w-1/3 flex flex-col">
             <h3 className="text-sm font-medium mb-2">Interrupted Meetings</h3>
             <ScrollArea className="flex-1 border rounded-lg">
@@ -169,13 +165,11 @@ export function TranscriptRecovery({
             </ScrollArea>
           </div>
 
-          {/* Preview Panel */}
           <div className="flex-1 flex flex-col">
             <h3 className="text-sm font-medium mb-2">Preview</h3>
             <div className="flex-1 border rounded-lg overflow-hidden flex flex-col">
               {selectedMeeting ? (
                 <>
-                  {/* Meeting Info */}
                   <div className="p-4 border-b bg-muted/50">
                     <h4 className="font-semibold">{selectedMeeting.title}</h4>
                     <p className="text-sm text-muted-foreground mt-1">
@@ -200,7 +194,6 @@ export function TranscriptRecovery({
                     </div>
                   </div>
 
-                  {/* Transcript Preview */}
                   <ScrollArea className="flex-1 p-4">
                     {isLoadingPreview ? (
                       <div className="flex items-center justify-center h-full text-muted-foreground">
@@ -217,22 +210,18 @@ export function TranscriptRecovery({
                           // Handle different timestamp formats
                           const getTimestamp = () => {
                             if (!transcript.timestamp) return '--:--';
-                            try {
-                              const date = new Date(transcript.timestamp);
-                              if (isNaN(date.getTime())) {
-                                // If timestamp is invalid, try audio_start_time
-                                if (transcript.audio_start_time !== undefined) {
-                                  const totalSecs = Math.floor(transcript.audio_start_time);
-                                  const mins = Math.floor(totalSecs / 60);
-                                  const secs = totalSecs % 60;
-                                  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-                                }
-                                return '--:--';
+                            const date = new Date(transcript.timestamp);
+                            if (isNaN(date.getTime())) {
+                              // If timestamp is invalid, try audio_start_time
+                              if (transcript.audio_start_time !== undefined) {
+                                const totalSecs = Math.floor(transcript.audio_start_time);
+                                const mins = Math.floor(totalSecs / 60);
+                                const secs = totalSecs % 60;
+                                return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
                               }
-                              return date.toLocaleTimeString();
-                            } catch {
                               return '--:--';
                             }
+                            return date.toLocaleTimeString();
                           };
 
                           return (

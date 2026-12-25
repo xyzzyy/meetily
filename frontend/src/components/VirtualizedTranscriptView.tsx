@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useReducer, startTransition, useEffect, useState, memo } from "react";
+import { useRef, useEffect, useState, memo } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useAutoScroll } from "@/hooks/useAutoScroll";
 import { useTranscriptStreaming } from "@/hooks/useTranscriptStreaming";
@@ -14,19 +14,12 @@ import type { DiarizationStatus } from "@/types/diarization";
 import { findTargetSegmentIndex, getTranscriptRevealOffset, targetMayBeUnloaded } from "@/lib/transcript-navigation";
 
 export interface VirtualizedTranscriptViewProps {
-    /** Transcript segments to display */
     segments: TranscriptSegmentData[];
-    /** Whether recording is in progress */
     isRecording?: boolean;
-    /** Whether recording is paused */
     isPaused?: boolean;
-    /** Whether processing/finalizing transcription */
     isProcessing?: boolean;
-    /** Whether stopping */
     isStopping?: boolean;
-    /** Enable streaming effect for latest segment */
     enableStreaming?: boolean;
-    /** Show confidence indicators */
     showConfidence?: boolean;
     /** Completely disable auto-scroll behavior (for meeting details page) */
     disableAutoScroll?: boolean;
@@ -50,7 +43,6 @@ const VIRTUALIZATION_THRESHOLD = 10;
 // Page requests a reference jump may make without the transcript growing before it settles
 const MAX_JUMP_LOAD_ATTEMPTS = 10;
 
-// Helper function to format seconds as recording-relative time [MM:SS]
 function formatRecordingTime(seconds: number | undefined): string {
     if (seconds === undefined) return '[--:--]';
 
@@ -61,24 +53,23 @@ function formatRecordingTime(seconds: number | undefined): string {
     return `[${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}]`;
 }
 
-const STOP_WORDS_RE = /\b(?:uh|um|er|ah|hmm|hm|eh|oh)\b[,\s]*/gi;
+// Only sounds that are not words in any supported language. "um" and "er" are ordinary
+// words in German, Portuguese and Dutch, and capitals such as "UH" can be a name.
+const FILLER_SOUNDS_RE = /\b(?:[Uu]h|[Hh]mm)\b[,\s]*/g;
 
-// Helper function to remove filler words and repetitions
-function cleanStopWords(text: string): string {
-    return text.replace(STOP_WORDS_RE, ' ').replace(/\s+/g, ' ').trim();
+function removeFillerSounds(text: string): string {
+    return text.replace(FILLER_SOUNDS_RE, ' ').replace(/\s+/g, ' ').trim();
 }
 
-type VisibleDiarizationStatus = Exclude<DiarizationStatus, 'none'>;
+type VisibleDiarizationStatus = Exclude<DiarizationStatus, 'none' | 'final'>;
 
 const DIARIZATION_STATUS_BADGES: Record<VisibleDiarizationStatus, { label: string; toneClassName: string }> = {
     provisional: { label: 'Provisional', toneClassName: 'bg-amber-100 dark:bg-amber-500/15 text-amber-800 dark:text-amber-200' },
-    final: { label: 'Final', toneClassName: 'bg-green-100 dark:bg-green-500/15 text-green-800 dark:text-green-200' },
     needs_review: { label: 'Needs review', toneClassName: 'bg-purple-100 dark:bg-purple-500/15 text-purple-800 dark:text-purple-200' },
     fallback_to_live: { label: 'Live fallback', toneClassName: 'bg-orange-100 dark:bg-orange-500/15 text-orange-800 dark:text-orange-200' },
     failed: { label: 'Failed', toneClassName: 'bg-destructive/15 text-destructive' },
 };
 
-// Memoized transcript segment component
 const TranscriptSegment = memo(function TranscriptSegment({
     id,
     timestamp,
@@ -112,11 +103,11 @@ const TranscriptSegment = memo(function TranscriptSegment({
     onToggle?: (id: string) => void;
     highlighted?: boolean;
 }) {
-    const displayText = cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
+    const displayText = removeFillerSounds(text) || (text.trim() === '' ? '[Silence]' : text);
     const duration = endTime !== undefined && endTime >= timestamp
         ? endTime - timestamp
         : undefined;
-    const hasConfidence = confidence !== undefined && showConfidence;
+    const hasConfidence = confidence != null && showConfidence;
     const hasTooltip = duration !== undefined || hasConfidence;
     const timestampLabel = (
         // Focusable only as a tooltip trigger, so keyboard users can open it.
@@ -227,23 +218,13 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
 }) => {
     // Create scroll ref first - shared between virtualizer and auto-scroll hook
     const scrollRef = useRef<HTMLDivElement>(null);
-    // Ref for infinite scroll trigger element
     const loadMoreTriggerRef = useRef<HTMLDivElement>(null);
 
-    // Force re-render without flushSync (avoids React warning)
-    const [, rerender] = useReducer((x: number) => x + 1, 0);
-
-    // Setup virtualizer for efficient rendering of large lists
     const virtualizer = useVirtualizer({
         count: segments.length,
         getScrollElement: () => scrollRef.current,
         estimateSize: () => 60, // Estimated height per segment
         overscan: 10, // Render extra items above/below viewport
-        onChange: () => {
-            startTransition(() => {
-                rerender();
-            });
-        },
     });
 
     // Custom hook for auto-scrolling (supports both virtualized and non-virtualized)
@@ -264,7 +245,6 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
         enableStreaming
     );
 
-    // Infinite scroll: IntersectionObserver to trigger loading more
     useEffect(() => {
         if (!onLoadMore || !hasMore || isLoadingMore || isRecording || segments.length === 0) {
             return;
@@ -308,7 +288,6 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                 const { scrollTop, scrollHeight, clientHeight } = scrollElement;
                 const scrollBottom = scrollHeight - scrollTop - clientHeight;
 
-                // Trigger load when within 200px of bottom
                 if (scrollBottom < 200 && hasMore && !isLoadingMore) {
                     onLoadMore();
                 }
@@ -320,7 +299,6 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
         return () => scrollElement.removeEventListener('scroll', handleScroll);
     }, [onLoadMore, hasMore, isLoadingMore, isRecording]);
 
-    // Use simple rendering for small lists, virtualization for large lists
     const useVirtualization = segments.length >= VIRTUALIZATION_THRESHOLD;
 
     // Jump to a transcript reference when scrollToKey changes, paging in segments if needed

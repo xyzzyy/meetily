@@ -9,6 +9,7 @@ import { NEMOTRON_SUPPORTED_LANGUAGES, COHERE_SUPPORTED_LANGUAGES, FUNASR_SUPPOR
 import { toast } from 'sonner';
 import { BetaFeatures, BetaFeatureKey, loadBetaFeatures, saveBetaFeatures } from '@/types/betaFeatures';
 import { DEFAULT_DIARIZATION_SETTINGS, type DiarizationSettings } from '@/types/diarization';
+import { useTauriEvent } from '@/hooks/useTauriEvent';
 
 export interface OllamaModel {
   name: string;
@@ -45,48 +46,41 @@ export interface NotificationSettings {
 }
 
 interface ConfigContextType {
-  // Model configuration
   modelConfig: ModelConfig;
   setModelConfig: (config: ModelConfig | ((prev: ModelConfig) => ModelConfig)) => void;
   isModelConfigLoading: boolean;
   isModelSettingsBusy: boolean;
   runModelSettingsOperation: (operation: () => Promise<void>) => Promise<boolean>;
 
-  // Transcript model configuration
   transcriptModelConfig: TranscriptModelProps;
   setTranscriptModelConfig: (config: TranscriptModelProps | ((prev: TranscriptModelProps) => TranscriptModelProps)) => void;
 
-  // Device configuration
   selectedDevices: SelectedDevices;
   setSelectedDevices: (devices: SelectedDevices) => void;
 
-  // Language preference
   selectedLanguage: string;
   setSelectedLanguage: (lang: string) => void;
 
-  // UI preferences
   showConfidenceIndicator: boolean;
   toggleConfidenceIndicator: (checked: boolean) => void;
 
-  // Beta features
   betaFeatures: BetaFeatures;
   toggleBetaFeature: (featureKey: BetaFeatureKey, enabled: boolean) => void;
 
-  // Speaker diarization settings
   diarizationSettings: DiarizationSettings;
   isLoadingDiarizationSettings: boolean;
   updateDiarizationSettings: (settings: DiarizationSettings) => Promise<void>;
 
-  // Ollama models
+  /** @deprecated Unused; kept until SettingsModal drops the dead modelSettings block. */
   models: OllamaModel[];
+  /** @deprecated Unused; kept until SettingsModal drops the dead modelSettings block. */
   modelOptions: Record<ModelConfig['provider'], string[]>;
+  /** @deprecated Unused; kept until SettingsModal drops the dead modelSettings block. */
   error: string;
 
-  // Summary configuration
   isAutoSummary: boolean;
   toggleIsAutoSummary: (checked: boolean) => void;
 
-  // Provider-specific API keys
   providerApiKeys: {
     claude: string | null;
     groq: string | null;
@@ -104,11 +98,20 @@ interface ConfigContextType {
   updateNotificationSettings: (settings: NotificationSettings) => Promise<void>;
 }
 
+const EMPTY_MODELS: OllamaModel[] = [];
+const STATIC_MODEL_OPTIONS: Record<ModelConfig['provider'], string[]> = {
+  ollama: [],
+  claude: ['claude-3-5-sonnet-latest'],
+  groq: ['llama-3.3-70b-versatile'],
+  openrouter: [],
+  openai: ['gpt-4', 'gpt-4-turbo', 'gpt-3.5-turbo'],
+  'builtin-ai': [],
+  'custom-openai': [],
+};
+
 const ConfigContext = createContext<ConfigContextType | undefined>(undefined);
 
-
 export function ConfigProvider({ children }: { children: ReactNode }) {
-  // Model configuration state
   const [modelConfig, setModelConfig] = useState<ModelConfig>({
     provider: 'ollama',
     model: 'llama3.2:latest',
@@ -119,22 +122,14 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const [isModelSettingsBusy, setIsModelSettingsBusy] = useState(false);
   const modelSettingsBusyRef = useRef(false);
 
-
-  // Transcript model configuration state
   const [transcriptModelConfig, setTranscriptModelConfig] = useState<TranscriptModelProps>({
     provider: '',
     model: '',
     apiKey: null
   });
 
-  // Provider-specific API keys (loaded once at startup)
   // Note: Gemini omitted for now - add when UI support is added
-  const [providerApiKeys, setProviderApiKeys] = useState<{
-    claude: string | null;
-    groq: string | null;
-    openai: string | null;
-    openrouter: string | null;
-  }>({
+  const [providerApiKeys, setProviderApiKeys] = useState<ConfigContextType['providerApiKeys']>({
     claude: null,
     groq: null,
     openai: null,
@@ -142,17 +137,11 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   });
   const providerApiKeyChangesRef = useRef<Record<string, { version: number; value: string | null }>>({});
 
-  // Ollama models list and error state
-  const [models, setModels] = useState<OllamaModel[]>([]);
-  const [error, setError] = useState<string>('');
-
-  // Device configuration state
   const [selectedDevices, setSelectedDevices] = useState<SelectedDevices>({
     micDevice: null,
     systemDevice: null
   });
 
-  // Language preference state
   const [selectedLanguage, setSelectedLanguage] = useState<string>(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem('primaryLanguage');
@@ -161,7 +150,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     return 'auto';
   });
 
-  // UI preferences state
   const [showConfidenceIndicator, setShowConfidenceIndicator] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem('showConfidenceIndicator');
@@ -170,7 +158,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     return true;
   });
 
-  // Summary configs
   const [isAutoSummary, setisAutoSummary] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem('isAutoSummary');
@@ -179,48 +166,27 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     return false;
   });
 
-  // Beta features state (localStorage)
   const [betaFeatures, setBetaFeatures] = useState<BetaFeatures>(() => {
     return loadBetaFeatures();
   });
 
-  // Speaker diarization settings state
   const [diarizationSettings, setDiarizationSettings] = useState<DiarizationSettings>(DEFAULT_DIARIZATION_SETTINGS);
   const savedDiarizationSettingsRef = useRef<DiarizationSettings>(DEFAULT_DIARIZATION_SETTINGS);
   const diarizationSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const diarizationSaveVersionRef = useRef(0);
   const [isLoadingDiarizationSettings, setIsLoadingDiarizationSettings] = useState(false);
 
-  // Preference settings state (lazy loaded)
   const [notificationSettings, setNotificationSettings] = useState<NotificationSettings | null>(null);
   const [storageLocations, setStorageLocations] = useState<StorageLocations | null>(null);
   const [isLoadingPreferences, setIsLoadingPreferences] = useState(false);
   const preferencesLoadedRef = useRef(false);
   const isLoadingRef = useRef(false);
 
-  // Load Ollama models (uses saved endpoint, re-runs when endpoint changes after config load)
-  useEffect(() => {
-    const loadModels = async () => {
-      try {
-        const endpoint = modelConfig.ollamaEndpoint || null;
-        const modelList = await invoke<OllamaModel[]>('get_ollama_models', { endpoint });
-        setModels(modelList);
-        setError('');
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to load Ollama models');
-        console.error('Error loading models:', err);
-      }
-    };
-    loadModels();
-  }, [modelConfig.ollamaEndpoint]);
-
-  // Load transcript configuration on mount
   useEffect(() => {
     const loadTranscriptConfig = async () => {
       try {
         const config = await configService.getTranscriptConfig();
         if (config) {
-          console.log('[ConfigContext] Loaded saved transcript config:', config.provider, config.model);
           setTranscriptModelConfig({
             provider: config.provider || '',
             model: config.model || '',
@@ -239,69 +205,48 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (selectedLanguage) {
       invoke('set_language_preference', { language: selectedLanguage })
-        .then(() => {
-          console.log('[ConfigContext] Synced language preference to Rust on startup:', selectedLanguage);
-        })
         .catch(err => {
           console.error('[ConfigContext] Failed to sync language preference to Rust on startup:', err);
         });
     }
   }, []); 
 
-  // Load model configuration on mount
   useEffect(() => {
     const fetchModelConfig = async () => {
       try {
         const data = await configService.getModelConfig();
         if (data && data.provider) {
-          // If provider is custom-openai, fetch the additional config
+          let customConfig = null;
           if (data.provider === 'custom-openai') {
             try {
-              const customConfig = await configService.getCustomOpenAIConfig();
-              if (customConfig) {
-                // Merge custom config fields into modelConfig
-                console.log('[ConfigContext] Loading custom OpenAI config:', customConfig.model);
-                const resolvedModel = customConfig.model || data.model || '';
-                setModelConfig(prev => ({
-                  ...prev,
-                  provider: data.provider,
-                  model: resolvedModel || prev.model,
-                  whisperModel: data.whisperModel || prev.whisperModel,
-                  customOpenAIEndpoint: customConfig.endpoint,
-                  customOpenAIModel: customConfig.model,
-                  customOpenAIApiKey: customConfig.apiKey,
-                  maxTokens: customConfig.maxTokens,
-                  temperature: customConfig.temperature,
-                  topP: customConfig.topP,
-                }));
-
-                // Seed per-provider model cache from DB
-                if (resolvedModel) {
-                  const map = JSON.parse(localStorage.getItem('providerModelMap') || '{}');
-                  map[data.provider] = resolvedModel;
-                  localStorage.setItem('providerModelMap', JSON.stringify(map));
-                }
-
-                return; // Early return
-              }
+              customConfig = await configService.getCustomOpenAIConfig();
             } catch (err) {
               console.error('[ConfigContext] Failed to fetch custom OpenAI config:', err);
             }
           }
 
-          // For non-custom-openai providers, just set base config
+          const resolvedModel = customConfig?.model || data.model || '';
           setModelConfig(prev => ({
             ...prev,
             provider: data.provider,
-            model: data.model || prev.model,
+            model: resolvedModel || prev.model,
             whisperModel: data.whisperModel || prev.whisperModel,
-            ollamaEndpoint: data.ollamaEndpoint,
+            ...(customConfig
+              ? {
+                customOpenAIEndpoint: customConfig.endpoint,
+                customOpenAIModel: customConfig.model,
+                customOpenAIApiKey: customConfig.apiKey,
+                maxTokens: customConfig.maxTokens,
+                temperature: customConfig.temperature,
+                topP: customConfig.topP,
+              }
+              : { ollamaEndpoint: data.ollamaEndpoint }),
           }));
 
           // Seed per-provider model cache from DB
-          if (data.model) {
+          if (resolvedModel) {
             const map = JSON.parse(localStorage.getItem('providerModelMap') || '{}');
-            map[data.provider] = data.model;
+            map[data.provider] = resolvedModel;
             localStorage.setItem('providerModelMap', JSON.stringify(map));
           }
         }
@@ -314,7 +259,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     fetchModelConfig();
   }, []);
 
-  // Load all provider API keys on mount
   useEffect(() => {
     const loadAllApiKeys = async () => {
       try {
@@ -337,7 +281,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
           });
           return next;
         });
-        console.log('[ConfigContext] Loaded provider API keys');
       } catch (error) {
         console.error('[ConfigContext] Failed to load provider API keys:', error);
       }
@@ -346,31 +289,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     loadAllApiKeys();
   }, []);
 
-  // Listen for model config updates from other components
-  useEffect(() => {
-    const setupListener = async () => {
-      const { listen } = await import('@tauri-apps/api/event');
-      const unlisten = await listen<ModelConfig>('model-config-updated', (event) => {
-        console.log('[ConfigContext] Received model-config-updated event:', event.payload.provider, event.payload.model);
-        setModelConfig(event.payload);
-
-        // Update provider-specific key when config changes
-        if (event.payload.apiKey && event.payload.provider !== 'custom-openai') {
-          updateProviderApiKey(event.payload.provider, event.payload.apiKey);
-        }
-      });
-      return unlisten;
-    };
-
-    let cleanup: (() => void) | undefined;
-    setupListener().then(fn => cleanup = fn);
-
-    return () => {
-      cleanup?.();
-    };
-  }, []);
-
-  // Load device preferences on mount
   useEffect(() => {
     const loadDevicePreferences = async () => {
       try {
@@ -380,7 +298,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
             micDevice: prefs.preferred_mic_device,
             systemDevice: prefs.preferred_system_device
           });
-          console.log('Loaded device preferences:', prefs);
         }
       } catch (error) {
         console.error('Failed to load device preferences:', error);
@@ -390,7 +307,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     loadDevicePreferences();
   }, []);
 
-  // Load speaker diarization settings on mount
   useEffect(() => {
     const loadDiarizationSettings = async () => {
       setIsLoadingDiarizationSettings(true);
@@ -410,35 +326,16 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     loadDiarizationSettings();
   }, []);
 
-  // Calculate model options based on available models
-  const modelOptions: Record<ModelConfig['provider'], string[]> = {
-    ollama: models.map(model => model.name),
-    claude: ['claude-3-5-sonnet-latest'],
-    groq: ['llama-3.3-70b-versatile'],
-    openrouter: [],
-    openai: ['gpt-4', 'gpt-4-turbo', 'gpt-3.5-turbo'],
-    'builtin-ai': [],
-    'custom-openai': [],
-  };
-
-  // Toggle confidence indicator with localStorage persistence
   const toggleConfidenceIndicator = useCallback((checked: boolean) => {
     setShowConfidenceIndicator(checked);
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('showConfidenceIndicator', checked.toString());
-    }
-    // Trigger a custom event to notify other components
-    window.dispatchEvent(new CustomEvent('confidenceIndicatorChanged', { detail: checked }));
+    localStorage.setItem('showConfidenceIndicator', checked.toString());
   }, []);
 
   const toggleIsAutoSummary = useCallback((checked: boolean) => {
     setisAutoSummary(checked);
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('isAutoSummary', checked.toString());
-    }
-  }, [])
+    localStorage.setItem('isAutoSummary', checked.toString());
+  }, []);
 
-  // Toggle beta feature with localStorage persistence
   const toggleBetaFeature = useCallback((featureKey: BetaFeatureKey, enabled: boolean) => {
     setBetaFeatures(prev => {
       const updated = { ...prev, [featureKey]: enabled };
@@ -467,13 +364,19 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  // Update individual provider API key
   const updateProviderApiKey = useCallback((provider: string, apiKey: string | null) => {
     providerApiKeyChangesRef.current[provider] = {
       version: (providerApiKeyChangesRef.current[provider]?.version ?? 0) + 1, value: apiKey,
     };
     setProviderApiKeys(prev => ({ ...prev, [provider]: apiKey }));
   }, []);
+
+  useTauriEvent<ModelConfig>('model-config-updated', (event) => {
+    setModelConfig(event.payload);
+    if (event.payload.apiKey && event.payload.provider !== 'custom-openai') {
+      updateProviderApiKey(event.payload.provider, event.payload.apiKey);
+    }
+  });
 
   const getProviderApiKeyChange = useCallback((provider: string) =>
     providerApiKeyChangesRef.current[provider] ?? { version: 0, value: null }, []);
@@ -493,33 +396,23 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  // Lazy load preference settings (only loads if not already cached)
   const loadPreferences = useCallback(async () => {
-    // If already loaded, don't reload
-    if (preferencesLoadedRef.current) {
-      return;
-    }
-
-    // If currently loading, don't start another load
-    if (isLoadingRef.current) {
+    if (preferencesLoadedRef.current || isLoadingRef.current) {
       return;
     }
 
     isLoadingRef.current = true;
     setIsLoadingPreferences(true);
     try {
-      // Load notification settings from backend
       let settings: NotificationSettings | null = null;
       try {
         settings = await invoke<NotificationSettings>('get_notification_settings');
         setNotificationSettings(settings);
       } catch (notifError) {
         console.error('[ConfigContext] Failed to load notification settings:', notifError);
-        // Use default values if notification settings fail to load
         setNotificationSettings(null);
       }
 
-      // Load storage locations
       const [dbDir, modelsDir, recordingsDir] = await Promise.all([
         invoke<string>('get_database_directory'),
         invoke<string>('whisper_get_models_directory'),
@@ -532,7 +425,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
         recordings: recordingsDir
       });
 
-      // Mark as loaded
       preferencesLoadedRef.current = true;
     } catch (error) {
       console.error('[ConfigContext] Failed to load preferences:', error);
@@ -542,23 +434,14 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  // Update notification settings
   const updateNotificationSettings = useCallback(async (settings: NotificationSettings) => {
-    try {
-      await invoke('set_notification_settings', { settings });
-      setNotificationSettings(settings);
-    } catch (error) {
-      console.error('[ConfigContext] Failed to update notification settings:', error);
-      throw error; // Re-throw so component can handle error
-    }
+    await invoke('set_notification_settings', { settings });
+    setNotificationSettings(settings);
   }, []);
 
-  // Wrapper for setSelectedLanguage that persists to localStorage and syncs to Rust
   const handleSetSelectedLanguage = useCallback((lang: string) => {
     setSelectedLanguage(lang);
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('primaryLanguage', lang);
-    }
+    localStorage.setItem('primaryLanguage', lang);
     // Sync with Rust in-memory state for live recording
     invoke('set_language_preference', { language: lang }).catch(err =>
       console.error('Failed to sync language preference to Rust:', err)
@@ -609,9 +492,9 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     diarizationSettings,
     isLoadingDiarizationSettings,
     updateDiarizationSettings,
-    models,
-    modelOptions,
-    error,
+    models: EMPTY_MODELS,
+    modelOptions: STATIC_MODEL_OPTIONS,
+    error: '',
     notificationSettings,
     storageLocations,
     isLoadingPreferences,
@@ -638,9 +521,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     diarizationSettings,
     isLoadingDiarizationSettings,
     updateDiarizationSettings,
-    models,
-    modelOptions,
-    error,
     notificationSettings,
     storageLocations,
     isLoadingPreferences,

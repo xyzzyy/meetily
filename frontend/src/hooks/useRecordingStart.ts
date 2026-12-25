@@ -21,23 +21,12 @@ const isTranscriptionRuntimeStartError = (error: unknown) =>
 
 interface UseRecordingStartReturn {
   handleRecordingStart: () => Promise<void>;
-  isAutoStarting: boolean;
 }
 
 interface TranscriptConfig {
   provider?: string;
 }
 
-/**
- * Custom hook for managing recording start lifecycle.
- * Handles both manual start (button click) and auto-start (from sidebar navigation).
- *
- * Features:
- * - Meeting title generation (format: Meeting DD_MM_YY_HH_MM_SS)
- * - Transcript clearing on start
- * - Recording notification display
- * - Auto-start from sidebar via sessionStorage flag
- */
 export function useRecordingStart(
   isRecording: boolean,
   setIsRecording: (value: boolean) => void,
@@ -54,7 +43,6 @@ export function useRecordingStart(
   const { selectedDevices } = useConfig();
   const { setStatus } = useRecordingState();
 
-  // Generate meeting title with timestamp
   const generateMeetingTitle = useCallback(() => {
     const now = new Date();
     const day = String(now.getDate()).padStart(2, '0');
@@ -102,7 +90,6 @@ export function useRecordingStart(
     }
   }, [getTranscriptionProvider]);
 
-  // Check download status for the selected local transcription provider.
   const checkIfModelDownloading = useCallback(async (): Promise<boolean> => {
     try {
       const provider = await getTranscriptionProvider();
@@ -117,64 +104,41 @@ export function useRecordingStart(
     }
   }, [getTranscriptionProvider]);
 
-  // The Rust recording command validates the same provider again before capture.
-  const checkModelReady = checkTranscriptionModelReady;
-
-  // Handle manual recording start (from button click)
-  const handleRecordingStart = useCallback(async () => {
-    if (isStartingRef.current) {
-      console.log('handleRecordingStart ignored - start already in progress');
+  const startRecordingSession = useCallback(async (manual: boolean) => {
+    const modelReady = await checkTranscriptionModelReady();
+    if (!modelReady) {
+      const isDownloading = await checkIfModelDownloading();
+      if (isDownloading) {
+        toast.info('Model download in progress', {
+          description: 'Please wait for the transcription model to finish downloading before recording.',
+          duration: 5000,
+        });
+      } else {
+        toast.error('Transcription model not ready', {
+          description: 'Please download a transcription model before recording.',
+          duration: 5000,
+        });
+        showModal?.('modelSelector', 'Transcription model setup required');
+      }
+      setStatus(RecordingStatus.IDLE);
       return;
     }
-    isStartingRef.current = true;
+
+    const title = generateMeetingTitle();
+    if (manual) setMeetingTitle(title);
+
     try {
-      console.log('handleRecordingStart called - checking selected transcription model status');
-
-      // Check the selected transcription model before starting.
-      const modelReady = await checkModelReady();
-      if (!modelReady) {
-        const isDownloading = await checkIfModelDownloading();
-        if (isDownloading) {
-          toast.info('Model download in progress', {
-            description: 'Please wait for the transcription model to finish downloading before recording.',
-            duration: 5000,
-          });
-        } else {
-          toast.error('Transcription model not ready', {
-            description: 'Please download a transcription model before recording.',
-            duration: 5000,
-          });
-          showModal?.('modelSelector', 'Transcription model setup required');
-        }
-        setStatus(RecordingStatus.IDLE);
-        return;
-      }
-
-      console.log('Selected transcription model ready - setting up meeting title and state');
-
-      const randomTitle = generateMeetingTitle();
-      setMeetingTitle(randomTitle);
-
-      // Set STARTING status before initiating backend recording
-      setStatus(RecordingStatus.STARTING, 'Initializing recording...');
-
-      // Start the actual backend recording
-      console.log('Starting backend recording with meeting:', randomTitle);
+      setStatus(RecordingStatus.STARTING);
       await recordingService.startRecordingWithDevices(
         selectedDevices?.micDevice || null,
         selectedDevices?.systemDevice || null,
-        randomTitle
+        title
       );
-      console.log('Backend recording started successfully');
 
-      // Update state after successful backend start
-      // Note: RECORDING status will be set by RecordingStateContext event listener
-      console.log('Setting isRecordingState to true');
-      setIsRecording(true); // This will also update the sidebar via the useEffect
-      clearTranscripts(); // Clear previous transcripts when starting new recording
+      if (!manual) setMeetingTitle(title);
+      setIsRecording(true);
+      clearTranscripts();
       setIsMeetingActive(true);
-
-      // Show recording notification if enabled
       await showRecordingNotification();
     } catch (error) {
       console.error('Failed to start recording:', error);
@@ -191,214 +155,71 @@ export function useRecordingStart(
       }
 
       const isRuntimeError = isTranscriptionRuntimeStartError(error);
-      if (errorMsg.includes('Recording start timed out')) {
+      if (manual && errorMsg.includes('Recording start timed out')) {
         toast.error('Recording start timed out — please try again');
       }
 
-      setStatus(RecordingStatus.ERROR, isRuntimeError
-        ? TRANSCRIPTION_RUNTIME_USER_MESSAGE
-        : errorMsg);
-      setIsRecording(false); // Reset state on error
-      if (isRuntimeError) return;
-      // Re-throw so RecordingControls can handle device-specific errors
-      throw error;
+      setStatus(RecordingStatus.ERROR);
+      if (isRuntimeError) {
+        toast.error(TRANSCRIPTION_RUNTIME_USER_MESSAGE, { duration: 8000 });
+      }
+      if (manual) {
+        setIsRecording(false);
+        if (isRuntimeError) return;
+        // Re-throw so RecordingControls can handle device-specific errors
+        throw error;
+      }
+      if (!isRuntimeError) {
+        alert(`Failed to start recording.\n\n${errorMsg}`);
+      }
+    }
+  }, [
+    checkTranscriptionModelReady,
+    checkIfModelDownloading,
+    showModal,
+    setStatus,
+    generateMeetingTitle,
+    setMeetingTitle,
+    selectedDevices,
+    setIsRecording,
+    clearTranscripts,
+    setIsMeetingActive,
+  ]);
+
+  const handleRecordingStart = useCallback(async () => {
+    if (isStartingRef.current) return;
+    isStartingRef.current = true;
+    try {
+      await startRecordingSession(true);
     } finally {
       isStartingRef.current = false;
     }
-  }, [generateMeetingTitle, setMeetingTitle, setIsRecording, clearTranscripts, setIsMeetingActive, checkModelReady, checkIfModelDownloading, selectedDevices, showModal, setStatus]);
+  }, [startRecordingSession]);
 
-  // Check for autoStartRecording flag and start recording automatically
   useEffect(() => {
-    const checkAutoStartRecording = async () => {
-      if (typeof window !== 'undefined') {
-        const shouldAutoStart = sessionStorage.getItem('autoStartRecording');
-        if (shouldAutoStart === 'true' && !isRecording && !isAutoStarting) {
-          console.log('Auto-starting recording from navigation...');
-          setIsAutoStarting(true);
-          sessionStorage.removeItem('autoStartRecording'); // Clear the flag
+    if (typeof window === 'undefined') return;
+    const shouldAutoStart = sessionStorage.getItem('autoStartRecording');
+    if (shouldAutoStart !== 'true' || isRecording || isAutoStarting) return;
 
-          // Check the selected transcription model before starting.
-          const modelReady = await checkModelReady();
-          if (!modelReady) {
-            const isDownloading = await checkIfModelDownloading();
-            if (isDownloading) {
-              toast.info('Model download in progress', {
-                description: 'Please wait for the transcription model to finish downloading before recording.',
-                duration: 5000,
-              });
-            } else {
-              toast.error('Transcription model not ready', {
-                description: 'Please download a transcription model before recording.',
-                duration: 5000,
-              });
-              showModal?.('modelSelector', 'Transcription model setup required');
-            }
-            setStatus(RecordingStatus.IDLE);
-            setIsAutoStarting(false);
-            return;
-          }
+    sessionStorage.removeItem('autoStartRecording');
+    setIsAutoStarting(true);
+    void startRecordingSession(false).finally(() => setIsAutoStarting(false));
+  }, [isRecording, isAutoStarting, startRecordingSession]);
 
-          // Start the actual backend recording
-          try {
-            // Generate meeting title
-            const generatedMeetingTitle = generateMeetingTitle();
-
-            // Set STARTING status before initiating backend recording
-            setStatus(RecordingStatus.STARTING, 'Initializing recording...');
-
-            console.log('Auto-starting backend recording with meeting:', generatedMeetingTitle);
-            const result = await recordingService.startRecordingWithDevices(
-              selectedDevices?.micDevice || null,
-              selectedDevices?.systemDevice || null,
-              generatedMeetingTitle
-            );
-            console.log('Auto-start backend recording result:', result);
-
-            // Update UI state after successful backend start
-            // Note: RECORDING status will be set by RecordingStateContext event listener
-            setMeetingTitle(generatedMeetingTitle);
-            setIsRecording(true);
-            clearTranscripts();
-            setIsMeetingActive(true);
-
-            // Show recording notification if enabled
-            await showRecordingNotification();
-          } catch (error) {
-            console.error('Failed to auto-start recording:', error);
-            const errorMsg = error instanceof Error ? error.message : String(error);
-            if (errorMsg.includes('already in progress')) {
-              // Benign race — another start won and is live; skip ERROR/alert.
-              setStatus(RecordingStatus.RECORDING);
-            } else {
-              const isRuntimeError = isTranscriptionRuntimeStartError(error);
-              setStatus(RecordingStatus.ERROR, isRuntimeError
-                ? TRANSCRIPTION_RUNTIME_USER_MESSAGE
-                : errorMsg);
-              if (!isRuntimeError) {
-                alert(`Failed to start recording.\n\n${errorMsg}`);
-              }
-            }
-          } finally {
-            setIsAutoStarting(false);
-          }
-        }
-      }
-    };
-
-    checkAutoStartRecording();
-  }, [
-    isRecording,
-    isAutoStarting,
-    selectedDevices,
-    generateMeetingTitle,
-    setMeetingTitle,
-    setIsRecording,
-    clearTranscripts,
-    setIsMeetingActive,
-    checkModelReady,
-    checkIfModelDownloading,
-    showModal,
-    setStatus,
-  ]);
-
-  // Listen for direct recording trigger from sidebar when already on home page
   useEffect(() => {
-    const handleDirectStart = async () => {
-      if (isRecording || isAutoStarting) {
-        console.log('Recording already in progress, ignoring direct start event');
-        return;
-      }
-
-      console.log('Direct start from sidebar - checking selected transcription model status');
+    const handleDirectStart = () => {
+      if (isRecording || isAutoStarting) return;
       setIsAutoStarting(true);
-
-      // Check the selected transcription model before starting.
-      const modelReady = await checkModelReady();
-      if (!modelReady) {
-        const isDownloading = await checkIfModelDownloading();
-        if (isDownloading) {
-          toast.info('Model download in progress', {
-            description: 'Please wait for the transcription model to finish downloading before recording.',
-            duration: 5000,
-          });
-        } else {
-          toast.error('Transcription model not ready', {
-            description: 'Please download a transcription model before recording.',
-            duration: 5000,
-          });
-          showModal?.('modelSelector', 'Transcription model setup required');
-        }
-        setStatus(RecordingStatus.IDLE);
-        setIsAutoStarting(false);
-        return;
-      }
-
-      try {
-        // Generate meeting title
-        const generatedMeetingTitle = generateMeetingTitle();
-
-        // Set STARTING status before initiating backend recording
-        setStatus(RecordingStatus.STARTING, 'Initializing recording...');
-
-        console.log('Starting backend recording with meeting:', generatedMeetingTitle);
-        const result = await recordingService.startRecordingWithDevices(
-          selectedDevices?.micDevice || null,
-          selectedDevices?.systemDevice || null,
-          generatedMeetingTitle
-        );
-        console.log('Backend recording result:', result);
-
-        // Update UI state after successful backend start
-        // Note: RECORDING status will be set by RecordingStateContext event listener
-        setMeetingTitle(generatedMeetingTitle);
-        setIsRecording(true);
-        clearTranscripts();
-        setIsMeetingActive(true);
-
-        // Show recording notification if enabled
-        await showRecordingNotification();
-      } catch (error) {
-        console.error('Failed to start recording from sidebar:', error);
-        const errorMsg = error instanceof Error ? error.message : String(error);
-        if (errorMsg.includes('already in progress')) {
-          // Benign race — another start won and is live; skip ERROR/alert.
-          setStatus(RecordingStatus.RECORDING);
-        } else {
-          const isRuntimeError = isTranscriptionRuntimeStartError(error);
-          setStatus(RecordingStatus.ERROR, isRuntimeError
-            ? TRANSCRIPTION_RUNTIME_USER_MESSAGE
-            : errorMsg);
-          if (!isRuntimeError) {
-            alert(`Failed to start recording.\n\n${errorMsg}`);
-          }
-        }
-      } finally {
-        setIsAutoStarting(false);
-      }
+      void startRecordingSession(false).finally(() => setIsAutoStarting(false));
     };
 
     window.addEventListener('start-recording-from-sidebar', handleDirectStart);
-
     return () => {
       window.removeEventListener('start-recording-from-sidebar', handleDirectStart);
     };
-  }, [
-    isRecording,
-    isAutoStarting,
-    selectedDevices,
-    generateMeetingTitle,
-    setMeetingTitle,
-    setIsRecording,
-    clearTranscripts,
-    setIsMeetingActive,
-    checkModelReady,
-    checkIfModelDownloading,
-    showModal,
-    setStatus,
-  ]);
+  }, [isRecording, isAutoStarting, startRecordingSession]);
 
   return {
     handleRecordingStart,
-    isAutoStarting,
   };
 }

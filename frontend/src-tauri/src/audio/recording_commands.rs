@@ -353,11 +353,6 @@ const TRANSCRIPTION_RUNTIME_START_ERROR_CODE: &str =
     "TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED";
 const TRANSCRIPTION_RUNTIME_USER_MESSAGE: &str = "Speech recognition could not initialize. Restart Meetily. If the problem continues, repair or reinstall the app.";
 
-#[derive(Debug, Deserialize)]
-pub struct RecordingArgs {
-    pub save_path: String,
-}
-
 fn map_recording_start_error<R: Runtime>(
     app: &AppHandle<R>,
     error: RecordingStartError,
@@ -1000,7 +995,6 @@ fn recording_stop_errors(outcome: RecordingStopOutcome) -> (Option<String>, bool
 /// may trigger frontend post-processing.
 pub async fn stop_recording<R: Runtime>(
     app: AppHandle<R>,
-    _args: RecordingArgs,
 ) -> Result<StopOutcome, String> {
     stop_recording_session(app, None, None, None).await
 }
@@ -1008,7 +1002,6 @@ pub async fn stop_recording<R: Runtime>(
 /// Tray stops dispatch their completion while the owning save token is in scope.
 pub(crate) async fn stop_recording_from_tray<R: Runtime>(
     app: AppHandle<R>,
-    _args: RecordingArgs,
 ) -> Result<StopOutcome, String> {
     stop_recording_session(app, None, None, Some(true)).await
 }
@@ -1157,7 +1150,7 @@ async fn stop_recording_session<R: Runtime>(
 
     let config = match tokio::time::timeout(
         tokio::time::Duration::from_secs(30), // 30 seconds max for DB operation
-        crate::api::api::api_get_transcript_config(app.clone(), app.clone().state(), None),
+        crate::api::api::api_get_transcript_config(app.state()),
     )
     .await
     {

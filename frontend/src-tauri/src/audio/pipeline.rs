@@ -795,7 +795,10 @@ impl AudioCapture {
         {
             warn!("🔌 Device disconnect detected for: {}", self.device.name);
             AudioError::DeviceDisconnected
-        } else if error_str.contains("permission") || error_str.contains("access denied") {
+        } else if error_str.contains("permission")
+            || error_str.contains("access denied")
+            || error_str.contains("access is denied")
+        {
             AudioError::PermissionDenied
         } else if error_str.contains("channel closed") {
             AudioError::ChannelClosed

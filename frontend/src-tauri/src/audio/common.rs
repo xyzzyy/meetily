@@ -151,7 +151,7 @@ pub(crate) async fn get_or_init_funasr<R: tauri::Runtime>(
     let selected = match requested_model {
         Some(model) => model.to_string(),
         None => configured_funasr_model(
-            crate::api::api::api_get_transcript_config(app.clone(), app.state(), None).await,
+            crate::api::api::api_get_transcript_config(app.state()).await,
         )
         .map_err(anyhow::Error::msg)?,
     };

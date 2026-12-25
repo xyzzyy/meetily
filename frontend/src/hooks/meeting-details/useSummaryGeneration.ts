@@ -54,7 +54,39 @@ async function resolveSummaryLanguage(
   }
 }
 
+export function formatMmSs(seconds: number): string {
+  const totalSecs = Math.floor(seconds);
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+}
+
+export async function fetchAllTranscripts(meetingId: string): Promise<Transcript[]> {
+  const firstPage = await invokeTauri('api_get_meeting_transcripts', {
+    meetingId,
+    limit: 1,
+    offset: 0,
+  }) as { transcripts: Transcript[]; total_count: number; has_more: boolean };
+
+  if (firstPage.total_count === 0) {
+    return [];
+  }
+
+  const allData = await invokeTauri('api_get_meeting_transcripts', {
+    meetingId,
+    limit: firstPage.total_count,
+    offset: 0,
+  }) as { transcripts: Transcript[]; total_count: number; has_more: boolean };
+
+  return allData.transcripts;
+}
+
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
+
+const SUMMARY_STATUS_MESSAGES: Partial<Record<SummaryStatus, string>> = {
+  completed: 'Summary completed',
+  error: 'Error generating summary',
+};
 
 function restoredSummaryStatus(response?: SummaryProcessResponse | null): SummaryStatus {
   if (!response) return 'idle';
@@ -71,7 +103,8 @@ interface UseSummaryGenerationProps {
     id: string;
     created_at: string;
   };
-  transcripts: Transcript[];
+  /** @deprecated Unused; kept until page-content.tsx and tests stop passing it. */
+  transcripts?: Transcript[];
   modelConfig: ModelConfig;
   isModelConfigLoading: boolean;
   selectedTemplate: string;
@@ -85,7 +118,6 @@ interface UseSummaryGenerationProps {
 export function useSummaryGeneration({
   initialSummary,
   meeting,
-  transcripts,
   modelConfig,
   isModelConfigLoading,
   selectedTemplate,
@@ -103,35 +135,27 @@ export function useSummaryGeneration({
       : null,
   );
   const mountedRef = useRef(true);
-  const visibleMeetingIdRef = useRef(meeting.id);
-  visibleMeetingIdRef.current = meeting.id;
   const generationIdRef = useRef(0);
   const activeProcessIdRef = useRef<string | null>(null);
   const { startSummaryPolling, stopSummaryPolling } = useSidebar();
 
-  const getSummaryStatusMessage = useCallback((status: SummaryStatus) => {
-    switch (status) {
-      case 'processing':
-        return 'Processing transcript...';
-      case 'summarizing':
-        return 'Generating summary...';
-      case 'regenerating':
-        return 'Regenerating summary...';
-      case 'completed':
-        return 'Summary completed';
-      case 'error':
-        return 'Error generating summary';
-      default:
-        return '';
-    }
-  }, []);
+  const isStale = useCallback(
+    (generationId: number) => !mountedRef.current || generationId !== generationIdRef.current,
+    [],
+  );
+
+  // Kept until SummaryPanel and page-content.tsx inline the two displayed strings.
+  const getSummaryStatusMessage = useCallback(
+    (status: SummaryStatus) => SUMMARY_STATUS_MESSAGES[status] ?? '',
+    [],
+  );
 
   const failGeneration = useCallback((
     generationId: number,
     isRegeneration: boolean,
     message: string,
   ) => {
-    if (!mountedRef.current || visibleMeetingIdRef.current !== meeting.id || generationId !== generationIdRef.current) {
+    if (isStale(generationId)) {
       return;
     }
     activeProcessIdRef.current = null;
@@ -140,14 +164,14 @@ export function useSummaryGeneration({
     toast.error(`Failed to ${isRegeneration ? 'regenerate' : 'generate'} summary`, {
       description: message,
     });
-  }, [meeting.id]);
+  }, [isStale]);
 
   const handlePollingResult = useCallback(async (
     pollingResult: SummaryProcessResponse,
     generationId: number,
     isRegeneration: boolean,
   ) => {
-    if (!mountedRef.current || visibleMeetingIdRef.current !== meeting.id || generationId !== generationIdRef.current) {
+    if (isStale(generationId)) {
       return;
     }
     if (pollingResult.status === 'cancelled') {
@@ -162,7 +186,7 @@ export function useSummaryGeneration({
           'Summary generation was cancelled, but the saved summary could not be reloaded. Please reopen this meeting.');
         return;
       }
-      if (!mountedRef.current || visibleMeetingIdRef.current !== meeting.id || generationId !== generationIdRef.current) {
+      if (isStale(generationId)) {
         return;
       }
       const restoredSummary = parseSummaryContent(existing.data);
@@ -188,7 +212,7 @@ export function useSummaryGeneration({
             `${errorMessage}. The saved summary could not be reloaded. Please reopen this meeting.`);
           return;
         }
-        if (!mountedRef.current || visibleMeetingIdRef.current !== meeting.id || generationId !== generationIdRef.current) {
+        if (isStale(generationId)) {
           return;
         }
         const restoredSummary = parseSummaryContent(existing.data);
@@ -239,7 +263,7 @@ export function useSummaryGeneration({
         await onMeetingUpdated();
       }
     }
-  }, [failGeneration, meeting.id, onMeetingUpdated, setAiSummary, updateMeetingTitle]);
+  }, [failGeneration, isStale, meeting.id, onMeetingUpdated, setAiSummary, updateMeetingTitle]);
 
   // Keep polling attached across ordinary rerenders without retaining stale view callbacks.
   const pollingResultRef = useRef(handlePollingResult);
@@ -276,7 +300,7 @@ export function useSummaryGeneration({
   const requestPendingRef = useRef(false);
   const confirmationPendingRef = useRef(false);
   const confirmReplacement = useCallback(async () => {
-    if (!mountedRef.current || visibleMeetingIdRef.current !== meeting.id) return false;
+    if (!mountedRef.current) return false;
     if (!isSummaryDirtyRef.current) return true;
     if (confirmationPendingRef.current) return false;
     confirmationPendingRef.current = true;
@@ -285,14 +309,14 @@ export function useSummaryGeneration({
         'This will replace your unsaved summary edits. Cancel and save them first, or continue.',
         { title: 'Replace unsaved summary edits?', kind: 'warning', okLabel: 'Replace edits', cancelLabel: 'Cancel' },
       );
-      return accepted && mountedRef.current && visibleMeetingIdRef.current === meeting.id;
+      return accepted && mountedRef.current;
     } catch (error) {
       toast.error('Could not confirm replacement. Your edits were kept.');
       return false;
     } finally {
       confirmationPendingRef.current = false;
     }
-  }, [meeting.id]);
+  }, []);
 
   const processSummary = useCallback(async ({
     transcriptText,
@@ -301,7 +325,7 @@ export function useSummaryGeneration({
     isRegeneration = false,
   }: {
     transcriptText: string;
-    transcriptTexts?: string[];
+    transcriptTexts: string[];
     customPrompt?: string;
     isRegeneration?: boolean;
   }) => {
@@ -323,11 +347,8 @@ export function useSummaryGeneration({
         duration: 3000,
       });
 
-      const summaryLanguage = await resolveSummaryLanguage(
-        meeting.id,
-        transcriptTexts?.length ? transcriptTexts : [transcriptText],
-      );
-      if (!mountedRef.current || visibleMeetingIdRef.current !== meeting.id || generationId !== generationIdRef.current) {
+      const summaryLanguage = await resolveSummaryLanguage(meeting.id, transcriptTexts);
+      if (isStale(generationId)) {
         return;
       }
 
@@ -336,14 +357,12 @@ export function useSummaryGeneration({
         model: modelConfig.provider,
         modelName: modelConfig.model,
         meetingId: meeting.id,
-        chunkSize: 40000,
-        overlap: 1000,
         customPrompt,
         templateId: selectedTemplate,
         summaryLanguage,
       });
       const processId = result.process_id;
-      if (!mountedRef.current || visibleMeetingIdRef.current !== meeting.id) return;
+      if (!mountedRef.current) return;
       if (generationId !== generationIdRef.current) {
         await invokeTauri('api_cancel_summary', { meetingId: meeting.id, processId }).catch(() => {});
         return;
@@ -353,69 +372,31 @@ export function useSummaryGeneration({
       startSummaryPolling(meeting.id, processId, result =>
         pollingResultRef.current(result, generationId, isRegeneration));
     } catch (error) {
-      failGeneration(generationId, isRegeneration, error instanceof Error ? error.message : 'Summary generation failed.');
+      console.error('Failed to start summary generation:', error);
+      const message = error instanceof Error
+        ? error.message
+        : typeof error === 'string' && error
+          ? error
+          : 'Summary generation failed.';
+      failGeneration(generationId, isRegeneration, message);
     }
   }, [
     confirmReplacement,
     failGeneration,
+    isStale,
     meeting.id,
     modelConfig,
-    onMeetingUpdated,
     selectedTemplate,
-    setAiSummary,
     startSummaryPolling,
-    updateMeetingTitle,
   ]);
 
-  // Helper function to fetch ALL transcripts for summary generation
-  const fetchAllTranscripts = useCallback(async (meetingId: string): Promise<Transcript[]> => {
-    try {
-      console.log('📊 Fetching all transcripts for meeting:', meetingId);
-
-      // First, get total count by fetching first page
-      const firstPage = await invokeTauri('api_get_meeting_transcripts', {
-        meetingId,
-        limit: 1,
-        offset: 0,
-      }) as { transcripts: Transcript[]; total_count: number; has_more: boolean };
-
-      const totalCount = firstPage.total_count;
-      console.log(`📊 Total transcripts in database: ${totalCount}`);
-
-      if (totalCount === 0) {
-        return [];
-      }
-
-      // Fetch all transcripts in one call
-      const allData = await invokeTauri('api_get_meeting_transcripts', {
-        meetingId,
-        limit: totalCount,
-        offset: 0,
-      }) as { transcripts: Transcript[]; total_count: number; has_more: boolean };
-
-      console.log(`✅ Fetched ${allData.transcripts.length} transcripts from database`);
-      return allData.transcripts;
-    } catch (error) {
-      console.error('❌ Error fetching all transcripts:', error);
-      toast.error('Failed to fetch transcripts for summary generation');
-      return [];
-    }
-  }, []);
-
   const buildSummaryTranscriptPayload = useCallback((allTranscripts: Transcript[]) => {
-    const formatTime = (seconds: number): string => {
-      const totalSecs = Math.floor(seconds);
-      const mins = Math.floor(totalSecs / 60);
-      const secs = totalSecs % 60;
-      return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-    };
-
     const formattedLines = allTranscripts.map(t => {
       // Legacy rows have no recording-relative time (null from the database). Omit the prefix so the
       // summary cannot cite a wall-clock or zero time as a transcript reference.
       const start = Number.isFinite(t.audio_start_time) ? t.audio_start_time as number : null;
       const end = Number.isFinite(t.audio_end_time) ? t.audio_end_time as number : start;
-      const timestamp = start === null ? '' : `[${formatTime(start)}–${formatTime(end as number)}] `;
+      const timestamp = start === null ? '' : `[${formatMmSs(start)}–${formatMmSs(end as number)}] `;
       const canTrustSpeaker = t.diarization_status === 'final' || t.diarization_method === 'manual';
       const speaker = canTrustSpeaker
         ? (t.is_overlap ? 'Multiple speakers' : t.speaker_label?.trim())
@@ -436,6 +417,30 @@ export function useSummaryGeneration({
     toast.error(message);
   }, []);
 
+  const loadTranscriptsOrFail = useCallback(async (isRegeneration: boolean) => {
+    try {
+      const allTranscripts = await fetchAllTranscripts(meeting.id);
+      if (!allTranscripts.length) {
+        if (isRegeneration) {
+          toast.error('No transcripts available for summary regeneration');
+        } else {
+          showPreflightError('No transcripts available for summary');
+        }
+        return null;
+      }
+      return allTranscripts;
+    } catch (error) {
+      console.error('Error fetching all transcripts:', error);
+      const message = 'Failed to fetch transcripts for summary generation';
+      if (isRegeneration) {
+        toast.error(message);
+      } else {
+        showPreflightError(message);
+      }
+      return null;
+    }
+  }, [meeting.id, showPreflightError]);
+
   const handleGenerateSummary = useCallback(async (customPrompt: string = '') => {
     if (requestPendingRef.current) return;
     requestPendingRef.current = true;
@@ -444,11 +449,8 @@ export function useSummaryGeneration({
         toast.info('Loading model configuration, please wait...');
         return;
       }
-      const allTranscripts = await fetchAllTranscripts(meeting.id);
-      if (!allTranscripts.length) {
-        showPreflightError('No transcripts available for summary');
-        return;
-      }
+      const allTranscripts = await loadTranscriptsOrFail(false);
+      if (!allTranscripts) return;
 
       try {
         if (modelConfig.provider === 'ollama') {
@@ -491,50 +493,47 @@ export function useSummaryGeneration({
     }
   }, [
     buildSummaryTranscriptPayload,
-    fetchAllTranscripts,
     isModelConfigLoading,
-    meeting.id,
+    loadTranscriptsOrFail,
     modelConfig,
     onOpenModelSettings,
     processSummary,
     showPreflightError,
   ]);
 
-  // Public API: Regenerate summary from the current saved transcript
+  // Kept until page-content.tsx and summary-generation tests switch to handleGenerateSummary.
   const handleRegenerateSummary = useCallback(async () => {
     if (requestPendingRef.current) return;
     requestPendingRef.current = true;
     try {
-      const allTranscripts = await fetchAllTranscripts(meeting.id);
-
-      if (!allTranscripts.length) {
-        console.error('No transcripts available for regeneration');
-        toast.error('No transcripts available for summary regeneration');
-        return;
-      }
+      const allTranscripts = await loadTranscriptsOrFail(true);
+      if (!allTranscripts) return;
 
       await processSummary({
         ...buildSummaryTranscriptPayload(allTranscripts),
-        isRegeneration: true
+        isRegeneration: true,
       });
     } finally {
       requestPendingRef.current = false;
     }
-  }, [meeting.id, fetchAllTranscripts, buildSummaryTranscriptPayload, processSummary]);
+  }, [loadTranscriptsOrFail, buildSummaryTranscriptPayload, processSummary]);
 
-  // Public API: Stop ongoing summary generation
+  const resetToIdleAndNotify = useCallback(() => {
+    generationIdRef.current += 1;
+    activeProcessIdRef.current = null;
+    setSummaryStatus('idle');
+    setSummaryError(null);
+    toast.info('Summary generation stopped', {
+      description: 'You can generate a new summary anytime',
+      duration: 3000,
+    });
+  }, []);
+
   const handleStopGeneration = useCallback(async () => {
     const generationId = generationIdRef.current;
     const processId = activeProcessIdRef.current;
     if (!processId) {
-      generationIdRef.current += 1;
-      activeProcessIdRef.current = null;
-      setSummaryStatus('idle');
-      setSummaryError(null);
-      toast.info('Summary generation stopped', {
-        description: 'You can generate a new summary anytime',
-        duration: 3000,
-      });
+      resetToIdleAndNotify();
       return;
     }
 
@@ -543,19 +542,12 @@ export function useSummaryGeneration({
         meetingId: meeting.id,
         processId,
       });
-      if (!mountedRef.current || visibleMeetingIdRef.current !== meeting.id || generationId !== generationIdRef.current) {
+      if (isStale(generationId)) {
         return;
       }
       if (result.cancelled) {
-        generationIdRef.current += 1;
-        activeProcessIdRef.current = null;
         stopSummaryPolling(meeting.id, processId);
-        setSummaryStatus('idle');
-        setSummaryError(null);
-        toast.info('Summary generation stopped', {
-          description: 'You can generate a new summary anytime',
-          duration: 3000,
-        });
+        resetToIdleAndNotify();
       } else if (activeProcessIdRef.current === processId) {
         toast.info('Summary is already finishing', {
           description: 'Waiting for the latest result.',
@@ -572,7 +564,7 @@ export function useSummaryGeneration({
         });
       }
     }
-  }, [meeting.id, stopSummaryPolling]);
+  }, [isStale, meeting.id, resetToIdleAndNotify, stopSummaryPolling]);
 
   return {
     summaryStatus,

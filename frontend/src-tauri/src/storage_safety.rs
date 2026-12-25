@@ -65,19 +65,6 @@ pub(crate) fn validate_branch_directory(path: &Path) -> Result<(), String> {
     reject_symlink(path)
 }
 
-fn legacy_and_branch_dirs(branch_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let parent = branch_dir.parent().ok_or_else(|| {
-        format!(
-            "Meetily Branch storage has no parent directory: {}",
-            branch_dir.display()
-        )
-    })?;
-    Ok((
-        parent.join(LEGACY_SPEAKER_TEST_IDENTIFIER),
-        parent.join(BRANCH_IDENTIFIER),
-    ))
-}
-
 /// Adopt the previous isolated test installation without copying its model
 /// cache. The official directory is neither resolved nor inspected here.
 pub fn adopt_legacy_speaker_test_installation<R: Runtime>(
@@ -87,30 +74,30 @@ pub fn adopt_legacy_speaker_test_installation<R: Runtime>(
     adopt_legacy_installation(&resolved_branch_dir)
 }
 
-fn adopt_legacy_installation(resolved_branch_dir: &Path) -> Result<PathBuf, String> {
-    validate_branch_directory(resolved_branch_dir)?;
-    let (legacy_dir, branch_dir) = legacy_and_branch_dirs(resolved_branch_dir)?;
+fn adopt_legacy_installation(branch_dir: &Path) -> Result<PathBuf, String> {
+    validate_branch_directory(branch_dir)?;
+    let legacy_dir = branch_dir.with_file_name(LEGACY_SPEAKER_TEST_IDENTIFIER);
     reject_symlink(&legacy_dir)?;
     let legacy_exists = legacy_dir.exists();
     let branch_exists = branch_dir.exists();
 
     match (legacy_exists, branch_exists) {
         (true, false) => {
-            std::fs::rename(&legacy_dir, &branch_dir).map_err(|error| {
+            std::fs::rename(&legacy_dir, branch_dir).map_err(|error| {
                 format!(
                     "Could not move the previous speaker-test installation from {} to {}: {error}",
                     legacy_dir.display(),
                     branch_dir.display()
                 )
             })?;
-            Ok(branch_dir)
+            Ok(branch_dir.to_path_buf())
         }
         (true, true) => Err(format!(
             "Meetily Branch found two separate installations and will not merge them automatically. Neither was modified.\n\nPrevious test data: {}\nBranch data: {}",
             legacy_dir.display(),
             branch_dir.display()
         )),
-        _ => Ok(branch_dir),
+        _ => Ok(branch_dir.to_path_buf()),
     }
 }
 
@@ -125,15 +112,6 @@ mod tests {
         assert!(validate_compiled_identity(LEGACY_SPEAKER_TEST_IDENTIFIER).is_err());
     }
 
-    #[test]
-    fn migration_paths_never_point_at_official_storage() {
-        let branch = Path::new("/tmp/Application Support/com.meetily.ai.branch");
-        let (legacy, resolved) = legacy_and_branch_dirs(branch).unwrap();
-        assert_eq!(legacy.file_name().unwrap(), LEGACY_SPEAKER_TEST_IDENTIFIER);
-        assert_eq!(resolved.file_name().unwrap(), BRANCH_IDENTIFIER);
-        assert_ne!(legacy.file_name().unwrap(), OFFICIAL_IDENTIFIER);
-        assert_ne!(resolved.file_name().unwrap(), OFFICIAL_IDENTIFIER);
-    }
     #[test]
     fn legacy_adoption_moves_only_isolated_data_and_refuses_conflicts() {
         let temp = tempfile::tempdir().unwrap();

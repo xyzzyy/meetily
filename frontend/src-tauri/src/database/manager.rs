@@ -125,7 +125,7 @@ impl DatabaseManager {
         &self.pool
     }
 
-    pub async fn cleanup(&self) -> Result<()> {
+    pub async fn cleanup(&self) {
         // Copy the WAL into the main file and truncate it.
         match sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .execute(&self.pool)
@@ -135,7 +135,6 @@ impl DatabaseManager {
             Err(e) => log::warn!("WAL checkpoint failed (non-fatal): {}", e),
         }
         self.pool.close().await;
-        Ok(())
     }
 }
 

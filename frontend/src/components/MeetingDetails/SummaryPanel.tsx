@@ -27,7 +27,6 @@ interface SummaryPanelProps {
     title: string;
     created_at: string;
   };
-  meetingTitle: string;
   isSummaryDirty: boolean;
   summaryRef: RefObject<BlockNoteSummaryViewRef>;
   isSaving: boolean;
@@ -46,7 +45,6 @@ interface SummaryPanelProps {
   onSummaryChange: (summary: Summary) => void;
   onDirtyChange: (isDirty: boolean) => void;
   summaryError: string | null;
-  onRegenerateSummary: () => Promise<void>;
   getSummaryStatusMessage: (status: 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error') => string;
   availableTemplates: Array<{ id: string, name: string, description: string }>;
   selectedTemplate: string;
@@ -54,11 +52,14 @@ interface SummaryPanelProps {
   isModelConfigLoading?: boolean;
   onOpenModelSettings?: (openFn: () => void) => void;
   onTranscriptRefClick?: (startTime: number, endTime: number) => void;
+
+  // Not read here. page-content.tsx still passes them; remove both together.
+  meetingTitle?: string;
+  onRegenerateSummary?: () => Promise<void>;
 }
 
 export function SummaryPanel({
   meeting,
-  meetingTitle,
   isSummaryDirty,
   summaryRef,
   isSaving,
@@ -77,7 +78,6 @@ export function SummaryPanel({
   onSummaryChange,
   onDirtyChange,
   summaryError,
-  onRegenerateSummary,
   getSummaryStatusMessage,
   availableTemplates,
   selectedTemplate,
@@ -263,7 +263,7 @@ export function SummaryPanel({
               hasSummary={hasSummary}
               isModelConfigLoading={isModelConfigLoading}
               onOpenModelSettings={onOpenModelSettings}
-              languageSlot={transcripts.length > 0 || hasSummary ? languageSlot : undefined}
+              languageSlot={languageSlot}
             />
           </div>
 
@@ -290,7 +290,7 @@ export function SummaryPanel({
       ) : !hasSummary ? (
         <EmptyStateSummary
           onGenerate={() => onGenerateSummary(customPrompt)}
-          hasModel={modelConfig.provider !== null && modelConfig.model !== null}
+          hasModel={Boolean(modelConfig.provider && modelConfig.model)}
           isGenerating={isSummaryLoading}
           error={summaryError}
         />
@@ -305,19 +305,13 @@ export function SummaryPanel({
               onDirtyChange={onDirtyChange}
               status={summaryStatus}
               error={summaryError}
-              onRegenerateSummary={onRegenerateSummary}
-              meeting={{
-                id: meeting.id,
-                title: meetingTitle,
-                created_at: meeting.created_at
-              }}
               onTranscriptRefClick={onTranscriptRefClick}
             />
           </div>
           {summaryStatus !== 'idle' && (
-            <div className={`mt-4 p-4 rounded-lg ${summaryStatus === 'error' ? 'bg-red-100 dark:bg-red-500/15 text-red-700 dark:text-red-300' :
-              summaryStatus === 'completed' ? 'bg-green-100 dark:bg-green-500/15 text-green-700 dark:text-green-300' :
-                'bg-blue-100 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300'
+            <div className={`mt-4 p-4 rounded-lg ${summaryStatus === 'error'
+              ? 'bg-red-100 dark:bg-red-500/15 text-red-700 dark:text-red-300'
+              : 'bg-green-100 dark:bg-green-500/15 text-green-700 dark:text-green-300'
               }`}>
               <p className="text-sm font-medium">{getSummaryStatusMessage(summaryStatus)}</p>
             </div>

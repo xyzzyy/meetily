@@ -38,9 +38,6 @@ interface RetranscribeDialogProps {
 
 interface RetranscriptionResult {
   meeting_id: string;
-  segments_count: number;
-  duration_seconds: number;
-  language: string | null;
   warning?: string | null;
 }
 
@@ -56,6 +53,7 @@ interface EnhancementReview {
 interface RetranscriptionError {
   meeting_id: string;
   error: string;
+  cancelled?: boolean;
 }
 
 export function RetranscribeDialog({
@@ -84,7 +82,6 @@ export function RetranscribeDialog({
 
   const enhancementPreferences = readEnhancementPreferences();
 
-  // Use centralized model fetching hook
   const {
     availableModels,
     selectedModelKey,
@@ -96,14 +93,9 @@ export function RetranscribeDialog({
   } = useTranscriptionModels(enhancementPreferences.model
     ? enhancementPreferences : transcriptModelConfig);
 
-  // Stable refs for callbacks to avoid listener re-registration
-  const onOpenChangeRef = useRef(onOpenChange);
-  useEffect(() => { onOpenChangeRef.current = onOpenChange; }, [onOpenChange]);
-
   // Track previous open state to only reset on closed→open transition
   const prevOpenRef = useRef(false);
 
-  // Helper to get selected model details (memoized)
   const selectedModelDetails = useMemo((): ModelOption | undefined => {
     if (!selectedModelKey) return undefined;
     const colonIndex = selectedModelKey.indexOf(':');
@@ -148,7 +140,6 @@ export function RetranscribeDialog({
       if (failedRunError) dismissFailure(meetingId);
       setSelectedLang(selectedLanguage || 'auto');
 
-      // Fetch available models using centralized hook
       fetchModels();
     }
   }, [open, selectedLanguage, transcriptModelConfig, fetchModels]);
@@ -182,7 +173,7 @@ export function RetranscribeDialog({
       const warning = await invoke<string | null>('apply_enhancement_review', { meetingId, reviewId: review.id });
       if (warning) toast.warning(warning); else toast.success('Proposed transcript applied.');
       setReview(null);
-      onOpenChangeRef.current(false);
+      onOpenChange(false);
     } catch (error) { setError(String(error)); }
     finally { setIsApplying(false); }
   };
@@ -196,12 +187,11 @@ export function RetranscribeDialog({
         if (warning) toast.warning(warning); else toast.success('Enhancement undone.');
       } else await invoke('discard_enhancement_review', { meetingId, reviewId: review.id });
       setReview(null);
-      onOpenChangeRef.current(false);
+      onOpenChange(false);
     } catch (error) { setError(String(error)); }
     finally { setIsApplying(false); }
   };
 
-  // Listen for retranscription events
   useEffect(() => {
     if (!open) return;
 
@@ -210,7 +200,6 @@ export function RetranscribeDialog({
 
     // Progress is tracked by EnhancementRunProvider so it survives minimizing.
     const setupListeners = async () => {
-      // Completion event
       const unlistenComplete = await listen<RetranscriptionResult>(
         'retranscription-complete',
         async (event) => {
@@ -232,12 +221,12 @@ export function RetranscribeDialog({
       }
       unlisteners.push(unlistenComplete);
 
-      // Error event
       const unlistenError = await listen<RetranscriptionError>(
         'retranscription-error',
         async (event) => {
           if (event.payload.meeting_id === meetingId) {
-            setError(event.payload.error);
+            // The user's own cancel is not a failure.
+            if (!event.payload.cancelled) setError(event.payload.error);
             setLoadingReview(true);
             try {
               const pending = await invoke<EnhancementReview | null>('get_enhancement_review', { meetingId });

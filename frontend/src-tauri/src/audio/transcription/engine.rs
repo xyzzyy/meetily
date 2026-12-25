@@ -30,12 +30,7 @@ impl TranscriptionEngine {
 async fn get_transcript_config_or_error<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<crate::api::api::TranscriptConfig, String> {
-    let result = crate::api::api::api_get_transcript_config(
-        app.clone(),
-        app.clone().state(),
-        None,
-    )
-    .await;
+    let result = crate::api::api::api_get_transcript_config(app.state()).await;
     let config = require_transcript_config(result)?;
     info!(
         "📝 Transcript config - provider: {}, model: {}",
