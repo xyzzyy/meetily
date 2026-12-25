@@ -1,0 +1,3 @@
+# The shell scripts, and the ones inside the Blood sources, only run on Linux with these line ends.
+# Without this, Git for Windows changes them.
+* text=auto eol=lf
