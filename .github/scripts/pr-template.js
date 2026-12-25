@@ -24,7 +24,14 @@ function isPlaceholderValue(value) {
   return false;
 }
 
-// Strip HTML comments outside fenced code blocks while keeping line structure.
+// A code fence, on its own line or directly after list markers ("- ```text").
+const FENCE_RE = /^([ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+| {0,3})(`{3,}|~{3,})/;
+
+function indentWidth(text) {
+  return text.match(/^[ \t]*/)[0].replace(/\t/g, "    ").length;
+}
+
+// Strip HTML comments outside code blocks and code spans while keeping line structure.
 function stripVisibleComments(markdown) {
   const withoutBotBlocks = (markdown || "").replace(CODERABBIT_BLOCK_RE, "");
   const lines = withoutBotBlocks.split(/\r?\n/);
@@ -32,47 +39,72 @@ function stripVisibleComments(markdown) {
   let fence = null;
   let inComment = false;
 
-  for (const rawLine of lines) {
-    if (!inComment) {
-      const fenceMatch = rawLine.match(/^ {0,3}(`{3,}|~{3,})/);
-      if (!fence && fenceMatch) {
-        fence = { char: fenceMatch[1][0], length: fenceMatch[1].length };
-        result.push({ text: rawLine, inCode: true });
-        continue;
+  // Whether a later line of the same paragraph closes a comment.
+  const closesLater = new Array(lines.length).fill(false);
+  for (let i = lines.length - 2; i >= 0; i--) {
+    const next = lines[i + 1];
+    closesLater[i] = next.trim() !== "" && (next.includes("-->") || closesLater[i + 1]);
+  }
+
+  for (const [index, line] of lines.entries()) {
+    // A fence in a list item ends when the item does.
+    if (fence && line.trim() && indentWidth(line) < fence.indent) fence = null;
+
+    if (fence) {
+      const closeMatch = line.trim().match(/^(`{3,}|~{3,})$/);
+      result.push({ text: line, inCode: true });
+      if (
+        closeMatch &&
+        closeMatch[1][0] === fence.char &&
+        closeMatch[1].length >= fence.length &&
+        indentWidth(line) <= fence.indent + 3
+      ) {
+        fence = null;
       }
-      if (fence) {
-        const closeMatch = rawLine.match(
-          new RegExp(`^ {0,3}${fence.char}{${fence.length},}[ \\t]*$`)
-        );
-        result.push({ text: rawLine, inCode: true });
-        if (closeMatch) fence = null;
-        continue;
-      }
+      continue;
+    }
+    const fenceMatch = !inComment && line.match(FENCE_RE);
+    if (fenceMatch) {
+      const [, prefix, marker] = fenceMatch;
+      fence = {
+        char: marker[0],
+        length: marker.length,
+        indent: prefix.trim() ? prefix.replace(/\t/g, "    ").length : 0,
+      };
+      result.push({ text: line, inCode: true });
+      continue;
     }
 
-    let line = rawLine;
     let out = "";
     let i = 0;
     while (i < line.length) {
       if (inComment) {
         const end = line.indexOf("-->", i);
-        if (end === -1) {
-          i = line.length;
-        } else {
-          inComment = false;
-          i = end + 3;
-        }
-      } else {
-        const start = line.indexOf("<!--", i);
-        if (start === -1) {
-          out += line.slice(i);
-          i = line.length;
-        } else {
-          out += line.slice(i, start);
-          inComment = true;
-          i = start + 4;
-        }
+        if (end === -1) break;
+        inComment = false;
+        i = end + 3;
+        continue;
       }
+      const token = line.slice(i).match(/<!--|`+/);
+      if (!token) {
+        out += line.slice(i);
+        break;
+      }
+      const start = i + token.index;
+      let next = start + token[0].length;
+      if (token[0] === "<!--") {
+        // At the start of a line, an unclosed comment hides everything after
+        // it. Within text, GitHub shows an unclosed `<!--` as written.
+        const opensBlock = /^ {0,3}$/.test(line.slice(0, start));
+        inComment = opensBlock || line.includes("-->", next) || closesLater[index];
+      } else {
+        // Skip a code span: it ends at the next run of the same length.
+        const rest = line.slice(next);
+        const close = [...rest.matchAll(/`+/g)].find((run) => run[0].length === token[0].length);
+        if (close) next += close.index + close[0].length;
+      }
+      out += line.slice(i, inComment ? start : next);
+      i = next;
     }
 
     result.push({ text: out, inCode: false });
@@ -205,12 +237,7 @@ function formatFailureSummary(errors) {
 }
 
 async function enforce({ context, core }) {
-  const pr = context && context.payload && context.payload.pull_request;
-  if (!pr) {
-    core.setFailed("No pull_request payload found in event context.");
-    return;
-  }
-
+  const pr = context.payload.pull_request;
   const result = validatePullRequestBody(pr.body || "");
   if (result.valid) {
     core.info(`PR #${pr.number} matches the PR template.`);
@@ -218,15 +245,11 @@ async function enforce({ context, core }) {
   }
 
   const summary = formatFailureSummary(result.errors);
-  if (core.summary && typeof core.summary.addRaw === "function") {
-    await core.summary.addRaw(summary).write();
-  }
+  await core.summary.addRaw(summary).write();
   core.setFailed(`PR description does not match the PR template:\n- ${result.errors.join("\n- ")}`);
 }
 
 module.exports = {
-  REQUIRED_SECTIONS,
-  OPTIONAL_SECTIONS,
   validatePullRequestBody,
   formatFailureSummary,
   enforce,

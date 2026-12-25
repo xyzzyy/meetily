@@ -1,10 +1,9 @@
 name: Set up native builds
-description: Set up the arm64 macOS SDK and optional Rust and FFmpeg caches.
+description: Set up the arm64 macOS SDK and the Rust and FFmpeg caches.
 inputs:
   cache-key:
-    description: Shared Cargo target cache prefix; leave empty to skip Rust and FFmpeg caches.
-    required: false
-    default: ''
+    description: Shared Cargo target cache prefix.
+    required: true
 outputs:
   xcode-version:
     description: Active Xcode release, build, and macOS SDK build identifier.
@@ -39,7 +38,6 @@ runs:
         echo "SDKROOT=$sdk_path" >> "$GITHUB_ENV"
         echo "MACOSX_DEPLOYMENT_TARGET=${deployment_target}" >> "$GITHUB_ENV"
     - uses: swatinem/rust-cache@v2
-      if: inputs.cache-key != ''
       with:
         workspaces: '. -> target'
         shared-key: ${{ inputs.cache-key }}-${{ steps.xcode.outputs.version }}
@@ -48,7 +46,6 @@ runs:
         # those caches; a cache saved from a pull request serves only that PR.
         save-if: ${{ github.event_name == 'push' }}
     - uses: actions/cache@v4
-      if: inputs.cache-key != ''
       with:
         path: frontend/src-tauri/binaries/ffmpeg-*
         key: macos-arm64-ffmpeg-${{ hashFiles('frontend/src-tauri/build.rs', 'frontend/src-tauri/build/ffmpeg.rs') }}

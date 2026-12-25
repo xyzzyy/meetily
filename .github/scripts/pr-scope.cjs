@@ -3,9 +3,6 @@
 const fs = require('node:fs');
 
 const DOC_AND_META_FILES = new Set([
-  'AGENTS.md',
-  'LICENSE',
-  '.github/pull_request_template.md',
   '.github/scripts/issue-template.js',
   '.github/scripts/issue-workflows.js',
   '.github/scripts/issue-workflows.test.cjs',
@@ -13,13 +10,8 @@ const DOC_AND_META_FILES = new Set([
   '.github/workflows/issue-grace.yml',
 ]);
 
-// Files under frontend/ that affect native/Rust builds or tests (e.g. include_str! in Rust).
-const FRONTEND_NATIVE_PATHS = new Set([
-  'frontend/scripts/build-diarization-sidecar.js',
-  'frontend/scripts/build-funasr-sidecar.js',
-  'frontend/scripts/build-llama-sidecar.js',
-  'frontend/src/lib/speaker-colors.json',
-]);
+// Embedded in the Rust build by include_str!, so it needs the Rust tests.
+const SPEAKER_COLORS = 'frontend/src/lib/speaker-colors.json';
 
 function isDocOrMeta(filePath) {
   if (DOC_AND_META_FILES.has(filePath)) return true;
@@ -36,8 +28,7 @@ function isFrontendOnly(filePath) {
   return (
     filePath.startsWith('frontend/') &&
     !filePath.startsWith('frontend/src-tauri/') &&
-    !filePath.startsWith('frontend/e2e/native/') &&
-    !FRONTEND_NATIVE_PATHS.has(filePath)
+    filePath !== SPEAKER_COLORS
   );
 }
 

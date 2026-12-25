@@ -29,6 +29,9 @@ use super::vad::{ContinuousVadProcessor, SpeechSegment};
 /// during continuous speech is tracked separately in #756.
 const VAD_REDEMPTION_TIME_MS: u32 = 500;
 
+/// Apply RNNoise to the microphone. Disabled because Whisper handles noise well.
+const RNNOISE_APPLY_ENABLED: bool = false;
+
 /// Send final speech segments and preserve flush or delivery errors.
 fn forward_final_segments(
     final_segments: Result<Vec<SpeechSegment>>,
@@ -567,7 +570,7 @@ impl AudioCapture {
             DeviceType::Microphone
         ) {
             // Initialize noise suppression (RNNoise) at 48kHz - CONDITIONAL based on flag
-            let ns = if super::ffmpeg_mixer::RNNOISE_APPLY_ENABLED {
+            let ns = if RNNOISE_APPLY_ENABLED {
                 match NoiseSuppressionProcessor::new(TARGET_SAMPLE_RATE) {
                     Ok(processor) => {
                         info!("✅ RNNoise noise suppression ENABLED for microphone '{}' (10-15 dB reduction)", device.name);

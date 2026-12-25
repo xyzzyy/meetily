@@ -13,7 +13,6 @@ pub mod permissions;
 // NEW: Device detection and diagnostics for adaptive buffering
 pub mod device_detection;
 pub mod diagnostics;
-pub mod ffmpeg_mixer; // NEW: FFmpeg-style adaptive audio mixer
 
 // New simplified audio system
 pub mod buffer_pool;
@@ -21,11 +20,8 @@ pub mod device_monitor; // NEW: Device disconnect/reconnect monitoring
 pub mod diarization_stems;
 pub mod hardware_detector;
 pub mod incremental_saver; // NEW: Incremental audio saving with checkpoints
-pub mod level_monitor;
 mod capture_resampler;
 pub mod pipeline;
-pub mod playback_monitor;
-pub mod post_processor;
 pub mod recording_commands;
 pub mod recording_manager;
 pub mod recording_preferences;
@@ -34,8 +30,6 @@ pub mod recording_state;
 pub mod simple_level_monitor;
 pub(crate) mod source_gate;
 pub mod stream;
-pub mod system_audio_commands;
-pub mod system_detector; // NEW: Playback device detection for BT warnings
 
 // Transcription module (provider abstraction, engine management, worker pool)
 pub mod transcription;
@@ -66,26 +60,12 @@ pub use capture::{
     SystemAudioCapture, SystemAudioStream,
 };
 
-// Export system audio detection functionality
-pub use system_detector::{
-    new_system_audio_callback, SystemAudioCallback, SystemAudioDetector, SystemAudioEvent,
-};
-
-// Export system audio commands
-pub use system_audio_commands::{
-    check_system_audio_permissions_command, get_system_audio_monitoring_status,
-    init_system_audio_state, list_system_audio_devices_command, start_system_audio_capture_command,
-    start_system_audio_monitoring, stop_system_audio_monitoring,
-};
-
 // Export new simplified components
 pub use buffer_pool::{AudioBufferPool, PooledBuffer};
 pub use device_monitor::{AudioDeviceMonitor, DeviceEvent, DeviceMonitorType};
 pub use encode::{encode_single_audio, AudioInput};
 pub use hardware_detector::{AdaptiveWhisperConfig, GpuType, HardwareProfile, PerformanceTier};
-pub use level_monitor::{AudioLevelData, AudioLevelMonitor, AudioLevelUpdate};
 pub use pipeline::AudioPipelineManager;
-pub use post_processor::{PostProcessRequest, PostProcessResponse, PostProcessor};
 pub use recording_commands::{
     get_transcription_status, is_recording, start_recording, start_recording_with_devices,
     stop_recording, RecordingArgs, TranscriptUpdate, TranscriptionStatus,
@@ -104,9 +84,6 @@ pub use diagnostics::{
     log_buffer_health, log_detection_summary, log_device_capabilities, log_mixer_status,
     log_performance_summary,
 };
-
-// Export FFmpeg mixer
-pub use ffmpeg_mixer::{BufferStats, FFmpegAudioMixer, RNNOISE_APPLY_ENABLED};
 
 pub use vad::extract_speech_16k;
 

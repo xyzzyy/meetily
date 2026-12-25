@@ -6,7 +6,7 @@ These instructions apply to AI coding agents working in this repository.
 
 - Meetily is a desktop application for recording meetings, transcribing audio, and generating summaries.
 - The supported app lives in `frontend/`: Next.js/React provides the UI, and the Rust/Tauri core handles native behavior, audio, persistence, transcription, and summary orchestration.
-- Local transcription uses Whisper or Parakeet. Summaries use the configured local or cloud provider; do not assume every provider runs locally.
+- Local transcription uses Whisper, Parakeet, FunASR, [Cohere Transcribe 2](docs/cohere.md) or [Nemotron](docs/nemotron.md). Summaries use the configured local or cloud provider; do not assume every provider runs locally.
 - Frontend code invokes Tauri commands; Rust emits events that update frontend state. Preserve existing command contracts, event payloads, and state ownership.
 - `backend/` is an unsupported legacy archive, not a runtime dependency or a place to add new application behavior. Its FastAPI/CORS behavior is not a supported production API.
 
@@ -72,7 +72,7 @@ See [build and platform setup](docs/BUILDING.md), [development commands and debu
 
 ## Issues, PRs, and Authorization
 
-- This repository is the Meetily Branch fork (`xyzzyy/meetily`). Issues and PRs belong in this repository, and PRs target `staging`. A maintainer merges `staging` into `main` with a PR; that PR runs the macOS app build, which must pass before it can merge. Where [CONTRIBUTING.md](CONTRIBUTING.md) names the upstream repository, use this repository instead. Never write to the upstream repository.
+- This repository is the Meetily Branch fork (`xyzzyy/meetily`). Issues and PRs belong in this repository, and PRs target `staging`. A maintainer merges `staging` into `main` with a PR; that PR runs the macOS app build, which must pass before it can merge. Never write to the upstream repository.
 - When preparing an issue or PR, read and follow [CONTRIBUTING.md](CONTRIBUTING.md) for duplicate searches, coordination with existing work, review expectations, and submission requirements. Local-only edits and investigations do not require a GitHub duplicate search.
 - Do not commit, push, create issues or PRs, or post comments without explicit user authorization for that action. Permission to edit locally is not permission to publish.
 - Before requesting publication authorization, provide related issue/PR links, a concise change explanation, verification results, and known limitations.
