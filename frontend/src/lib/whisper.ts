@@ -31,11 +31,12 @@ export function getModelIcon(accuracy: ModelAccuracy): string {
   }
 }
 
-export function formatFileSize(sizeMb: number): string {
+export function formatFileSize(sizeMb: number, spaced = false): string {
+  const sep = spaced ? ' ' : '';
   if (sizeMb >= 1000) {
-    return `${(sizeMb / 1000).toFixed(1)}GB`;
+    return `${(sizeMb / 1000).toFixed(1)}${sep}GB`;
   }
-  return `${sizeMb}MB`;
+  return `${sizeMb}${sep}MB`;
 }
 
 export function getModelType(modelName: string): 'f16' | 'q5_1' | 'q5_0' {
