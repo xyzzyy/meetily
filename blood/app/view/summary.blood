@@ -7,27 +7,27 @@ priv fn summary(s: meetily.app.State, o: meetily.app.Open, mut v: ui.View<meetil
     let progress = s.writer.progress(o.meeting.id)
     v.col("report", ui.Box { h: .Fill }) { mut v =>
         if s.editing is .Some(e) {
-            v.row("orders", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
-                v.text_box("by", "Written in Markdown", .Fill, .Hug, faint)
-                ui.kit.button(mut v, "discard", "Cancel", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Report(.Discard))
-                ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary, disabled: !e.changed() }, look, meetily.app.Msg.Report(.Save))
+            v.row("orders", toolbar_box(v.vw)) { mut v =>
+                v.text_box("by", "Written in Markdown", .Fill, .Fixed(18.0), faint)
+                ui.kit.button(mut v, "discard", "Cancel", ui.kit.ButtonStyle { size: .Sm }, look, meetily.app.Msg.Report(.Discard))
+                ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: !e.changed() }, look, meetily.app.Msg.Report(.Save))
             }
             ui.kit.divider_h(mut v, "under", look)
             editor(look, e.editor, (v.vw - 258.0) / 2.0, mut v)
             return
         }
-        v.row("orders", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+        v.row("orders", toolbar_box(v.vw)) { mut v =>
             if progress is .Some(p) {
-                v.text_box("step", meetily.view.step(p), .Fill, .Hug, faint)
-                ui.kit.button(mut v, "stop", "Stop", ui.kit.ButtonStyle { kind: .Danger }, look, meetily.app.Msg.Summary(.Stop))
+                v.text_box("step", meetily.view.step(p), .Fill, .Fixed(18.0), faint)
+                ui.kit.button(mut v, "stop", "Stop", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, look, meetily.app.Msg.Summary(.Stop))
             } else {
-                v.text_box("by", s.writer.model_title(), .Fill, .Hug, faint)
+                v.text_box("by", summary_model_label(s.writer), .Fill, .Fixed(18.0), faint)
                 if !o.report.is_empty() {
-                    ui.kit.button(mut v, "copy", if s.copied == .Some(.Summary) { "Copied" } else { "Copy" }, ui.kit.ButtonStyle {}, look, meetily.app.Msg.Copy(.Summary))
-                    ui.kit.button(mut v, "edit", "Edit", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Report(.Edit))
+                    ui.kit.button(mut v, "copy", if s.copied == .Some(.Summary) { "Copied" } else { "Copy" }, ui.kit.ButtonStyle { size: .Sm }, look, meetily.app.Msg.Copy(.Summary))
+                    ui.kit.button(mut v, "edit", "Edit", ui.kit.ButtonStyle { size: .Sm }, look, meetily.app.Msg.Report(.Edit))
                 }
-                ui.kit.button(mut v, "options", "Options", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Ask(.Summary))
-                ui.kit.button(mut v, "write", if o.report.is_empty() { "Write summary" } else { "Write again" }, ui.kit.ButtonStyle { kind: .Primary, disabled: o.lines.is_empty() }, look, meetily.app.Msg.Summary(.Write))
+                ui.kit.button(mut v, "options", "Options", ui.kit.ButtonStyle { size: .Sm }, look, meetily.app.Msg.Ask(.Summary))
+                ui.kit.button(mut v, "write", if o.report.is_empty() { "Write summary" } else { "Write again" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: o.lines.is_empty() }, look, meetily.app.Msg.Summary(.Write))
             }
         }
         ui.kit.divider_h(mut v, "under", look)
@@ -36,6 +36,17 @@ priv fn summary(s: meetily.app.State, o: meetily.app.Open, mut v: ui.View<meetil
             else if !o.report.is_empty() { markdown(look, mut v, o.report) }
             else if progress.is_none() { v.text("none", "No summary", faint) }
         }
+    }
+}
+
+/// Short provider and model label for the summary toolbar so long provider names keep the model in view.
+pub fn summary_model_label(w: meetily.app.Writer) -> str {
+    let id = w.model_id()
+    if id.is_empty() { return "No model yet" }
+    match w.provider() {
+        .Local => w.model_title()
+        .Custom => "Custom, $id"
+        p => "${p.name()}, $id"
     }
 }
 
@@ -78,11 +89,11 @@ priv fn summary_page(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<mee
     choice(look, mut v, "model", "Written by", s.writer.model_title(), .Provider, words)
     choice(look, mut v, "template", "Template", s.writer.template_name(), .Template, words)
     choice(look, mut v, "language", "Language", language_label(MEETING_LANGUAGE, s.writer.language), .Language, words)
-    ui.kit.switch(mut v, "automatic", "Summarize every recording", s.writer.automatic, meetily.app.Msg.Summary(.Automatic), look)
+    switch(mut v, "automatic", "Summarize every recording", s.writer.automatic, meetily.app.Msg.Summary(.Automatic), look)
     if s.open.is_some() {
         choice(look, mut v, "own", "Language for this meeting", language_label(USUAL_LANGUAGE, s.writer.own_language), .OwnLanguage, words)
         v.text("context_label", "What should the model know about this meeting?", words)
-        ui.kit.field(mut v, "context", "Names, topics, what matters to you", s.writer.context, look) { move c => meetily.app.Msg.Summary(.Type(.Context, move c)) }
+        field(mut v, "context", "Names, topics, what matters to you", s.writer.context, look) { move c => meetily.app.Msg.Summary(.Type(.Context, move c)) }
     }
 }
 
@@ -150,13 +161,13 @@ priv fn provider(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily
 priv fn service(look: ui.tokens.Theme, w: meetily.app.Writer, p: meetily.summarize.Provider, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
     if p is .Ollama || p is .Custom {
         v.text("address_label", "Address", words)
-        ui.kit.field(mut v, "address", if p is .Ollama { "http://localhost:11434" } else { "https://example.com/v1" }, w.address, look) { move c => meetily.app.Msg.Summary(.Type(.Address, move c)) }
+        field(mut v, "address", if p is .Ollama { "http://localhost:11434" } else { "https://example.com/v1" }, w.address, look) { move c => meetily.app.Msg.Summary(.Type(.Address, move c)) }
     }
     if !(p is .Ollama) {
         v.text("key_label", "API key", words)
         v.row("keys", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.col("typed", ui.Box {}) { mut v =>
-                ui.kit.field(mut v, "key", if w.has_key() { "Saved. Type to replace it." } else { "Paste your key" }, w.key, look) { move c => meetily.app.Msg.Summary(.Type(.Key, move c)) }
+                field(mut v, "key", if w.has_key() { "Saved. Type to replace it." } else { "Paste your key" }, w.key, look) { move c => meetily.app.Msg.Summary(.Type(.Key, move c)) }
             }
             if w.has_key() { ui.kit.button(mut v, "forget", "Forget", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Summary(.ForgetKey)) }
         }
@@ -164,7 +175,7 @@ priv fn service(look: ui.tokens.Theme, w: meetily.app.Writer, p: meetily.summari
     v.text("model_label", "Model", words)
     v.row("models", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         v.col("typed", ui.Box {}) { mut v =>
-            ui.kit.field(mut v, "name", "Its name", w.model, look) { move c => meetily.app.Msg.Summary(.Type(.Model, move c)) }
+            field(mut v, "name", "Its name", w.model, look) { move c => meetily.app.Msg.Summary(.Type(.Model, move c)) }
         }
         ui.kit.button(mut v, "find", if w.searching { "Looking…" } else { "Show models" }, ui.kit.ButtonStyle { disabled: w.searching }, look, meetily.app.Msg.Summary(.Find))
     }
@@ -184,10 +195,10 @@ priv fn service(look: ui.tokens.Theme, w: meetily.app.Writer, p: meetily.summari
 }
 
 /// A field that may stay empty, for a number that the service uses.
-priv fn limit(look: ui.tokens.Theme, key: str, label: str, field: ui.TextField, entry: meetily.app.Entry, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+priv fn limit(look: ui.tokens.Theme, key: str, label: str, item: ui.TextField, entry: meetily.app.Entry, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
     v.col(key, ui.Box { gap: 4.0 }) { mut v =>
         v.text("label", label, words)
-        ui.kit.field(mut v, "value", "As usual", field, look) { move c => meetily.app.Msg.Summary(.Type(entry, move c)) }
+        field(mut v, "value", "As usual", item, look) { move c => meetily.app.Msg.Summary(.Type(entry, move c)) }
     }
 }
 

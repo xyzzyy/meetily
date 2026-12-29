@@ -27,14 +27,15 @@ app/linux-package.sh meetily FOLDER    # Linux: a .deb, and an AppImage if there
 app/linux.sh CHECKOUT test             # tests the window. On Windows and macOS: blood test app
 blood build --release meetily.app.main -o meetily   # macOS, from a copy of this folder
 app/mac-package.sh meetily FOLDER      # macOS: "Meetily Blood.app" with FFmpeg and the speaker program, and a .dmg
-record/live_mac.sh                     # macOS: records a tone that afplay plays, and checks it
+record/live_mac.sh                     # macOS: records a tone that afplay plays, and fails when it isn't heard
+record/test_mac.sh                     # macOS: tests how the recording keeps its place when sound is lost
 core/bench/run.sh                      # Blood against the shipped Rust
 ./meetily [DATABASE]                   # --help says more
 ```
 
 Windows needs LLVM and the C++ build tools of Visual Studio, and NSIS 3 for the setup program. Linux needs clang, `libpulse-dev`, `libsystemd-dev` and `libxcb1-dev`. macOS needs the Xcode Command Line Tools 16.3 or later. The setup program and the packages aren't signed, and the Mac app is signed only for the computer that built it and isn't notarized.
 
-Everything that the build, the tests, the benchmarks and the packages need is in this folder: the icons are in `app/icons`, and the speech benchmark compiles copies of two files of the Rust app. `core/bench/extract_rust.sh RUST_SRC` copies the functions that `core/bench` times from a checkout of the Rust app again. Packing downloads only what has its address and SHA-256 in the scripts: FFmpeg for the Mac app from [Zackriya-Solutions/ffmpeg-binaries](https://github.com/Zackriya-Solutions/ffmpeg-binaries), and FluidAudio from GitHub for the speaker program.
+Everything that the build, the tests, the benchmarks and the packages need is in this folder: the icons are in `app/icons`, and the speech benchmark compiles copies of two files of the Rust app. `core/bench/extract_rust.sh RUST_SRC` copies the functions that `core/bench` times from a checkout of the Rust app again. Packing for the Mac downloads two things. FFmpeg comes from [Zackriya-Solutions/ffmpeg-binaries](https://github.com/Zackriya-Solutions/ffmpeg-binaries), with its address and SHA-256 in `app/mac-package.sh`. FluidAudio, for the speaker program, comes from GitHub as source: SwiftPM takes the Git revision that `speakers/Package.resolved` pins, and no other.
 
 ## Running
 
@@ -42,11 +43,14 @@ Without a name, the database is `meetily-blood/meetings.sqlite` in `%APPDATA%`, 
 
 The app runs `ffmpeg` to save and read sound, and `curl` and `tar` to download. Windows and macOS come with the last two, and the Mac app has its own FFmpeg. Linux needs PulseAudio or PipeWire, and `zenity` or `kdialog` for choosing files.
 
-On macOS the app asks for the microphone, and for the sound of other apps, which it records with a Core Audio tap (macOS 14.2 or later), when the first recording starts. Its icon is in the menu bar. Notifications come from the Notification Center when the app is opened as `Meetily Blood.app`.
+On macOS the app asks for the microphone, and for the sound of other apps, which it records with a Core Audio tap (macOS 14.2 or later), when the first recording starts. When either isn't allowed, the window says so during the recording and has a button that opens the right page of System Settings. macOS gives an app that may not record other apps silence and no error, so Meetily goes by whether another app plays while nothing is heard. The sound comes from the default output device, or only from the one that is chosen in the settings. Its icon is in the menu bar. Closing the window leaves the app there, and Quit ends it, after asking when a recording runs. Notifications come from the Notification Center when the app is opened as `Meetily Blood.app`.
 
 - **Transcription** runs in [CrispASR](https://github.com/CrispStrobe/CrispASR), the engine that the Rust app has for Cohere. On Windows with a graphics card of 3 GB or more it runs on the card. On macOS it runs on the graphics through Metal. On Linux it uses the processor.
 - **Nemotron 3.5 Transcribe**, on macOS only as in the Rust app, runs in NVIDIA's [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) 0.3.0 through Metal. It downloads the same files as the Rust app: the engine, the shared encoder and one of the two decoders, 15 or 21 GB in all, and needs 24 or 32 GB of memory. It hears at most a minute at a time, cut where it is quiet, as in the Rust app.
 - **Speakers**: with "tell speakers apart" on, an import or a new transcript on macOS first runs the speaker program, which finds who speaks when with FluidAudio's offline diarizer and downloads its models (21 MB) the first time. Every word then goes to the turn that it overlaps most, and lines end where the speaker changes, at pauses and at the ends of sentences. CAM++ gives each speaker a voice print, to find remembered voices. Without the program, as on Windows and Linux, each piece of speech gets its speaker from CAM++ alone. During a recording it is always CAM++.
+  - A meeting that has speakers already, such as one that was just recorded, is divided again too: by "transcribe again", by the automatic new transcript after a recording, and by "tell speakers apart", which on macOS writes a new transcript when there is a model for transcription. The speakers that CAM++ gave it are replaced. Someone whom you named keeps the name, as the new speaker whose voice is recognized or who talks at the same times, and lines that you corrected stay with whom you gave them to.
+  - When the program isn't there or fails, a new transcript keeps the speakers from before by the times at which they spoke. "Tell speakers apart" then goes by CAM++.
+  - FFmpeg first turns the file into a temporary WAV file for the program, so every kind of file that can be imported works.
 - **Reports** on this computer run in [llama.cpp](https://github.com/ggml-org/llama.cpp), on a graphics card if there is one, and through Metal on macOS. API keys are in the database, unencrypted, as in the Rust app.
 - The Parakeet models are CC-BY-4.0, CAM++ is Apache-2.0, and FUN-ASR has its own model license.
 

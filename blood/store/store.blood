@@ -61,7 +61,7 @@ priv fn write_lines(meeting_id: str, lines: Vec<Line>, named: Vec<Named>, now: s
     sql.tx_write { mut tx =>
         if tx.exec(sql"UPDATE meetings SET updated_at = ${now} WHERE id = ${meeting_id}")? == 0 { false } else {
             let old = std.json.encode(tx.query_as<Line>(lines_of(meeting_id))?)
-            let lines = renamed(lines, add_people(mut tx, meeting_id, named, true)?)
+            let lines = renamed(lines, add_people(mut tx, meeting_id, named, .Some(lines.clone()))?)
             let _ = tx.exec(sql"DELETE FROM line_speakers WHERE meeting_id = ${meeting_id}")?
             let _ = tx.exec(sql"INSERT INTO earlier_transcripts (meeting_id, lines) VALUES (${meeting_id}, ${old}) ON CONFLICT(meeting_id) DO UPDATE SET lines = excluded.lines")?
             let _ = tx.exec(sql"DELETE FROM transcripts WHERE meeting_id = ${meeting_id}")?
@@ -227,7 +227,7 @@ priv const TRIES: u64 = 5
 priv fn insert(m: NewMeeting) needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx =>
         let _ = tx.exec(sql"INSERT INTO meetings (id, title, created_at, updated_at, folder_path) VALUES (${m.id}, ${m.title}, ${m.created_at}, ${m.created_at}, ${m.folder_path})")?
-        let lines = renamed(m.lines, add_people(mut tx, m.id, m.named, false)?)
+        let lines = renamed(m.lines, add_people(mut tx, m.id, m.named, .None)?)
         for i in 0..lines.len() {
             let line = lines[i]
             let id = line_id(m.id, i)

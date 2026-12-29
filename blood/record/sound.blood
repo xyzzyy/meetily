@@ -10,8 +10,9 @@ pub shareable extern service Capture {
     priv fn changed(handle: u64) -> i32 = "meetily_sound_changed";
     priv fn default(handle: u64, system: i32, mut name: [u8], mut label: [u8]) -> i32 = "meetily_sound_default";
     priv fn devices(handle: u64, system: i32, mut text: [u8]) -> i64 = "meetily_sound_devices";
-    priv fn record(handle: u64, source: [u8], channels: u32) -> i32 = "meetily_sound_record";
+    priv fn record(handle: u64, source: [u8], channels: u32, chosen: i32) -> i32 = "meetily_sound_record";
     priv fn read(handle: u64, mut out: [f32], mut start_ns: u64, mut first_frame: u64) -> i64 = "meetily_sound_read";
+    priv fn refused(handle: u64, system: i32) -> i32 = "meetily_sound_refused";
 }
 
 pub const SAMPLE_RATE: u32 = 48000
@@ -90,12 +91,14 @@ pub linear struct Stream {
 /// time of the stream's first sample.
 pub struct Chunk { pub samples: Vec<f32>, pub start_ns: u64, pub first_frame: u64 }
 
-pub fn Stream.open(device: Device, source: meetily.audio.Source) -> Stream needs { Capture } fails { Lost } {
+/// `chosen` says that the user has picked the device. The default speakers stand for everything that
+/// is heard, whichever speakers it comes from, and chosen ones only for themselves.
+pub fn Stream.open(device: Device, source: meetily.audio.Source, chosen: bool) -> Stream needs { Capture } fails { Lost } {
     let handle = Capture.connect()
     if handle == 0 { fail Lost {} }
     // Call software often puts people left and right, so system sound keeps both channels.
     let channels: u32 = if source is .System { 2 } else { 1 }
-    if Capture.record(handle, device.name, channels) == 0 {
+    if Capture.record(handle, device.name, channels, if chosen { 1 } else { 0 }) == 0 {
         Capture.close(handle)
         fail Lost {}
     }
@@ -106,6 +109,13 @@ pub fn Stream.close(move s: Stream) needs { Capture } {
     let Stream { handle, .. } = move s
     Capture.close(handle)
 }
+
+/// Whether macOS seems to keep the sound of other apps from this one: another app plays, and nothing
+/// but silence arrives. macOS doesn't say more. Always false for microphones and other systems.
+pub fn Stream.is_refused(s: Stream) -> bool needs { Capture } { s.channels == 2 && Capture.refused(s.handle, 1) != 0 }
+
+/// Whether the user has told macOS to keep the microphone from this app.
+pub fn microphone_is_refused() -> bool needs { Capture } { Capture.refused(0, 0) != 0 }
 
 /// Up to 200 ms of sound that has arrived, or `.None` when nothing is waiting.
 pub fn Stream.read(s: Stream) -> Option<Chunk> needs { Capture } fails { Lost } {

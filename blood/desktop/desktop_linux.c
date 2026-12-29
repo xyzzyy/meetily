@@ -473,3 +473,10 @@ uint64_t meetily_desktop_memory(void) {
 
 /* The engine for graphics cards is only used on Windows. */
 uint64_t meetily_desktop_graphics(void) { return 0; }
+
+uint64_t meetily_desktop_bind(uint64_t handle, const uint8_t *name, size_t size) {
+    (void)handle, (void)name, (void)size;
+    return 0;
+}
+
+void meetily_desktop_stay(uint64_t handle) { (void)handle; }

@@ -40,6 +40,7 @@ pub fn show(move start: State, window: std.sync.Shared<std.sync.Mutex<u64>>) -> 
             r.invalidate(ui.app.MAIN)
             r.wake_now()
         }
+        if !s.leaving && !(s.ask is .Leave) { meetily.desktop.Desktop.stay() }
         if s.reopen {
             s.reopen = false
             r.wake_now()

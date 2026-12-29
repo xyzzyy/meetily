@@ -25,8 +25,9 @@ pub struct State {
     pub recordings: str = ""
     /// The folder with the user's own templates for summaries.
     pub templates: str = ""
-    /// The folder of the Rust app when it has meetings, or nothing.
+    /// The folder of the Rust app when it has meetings, or nothing, and whether bringing them over succeeded.
     pub old: str = ""
+    pub brought: bool = false
     /// Whether to greet the user, and the model for summaries to offer them.
     pub welcome: bool = false
     pub best: str = ""
@@ -125,6 +126,8 @@ pub enum Msg {
     Delete
     ShowFolder
     Visit(Site)
+    /// Open the page of the system's settings that lets the app record this.
+    Allow(meetily.audio.Source)
     Record
     Pause
     Resume
@@ -158,9 +161,11 @@ pub enum Msg {
 }
 
 /// `templates` is a folder with the user's own templates for summaries, and `recordings` the one that
-/// recordings go to. `old` is where the Rust app keeps its meetings.
-pub fn start(templates: str, move recordings: str, old: str = "") -> State needs { meetily.desktop.Desktop, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Fs } {
+/// recordings go to. `old` is where the Rust app keeps its meetings. `divides` says whether the speaker
+/// program is there.
+pub fn start(templates: str, move recordings: str, old: str = "", divides: bool = false) -> State needs { meetily.desktop.Desktop, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Fs } {
     let s = State { recordings, templates: templates.clone() }
+    s.cast.divides = divides
     look(mut s)
     s.writer.templates = meetily.summarize.templates(templates)
     try {
@@ -248,6 +253,7 @@ priv fn act(mut s: State, move msg: Msg) needs { sql.sqlite.Sqlite, Clipboard, m
         }
         .ShowFolder => { if s.open is .Some(o) && o.meeting.folder_path is .Some(path) { s.problem = show_folder(path) } }
         .Visit(site) => { if !hand_over(site.address()) { s.problem = "Couldn't open a browser. The page is ${site.address()}" } }
+        .Allow(source) => { if !hand_over(meetily.record.privacy_page(source)) { s.problem = "Couldn't open System Settings. Look there under Privacy & Security." } }
         .Record => {
             put_away(mut s)?
             begin(mut s)
@@ -262,7 +268,7 @@ priv fn act(mut s: State, move msg: Msg) needs { sql.sqlite.Sqlite, Clipboard, m
         .Languages => s.languages = !s.languages
         .Family(i) => s.family = i
         .Model(kind, order) => {
-            if kind is .Speech { order_speech(move order) } else { order_writer(mut s, move order)? }
+            if kind is .Speech { order_speech(s, move order) } else { order_writer(mut s, move order)? }
             look(mut s)
         }
         .Spoken(code) => {

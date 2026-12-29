@@ -25,7 +25,8 @@ pub struct Launch {
 pub const LOAD_NS: u64 = 300_000_000_000
 
 /// Starts the engine and kills it when standard input closes, which also happens when the app
-/// crashes. The key comes in that way too, so other programs can't read it from the list of processes.
+/// crashes. `Breaker.interrupt` ends it with a signal. The key comes in that way too, so other programs
+/// can't read it from the list of processes.
 /// Windows needs none of this: there an engine ends with the app that started it.
 priv const KEEPER: str = r#"
 read -r key
@@ -35,6 +36,7 @@ shift 2
 exec 3<&0
 "$@" </dev/null >"$log" 2>&1 3<&- &
 engine=$!
+trap 'kill -9 "$engine"' TERM
 (read -r _ <&3; kill -9 "$engine") >/dev/null 2>&1 &
 watch=$!
 exec 3<&-
@@ -104,6 +106,18 @@ priv fn Launch.options(l: Launch) -> std.sys.SpawnOptions {
     if !std.os.windows() { return std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true } }
     std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: l.log.clone() }, stderr: .File { path: l.log.clone() }, own_group: true, reset_sigpipe: true }
 }
+
+/// Ends an engine while somebody waits for its answer, who gets a failure then. Another thread can use
+/// it until the engine is stopped, which is still needed.
+@derive(Copy)
+pub struct Breaker { priv process: u64 }
+
+pub fn Server.breaker(s: Server) -> Breaker { Breaker { process: s.process.pid().to_u64() } }
+
+pub fn Breaker.interrupt(b: Breaker) needs { std.sys.Process } { let _ = try std.sys.Process.kill(b.process, TERMINATE) }
+
+/// SIGTERM.
+priv const TERMINATE: i32 = 15
 
 pub fn Server.stop(move s: Server) needs { std.sys.Process } {
     let Server { process, .. } = move s

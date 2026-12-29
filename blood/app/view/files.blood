@@ -55,11 +55,11 @@ priv fn drop_dialog(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meet
 priv fn file_fields(look: ui.tokens.Theme, d: meetily.app.Desk, choosing: bool, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
     v.text("file_label", "File", words)
     v.row("file", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        v.col("typed", ui.Box {}) { mut v => ui.kit.field(mut v, "path", "Where it is", d.path, look) { move c => meetily.app.Msg.File(.Path(move c)) } }
+        v.col("typed", ui.Box {}) { mut v => field(mut v, "path", "Where it is", d.path, look) { move c => meetily.app.Msg.File(.Path(move c)) } }
         ui.kit.button(mut v, "choose", "Choose…", ui.kit.ButtonStyle { disabled: choosing }, look, meetily.app.Msg.File(.Choose))
     }
     v.text("name_label", "Name of the meeting", words)
-    ui.kit.field(mut v, "name", "The file's name", d.name, look) { move c => meetily.app.Msg.File(.Name(move c)) }
+    field(mut v, "name", "The file's name", d.name, look) { move c => meetily.app.Msg.File(.Name(move c)) }
 }
 
 /// The model and the language that are used, and where to change them. With several models there is
@@ -85,13 +85,13 @@ priv fn ear(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.
 priv fn transcript_orders(s: meetily.app.State, o: meetily.app.Open, mut v: ui.View<meetily.app.Msg>) {
     let look = s.look()
     let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(colors(look).muted) })
-    v.row("orders", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
-        v.text_box("count", if o.lines.len() == 1 { "1 line" } else { "${o.lines.len()} lines" }, .Fill, .Hug, faint)
-        ui.kit.button(mut v, "copy", if s.copied == .Some(.Transcript) { "Copied" } else { "Copy" }, ui.kit.ButtonStyle { disabled: o.lines.is_empty() }, look, meetily.app.Msg.Copy(.Transcript))
-        ui.kit.button(mut v, "people", "Speakers", ui.kit.ButtonStyle { disabled: o.lines.is_empty() }, look, meetily.app.Msg.Ask(.People))
+    v.row("orders", toolbar_box(v.vw)) { mut v =>
+        v.text_box("count", if o.lines.len() == 1 { "1 line" } else { "${o.lines.len()} lines" }, .Fill, .Fixed(18.0), faint)
+        ui.kit.button(mut v, "copy", if s.copied == .Some(.Transcript) { "Copied" } else { "Copy" }, ui.kit.ButtonStyle { size: .Sm, disabled: o.lines.is_empty() }, look, meetily.app.Msg.Copy(.Transcript))
+        ui.kit.button(mut v, "people", "Speakers", ui.kit.ButtonStyle { size: .Sm, disabled: o.lines.is_empty() }, look, meetily.app.Msg.Ask(.People))
         // There is no room for both, and the comparison has the other one too.
-        if o.earlier { ui.kit.button(mut v, "compare", "Compare", ui.kit.ButtonStyle {}, look, meetily.app.Msg.File(.Compare)) }
-        else if o.meeting.folder_path.is_some() { ui.kit.button(mut v, "again", "Transcribe again", ui.kit.ButtonStyle { disabled: s.desk.now.work.is_some() }, look, meetily.app.Msg.Ask(.Again)) }
+        if o.earlier { ui.kit.button(mut v, "compare", "Compare", ui.kit.ButtonStyle { size: .Sm }, look, meetily.app.Msg.File(.Compare)) }
+        else if o.meeting.folder_path.is_some() { ui.kit.button(mut v, "again", "Transcribe again", ui.kit.ButtonStyle { size: .Sm, disabled: s.desk.now.work.is_some() }, look, meetily.app.Msg.Ask(.Again)) }
     }
     ui.kit.divider_h(mut v, "under", look)
 }

@@ -116,6 +116,41 @@ test "lines are corrected and people joined" {
     }
 }
 
+test "listening again divides the lines, and keeps the names that the user gave" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-voices")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let s = with_speakers(folder)?
+        s.cast.divides = true
+        meetily.store.name_person("c", "speaker-1", "Ann", "")?
+        on(mut s, .File(.Again))
+        assert ReadScript.file_orders() == "again c $folder divide;"
+        let ann = meetily.speech.Speaker { id: "speaker-2", name: "Speaker 2", sure: 1.0 }
+        let other = meetily.speech.Speaker { id: "speaker-1", name: "Speaker 1", sure: 1.0 }
+        let lines: Vec<meetily.speech.Line> = [
+            meetily.speech.Line { text: "Good", start: 0.0, end: 5.0, by: ann.clone() }, meetily.speech.Line { text: "morning", start: 5.0, end: 6.0, by: other.clone() }
+            meetily.speech.Line { text: "Hi", start: 7.0, end: 8.0, by: other.clone() }, meetily.speech.Line { text: "Shall we", start: 9.0, end: 15.0, by: ann }
+        ]
+        ReadScript.finish(meetily.files.Status { rewritten: [meetily.files.Rewritten { meeting: "c", folder: folder.clone(), lines, divided: true }] })
+        on(mut s, .Tick)
+        assert s.problem == "" && names(s) == ["Ann", "Speaker 2", "Speaker 2", "Ann"]
+        // The button for it does the same, with CAM++ if the program fails.
+        on(mut s, .Person(.Identify))
+        assert ReadScript.file_orders().ends_with("again c $folder anew;")
+        on(mut s, .Record)
+        ReadScript.finish(meetily.files.Status {})
+        s.desk.now = meetily.files.Files.news()
+        on(mut s, .Open("c"))
+        on(mut s, .File(.Again))
+        assert ReadScript.file_orders().ends_with("hold;again c $folder divide;")
+        // Without a model for transcription only the names can change.
+        ReadScript.finish(meetily.files.Status {})
+        s.speech.shelf.model = ""
+        on(mut s, .Person(.Identify))
+        assert ReadScript.file_orders().ends_with("listen c  4;")
+    }
+}
+
 test "a recording shows who speaks" {
     provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
         let s = sample()?

@@ -1,0 +1,93 @@
+/// Shared view controls and toolbar layout helpers.
+namespace meetily.view
+
+/// Height shared by the transcript and summary toolbars so their hairlines align.
+pub const TOOLBAR_H: f32 = 46.0
+
+/// Toolbar row layout: tighter padding and gaps near the 900 pt minimum window width so buttons
+/// stay untruncated while leaving room for the status label.
+priv fn toolbar_box(width: f32) -> ui.Box {
+    let narrow = width < 1000.0
+    ui.Box {
+        h: .Fixed(TOOLBAR_H)
+        gap: if narrow { 4.0 } else { 6.0 }
+        align: .Center
+        pad: ui.Insets.xy(if narrow { 12.0 } else { 20.0 }, 0.0)
+    }
+}
+
+/// Muted ink for empty text-field placeholders, distinct from entered text in both themes.
+pub fn placeholder_ink(theme: ui.tokens.Theme) -> ui.Color {
+    if theme is .Light { colors(theme).subtle } else { ui.Color.from_rgb(0x808089u32, 1.0) }
+}
+
+/// Light thumb ink for toggle switches so Light theme never draws a dark knob.
+pub fn switch_thumb_ink(theme: ui.tokens.Theme) -> ui.Color {
+    if theme is .Light { ui.Color.from_rgb(0xffffffu32, 1.0) } else { colors(theme).text }
+}
+
+/// Single-line text field matching `ui.kit.field`, with muted placeholder ink and full-contrast caret.
+priv fn field(mut v: ui.View<meetily.app.Msg>, key: str, label: str, f: ui.TextField, theme: ui.tokens.Theme, send: |move ui.FieldChange| -> meetily.app.Msg) {
+    let t = colors(theme)
+    let id = v.scope_id().child(key)
+    let empty = f.value.is_empty() && !f.read_only
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: id
+        bg: .Some(t.bg)
+        color: .Some(if empty { placeholder_ink(theme) } else { t.text })
+        caret_ink: .Some(t.text)
+        border_w: 1.0
+        border: .Some(t.border)
+    })
+    v.text_field(key, label, f, ui.FieldSpec { style: st }, |move c| send(move c))
+}
+
+/// Toggle switch matching `ui.kit.switch`, with a white knob in Light theme.
+priv fn switch(mut v: ui.View<meetily.app.Msg>, key: str, label: str, checked: bool, move msg: meetily.app.Msg, theme: ui.tokens.Theme) {
+    let t = colors(theme)
+    let size = ui.kit.REGULAR_SWITCH
+    let on_color = t.accent
+    let off_color = t.subtle.with_alpha(0.40)
+    let thumb_color = switch_thumb_ink(theme)
+    v.stack(key, ui.Box { h: .Fixed(42.0) }) { mut v =>
+        let owner = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            pad: ui.Insets { left: 16.0, top: 12.0, right: size.w + 32.0, bottom: 12.0 }
+            bg: .Some(ui.Color.clear())
+            color: .Some(t.text)
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        v.describe_switch(checked)
+        let overlay_st = v.style(ui.Style {
+            pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 0.0 }
+        })
+        v.row("overlay", ui.Box { h: .Fill, align: .Center, style: overlay_st }) { mut v =>
+            v.decorative()
+            v.spacer("lead", .Fill, .Fill)
+            let response = ui.motion.SNAP.enter
+            let track_st = v.style(ui.Style { corners: .Capsule, bg: .Some(off_color), focus_for: owner })
+            v.stack("track", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: track_st }) { mut v =>
+                let accent_st = v.style(ui.Style {
+                    corners: .Capsule
+                    bg: .Some(on_color)
+                    opacity: if checked { 1.0 } else { 0.0 }
+                    transition: .Curve(response)
+                })
+                v.col("accent", ui.Box { w: .Fill, h: .Fill, style: accent_st }) { mut _ => () }
+                let knob = size.thumb(if checked { 1.0 } else { 0.0 }, 0.0)
+                let rail_st = v.style(ui.Style { pad: ui.Insets { left: knob.x, top: knob.y, right: size.w - knob.w - knob.x, bottom: knob.y } })
+                v.col("rail", ui.Box { w: .Fill, h: .Fill, style: rail_st }) { mut v =>
+                    let thumb_st = v.style(ui.Style {
+                        corners: .Capsule
+                        bg: .Some(thumb_color)
+                        transition: .Curve(response)
+                        shadow_blur: 2.0
+                        shadow_dy: 0.5
+                        shadow_alpha: 0.24
+                    })
+                    v.col("thumb", ui.Box { w: .Fixed(knob.w), h: .Fixed(knob.h), style: thumb_st }) { mut _ => () }
+                }
+            }
+        }
+    }
+}

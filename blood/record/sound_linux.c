@@ -188,7 +188,8 @@ int64_t meetily_sound_devices(uint64_t handle, int32_t system, uint8_t *text, si
 /* Starts recording 32-bit float at 48 kHz. The server converts from whatever the device uses, and
  * delivers every 50 ms. Without ADJUST_LATENCY it may hold back a second or more.
  * Returns 0 on failure. */
-int32_t meetily_sound_record(uint64_t handle, const uint8_t *source, size_t source_size, uint32_t channels) {
+int32_t meetily_sound_record(uint64_t handle, const uint8_t *source, size_t source_size, uint32_t channels, int32_t chosen) {
+    (void)chosen;
     struct connection *c = from(handle);
     pa_sample_spec spec = {PA_SAMPLE_FLOAT32NE, RATE, (uint8_t)channels};
     pa_buffer_attr buffer = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, RATE / 20 * channels * 4};
@@ -234,4 +235,10 @@ int64_t meetily_sound_read(uint64_t handle, float *out, size_t size, uint64_t *s
     *start_ns = c->start_ns;
     if (copied > 0) return (int64_t)copied;
     return alive(c) && pa_stream_get_state(c->stream) == PA_STREAM_READY ? 0 : -1;
+}
+
+/* Only macOS keeps sound from the app without an error. */
+int32_t meetily_sound_refused(uint64_t handle, int32_t system) {
+    (void)handle, (void)system;
+    return 0;
 }

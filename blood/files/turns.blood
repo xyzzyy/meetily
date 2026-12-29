@@ -28,20 +28,51 @@ pub fn speaker_program() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process
 priv const PROGRAM: str = "meetily-diarization"
 
 @derive(std.Json)
-priv struct Request { model: str, action: str, meetingId: str, modelCachePath: str, sources: Vec<Source> }
+priv struct Request { model: str, action: str, meetingId: str, modelCachePath: str, outputPath: str, sources: Vec<Source> }
 @derive(std.Json)
 priv struct Source { kind: str, path: str }
 @derive(std.Json)
-priv struct Reply { ok: bool = false, intervals: Vec<Interval> = [], error: str = "" }
+priv struct Reply { ok: bool, intervals: Vec<Interval>, error: Option<str> = .None }
 @derive(std.Json)
 priv struct Interval { speakerId: str, start: f64, end: f64 }
 
 /// The turns in the sound at `audio`, in order. Nothing when the program isn't there, fails or hears
 /// nobody, so that the transcript gets its speakers in the usual way. `models` is where the program
 /// keeps its models, which it downloads the first time.
-pub fn turns_in(program: str, models: str, audio: str, wanted: || -> bool) -> Vec<Window> needs { std.sys.Process } fails { meetily.local.Cancelled } {
+pub fn turns_in(program: str, models: str, audio: str, wanted: || -> bool) -> Vec<Window> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { meetily.local.Cancelled } {
     if program.is_empty() { return [] }
-    let request = std.json.encode(Request { model: "wespeaker", action: "process", meetingId: "meetily", modelCachePath: models.clone(), sources: [Source { kind: "mixed", path: audio.clone() }] })
+    // The program reads files with macOS, which doesn't know Ogg, WebM, Matroska or WMA. So FFmpeg
+    // reads all of them for it, as it does for the transcript.
+    let folder = try { std.path.join(std.sys.temp_dir(), "meetily-sound-${std.Uuid.v4()?}") } catch { _ => return [] }
+    if !((try std.sys.Fs.create_dir_mode(folder, 0o700)) is .Ok(_)) { return [] }
+    defer { let _ = try std.sys.Fs.remove_tree(folder) }
+    let sound = std.path.join(folder, "sound.wav")
+    if !decode(audio, sound, wanted)? { return [] }
+    let reply = std.path.join(folder, "reply.json")
+    ask_for_turns(program, models, sound, reply, wanted)?
+}
+
+/// Writes the sound of a file to `wav`, as one channel at 16 kHz. Returns whether that worked.
+fn decode(audio: str, wav: str, wanted: || -> bool) -> bool needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Cancelled } {
+    let words: Vec<str> = [
+        meetily.record.ffmpeg_path(), "-nostdin", "-v", "quiet", "-protocol_whitelist", ONLY_FILES, "-i", "file:$audio"
+        "-map", "0:a:0", "-ac", "1", "-ar", "${meetily.speech.RATE}", "-c:a", "pcm_s16le", "-f", "wav", "file:$wav"
+    ]
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let ffmpeg = try { std.sys.spawn_io(std.sys.argv_command(words), options)? } catch { _ => return false }
+    loop {
+        if !wanted() {
+            ffmpeg.abort()
+            fail meetily.local.Cancelled {}
+        }
+        let ended = try { ffmpeg.wait_within(WAIT_NS)?.is_some() } catch { _ => true }
+        if ended { break }
+    }
+    (try ffmpeg.close()) is .Ok(done) && done.status is .Code { code: 0 }
+}
+
+priv fn ask_for_turns(program: str, models: str, audio: str, reply: str, wanted: || -> bool) -> Vec<Window> needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Cancelled } {
+    let request = std.json.encode(Request { model: "wespeaker", action: "process", meetingId: "meetily", modelCachePath: models.clone(), outputPath: reply.clone(), sources: [Source { kind: "mixed", path: audio.clone() }] })
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
     let child = try { std.sys.spawn_io(std.sys.argv_command([program.clone()]), options)? } catch { _ => return [] }
     if !((try child.write_all(request)) is .Ok(_)) {
@@ -62,12 +93,34 @@ pub fn turns_in(program: str, models: str, audio: str, wanted: || -> bool) -> Ve
     while (try { child.read_stdout_within(mut out, WAIT_NS)? } catch { _ => 0 }) > 0 {}
     let ended = try { child.close()? }
     if !(ended is .Ok(done) && done.status is .Code { code: 0 }) { return [] }
-    let .Ok(text) = try out.to_str() else { return [] }
-    let .Ok(reply) = try std.json.decode<Reply>(text.trim()) else { return [] }
-    if !reply.ok { return [] }
+    // Prefer the clean file written to `outputPath` so library logs on stdout can never interfere.
+    let written: Option<str> = try std.sys.Fs.read_text(reply)
+    if written is .Some(text) {
+        if (try std.json.decode<Reply>(text.trim())) is .Ok(parsed) { return windows(turns_from(parsed)) }
+    }
+    windows(turns_of(std.sys.decode_utf8_lossy(out.into_vec())))
+}
+
+/// The turns in one decoded reply from the speaker program.
+priv fn turns_from(reply: Reply) -> Vec<(str, f64, f64)> {
     let turns: Vec<(str, f64, f64)> = []
-    for i in reply.intervals { turns.push((i.speakerId.clone(), i.start, i.end)) }
-    windows(turns)
+    if reply.ok { for i in reply.intervals { turns.push((i.speakerId.clone(), i.start, i.end)) } }
+    turns
+}
+
+/// The turns in what the program says: a speaker, a start and an end. Scans from the end for the
+/// last line that decodes as a reply, because the libraries in the program may write messages of
+/// their own before or after it.
+fn turns_of(said: str) -> Vec<(str, f64, f64)> {
+    let lines = said.split("\n")
+    let i = lines.len()
+    while i > 0 {
+        i = i - 1
+        let line = lines[i].trim()
+        if !line.starts_with("{") { continue }
+        if (try std.json.decode<Reply>(line)) is .Ok(reply) { return turns_from(reply) }
+    }
+    []
 }
 
 /// How long to wait for the program before asking whether it is still wanted.

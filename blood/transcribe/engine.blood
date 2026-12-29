@@ -41,6 +41,9 @@ pub fn Engine.stop(move e: Engine) needs { std.sys.Process } {
     server.stop()
 }
 
+/// Makes a request that is running fail, from another thread. The engine still has to be stopped.
+pub fn Engine.breaker(e: Engine) -> meetily.local.Breaker { e.server.breaker() }
+
 /// NeMo-Speech.cpp with the settings of the Rust app: one decode slot, a context of 2048 tokens,
 /// which a minute of sound fits in, decoder batches of 256 and encoder batches of two. An encoder
 /// batch of one caused a Metal resource error in its tests.
@@ -94,7 +97,7 @@ pub fn Engine.transcribe(e: Engine, samples: [f32], language: str) -> str needs 
 pub struct Word { pub text: str, pub start: f64, pub end: f64 }
 
 /// The text of a piece, and its words with their times. Together the words are the text, with its
-/// spaces and punctuation. There are no words when the engine gave no times.
+/// spaces and punctuation. There are no words when the engine gave no times for all of the text.
 pub fn Engine.transcribe_words(e: Engine, samples: [f32], language: str) -> (str, Vec<Word>) needs { http.Client } fails { Failure } {
     if family(e.model) is .Nemotron { return e.nemotron(samples, language, true)? }
     let body = e.ask_crisp(samples, language, "verbose_json")?
@@ -132,17 +135,33 @@ priv fn Engine.ask_crisp(e: Engine, samples: [f32], language: str, format: str) 
 /// Nemotron makes up text on long requests, so it hears at most a minute at a time, as in the
 /// shipped app. The words keep their times from the start of `samples`.
 priv fn Engine.nemotron(e: Engine, samples: [f32], language: str, timed: bool) -> (str, Vec<Word>) needs { http.Client } fails { Failure } {
+    let parts: Vec<Part> = []
+    let rate = meetily.speech.RATE.to_f64()
+    for range in request_ranges(samples, NEMOTRON_SAMPLES) {
+        let (text, words) = e.ask_nemotron(samples[range.0..range.1], language, timed)?
+        parts.push(Part { text, words, start: range.0.to_f64() / rate, end: range.1.to_f64() / rate })
+    }
+    joined(parts, timed)
+}
+
+/// What was heard in one request, and where its sound begins and ends, in seconds. The times of the
+/// words count from `start`.
+struct Part { text: str, words: Vec<Word>, start: f64, end: f64 }
+
+/// The parts as one text. With `timed`, its words make up all of it: a part without times is one word
+/// from its beginning to its end.
+fn joined(parts: Vec<Part>, timed: bool) -> (str, Vec<Word>) {
     let text = ""
     let words: Vec<Word> = []
-    for range in request_ranges(samples, NEMOTRON_SAMPLES) {
-        let (said, heard) = e.ask_nemotron(samples[range.0..range.1], language, timed)?
-        if said.is_empty() { continue }
-        let offset = range.0.to_f64() / meetily.speech.RATE.to_f64()
+    for p in parts {
+        if p.text.is_empty() { continue }
         let gap = if text.is_empty() || text.ends_with(" ") { "" } else { " " }
-        text = "$text$gap$said"
-        for i in 0..heard.len() {
-            let w = heard[i].clone()
-            words.push(Word { text: if i == 0 { "$gap${w.text}" } else { w.text.clone() }, start: offset + w.start, end: offset + w.end })
+        text = "$text$gap${p.text}"
+        if !timed { continue }
+        if p.words.is_empty() { words.push(Word { text: "$gap${p.text}", start: p.start, end: p.end }) }
+        for i in 0..p.words.len() {
+            let w = p.words[i]
+            words.push(Word { text: if i == 0 { "$gap${w.text}" } else { w.text.clone() }, start: p.start + w.start, end: p.start + w.end })
         }
     }
     (text, words)
@@ -276,35 +295,43 @@ fn Upload.finish(move f: Upload) -> Vec<u8> {
     body
 }
 
-/// How many letters and digits `s` has. The engines leave spaces and some punctuation out of their
-/// words, and Chinese and Japanese have no spaces.
-priv fn letters_in(s: str) -> u64 {
-    let n: u64 = 0
-    for c in std.text.chars(s) { if std.text.is_alphanumeric(c) { n = n + 1 } }
-    n
+/// The letters and digits of `s` in lower case. The engines leave spaces and some punctuation out of
+/// their words, and Chinese and Japanese have no spaces.
+priv fn letters_in(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in std.text.char_indices(s) { if std.text.is_alphanumeric(p.1) { out.push(std.text.lower(s[p.0..p.0 + std.text.decode_char(s, p.0).len])) } }
+    out
 }
 
-/// The words with the text's own spelling between them, so that they make up the text again. When
-/// their letters don't match the text's, they join with spaces.
+/// The words with the text's own spelling between them, so that they make up the text again. Nothing
+/// when they aren't the words of the text, or when one has no proper times: what is missing in them
+/// would be lost, as in `attach_transcript_spacing` in `cohere.rs` and `parse_word_reply` in
+/// `nemotron.rs`, which keep the text too.
 pub fn spaced(text: str, words: Vec<TimedWord>) -> Vec<Word> {
-    let letters: Vec<u64> = []
-    for p in std.text.char_indices(text) { if std.text.is_alphanumeric(p.1) { letters.push(p.0) } }
+    // Where each letter of the text begins.
+    let places: Vec<u64> = []
+    for p in std.text.char_indices(text) { if std.text.is_alphanumeric(p.1) { places.push(p.0) } }
+    let spoken = letters_in(text)
     let kept: Vec<TimedWord> = []
-    let total: u64 = 0
-    for w in words {
-        let n = letters_in(w.word)
-        if n > 0 && w.end >= w.start { kept.push(w.clone()); total = total + n }
-    }
-    let out: Vec<Word> = []
-    if total != letters.len() || kept.is_empty() {
-        for i in 0..kept.len() { out.push(Word { text: if i == 0 { kept[i].word.clone() } else { " ${kept[i].word}" }, start: kept[i].start, end: kept[i].end }) }
-        return out
-    }
+    // How many letters there are up to the end of each word.
+    let ends: Vec<u64> = []
     let count: u64 = 0
+    for w in words {
+        let letters = letters_in(w.word)
+        if letters.is_empty() { continue }
+        if !std.f64.is_finite(w.start) || !std.f64.is_finite(w.end) || w.end < w.start { return [] }
+        for l in letters {
+            if count == spoken.len() || spoken[count] != l { return [] }
+            count = count + 1
+        }
+        kept.push(w.clone())
+        ends.push(count)
+    }
+    if count != spoken.len() { return [] }
+    let out: Vec<Word> = []
     let from: u64 = 0
     for i in 0..kept.len() {
-        count = count + letters_in(kept[i].word)
-        let to = if i + 1 == kept.len() { text.len() } else { letters[count] }
+        let to = if i + 1 == kept.len() { text.len() } else { places[ends[i]] }
         out.push(Word { text: text[from..to].clone(), start: kept[i].start, end: kept[i].end })
         from = to
     }

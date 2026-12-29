@@ -174,7 +174,8 @@ int64_t meetily_sound_devices(uint64_t handle, int32_t system, uint8_t *text, si
 
 /* Starts recording 32-bit float at 48 kHz. Windows converts from whatever the device uses, and
  * keeps up to a second for a thread that is busy. Returns 0 on failure. */
-int32_t meetily_sound_record(uint64_t handle, const uint8_t *source, size_t source_size, uint32_t channels) {
+int32_t meetily_sound_record(uint64_t handle, const uint8_t *source, size_t source_size, uint32_t channels, int32_t chosen) {
+    (void)chosen;
     struct connection *c = from(handle);
     wchar_t id[512];
     int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)source, (int)source_size, id, 511);
@@ -273,4 +274,10 @@ int64_t meetily_sound_read(uint64_t handle, float *out, size_t size, uint64_t *s
     c->at += take;
     c->consumed += take / c->channels;
     return (int64_t)take;
+}
+
+/* Only macOS keeps sound from the app without an error. */
+int32_t meetily_sound_refused(uint64_t handle, int32_t system) {
+    (void)handle, (void)system;
+    return 0;
 }

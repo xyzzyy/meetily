@@ -43,10 +43,10 @@ priv fn meeting_line(s: meetily.app.State, o: meetily.app.Open, i: u64, mut v: u
 priv fn picking(s: meetily.app.State, picked: Vec<u64>, mut v: ui.View<meetily.app.Msg>) {
     let look = s.look()
     let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(colors(look).muted) })
-    v.row("picking", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
-        v.text_box("count", if picked.is_empty() { "Pick the lines to correct" } else if picked.len() == 1 { "1 line picked" } else { "${picked.len()} lines picked" }, .Fill, .Hug, faint)
-        ui.kit.button(mut v, "who", "Who says them?", ui.kit.ButtonStyle { kind: .Primary, disabled: picked.is_empty() }, look, meetily.app.Msg.Ask(.Lines))
-        ui.kit.button(mut v, "done", "Done", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Person(.Correct))
+    v.row("picking", toolbar_box(v.vw)) { mut v =>
+        v.text_box("count", if picked.is_empty() { "Pick the lines to correct" } else if picked.len() == 1 { "1 line picked" } else { "${picked.len()} lines picked" }, .Fill, .Fixed(18.0), faint)
+        ui.kit.button(mut v, "who", "Who says them?", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: picked.is_empty() }, look, meetily.app.Msg.Ask(.Lines))
+        ui.kit.button(mut v, "done", "Done", ui.kit.ButtonStyle { size: .Sm }, look, meetily.app.Msg.Person(.Correct))
     }
     ui.kit.divider_h(mut v, "under", look)
 }
@@ -79,7 +79,9 @@ priv fn people(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.a
         }
     }
     if o.meeting.folder_path.is_some() {
-        v.text_box("about", if o.people.is_empty() { "Meetily can listen to the recording and tell the voices apart." } else { "Listening again replaces all names and corrections in this meeting." }, .Fill, .Hug, words)
+        v.text_box("about", if o.people.is_empty() { "Meetily can listen to the recording and tell the voices apart." }
+            else if s.divides() { "Listening again writes a new transcript, with a new line where the speaker changes. The names that you gave and the lines that you corrected stay." }
+            else { "Listening again replaces all names and corrections in this meeting." }, .Fill, .Hug, words)
     }
     v.row("orders", ui.Box { gap: 8.0 }) { mut v =>
         if o.meeting.folder_path.is_some() { ui.kit.button(mut v, "identify", "Tell speakers apart", ui.kit.ButtonStyle { disabled: s.desk.now.work.is_some() || o.lines.is_empty() }, look, meetily.app.Msg.Person(.Identify)) }
@@ -96,7 +98,7 @@ priv fn person(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.a
     let .Some(p) = s.person() else { return }
     if !s.problem.is_empty() { ui.kit.callout(mut v, "problem", .Danger, "", s.problem, look) }
     v.text_box("about", if s.has_voices() && o.meeting.folder_path.is_some() { "${p.name} says ${p.lines} of the lines. With a name, Meetily remembers the voice and recognizes it in later meetings. Voices stay on this computer." } else { "${p.name} says ${p.lines} of the lines." }, .Fill, .Hug, words)
-    ui.kit.field(mut v, "name", p.name, s.cast.name, look) { move c => meetily.app.Msg.Person(.Name(move c)) }
+    field(mut v, "name", p.name, s.cast.name, look) { move c => meetily.app.Msg.Person(.Name(move c)) }
     voices_to_pick(s, mut v)
     if o.people.len() > 1 {
         v.text("same_label", "Or the same person as", words)
@@ -144,7 +146,7 @@ priv fn givers(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.a
         for other in [meetily.speech.several(), meetily.speech.unknown()] { ui.kit.button(mut v, other.id, other.name, ui.kit.ButtonStyle { fill: true }, look, meetily.app.Msg.Person(.Give(other.id.clone()))) }
     }
     v.text("new_label", "Or somebody else", words)
-    ui.kit.field(mut v, "name", "Name", s.cast.name, look) { move c => meetily.app.Msg.Person(.Name(move c)) }
+    field(mut v, "name", "Name", s.cast.name, look) { move c => meetily.app.Msg.Person(.Name(move c)) }
     choices(look, mut v, "Add", .Primary, s.cast.name.value.trim().is_empty(), .Person(.New))
 }
 
@@ -166,11 +168,11 @@ priv fn speakers_page(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<me
     } else if !s.has_voices() {
         v.row("get", ui.Box {}) { mut v => ui.kit.button(mut v, "go", "Download ${meetily.app.size(meetily.transcribe.voice_library("").models[0].file.bytes)}", ui.kit.ButtonStyle { kind: .Primary }, look, meetily.app.Msg.Person(.Get)) }
     } else {
-        ui.kit.switch(mut v, "on", "Tell speakers apart", s.cast.on, meetily.app.Msg.Person(.Enable), look)
-        if s.cast.on { ui.kit.switch(mut v, "live", "Show the names during a recording", s.cast.show, meetily.app.Msg.Person(.Show), look) }
+        switch(mut v, "on", "Tell speakers apart", s.cast.on, meetily.app.Msg.Person(.Enable), look)
+        if s.cast.on { switch(mut v, "live", "Show the names during a recording", s.cast.show, meetily.app.Msg.Person(.Show), look) }
         v.row("model", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.text_box("here", "The model for this is downloaded.", .Fill, .Hug, words)
-            ui.kit.button(mut v, "remove", "Delete", ui.kit.ButtonStyle { disabled: s.recording() }, look, meetily.app.Msg.Person(.Remove))
+            ui.kit.button(mut v, "remove", "Delete", ui.kit.ButtonStyle { disabled: s.listens() }, look, meetily.app.Msg.Person(.Remove))
         }
     }
     v.text("voices_label", "Remembered voices", words)
@@ -189,7 +191,7 @@ priv fn voice_page(s: meetily.app.State, voice: meetily.store.Voice, words: ui.S
     let look = s.look()
     v.text("name_label", "Name", words)
     v.row("rename", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        v.col("typed", ui.Box {}) { mut v => ui.kit.field(mut v, "name", voice.name, s.cast.name, look) { move c => meetily.app.Msg.Person(.Name(move c)) } }
+        v.col("typed", ui.Box {}) { mut v => field(mut v, "name", voice.name, s.cast.name, look) { move c => meetily.app.Msg.Person(.Name(move c)) } }
         ui.kit.button(mut v, "save", "Rename", ui.kit.ButtonStyle { disabled: s.cast.name.value.trim().is_empty() }, look, meetily.app.Msg.Person(.RenameVoice))
     }
     v.text("samples_label", "Learned from", words)

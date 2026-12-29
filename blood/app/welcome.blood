@@ -40,6 +40,8 @@ priv fn bring_over(mut s: State) needs { sql.sqlite.Sqlite, meetily.transcribe.M
         refresh(mut s)?
         remember(mut s)?
         know(mut s)?
+        s.good = true
+        s.brought = true
         s.notice = if b.meetings == 0 && b.voices == 0 { "There is nothing new to bring over." } else { "Brought over ${counted(b.meetings, "meeting")} and ${counted(b.voices, "remembered voice")}." }
     } catch { _ => s.problem = "Couldn't read what the earlier Meetily has. Close it if it is open, and try again." }
 }

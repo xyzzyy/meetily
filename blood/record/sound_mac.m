@@ -5,6 +5,7 @@
  *
  * For tests, MEETILY_TAP_ONLY=PID records only what that process plays, keeps it from the speakers,
  * and offers no microphone. `live_mac.sh` uses it, so that a test never hears the room or other apps. */
+#import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
@@ -22,8 +23,21 @@
 #define EMPTY 'empt'
 /* A hole longer than this is the computer sleeping, not lost sound. */
 #define SLEPT_SECONDS 10
+/* How often a stream looks for what it isn't told about, and says what it lost. */
+#define CHECK_NS 1000000000ull
+#define REPORT_NS 10000000000ull
+/* While another app plays, a tap that hears nothing at all for this long is probably not allowed to. */
+#define DEAF_NS 8000000000ull
 /* The aggregate devices of taps are this app's own, and nobody else sees them. */
 #define TAP_PREFIX "meetily-tap-"
+
+/* Holes that can wait to be read. When there are more, what comes next goes into the last one. */
+#define HOLES 64
+
+/* Frames that never came: `frames` of them before the frame that is number `at` in the ring. */
+struct hole {
+    uint64_t at, frames;
+};
 
 struct connection {
     uint64_t seen; /* the changes that `changed` has already told about */
@@ -34,10 +48,21 @@ struct connection {
     int started;
     uint32_t channels; /* that `read` hands out */
     double rate;       /* of the device */
+    uint64_t rates;    /* the changes when the rate was last looked at */
+    double device_rate; /* of a tap's aggregate device, once it has run for a while */
+    uint64_t opened_ns, checked_ns, reported_ns;
     /* Frames at the device's rate, written by `arrive` and read by `read`. */
     float *ring;
     size_t ring_frames;
     _Atomic uint64_t written, taken;
+    /* Lost sound, which `read` hands out as silence a little at a time. `arrive` adds holes, and
+     * `read` takes them. */
+    struct hole holes[HOLES];
+    _Atomic uint32_t holes_made, holes_filled;
+    uint64_t owed;                 /* frames that `arrive` still has to make a hole for */
+    uint64_t filled;               /* frames of the first hole that `read` has handed out */
+    _Atomic uint64_t missed, full; /* frames that Core Audio lost, and that the ring had no room for */
+    uint64_t reported;
     _Atomic uint64_t first_host; /* mach time of the first sample, or 0 */
     double next_sample; /* the device's sample time that `arrive` expects next */
     int timed;
@@ -45,6 +70,8 @@ struct connection {
     float *staging; /* frames from the ring for the converter */
     size_t staging_frames;
     uint64_t consumed; /* 48 kHz frames handed out */
+    int heard;         /* whether any sample wasn't zero */
+    uint64_t deaf_ns;  /* since when another app plays and this hears nothing, or 0 */
 };
 
 static struct connection *from(uint64_t handle) { return (struct connection *)(uintptr_t)handle; }
@@ -138,14 +165,36 @@ static AudioObjectID default_device(int system) {
     return device;
 }
 
+/* What tells about a new rate: the device's own, and the tap's format. A Bluetooth headset goes from
+ * 48 to 16 or 24 kHz when something uses its microphone. */
+static void watch_rate(struct connection *c, int on) {
+    AudioObjectPropertyAddress rate = {kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioObjectPropertyAddress format = {kAudioTapPropertyFormat, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    OSStatus (*tell)(AudioObjectID, const AudioObjectPropertyAddress *, AudioObjectPropertyListenerProc, void *) = on ? AudioObjectAddPropertyListener : AudioObjectRemovePropertyListener;
+    if (c->device) tell(c->device, &rate, on_change, NULL);
+    if (c->tap) tell(c->tap, &format, on_change, NULL);
+}
+
+/* Says how much sound was lost, on the thread that reads and not on Core Audio's. */
+static void report(struct connection *c, uint64_t now, int last) {
+    uint64_t missed = atomic_load_explicit(&c->missed, memory_order_relaxed), full = atomic_load_explicit(&c->full, memory_order_relaxed);
+    if (missed + full == c->reported || (!last && now - c->reported_ns < REPORT_NS)) return;
+    c->reported = missed + full;
+    c->reported_ns = now;
+    fprintf(stderr, "meetily: %s: %.2f s of sound were lost so far (%.2f s by Core Audio, %.2f s because nobody read them), and silence takes their place\n", c->tap ? "system audio" : "microphone",
+            (double)(missed + full) / c->rate, (double)missed / c->rate, (double)full / c->rate);
+}
+
 void meetily_sound_close(uint64_t handle) {
     struct connection *c = from(handle);
+    if (c->ring) watch_rate(c, 0);
     if (c->started) AudioDeviceStop(c->device, c->proc);
     if (c->proc) AudioDeviceDestroyIOProcID(c->device, c->proc);
     if (c->tap) {
         AudioHardwareDestroyAggregateDevice(c->device);
         AudioHardwareDestroyProcessTap(c->tap);
     }
+    if (c->ring) report(c, 0, 1);
     if (c->converter) AudioConverterDispose(c->converter);
     free(c->staging);
     free(c->ring);
@@ -214,18 +263,29 @@ int64_t meetily_sound_devices(uint64_t handle, int32_t system, uint8_t *text, si
     return (int64_t)used;
 }
 
-/* Adds frames to the ring, or silence when `in` is NULL. Drops them when the ring is full: then
- * nobody has read for seconds. */
+/* Makes a hole for the frames that are owed. Returns 0 when too many holes wait already. */
+static int make_hole(struct connection *c, uint64_t at) {
+    if (c->owed == 0) return 1;
+    uint32_t made = atomic_load_explicit(&c->holes_made, memory_order_relaxed);
+    if (made - atomic_load_explicit(&c->holes_filled, memory_order_acquire) == HOLES) return 0;
+    c->holes[made % HOLES] = (struct hole){at, c->owed};
+    c->owed = 0;
+    atomic_store_explicit(&c->holes_made, made + 1, memory_order_release);
+    return 1;
+}
+
+/* Adds frames to the ring. When it is full, because nobody has read for seconds, they become part of
+ * a hole, so that the sound after them keeps its place. */
 static void put(struct connection *c, const AudioBufferList *in, uint32_t frames) {
     uint64_t w = atomic_load_explicit(&c->written, memory_order_relaxed), r = atomic_load_explicit(&c->taken, memory_order_acquire);
-    if (w - r + frames > c->ring_frames) return;
+    if (w - r + frames > c->ring_frames || !make_hole(c, w)) {
+        c->owed += frames;
+        atomic_fetch_add_explicit(&c->full, frames, memory_order_relaxed);
+        return;
+    }
     uint32_t ch = c->channels;
     for (uint32_t f = 0; f < frames; f++) {
         float *to = c->ring + ((w + f) % c->ring_frames) * ch;
-        if (!in) {
-            for (uint32_t k = 0; k < ch; k++) to[k] = 0;
-            continue;
-        }
         /* Each buffer is a stream with its channels side by side. */
         float sum = 0, first = 0, second = 0;
         uint32_t seen = 0;
@@ -267,10 +327,13 @@ static OSStatus arrive(AudioObjectID device, const AudioTimeStamp *now, const Au
         uint64_t host = in_time->mFlags & kAudioTimeStampHostTimeValid ? in_time->mHostTime : mach_absolute_time();
         atomic_store_explicit(&c->first_host, host ? host : 1, memory_order_relaxed);
     }
-    /* Sound that Core Audio lost, as silence, so that the rest stays in time. */
+    /* Sound that Core Audio lost becomes a hole, so that the rest stays in time. */
     if (in_time->mFlags & kAudioTimeStampSampleTimeValid) {
         double gap = in_time->mSampleTime - c->next_sample;
-        if (c->timed && gap >= 1 && gap < SLEPT_SECONDS * c->rate) put(c, NULL, (uint32_t)gap);
+        if (c->timed && gap >= 1 && gap < SLEPT_SECONDS * c->rate) {
+            c->owed += (uint64_t)gap;
+            atomic_fetch_add_explicit(&c->missed, (uint64_t)gap, memory_order_relaxed);
+        }
         c->next_sample = in_time->mSampleTime + frames;
         c->timed = 1;
     }
@@ -278,19 +341,18 @@ static OSStatus arrive(AudioObjectID device, const AudioTimeStamp *now, const Au
     return noErr;
 }
 
-/* The taps's format, or the device's for recording. */
-static int rate_of(struct connection *c, AudioObjectID object, int tap) {
+static double nominal_rate(AudioObjectID device) {
+    Float64 rate = 0;
+    return get(device, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, sizeof rate, &rate) ? 0 : rate;
+}
+
+/* The rate that a tap or a microphone records at now, or 0. */
+static double rate_of(AudioObjectID object, int tap) {
     AudioStreamBasicDescription format = {0};
     OSStatus failed = tap ? get(object, kAudioTapPropertyFormat, kAudioObjectPropertyScopeGlobal, sizeof format, &format)
                           : get(object, kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeInput, sizeof format, &format);
-    if (failed || format.mSampleRate <= 0) {
-        Float64 rate = 0;
-        if (get(object, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, sizeof rate, &rate) || rate <= 0) return 0;
-        c->rate = rate;
-        return 1;
-    }
-    c->rate = format.mSampleRate;
-    return 1;
+    if (!failed && format.mSampleRate > 0) return format.mSampleRate;
+    return tap ? 0 : nominal_rate(object);
 }
 
 static AudioObjectID process_of(pid_t pid) {
@@ -301,17 +363,20 @@ static AudioObjectID process_of(pid_t pid) {
     return process;
 }
 
-/* A tap of what `speakers` plays, and a private device to record it from. Everything that plays on
- * the default speakers is tapped, as in the Rust app, and only this app's own sound is left out. */
-static int open_tap(struct connection *c, AudioObjectID speakers, const char *uid) {
+/* A tap, and a private device to record it from. Without `chosen` it hears everything that plays, as
+ * in the Rust app, and otherwise only what goes to the speakers that the user has picked. Only this
+ * app's own sound is left out. */
+static int open_tap(struct connection *c, const char *uid, int chosen) {
     if (@available(macOS 14.2, *)) {
         @autoreleasepool {
             AudioObjectID self = process_of(getpid()), player = test_player() ? process_of(test_player()) : kAudioObjectUnknown;
             NSArray<NSNumber *> *mine = self == kAudioObjectUnknown ? @[] : @[ @(self) ];
             NSString *device = [NSString stringWithUTF8String:uid];
-            CATapDescription *about = test_player() ? [[CATapDescription alloc] initStereoMixdownOfProcesses:player == kAudioObjectUnknown ? @[] : @[ @(player) ]]
-                                    : speakers == default_device(1) ? [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:mine]
-                                                                    : [[CATapDescription alloc] initExcludingProcesses:mine andDeviceUID:device withStream:0];
+            NSArray<NSNumber *> *only = player == kAudioObjectUnknown ? @[] : @[ @(player) ];
+            CATapDescription *about = test_player() && chosen ? [[CATapDescription alloc] initWithProcesses:only andDeviceUID:device withStream:0]
+                                    : test_player() ? [[CATapDescription alloc] initStereoMixdownOfProcesses:only]
+                                    : chosen ? [[CATapDescription alloc] initExcludingProcesses:mine andDeviceUID:device withStream:0]
+                                             : [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:mine];
             about.name = @"Meetily system audio";
             about.privateTap = YES;
             about.muteBehavior = test_player() ? CATapMuted : CATapUnmuted;
@@ -329,29 +394,80 @@ static int open_tap(struct connection *c, AudioObjectID speakers, const char *ui
                 @kAudioAggregateDeviceTapListKey : @[ @{@kAudioSubTapUIDKey : tap_uid, @kAudioSubTapDriftCompensationKey : @YES} ],
             };
             if (AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)aggregate, &c->device) || c->device == kAudioObjectUnknown) return 0;
-            return rate_of(c, c->tap, 1);
+            c->rate = rate_of(c->tap, 1);
+            return c->rate > 0;
         }
     }
     return 0;
 }
 
+/* Whether the user has said no to the microphone. macOS asks when a recording first starts, and hands
+ * out silence until there is an answer. */
+static int microphone_refused(void) {
+    AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    return status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted;
+}
+
+/* Whether another app plays sound now that a tap would hear. */
+static int others_play(struct connection *c) {
+    AudioObjectPropertyAddress a = {kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    UInt32 bytes = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &a, 0, NULL, &bytes) || bytes == 0) return 0;
+    AudioObjectID *all = malloc(bytes);
+    int plays = 0;
+    if (all && !AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &bytes, all)) {
+        for (UInt32 i = 0; i < bytes / sizeof *all && !plays; i++) {
+            pid_t pid = 0;
+            UInt32 on = 0;
+            if (get(all[i], kAudioProcessPropertyPID, kAudioObjectPropertyScopeGlobal, sizeof pid, &pid) || pid == getpid() || (test_player() && pid != test_player())) continue;
+            if (get(all[i], kAudioProcessPropertyIsRunningOutput, kAudioObjectPropertyScopeGlobal, sizeof on, &on) || !on) continue;
+            AudioObjectID devices[32];
+            AudioObjectPropertyAddress used = {kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+            UInt32 size = sizeof devices;
+            if (AudioObjectGetPropertyData(all[i], &used, 0, NULL, &size, devices)) continue;
+            for (UInt32 k = 0; k < size / sizeof devices[0]; k++) plays |= devices[k] == c->watched;
+        }
+    }
+    free(all);
+    return plays;
+}
+
+/* Whether macOS keeps the sound from this app: 1 when the user has said no to the microphone, 2 when
+ * the sound of other apps seems to be refused, and 0 otherwise. macOS doesn't say whether it lets an
+ * app record others. It only hands out silence, so this goes by whether another app plays meanwhile. */
+int32_t meetily_sound_refused(uint64_t handle, int32_t system) {
+    if (!system) return test_player() ? 0 : microphone_refused();
+    struct connection *c = from(handle);
+    return c && c->deaf_ns && host_ns(mach_absolute_time()) - c->deaf_ns >= DEAF_NS ? 2 : 0;
+}
+
 /* Starts recording, converted to 32-bit float at 48 kHz. Keeps up to four seconds for a thread
- * that is busy. Returns 0 on failure. */
-int32_t meetily_sound_record(uint64_t handle, const uint8_t *source, size_t source_size, uint32_t channels) {
+ * that is busy. `chosen` says that the user has picked this device, and doesn't just use the default
+ * one. Returns 0 on failure. */
+int32_t meetily_sound_record(uint64_t handle, const uint8_t *source, size_t source_size, uint32_t channels, int32_t chosen) {
     struct connection *c = from(handle);
     char uid[512];
     if (source_size == 0 || source_size >= sizeof uid || (channels != 1 && channels != 2)) return 0;
     memcpy(uid, source, source_size);
     uid[source_size] = 0;
-    AudioObjectID chosen = find(uid);
-    if (chosen == kAudioObjectUnknown) return 0;
+    AudioObjectID device = find(uid);
+    if (device == kAudioObjectUnknown) return 0;
     c->channels = channels;
-    c->watched = chosen;
-    int system = channels == 2;
-    if (system ? !open_tap(c, chosen, uid) : (c->device = chosen, !rate_of(c, chosen, 0))) return 0;
+    c->watched = device;
+    if (channels == 2) {
+        if (!open_tap(c, uid, chosen)) return 0;
+    } else {
+        if (microphone_refused()) return 0;
+        c->device = device;
+        c->rate = rate_of(device, 0);
+        if (c->rate <= 0) return 0;
+    }
     c->ring_frames = (size_t)(c->rate * 4);
     c->ring = calloc(c->ring_frames * channels, sizeof(float));
     if (!c->ring) return 0;
+    c->rates = atomic_load(&changes);
+    c->opened_ns = c->checked_ns = c->reported_ns = host_ns(mach_absolute_time());
+    watch_rate(c, 1);
     if (c->rate != RATE) {
         AudioStreamBasicDescription in = {c->rate, kAudioFormatLinearPCM, kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, 4 * channels, 1, 4 * channels, channels, 32, 0};
         AudioStreamBasicDescription out = in;
@@ -366,25 +482,53 @@ int32_t meetily_sound_record(uint64_t handle, const uint8_t *source, size_t sour
     return 1;
 }
 
-/* How many frames wait in the ring. */
-static uint64_t waiting(struct connection *c) { return atomic_load_explicit(&c->written, memory_order_acquire) - atomic_load_explicit(&c->taken, memory_order_relaxed); }
+/* The first hole that waits, or NULL. */
+static const struct hole *next_hole(struct connection *c) {
+    uint32_t filled = atomic_load_explicit(&c->holes_filled, memory_order_relaxed);
+    return atomic_load_explicit(&c->holes_made, memory_order_acquire) == filled ? NULL : &c->holes[filled % HOLES];
+}
 
-/* Copies frames out of the ring. */
-static void take(struct connection *c, float *out, uint64_t frames) {
-    uint64_t r = atomic_load_explicit(&c->taken, memory_order_relaxed);
-    for (uint64_t f = 0; f < frames; f++) memcpy(out + f * c->channels, c->ring + ((r + f) % c->ring_frames) * c->channels, c->channels * sizeof(float));
-    atomic_store_explicit(&c->taken, r + frames, memory_order_release);
+/* Whether there is anything to hand out. What `arrive` did before it wrote the frames can be seen
+ * after this. */
+static int waiting(struct connection *c) { return atomic_load_explicit(&c->written, memory_order_acquire) != atomic_load_explicit(&c->taken, memory_order_relaxed) || next_hole(c); }
+
+/* Hands out up to `most` frames: what is in the ring, with silence in its holes. */
+static uint64_t take(struct connection *c, float *out, uint64_t most) {
+    uint64_t w = atomic_load_explicit(&c->written, memory_order_acquire), r = atomic_load_explicit(&c->taken, memory_order_relaxed), done = 0;
+    uint32_t ch = c->channels;
+    while (done < most) {
+        const struct hole *hole = next_hole(c);
+        uint64_t left = most - done;
+        if (hole && hole->at == r) {
+            uint64_t n = hole->frames - c->filled < left ? hole->frames - c->filled : left;
+            memset(out + done * ch, 0, n * ch * sizeof(float));
+            c->filled += n;
+            done += n;
+            if (c->filled == hole->frames) {
+                c->filled = 0;
+                atomic_fetch_add_explicit(&c->holes_filled, 1, memory_order_release);
+            }
+            continue;
+        }
+        uint64_t n = (hole && hole->at < w ? hole->at : w) - r;
+        if (n == 0) break;
+        if (n > left) n = left;
+        for (uint64_t f = 0; f < n; f++) memcpy(out + (done + f) * ch, c->ring + ((r + f) % c->ring_frames) * ch, ch * sizeof(float));
+        done += n;
+        r += n;
+    }
+    atomic_store_explicit(&c->taken, r, memory_order_release);
+    return done;
 }
 
 static OSStatus feed(AudioConverterRef converter, UInt32 *packets, AudioBufferList *data, AudioStreamPacketDescription **about, void *user) {
     (void)converter, (void)about;
     struct connection *c = user;
-    uint64_t have = waiting(c);
-    if (have == 0) {
+    uint64_t frames = *packets;
+    if (!waiting(c)) {
         *packets = 0;
         return EMPTY;
     }
-    uint64_t frames = have < *packets ? have : *packets;
     if (frames > c->staging_frames) {
         float *more = realloc(c->staging, frames * c->channels * sizeof(float));
         if (!more) {
@@ -394,7 +538,7 @@ static OSStatus feed(AudioConverterRef converter, UInt32 *packets, AudioBufferLi
         c->staging = more;
         c->staging_frames = frames;
     }
-    take(c, c->staging, frames);
+    frames = take(c, c->staging, frames);
     *packets = (UInt32)frames;
     data->mNumberBuffers = 1;
     data->mBuffers[0].mNumberChannels = c->channels;
@@ -403,26 +547,48 @@ static OSStatus feed(AudioConverterRef converter, UInt32 *packets, AudioBufferLi
     return noErr;
 }
 
-/* Whether the device that is recorded is still there. */
-static int alive(struct connection *c) {
+/* Whether what is recorded is still there and as it was. With another rate, or without the user's
+ * leave, the stream has to be opened anew. */
+static int alive(struct connection *c, uint64_t now) {
     UInt32 on = 0;
+    uint64_t seen = atomic_load(&changes);
+    if (seen != c->rates || now - c->checked_ns >= CHECK_NS) {
+        c->rates = seen;
+        c->checked_ns = now;
+        double rate = rate_of(c->tap ? c->tap : c->device, c->tap != 0);
+        double before = c->rate;
+        if (c->tap && rate == before) {
+            rate = nominal_rate(c->device);
+            if (c->device_rate == 0 && now - c->opened_ns >= CHECK_NS) c->device_rate = rate;
+            before = c->device_rate;
+        }
+        if (rate > 0 && before > 0 && rate != before) {
+            fprintf(stderr, "meetily: %s: the rate went from %.0f to %.0f Hz\n", c->tap ? "system audio" : "microphone", before, rate);
+            return 0;
+        }
+        if (!c->tap && microphone_refused()) return 0;
+        if (c->tap && !c->heard) {
+            if (!others_play(c)) c->deaf_ns = 0;
+            else if (!c->deaf_ns) c->deaf_ns = now;
+        }
+    }
     return !get(c->watched, kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, sizeof on, &on) && on;
 }
 
 /* Copies what has arrived. Sets when the stream's first sample was captured, and the number of the
  * first frame copied, counted from there. Returns how many samples it copied, 0 when none are
- * waiting, or -1 when the device is gone. */
+ * waiting, or -1 when the device is gone or has changed. */
 int64_t meetily_sound_read(uint64_t handle, float *out, size_t size, uint64_t *start_ns, uint64_t *first_frame) {
     struct connection *c = from(handle);
+    uint64_t room = size / c->channels, frames = 0, now = host_ns(mach_absolute_time());
+    *first_frame = c->consumed;
+    int some = waiting(c);
+    /* After the look at what waits, so that sound never comes without its time. */
     uint64_t host = atomic_load_explicit(&c->first_host, memory_order_relaxed);
     *start_ns = host ? host_ns(host) : 0;
-    *first_frame = c->consumed;
-    uint64_t room = size / c->channels, frames = 0;
-    if (room > 0 && waiting(c) > 0) {
-        if (!c->converter) {
-            frames = waiting(c) < room ? waiting(c) : room;
-            take(c, out, frames);
-        } else {
+    if (room > 0 && some) {
+        if (!c->converter) frames = take(c, out, room);
+        else {
             UInt32 packets = (UInt32)room;
             AudioBufferList list = {1, {{c->channels, (UInt32)(room * c->channels * sizeof(float)), out}}};
             OSStatus status = AudioConverterFillComplexBuffer(c->converter, feed, c, &packets, &list, NULL);
@@ -431,6 +597,9 @@ int64_t meetily_sound_read(uint64_t handle, float *out, size_t size, uint64_t *s
         }
     }
     c->consumed += frames;
+    for (uint64_t i = 0; i < frames * c->channels && !c->heard; i++) c->heard = out[i] != 0;
+    if (c->heard) c->deaf_ns = 0;
+    report(c, now, 0);
     if (frames > 0) return (int64_t)(frames * c->channels);
-    return alive(c) ? 0 : -1;
+    return alive(c, now) ? 0 : -1;
 }

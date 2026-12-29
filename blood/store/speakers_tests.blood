@@ -64,6 +64,50 @@ test "a new analysis doesn't mix its speakers up with the last one's" {
     }
 }
 
+/// A line that the user has said something about: their name for the speaker, or with `sure` 1 who it is.
+fn told(line: Line, sure: f64) -> Line { Line { checked: true, sure, ..line.clone() } }
+fn ids(lines: Vec<Line>) -> Vec<str> { lines.map({ l => l.speaker.clone() }) }
+fn stranger(n: u64) -> Named { Named { id: "speaker-$n", name: "Speaker $n" } }
+
+test "a new analysis keeps the people whom the user named, and only those" {
+    let ann = Person { id: "speaker-1", name: "Ann", color: "#1" }
+    let two = Person { id: "speaker-2", name: "Speaker 2", color: "#2" }
+    let old: Vec<Line> = [told(said("a", 0.0, "speaker-1"), 0.7), said("b", 3.0, "speaker-2"), told(said("c", 6.0, "speaker-1"), 0.6), said("d", 9.0, "speaker-2")]
+    // The numbers of the new speakers have nothing to do with the old ones.
+    let new: Vec<Line> = [said("a", 0.0, "speaker-2"), said("b", 3.0, "speaker-1"), said("c", 6.0, "speaker-2"), said("d", 9.0, "speaker-3"), said("e", 20.0, "speaker-2")]
+    let (lines, named) = keep_confirmed(old, [ann.clone(), two.clone()], new, [stranger(2), stranger(1), stranger(3)])
+    assert ids(lines) == ["speaker-1", "speaker-2", "speaker-1", "speaker-3", "speaker-1"]
+    assert named == [stranger(2), stranger(3)] && lines[4].checked && !lines[1].checked
+    // With nobody named all are new.
+    let (lines, named) = keep_confirmed(old.map({ l => Line { checked: false, ..l.clone() } }), [ann, two], new, [stranger(2), stranger(1), stranger(3)])
+    assert ids(lines) == ["speaker-1", "speaker-2", "speaker-1", "speaker-3", "speaker-1"] && named == [stranger(1), stranger(2), stranger(3)] && !lines[0].checked
+}
+
+test "a new analysis keeps corrected lines, and a recognized voice goes before the times" {
+    let ann = Person { id: "speaker-1", name: "Ann", color: "#1", voice: "voice-ann" }
+    let bo = Person { id: "person", name: "Bo", color: "#2" }
+    let old: Vec<Line> = [told(said("a", 0.0, "speaker-1"), 0.7), told(said("b", 3.0, "person"), 1.0), told(said("c", 6.0, "several"), 1.0), said("d", 9.0, "speaker-3"), said("e", 12.0, "speaker-3"), said("f", 15.0, "speaker-3"), said("g", 18.0, "speaker-3"), said("h", 21.0, "speaker-3")]
+    let new: Vec<Line> = [said("a", 0.0, "speaker-1"), said("b", 3.0, "speaker-1"), said("c", 6.0, "speaker-1"), said("d", 9.0, "speaker-1"), said("e", 12.0, "speaker-1"), said("f", 15.0, "speaker-1"), said("g", 18.0, "speaker-1"), said("h", 21.0, "voice-ann")]
+    let (lines, named) = keep_confirmed(old, [ann, bo], new, [stranger(1), Named { id: "voice-ann", name: "Ann" }])
+    // Bo said one line of eight. That doesn't make him the one who said the others.
+    assert ids(lines) == ["speaker-2", "person", "several", "speaker-2", "speaker-2", "speaker-2", "speaker-2", "speaker-1"]
+    assert lines[1].checked && lines[1].sure == 1.0 && lines[7].checked && named == [stranger(2)]
+}
+
+test "people who stay keep their colors to themselves" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare()?
+        talk("a")?
+        name_person("a", "speaker-1", "Bo", "")?
+        let new: Vec<Line> = [said("Hello", 0.0, "speaker-2"), said("Hi", 3.0, "speaker-1"), said("Well", 12.0, "speaker-2")]
+        let (lines, named) = keep_confirmed(transcript("a")?, people("a")?, new, [stranger(2), stranger(1)])
+        assert replace_transcript("a", lines, named)?
+        let p = people("a")?
+        assert p.len() == 2 && p[0].name == "Bo" && p[0].lines == 2 && p[0].color == COLORS[0].0
+        assert p[1].name == "Speaker 2" && p[1].color == COLORS[1].0
+    }
+}
+
 test "a voice is learned from several meetings and forgotten again" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         prepare()?

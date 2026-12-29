@@ -42,14 +42,14 @@ INSERT INTO transcripts VALUES ('t1', 'm1', 'First', 'x', 1.0, 2.0);
             meetily.transcribe.Models.order(.Remove("cohere-transcribe-2-nano-q8_0"))
             let templates = std.path.join(folder, "new/templates")
             let s = start(templates, std.path.join(folder, "new/recordings"), old)
-            assert s.greets() && s.old == old
+            assert s.greets() && s.old == old && !s.brought && !s.good
             on(mut s, .Welcome(.Bring))
-            assert s.problem == "" && s.notice == "Brought over 1 meeting and 0 remembered voices."
+            assert s.problem == "" && s.good && s.brought && s.notice == "Brought over 1 meeting and 0 remembered voices."
             assert s.shown.len() == 1 && s.writer.templates.any({ t => t.1.name == "Mine" })
             on(mut s, .Welcome(.Bring))
-            assert s.notice == "There is nothing new to bring over." && s.shown.len() == 1
+            assert s.good && s.brought && s.notice == "There is nothing new to bring over." && s.shown.len() == 1
             on(mut s, .Open("m1"))
-            assert !s.greets()
+            assert !s.greets() && s.brought
         }
     }
 }

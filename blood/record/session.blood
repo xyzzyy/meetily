@@ -37,6 +37,8 @@ pub struct Status {
     /// News about the devices, and whether it is bad.
     pub notice: str = ""
     pub warning: bool = false
+    /// What macOS keeps from the app, as far as can be told. The window says how to allow it.
+    pub refused: Vec<meetily.audio.Source> = []
     /// Why the last recording failed or was cut short.
     pub problem: str = ""
     /// What there is to record, once somebody asked.
@@ -80,7 +82,7 @@ pub layer Recording.Live(commands: std.sync.Channel<Command>, status: std.sync.S
 pub fn take_news(mut s: Status) -> Status {
     Status {
         phase: s.phase, seconds: s.seconds, microphone: s.microphone.clone(), system: s.system.clone()
-        notice: s.notice.clone(), warning: s.warning
+        notice: s.notice.clone(), warning: s.warning, refused: s.refused.clone()
         microphones: s.microphones.clone(), speakers: s.speakers.clone()
         lines: std.mem.replace(mut s.lines, []), waiting: s.waiting
         problem: std.mem.replace(mut s.problem, "")
@@ -140,6 +142,15 @@ priv fn Role.close(move r: Role) needs { Capture } {
     if move stream is .Some(s) { s.close() }
 }
 
+/// Lets go of the device, so that nothing is heard from here on.
+priv fn Role.release(mut r: Role) needs { Capture } {
+    if move r.stream.take() is .Some(s) { s.close() }
+    r.level = 0.0
+}
+
+/// Whether this is the device that the user chose, and not just the default one.
+priv fn is_chosen(device: Device, chosen: str) -> bool { !chosen.is_empty() && device.name == chosen }
+
 /// Moves what has arrived onto the timeline, or drops it while paused. Returns false when the
 /// device has just gone away.
 priv fn Role.read(mut r: Role, mut t: Timeline, mut out: Sink, paused: bool) -> bool needs { Capture, meetily.speech.Transcriber, std.sys.Process } fails { Problem } {
@@ -156,8 +167,7 @@ priv fn Role.read(mut r: Role, mut t: Timeline, mut out: Sink, paused: bool) -> 
             }
             .Ok(.None) => return true,
             .Err(_) => {
-                if move r.stream.take() is .Some(s) { s.close() }
-                r.level = 0.0
+                r.release()
                 return false
             }
         }
@@ -169,7 +179,7 @@ priv fn Role.follow(mut r: Role, server: Server, mut t: Timeline, mut out: Sink,
     let .Some(wanted) = server.wanted(r.source, r.chosen)? else { return false }
     let working = r.stream.is_some()
     if working && (r.device == .Some(wanted.clone()) || r.tries >= MAX_TRIES) { return false }
-    let opened = try Stream.open(wanted, r.source)
+    let opened = try Stream.open(wanted, r.source, is_chosen(wanted, r.chosen))
     if move opened is .Ok(next) {
         // The old device records until the new one is ready.
         std.sys.Clock.sleep(std.time.nanos(TAIL_NS))
@@ -209,7 +219,7 @@ priv fn write_ready(mut t: Timeline, mut out: Sink, flush: bool) needs { meetily
 /// Opens the device to record for a source, if there is one.
 priv fn open_role(server: Server, source: meetily.audio.Source, move chosen: str) -> Role needs { Capture } {
     let .Ok(.Some(device)) = (try server.wanted(source, chosen)) else { return Role { source, chosen } }
-    let opened = try Stream.open(device, source)
+    let opened = try Stream.open(device, source, is_chosen(device, chosen))
     if move opened is .Ok(stream) { Role { source, chosen, stream: .Some(move stream), device: .Some(move device) } } else { Role { source, chosen } }
 }
 
@@ -227,7 +237,10 @@ priv fn record(base: str, plan: Plan, commands: std.sync.Channel<Command>, statu
 }
 
 priv fn record_from(mut t: Timeline, mut server: Server, mut mic: Role, mut system: Role, base: str, plan: Plan, commands: std.sync.Channel<Command>, status: std.sync.Shared<std.sync.Mutex<Status>>) needs { Capture, meetily.speech.Silero, meetily.speech.Transcriber, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
-    if mic.stream.is_none() && system.stream.is_none() { fail Problem { why: "Found nothing to record: no microphone and no speakers." } }
+    let refused = refusals(system)
+    status.with_mutex { mut s => s.refused = refused.clone() }
+    let deaf = mic.stream.is_none() && refused.contains(.Microphone)
+    if mic.stream.is_none() && system.stream.is_none() { fail Problem { why: if deaf { refusal(.Microphone) } else { "Found nothing to record: no microphone and no speakers." } } }
     let folder = Folder.create(base, plan.title, Devices { microphone: mic.label(), system_audio: system.label() }, plan.save_audio)?
     let begun = try open_file(folder.path, plan.save_audio)
     let .Ok(file) = move begun else {
@@ -237,12 +250,19 @@ priv fn record_from(mut t: Timeline, mut server: Server, mut mic: Role, mut syst
     let out = Sink { file: move file, listener: meetily.speech.Listener.new() }
     let lines: Vec<meetily.speech.Line> = []
     meetily.speech.Transcriber.begin()
-    if mic.stream.is_none() { notify(status, "No microphone found. Recording system audio only.", true) } else { mic.missing(status, "microphone") }
+    if mic.stream.is_none() { if !deaf { notify(status, "No microphone found. Recording system audio only.", true) } } else { mic.missing(status, "microphone") }
     if system.stream.is_none() { notify(status, "No speakers found. Recording the microphone only.", true) } else { system.missing(status, "speakers") }
 
     // A failed write ends the recording, but what was saved before it is kept.
     let failure = try { capture(mut server, mut mic, mut system, mut t, mut out, folder, mut lines, commands, status)?; "" } catch { Problem { why } => why }
-    status.with_mutex { mut s => s.phase = .Saving }
+    // What is left to do can take minutes, and nobody expects to be heard after pressing Stop.
+    mic.release()
+    system.release()
+    status.with_mutex { mut s =>
+        s.phase = .Saving
+        s.microphone.level = 0.0
+        s.system.level = 0.0
+    }
     let Sink { file, samples, listener } = move out
     let seconds = samples.to_f64() / SAMPLE_RATE.to_f64()
     let closing = try { if move file is .Some(f) { f.finish()? }; "" } catch { Problem { why } => why }
@@ -291,7 +311,9 @@ priv fn capture(mut server: Server, mut mic: Role, mut system: Role, mut t: Time
     let end: Option<u64> = .None
     while end.is_none() || std.sys.Clock.now() < (end ?? 0) {
         let paused = paused_at.is_some()
-        if !mic.read(mut t, mut out, paused)? { notify(status, "Microphone disconnected. Looking for another one.", true) }
+        if !mic.read(mut t, mut out, paused)? {
+            if microphone_is_refused() { status.with_mutex { mut s => s.refused = [.Microphone] } } else { notify(status, "Microphone disconnected. Looking for another one.", true) }
+        }
         if !system.read(mut t, mut out, paused)? { notify(status, "System audio disconnected. Looking for another device.", true) }
         let now = std.sys.Clock.now()
         if mic.stream.is_some() || system.stream.is_some() { heard = now }
@@ -306,6 +328,8 @@ priv fn capture(mut server: Server, mut mic: Role, mut system: Role, mut t: Time
             } catch { Lost {} => false, Problem { why } => fail Problem { why } }
             if !news.is_empty() { notify(status, std.text.trim(news), false) }
             if !reached { reopen(mut server) }
+            let refused = refusals(system)
+            status.with_mutex { mut s => s.refused = refused.clone() }
         }
         match commands.try_recv() {
             .Ok(.Pause) => { if !paused { paused_at = .Some(now) } }
@@ -327,7 +351,30 @@ priv fn capture(mut server: Server, mut mic: Role, mut system: Role, mut t: Time
         }
         std.sys.Clock.sleep(std.time.millis(10))
     }
+    mic.release()
+    system.release()
     write_ready(mut t, mut out, true)?
+}
+
+/// What macOS keeps from the app now.
+priv fn refusals(system: Role) -> Vec<meetily.audio.Source> needs { Capture } {
+    let out: Vec<meetily.audio.Source> = []
+    if microphone_is_refused() { out.push(.Microphone) }
+    if system.stream is .Some(s) && s.is_refused() { out.push(.System) }
+    out
+}
+
+/// What to tell the user when macOS keeps a source from the app.
+pub fn refusal(source: meetily.audio.Source) -> str {
+    match source {
+        .Microphone => "macOS doesn't let Meetily use the microphone, so you aren't recorded. Allow it in System Settings, under Privacy & Security."
+        .System => "Another app is playing, but Meetily hears nothing of it. Unless that app is silent, allow Meetily to record system audio in System Settings, under Privacy & Security."
+    }
+}
+
+/// The page of System Settings that lets the app record this.
+pub fn privacy_page(source: meetily.audio.Source) -> str {
+    "x-apple.systempreferences:com.apple.preference.security?${match source { .Microphone => "Privacy_Microphone", .System => "Privacy_AudioCapture" }}"
 }
 
 priv fn notify(status: std.sync.Shared<std.sync.Mutex<Status>>, text: str, warning: bool) {

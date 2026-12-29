@@ -4,6 +4,8 @@ namespace meetily.desktop
 
 pub extern service Host {
     priv fn open(name: [u8]) -> u64 = "meetily_desktop_open";
+    priv fn bind(handle: u64, name: [u8]) -> u64 = "meetily_desktop_bind";
+    priv fn stay(handle: u64) = "meetily_desktop_stay";
     priv fn close(handle: u64) = "meetily_desktop_close";
     priv fn next(handle: u64) -> i32 = "meetily_desktop_next";
     priv fn dark(handle: u64) -> i32 = "meetily_desktop_dark";
@@ -28,6 +30,8 @@ pub enum Event {
     Chosen(i32)
     /// The theme changed, or the tray came or went.
     Changed
+    /// The user or the system wants the app to end: from the app's menu, the dock, or by logging out.
+    Quit
 }
 
 /// Files that the user drags with the mouse.
@@ -54,23 +58,36 @@ pub service Desktop {
     fn opened()
     /// The next thing that has happened with files, if any.
     fn drag() -> Option<Drag>
+    /// Tells the desktop that the app will stay open after a quit request was cancelled.
+    fn stay()
 }
 
 pub linear struct Connection { priv handle: u64 }
 
-/// Connects to the desktop. Without one everything still works and does nothing. `.None` when the app
-/// runs already with the same `data`, which has come to the front then.
-pub fn connect(data: str) -> Option<Connection> needs { Host } {
+/// Nothing can keep a second start of the app away from the data. The user knows.
+@derive(Eq)
+pub struct Unguarded {}
+
+/// Connects to the desktop. Without one everything still works and does nothing. `data` is the path of
+/// the database. `.None` when the app runs already with the same one, which has come to the front then.
+pub fn connect(data: str) -> Option<Connection> needs { Host } fails { Unguarded } {
     let handle = Host.open(std.bytes.of_str(data))
+    if handle == UNGUARDED { fail Unguarded {} }
     if handle == RUNNING { .None } else { .Some(Connection { handle }) }
 }
 
 priv const RUNNING: u64 = 1
+priv const UNGUARDED: u64 = 2
 
 /// Whether there is a graphics card that runs the models faster than the processor does.
 pub fn has_graphics() -> bool needs { Host } { Host.graphics() >= 3000 }
 
 pub fn Connection.handle(c: Connection) -> u64 { c.handle }
+
+/// Locks the database by its file on disk once it exists. Returns false if another copy owns it.
+pub fn Connection.bind(c: Connection, data: str) -> bool needs { Host } {
+    c.handle == 0 || Host.bind(c.handle, std.bytes.of_str(data)) != RUNNING
+}
 
 pub fn Connection.close(move c: Connection) needs { Host } {
     let Connection { handle } = move c
@@ -80,7 +97,7 @@ pub fn Connection.close(move c: Connection) needs { Host } {
 pub layer Live(handle: u64): Desktop needs { Host } {
     fn next() -> Option<Event> {
         let event = if handle == 0 { 0 } else { Host.next(handle) }
-        if event > 0 { .Some(.Chosen(event)) } else if event == CLICKED { .Some(.Clicked) } else if event == CHANGED { .Some(.Changed) } else { .None }
+        if event > 0 { .Some(.Chosen(event)) } else if event == CLICKED { .Some(.Clicked) } else if event == CHANGED { .Some(.Changed) } else if event == QUIT { .Some(.Quit) } else { .None }
     }
     fn dark() -> Option<bool> {
         let dark = if handle == 0 { -1 } else { Host.dark(handle) }
@@ -99,10 +116,12 @@ pub layer Live(handle: u64): Desktop needs { Host } {
         let what = Host.drag()
         if what == OVER { .Some(.Over) } else if what == AWAY { .Some(.Away) } else if what == DROPPED { .Some(.Dropped(dropped())) } else { .None }
     }
+    fn stay() { if handle != 0 { Host.stay(handle) } }
 }
 
 priv const CLICKED: i32 = -2
 priv const CHANGED: i32 = -3
+priv const QUIT: i32 = -4
 priv const OVER: i32 = 1
 priv const AWAY: i32 = 2
 priv const DROPPED: i32 = 3

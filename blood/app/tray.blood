@@ -44,6 +44,11 @@ priv fn hear(mut s: State) -> bool needs { sql.sqlite.Sqlite, Clipboard, meetily
                 // Nothing else would bring the window back.
                 if !s.tray { s.hidden = false }
             }
+            .Quit => {
+                // Pressing the keys again isn't an answer to the question about the recording.
+                if !(s.recording() && s.ask is .Leave) { on(mut s, .Leave) }
+                if !s.leaving { bring(mut s) }
+            }
             .Chosen(line) => {
                 if line != PAUSE && line != RESUME && (line != QUIT || s.recording()) { bring(mut s) }
                 if line == START {

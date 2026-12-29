@@ -91,7 +91,7 @@ priv fn speech_models(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
     ui.kit.segments(mut v, "families", family_names(), s.family, 380.0, look) { i => meetily.app.Msg.Family(i) }
     v.col("models", ui.Box { gap: 12.0 }) { mut v =>
         for m in meetily.transcribe.models() {
-            if meetily.transcribe.family(m.id) == shown { model(look, s.speech.shelf, .Speech, s.recording(), m, mut v) }
+            if meetily.transcribe.family(m.id) == shown { model(look, s.speech.shelf, .Speech, s.listens(), m, mut v) }
         }
     }
     if shown is .Nemotron { v.text_box("nemotron", "NVIDIA's model runs on the graphics of this Mac. It loads for up to a few minutes when a recording starts.", .Fill, .Hug, faint) }
@@ -125,7 +125,8 @@ priv fn family_names() -> Vec<str> {
     out
 }
 
-/// A model: choose it when it is here, download it when it isn't. A `busy` one can't be deleted.
+/// A model: choose it when it is here, download it when it isn't. None can be deleted while they are
+/// `busy`, or while one downloads, which may share files with it.
 priv fn model(look: ui.tokens.Theme, shelf: meetily.local.Shelf, kind: meetily.app.Kind, busy: bool, m: meetily.local.Model, mut v: ui.View<meetily.app.Msg>) {
     let t = colors(look)
     let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(t.text) })
@@ -140,7 +141,7 @@ priv fn model(look: ui.tokens.Theme, shelf: meetily.local.Shelf, kind: meetily.a
                 v.text_box("about", m.about, .Fill, .Hug, faint)
             }
             if coming.is_some() { ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Model(kind, .Cancel)) }
-            else if here { ui.kit.button(mut v, "remove", "Delete", ui.kit.ButtonStyle { disabled: busy }, look, meetily.app.Msg.Model(kind, .Remove(m.id.clone()))) }
+            else if here { ui.kit.button(mut v, "remove", "Delete", ui.kit.ButtonStyle { disabled: busy || shelf.download.is_some() }, look, meetily.app.Msg.Model(kind, .Remove(m.id.clone()))) }
             else { ui.kit.button(mut v, "get", "Download ${meetily.app.size(m.bytes())}", ui.kit.ButtonStyle { disabled: shelf.download.is_some() }, look, meetily.app.Msg.Model(kind, .Get(m.id.clone()))) }
         }
         if coming is .Some(d) {

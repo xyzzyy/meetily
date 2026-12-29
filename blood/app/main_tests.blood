@@ -12,5 +12,43 @@ test "only a database is opened as one" {
         assert asked(["/no/such/folder/notes"]) is .Wrong(_)
         assert asked(["/no/such/folder/meetings.sqlite"]) is .Open(_)
         assert asked(["/no/such/folder/meetings.db"]) is .Open(_)
+        assert asked(["/no/such/folder/Meetings.SQLite"]) is .Open(path) && path.ends_with("Meetings.SQLite")
+        assert asked(["/no/such/folder/MEETINGS.DB"]) is .Open(_)
+        assert asked(["/no/such/folder/meetings.dbx"]) is .Wrong(_)
+    }
+}
+
+test "a damaged database gives a clear error and stays untouched" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.SystemFs } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-bad-db")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+
+        let bad = std.path.join(folder, "bad.sqlite")
+        std.sys.Fs.write(bad, std.bytes.of_str("not a sqlite database"))?
+        let before_bad: Vec<u8> = std.sys.Fs.read(bad)?
+        let bad_msg = try {
+            provide { sql.sqlite.Open(bad, .{}) } { meetily.store.prepare()? }
+            ""
+        } catch { e => open_error(bad, e) }
+        assert bad_msg == "Couldn't open $bad: the file is damaged or is not a Meetily database."
+        assert !bad_msg.contains("Error.")
+        assert std.sys.Fs.read(bad)? == before_bad
+
+        let corrupt = std.path.join(folder, "corrupt.sqlite")
+        let trunc: Vec<u8> = b"SQLite format 3\x00truncated"
+        std.sys.Fs.write(corrupt, trunc)?
+        let before_corrupt: Vec<u8> = std.sys.Fs.read(corrupt)?
+        let corrupt_msg = try {
+            provide { sql.sqlite.Open(corrupt, .{}) } { meetily.store.prepare()? }
+            ""
+        } catch { e => open_error(corrupt, e) }
+        assert corrupt_msg == "Couldn't open $corrupt: the file is damaged or is not a Meetily database."
+        assert !corrupt_msg.contains("Error.")
+        assert std.sys.Fs.read(corrupt)? == before_corrupt
+
+        let perm_msg = open_error(bad, .Connection)
+        assert !perm_msg.contains("Error.") && perm_msg.contains("permission")
+        let busy_msg = open_error(bad, .Busy)
+        assert !busy_msg.contains("Error.") && busy_msg.contains("another program")
     }
 }

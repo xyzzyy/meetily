@@ -121,6 +121,20 @@ test "a shelf keeps to models that are there" {
     assert s.model == ""
 }
 
+test "a shelf never deletes and downloads at once" {
+    let s = Shelf { installed: ["a", "b"], model: "a" }
+    assert s.want("c") && !s.remove("a") && s.installed == ["a", "b"]
+    // The download is done.
+    s.download = .None
+    assert s.remove("a") && s.installed == ["b"] && s.model == "b" && !s.remove("a")
+    assert !s.want("c") && s.download.is_none()
+    assert s.remove("b")
+    s.removed("a")
+    assert !s.want("c")
+    s.removed("b")
+    assert s.want("c")
+}
+
 /// Two models with an engine of their own that share a file, as Nemotron's decoders share the encoder.
 fn sharing(dir: str) -> Library needs { std.sys.Process } {
     let l = supplies(dir)
@@ -146,7 +160,7 @@ test "models can share files and have an engine of their own" {
             let last: (u64, u64) = (0, 0)
             let done: Option<()> = try l.install(first) { done, total => last = (done, total); true }
             assert done.is_some() && l.has(first) && !l.has(second)
-            assert last.1 == first.bytes() + pack(supplies(dir)).bytes
+            assert last.1 == first.bytes() + (if first.runtime is .Some(r) { r.archive.bytes } else { 0 })
             assert l.engine_of(first.id) == "${l.root}/other/engine" && sh("\"$1\"/other/engine", l.root) == "engine"
             assert sh("cd \"$1\" && ls gguf", l.root) == "First Name.gguf\nshared.bin"
             let again: Option<()> = try l.install(second) { _, _ => true }
@@ -156,6 +170,50 @@ test "models can share files and have an engine of their own" {
             assert !l.has(first) && l.has(second)
             l.remove(second.id)
             assert sh("ls -A \"$1\"; ls -A \"$1\"/gguf", l.root) == "gguf"
+        }
+    }
+}
+
+/// An engine that is ready at once and takes a minute to answer anything else.
+const SLOW: str = r#"
+import http.server, sys, time
+class Slow(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/health": time.sleep(60)
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Slow).serve_forever()
+"#
+
+fn cut(b: Breaker) needs { std.sys.Clock, std.sys.Process } {
+    std.sys.Clock.sleep(std.time.millis(300))
+    b.interrupt()
+}
+
+test "an engine that takes long can be interrupted" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks } {
+        if sh("command -v python3 >/dev/null && echo yes", ".") != "yes" { return }
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            in_folder("slow") { dir =>
+                let started: Option<Server> = try Server.start(Launch { program: "python3", args: ["-c", SLOW, dir.clone()], key_name: "KEY", log: "$dir/log" }) { => true }
+                let .Some(server) = move started else { assert false; return }
+                let began = std.sys.Clock.now()
+                let breaker = server.breaker()
+                let answer = scope {
+                    let cutter = fork { cut(breaker) }
+                    let answer = try http.Client.execute(http.ClientRequest.get("http://127.0.0.1:${server.port}/wait").with_timeout(patience(30_000)))
+                    cutter.join_ok()
+                    move answer
+                }
+                assert answer is .Err(_)
+                server.stop()
+                assert std.sys.Clock.now() - began < 5_000_000_000
+                assert sh("pgrep -f \"[S]low.*$1\" || echo none", dir) == "none"
+            }
         }
     }
 }

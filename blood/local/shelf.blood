@@ -10,6 +10,8 @@ pub struct Shelf {
     /// Why the last download failed.
     pub problem: str = ""
     pub cancelled: bool = false
+    /// Models whose files are being deleted.
+    pub removing: Vec<str> = []
 }
 
 @derive(Eq)
@@ -30,9 +32,10 @@ priv fn Shelf.settle(mut s: Shelf) {
 
 pub fn Shelf.choose(mut s: Shelf, id: str) { if s.installed.contains(id) { s.model = id.clone() } }
 
-/// Returns whether to start downloading it.
+/// Returns whether to start downloading it. Not while files are being deleted: models share some, and
+/// the download would count on those.
 pub fn Shelf.want(mut s: Shelf, id: str) -> bool {
-    if s.download.is_some() || s.installed.contains(id) { return false }
+    if s.download.is_some() || !s.removing.is_empty() || s.installed.contains(id) { return false }
     s.cancelled = false
     s.download = .Some(Download { model: id.clone(), done: 0, total: 0 })
     true
@@ -40,6 +43,17 @@ pub fn Shelf.want(mut s: Shelf, id: str) -> bool {
 
 /// Stops the download. It goes on from there the next time.
 pub fn Shelf.cancel(mut s: Shelf) { s.cancelled = true }
+
+/// Returns whether to delete it. Not during a download, which may be of a model that shares files with
+/// it. Say `removed` when its files are gone.
+pub fn Shelf.remove(mut s: Shelf, id: str) -> bool {
+    if s.download.is_some() || !s.installed.contains(id) { return false }
+    s.removing.push(id.clone())
+    s.forget(id)
+    true
+}
+
+pub fn Shelf.removed(mut s: Shelf, id: str) { s.removing = s.removing.filter({ other => other != id }) }
 
 pub fn Shelf.forget(mut s: Shelf, id: str) {
     let left: Vec<str> = []

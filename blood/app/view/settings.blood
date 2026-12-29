@@ -65,17 +65,19 @@ priv fn general(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.
     let at: u64 = 0
     for i in 0..meetily.app.THEMES.len() { if meetily.app.THEMES[i].0 == s.choices.theme { at = i } }
     ui.kit.segments(mut v, "theme", ["System", "Light", "Dark"], at, 380.0, look) { i => meetily.app.Msg.Choose(.Theme(meetily.app.THEMES[i].0)) }
-    ui.kit.switch(mut v, "notify", "Notify me about recordings", s.choices.notify, meetily.app.Msg.Choose(.Notify), look)
+    switch(mut v, "notify", "Notify me about recordings", s.choices.notify, meetily.app.Msg.Choose(.Notify), look)
     v.text("place_label", "Your recordings are in", words)
     v.row("place", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         v.text_box("path", s.recordings, .Fill, .Hug, words)
         ui.kit.button(mut v, "show", "Show", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Choose(.Folder))
     }
-    if !s.old.is_empty() {
+    if !s.old.is_empty() && !s.brought {
         v.row("old", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text_box("about", if s.notice.is_empty() { "The earlier Meetily has meetings on this computer." } else { s.notice }, .Fill, .Hug, words)
+            v.text_box("about", "The earlier Meetily has meetings on this computer.", .Fill, .Hug, words)
             ui.kit.button(mut v, "bring", "Bring over", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Welcome(.Bring))
         }
+    } else if s.brought && !s.notice.is_empty() {
+        ui.kit.callout(mut v, "brought", .Info, "", s.notice, look)
     }
     v.row("about", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         v.text_box("version", "Meetily Blood ${meetily.app.VERSION}", .Fill, .Hug, words)
@@ -85,9 +87,9 @@ priv fn general(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.
 
 priv fn recordings(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
     let look = s.look()
-    ui.kit.switch(mut v, "save", "Save the sound of recordings", s.choices.save_audio, meetily.app.Msg.Choose(.SaveAudio), look)
+    switch(mut v, "save", "Save the sound of recordings", s.choices.save_audio, meetily.app.Msg.Choose(.SaveAudio), look)
     if !s.choices.save_audio { v.text_box("lost", "Only the transcript is kept. It can't be written again later.", .Fill, .Hug, words) }
-    ui.kit.switch(mut v, "remind", "Remind me to tell the others", s.choices.remind, meetily.app.Msg.Choose(.Remind), look)
+    switch(mut v, "remind", "Remind me to tell the others", s.choices.remind, meetily.app.Msg.Choose(.Remind), look)
     if s.recording() {
         v.text_box("locked", "What is recorded can't be changed during a recording.", .Fill, .Hug, words)
         return
@@ -124,5 +126,5 @@ priv fn second_model(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<mee
             else if m.id == s.choices.again { ui.kit.radio_row(mut v, "again_gone", "${m.name} (not downloaded)", true, meetily.app.Msg.Choose(.Again(m.id.clone())), look) }
         }
     }
-    ui.kit.switch(mut v, "always", "Transcribe every recording again", s.choices.again_always, meetily.app.Msg.Choose(.AgainAlways), look)
+    switch(mut v, "always", "Transcribe every recording again", s.choices.again_always, meetily.app.Msg.Choose(.AgainAlways), look)
 }

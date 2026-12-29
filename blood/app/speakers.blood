@@ -19,6 +19,8 @@ pub struct Cast {
     pub picked: Option<Vec<u64>> = .None
     /// The speakers of the recording that is running, in the order of their colors.
     seen: Vec<str> = []
+    /// Whether the speaker program can divide a transcript between its speakers.
+    divides: bool = false
 }
 
 pub enum PersonAct {
@@ -56,6 +58,9 @@ pub enum PersonAct {
 pub const TO_LEARN: f64 = 8.0
 
 pub fn State.tells_speakers(s: State) -> bool { s.cast.on && s.has_voices() }
+/// Whether listening for the speakers again writes a new transcript, whose lines end where the speaker
+/// changes. Otherwise the lines stay and only get other names.
+pub fn State.divides(s: State) -> bool { s.cast.divides && !s.speech.shelf.model.is_empty() }
 pub fn State.has_voices(s: State) -> bool { !s.speech.voices.installed.is_empty() }
 
 /// The person that the dialog is about.
@@ -134,7 +139,13 @@ priv fn cast(mut s: State, move act: PersonAct) needs { meetily.files.Files, mee
                 s.problem = "Download the model first."
                 return
             }
-            meetily.files.Files.order(.Listen(meetily.files.Listen { meeting: id, folder: folder.clone(), stretches: o.lines.map({ l => (l.from ?? 0.0, l.to ?? 0.0) }) }))
+            if s.divides() {
+                // With the model that wrote the transcript, if it is still here.
+                let model = meetily.store.preference(own_model(id))?
+                if !s.speech.shelf.installed.contains(model) { model = s.second_model() }
+                // The user wants an answer, so CAM++ gives one when the program can't.
+                hand_in(s, .Again(meetily.files.Again { meeting: id, folder: folder.clone(), ear: meetily.files.Ear { speakers: true, keep: false, ..s.ear(model) } }))
+            } else { hand_in(s, .Listen(meetily.files.Listen { meeting: id, folder: folder.clone(), stretches: o.lines.map({ l => (l.from ?? 0.0, l.to ?? 0.0) }) })) }
             s.desk.now = meetily.files.Files.news()
             s.ask = .Nothing
         }
@@ -155,7 +166,7 @@ priv fn cast(mut s: State, move act: PersonAct) needs { meetily.files.Files, mee
             look(mut s)
         }
         .Remove => {
-            meetily.transcribe.Models.order(.RemoveVoices)
+            if !s.listens() { meetily.transcribe.Models.order(.RemoveVoices) }
             look(mut s)
         }
         .Voice(voice) => {

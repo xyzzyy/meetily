@@ -148,8 +148,10 @@ test "each provider keeps its key and its model" {
         let again = start("", "/recordings")
         assert again.writer.access() == meetily.summarize.Access { provider: .Custom, model: "m2", key: "k2", address: "http://box/v1" }
         assert again.writer.model_title() == "Another service (OpenAI-compatible), m2"
+        assert meetily.view.summary_model_label(again.writer) == "Custom, m2"
         on(mut again, .Summary(.Provider(.Claude)))
         assert again.writer.access() == meetily.summarize.Access { provider: .Claude, model: "claude-x", key: "k1" }
+        assert meetily.view.summary_model_label(again.writer) == "Claude, claude-x"
         on(mut again, .Summary(.ForgetKey))
         assert meetily.store.summary_settings()?.claude_key == "" && again.problem == ""
     }

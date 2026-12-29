@@ -27,13 +27,16 @@ pub fn people(meeting_id: str) -> Vec<Person> needs { sql.Db } fails { sql.Error
 }
 
 /// Adds people to a meeting. Returns what they are called there: an id that someone else has had in
-/// it can't be used again, except by the same remembered voice. With `instead` they replace everyone
-/// who is there, whose colors are free then.
-priv fn add_people(mut tx: sql.Tx, meeting_id: str, named: Vec<Named>, instead: bool) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+/// it can't be used again, except by the same remembered voice. With `instead` these lines replace the
+/// ones that are there, and the colors of whoever doesn't say any of them are free then.
+priv fn add_people(mut tx: sql.Tx, meeting_id: str, named: Vec<Named>, instead: Option<Vec<Line>>) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
     let out: Vec<(str, str)> = []
     let there = tx.query_as<Person>(sql"SELECT id, name, color, voice, 0 AS lines FROM meeting_speakers WHERE meeting_id = ${meeting_id}")?
     let colors: Vec<str> = []
-    for p in there { if !instead || named.any({ n => n.id == p.id && !p.voice.is_empty() }) { colors.push(p.color.clone()) } }
+    for p in there {
+        let stays = if named.any({ n => n.id == p.id }) { !p.voice.is_empty() } else { instead is .Some(lines) && lines.any({ l => l.speaker == p.id }) }
+        if instead.is_none() || stays { colors.push(p.color.clone()) }
+    }
     for n in named {
         let voice = if n.id.starts_with(VOICE) { n.id.clone() } else { "" }
         let id = n.id.clone()
@@ -91,7 +94,7 @@ pub fn save_speakers(meeting_id: str, lines: Vec<Line>, named: Vec<Named>) -> bo
     sql.tx_write { mut tx =>
         let ids = line_ids(mut tx, meeting_id)?
         if ids.len() != lines.len() { false } else {
-            let lines = renamed(lines, add_people(mut tx, meeting_id, named, true)?)
+            let lines = renamed(lines, add_people(mut tx, meeting_id, named, .Some(lines.clone()))?)
             let _ = tx.exec(sql"DELETE FROM line_speakers WHERE meeting_id = ${meeting_id}")?
             for i in 0..lines.len() { put_speaker(mut tx, meeting_id, ids[i], lines[i])? }
             true
@@ -114,7 +117,7 @@ pub fn assign(meeting_id: str, lines: Vec<u64>, speaker: str, new: str) needs { 
     sql.tx_write { mut tx =>
         let ids = line_ids(mut tx, meeting_id)?
         let speaker = speaker.clone()
-        if !new.is_empty() { speaker = add_people(mut tx, meeting_id, [Named { id: "person", name: new.clone() }], false)?[0].1.clone() }
+        if !new.is_empty() { speaker = add_people(mut tx, meeting_id, [Named { id: "person", name: new.clone() }], .None)?[0].1.clone() }
         for i in lines { if i < ids.len() { put_speaker(mut tx, meeting_id, ids[i], Line { transcript: "", audio_start_time: .None, audio_end_time: .None, speaker: speaker.clone(), sure: 1.0, checked: true })? } }
     }?
 }
@@ -277,4 +280,86 @@ pub fn carry_over(old: Vec<Line>, new: Vec<Line>) -> Vec<Line> {
         if most.len() != 1 { return line.clone() }
         Line { speaker: most[0].1.speaker.clone(), sure: most[0].1.sure, checked: most[0].1.checked, ..line.clone() }
     })
+}
+
+/// How much of what a new speaker says someone must have said in the old transcript to be them. Less is
+/// a line or two that the user gave to somebody else.
+priv const OF_THEIRS: f64 = 0.25
+
+/// The speakers of a new analysis of a meeting, together with what the user said about the old ones.
+/// `new` are its lines and `named` the people in them. `old` are the lines from before and `people`
+/// who is in those. Whoever the user named is the new speaker who talks when they did, and lines that
+/// the user corrected stay with whom they were given to. All others are replaced.
+/// Returns the lines, and the people in them who are new.
+pub fn keep_confirmed(old: Vec<Line>, people: Vec<Person>, new: Vec<Line>, named: Vec<Named>) -> (Vec<Line>, Vec<Named>) {
+    let confirmed = old.filter({ l => l.checked && !l.speaker.is_empty() })
+    let pairs = same_people(confirmed, people, new, named)
+    let bare = new.map({ l => Line { speaker: "", sure: 0.0, checked: false, ..l.clone() } })
+    // `assign` is sure of what it is told. Naming someone leaves it at how sure the analysis was.
+    let corrected = carry_over(confirmed.filter({ l => l.sure == 1.0 }), bare)
+    // People whom the new analysis doesn't know as a speaker of their own.
+    let missed = carry_over(confirmed.filter({ l => !pairs.any({ p => p.1 == l.speaker }) }), bare)
+    let out: Vec<Line> = []
+    let fresh: Vec<bool> = []
+    for i in 0..new.len() {
+        let pair = pairs.find_index({ p => p.0 == new[i].speaker })
+        let line = if !corrected[i].speaker.is_empty() { corrected[i].clone() }
+            else if pair is .Some(k) { Line { speaker: pairs[k].1.clone(), checked: true, ..new[i].clone() } }
+            else if !missed[i].speaker.is_empty() { missed[i].clone() }
+            else { new[i].clone() }
+        fresh.push(corrected[i].speaker.is_empty() && pair.is_none() && missed[i].speaker.is_empty())
+        out.push(line)
+    }
+    // The new ones get numbers that nobody who stays has.
+    let stay: Vec<Person> = []
+    for p in people { for i in 0..out.len() { if !fresh[i] && out[i].speaker == p.id { stay.push(p.clone()); break } } }
+    let there: Vec<Named> = []
+    let number: u64 = 1
+    for n in named {
+        let used = false
+        for i in 0..out.len() { if fresh[i] && out[i].speaker == n.id { used = true } }
+        if !used { continue }
+        if n.id.starts_with(VOICE) { there.push(n.clone()); continue }
+        while stay.any({ p => p.id == "speaker-$number" || p.name == "Speaker $number" }) { number = number + 1 }
+        there.push(Named { id: "speaker-$number", name: "Speaker $number" })
+        for i in 0..out.len() { if fresh[i] && new[i].speaker == n.id { out[i].speaker = "speaker-$number" } }
+        number = number + 1
+    }
+    (out, there)
+}
+
+/// Which of the new speakers are people whom the user has named: pairs of their ids, new and old.
+priv fn same_people(confirmed: Vec<Line>, people: Vec<Person>, new: Vec<Line>, named: Vec<Named>) -> Vec<(str, str)> {
+    let known = people.filter({ p => confirmed.any({ l => l.speaker == p.id }) })
+    let pairs: Vec<(str, str)> = []
+    // A voice that was recognized says it best.
+    for n in named {
+        if !n.id.starts_with(VOICE) { continue }
+        for p in known { if (p.voice == n.id || p.id == n.id) && !pairs.any({ q => q.0 == n.id || q.1 == p.id }) { pairs.push((n.id.clone(), p.id.clone())) } }
+    }
+    // Then those who talk at the same time the longest.
+    let found: Vec<(f64, str, str)> = []
+    for n in named {
+        let says = 0.0
+        let shares = Vec.filled<f64>(known.len(), 0.0)
+        for l in new {
+            let (.Some(start), .Some(end)) = (l.audio_start_time, l.audio_end_time) else { continue }
+            if l.speaker != n.id || end <= start { continue }
+            says = says + end - start
+            for o in confirmed {
+                let (.Some(a), .Some(b)) = (o.audio_start_time, o.audio_end_time) else { continue }
+                let shared = b.min(end) - a.max(start)
+                if shared <= 0.0 { continue }
+                for k in 0..known.len() { if known[k].id == o.speaker { shares[k] = shares[k] + shared } }
+            }
+        }
+        for k in 0..known.len() {
+            // Two voices that are both remembered aren't the same.
+            let other = n.id.starts_with(VOICE) && !known[k].voice.is_empty()
+            if shares[k] > 0.0 && shares[k] >= OF_THEIRS * says && !other { found.push((shares[k], n.id.clone(), known[k].id.clone())) }
+        }
+    }
+    found.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    for f in found { if !pairs.any({ q => q.0 == f.1 || q.1 == f.2 }) { pairs.push((f.1.clone(), f.2.clone())) } }
+    pairs
 }

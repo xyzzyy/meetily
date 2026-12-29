@@ -125,8 +125,8 @@ priv fn take_order(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, 
         }
         .CancelInstall => shelf.with_mutex { mut s => s.cancel() }
         .Remove(id) => {
-            shelf.with_mutex { mut s => s.forget(id) }
-            let _ = jobs.send(.Remove(id.clone()))
+            let free = shelf.with_mutex { mut s => s.remove(id) }
+            if free { let _ = jobs.send(.Remove(id.clone())) }
         }
     }
 }
@@ -175,11 +175,14 @@ priv fn tell(desk: std.sync.Shared<std.sync.Mutex<Desk>>, number: u64, step: Opt
 }
 
 /// Writes until `jobs` closes. A model on this computer only runs while there is a report to write.
-pub fn run(l: meetily.local.Library, jobs: std.sync.Channel<Job>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+pub fn run(l: meetily.local.Library, jobs: std.sync.Channel<Job>, shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
     loop {
         let job = try { jobs.recv()? } catch { _ => return }
         match move job {
-            .Remove(id) => l.remove(id)
+            .Remove(id) => {
+                l.remove(id)
+                shelf.with_mutex { mut s => s.removed(id) }
+            }
             .Write(number, request) => {
                 if !tell(desk, number, .None, "") { continue }
                 let done = Outcome { meeting: request.meeting.clone(), text: transcript(request.lines), provider: request.access.provider, model: request.access.model.clone() }

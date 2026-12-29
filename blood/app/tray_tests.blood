@@ -7,9 +7,10 @@ service PanelScript {
     fn shows(tray: bool, dark: bool)
     /// The first words of the menu, and what was said, since the last time.
     fn seen() -> str
+    fn stayed() -> u64
 }
 
-struct Board { events: Vec<meetily.desktop.Event> = [], drags: Vec<meetily.desktop.Drag> = [], tray: bool = false, dark: bool = true, seen: str = "" }
+struct Board { events: Vec<meetily.desktop.Event> = [], drags: Vec<meetily.desktop.Drag> = [], tray: bool = false, dark: bool = true, seen: str = "", stayed: u64 = 0 }
 
 fn new_board() -> std.sync.Shared<std.sync.Mutex<Board>> { std.sync.Shared.new_mutex<Board>(Board {}) }
 
@@ -23,10 +24,12 @@ layer Panel: meetily.desktop.Desktop, PanelScript {
     fn memory_kb() -> u64 { 16 * 1024 * 1024 }
     fn opened() {}
     fn drag() -> Option<meetily.desktop.Drag> { board.with_mutex { mut b => if move (try b.drags.remove(0)) is .Ok(d) { .Some(move d) } else { .None } } }
+    fn stay() { board.with_mutex { mut b => b.stayed = b.stayed + 1 } }
     fn drags(move what: meetily.desktop.Drag) { board.with_mutex { mut b => b.drags.push(move what) } }
     fn click(event: meetily.desktop.Event) { board.with_mutex { mut b => b.events.push(event) } }
     fn shows(tray: bool, dark: bool) { board.with_mutex { mut b => { b.tray = tray; b.dark = dark; b.events.push(.Changed) } } }
     fn seen() -> str { board.with_mutex { mut b => std.mem.replace(mut b.seen, "") } }
+    fn stayed() -> u64 { board.with_mutex { mut b => b.stayed } }
 }
 
 test "with a tray the window closes and comes back" {
@@ -87,6 +90,31 @@ test "the tray records, and the desktop hears about it" {
         assert s.ask is .Nothing
         PanelScript.click(.Chosen(QUIT))
         let _ = hear(mut s)
+        assert s.leaving
+    }
+}
+
+test "quitting ends the app, and asks first while a recording runs" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let s = sample()?
+        PanelScript.shows(true, true)
+        let _ = hear(mut s)
+        // The tray doesn't keep it, as it does when the window is closed.
+        PanelScript.click(.Quit)
+        let _ = hear(mut s)
+        assert s.leaving && !s.hidden
+        s.leaving = false
+        on(mut s, .Record)
+        Script.report(meetily.record.Status { phase: .Recording })
+        on(mut s, .Tick)
+        on(mut s, .Close)
+        assert s.hidden
+        PanelScript.click(.Quit)
+        PanelScript.click(.Quit)
+        PanelScript.click(.Quit)
+        let _ = hear(mut s)
+        assert !s.leaving && !s.hidden && s.ask is .Leave && !Script.orders().contains("stop;")
+        on(mut s, .Leave)
         assert s.leaving
     }
 }

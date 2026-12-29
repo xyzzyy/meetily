@@ -4,19 +4,25 @@
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <UserNotifications/UserNotifications.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
 #define MOST_EVENTS 16
 #define CLICKED (-2)
 #define CHANGED (-3)
+#define QUIT (-4)
 #define RUNNING 1 /* what `open` returns when the app runs already */
+#define UNGUARDED 2 /* and when nothing can say whether it does */
 #define OVER 1
 #define AWAY 2
 #define DROPPED 3
@@ -29,10 +35,16 @@ static void on_main(dispatch_block_t work) {
 @interface MeetilyDesktop : NSObject <UNUserNotificationCenterDelegate>
 @property(nonatomic, strong) NSStatusItem *item;
 @property(nonatomic, copy) NSString *front; /* the name of what a second start of the app posts */
+@property(nonatomic, copy) NSString *lockPath;
 @property(nonatomic, assign) int lock;
+@property(nonatomic, copy) NSString *inoFront;
+@property(nonatomic, copy) NSString *inoLockPath;
+@property(nonatomic, assign) int inoLock;
+@property(nonatomic, strong) NSMutableArray<NSValue *> *quits; /* suspended kAEQuitApplication AppleEvents */
 @property(nonatomic, assign) int dark;
 @property(nonatomic, assign) int recording;
 @property(nonatomic, assign) BOOL asked; /* for permission to notify */
+- (void)installQuitHandler;
 @end
 
 static MeetilyDesktop *the; /* the one that is open, for the dock and for drops */
@@ -52,6 +64,7 @@ static void wake(void) {
 static void tell(int32_t event) {
     os_unfair_lock_lock(&guard);
     if (waiting < MOST_EVENTS) events[waiting++] = event;
+    else if (event == QUIT) events[MOST_EVENTS - 1] = event;
     os_unfair_lock_unlock(&guard);
     wake();
 }
@@ -68,6 +81,38 @@ static int wants_dark(void) {
 static BOOL bundled(void) { return NSBundle.mainBundle.bundleIdentifier.length > 0 && [NSBundle.mainBundle.bundlePath hasSuffix:@".app"]; }
 
 @implementation MeetilyDesktop
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = -1;
+        _inoLock = -1;
+        _quits = [NSMutableArray new];
+    }
+    return self;
+}
+
+- (void)installQuitHandler {
+    [NSAppleEventManager.sharedAppleEventManager setEventHandler:self
+                                                     andSelector:@selector(handleQuit:withReplyEvent:)
+                                                   forEventClass:kCoreEventClass
+                                                      andEventID:kAEQuitApplication];
+}
+
+- (void)launched:(NSNotification *)note {
+    (void)note;
+    [self installQuitHandler];
+}
+
+/* External quit (AppleScript, Dock menu, logout/restart): suspend the AppleEvent so Blood's
+ * nextEventMatchingMask loop stays responsive (NSTerminateLater would block in AppKit's modal
+ * loop), then reply YES after shutdown completes or userCanceledErr (-128) if the user stays. */
+- (void)handleQuit:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)reply {
+    (void)event, (void)reply;
+    NSAppleEventManagerSuspensionID suspended = [NSAppleEventManager.sharedAppleEventManager suspendCurrentAppleEvent];
+    if (suspended) [self.quits addObject:[NSValue valueWithPointer:suspended]];
+    tell(QUIT);
+}
+
 - (void)chose:(NSMenuItem *)sender { tell((int32_t)sender.tag); }
 
 - (void)other:(NSNotification *)note {
@@ -110,22 +155,71 @@ static void show(MeetilyDesktop *h) {
 }
 
 /* The app's delegate belongs to Blood, which only tells a window that is open when the icon in the
- * dock is clicked. When the window is hidden, this tells the app too. */
+ * dock is clicked, and closes that window when the app should quit. The app wants to know the first
+ * when the window is hidden too. And closing the window doesn't end the app, while quitting has to,
+ * after the app has asked about a recording that runs. */
 static IMP blood_reopen;
 static BOOL reopen(id me, SEL name, NSApplication *app, BOOL visible) {
     if (!visible) tell(CLICKED);
     return blood_reopen ? ((BOOL (*)(id, SEL, NSApplication *, BOOL))blood_reopen)(me, name, app, visible) : YES;
 }
 
-static void hear_dock(void) {
+/* Quit in the dock's menu, the end of the session, and other apps. */
+static IMP blood_terminate;
+static NSApplicationTerminateReply terminate(id me, SEL name, NSApplication *app) {
+    if (the) {
+        tell(QUIT);
+        return NSTerminateCancel;
+    }
+    return blood_terminate ? ((NSApplicationTerminateReply(*)(id, SEL, NSApplication *))blood_terminate)(me, name, app) : NSTerminateNow;
+}
+
+/* Quit in the app's menu, which is also Command-Q. */
+static IMP blood_quit;
+static void quit(id me, SEL name, id sender) {
+    if (the) tell(QUIT);
+    else if (blood_quit) ((void (*)(id, SEL, id))blood_quit)(me, name, sender);
+}
+
+/* Puts `mine` in the place of a method. Returns the one that was there, if any. */
+static IMP instead(Class class, SEL name, IMP mine, const char *types) {
+    Method m = class_getInstanceMethod(class, name);
+    if (m) return method_setImplementation(m, mine);
+    class_addMethod(class, name, mine, types);
+    return NULL;
+}
+
+static void hear_app(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Class delegate = objc_getClass("UiAppDelegate");
-        SEL name = @selector(applicationShouldHandleReopen:hasVisibleWindows:);
-        Method m = delegate ? class_getInstanceMethod(delegate, name) : NULL;
-        if (m) blood_reopen = method_setImplementation(m, (IMP)reopen);
-        else if (delegate) class_addMethod(delegate, name, (IMP)reopen, "c@:@c");
+        if (!delegate) return;
+        blood_reopen = instead(delegate, @selector(applicationShouldHandleReopen:hasVisibleWindows:), (IMP)reopen, "c@:@c");
+        blood_terminate = instead(delegate, @selector(applicationShouldTerminate:), (IMP)terminate, "Q@:@");
+        blood_quit = instead(delegate, sel_registerName("cmdQuit:"), (IMP)quit, "v@:@");
     });
+}
+
+/* The one path of a file that may have several, through links or from another folder. It need not be
+ * there yet, but its folder does. */
+static NSString *settled(NSString *path) {
+    char real[PATH_MAX];
+    if (realpath(path.fileSystemRepresentation, real)) return @(real);
+    NSString *folder = path.stringByDeletingLastPathComponent;
+    if (!realpath(folder.length ? folder.fileSystemRepresentation : ".", real)) return path;
+    return [@(real) stringByAppendingPathComponent:path.lastPathComponent];
+}
+
+/* Says that the app can't start. From a terminal, the message there is enough. */
+static void complain(int why) {
+    fprintf(stderr, "Meetily can't tell whether it runs already: %s\n", strerror(why));
+    if (!bundled()) return;
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleCritical;
+    alert.messageText = @"Meetily can\u2019t start";
+    alert.informativeText = [NSString stringWithFormat:@"It can\u2019t tell whether it runs already, because its temporary folder can\u2019t be used: %s. Check that the disk isn\u2019t full.", strerror(why)];
+    [NSApp activateIgnoringOtherApps:YES];
+    [alert runModal];
 }
 
 static uint64_t fnv(const uint8_t *text, size_t size) {
@@ -134,53 +228,214 @@ static uint64_t fnv(const uint8_t *text, size_t size) {
     return h;
 }
 
-void meetily_desktop_close(uint64_t handle) {
-    MeetilyDesktop *h = (__bridge_transfer MeetilyDesktop *)(void *)(uintptr_t)handle;
-    [NSDistributedNotificationCenter.defaultCenter removeObserver:h];
-    if (h.item) [NSStatusBar.systemStatusBar removeStatusItem:h.item];
-    if (bundled() && UNUserNotificationCenter.currentNotificationCenter.delegate == h) UNUserNotificationCenter.currentNotificationCenter.delegate = nil;
-    if (h.lock >= 0) close(h.lock);
-    if (the == h) the = nil;
+static uint64_t inode_key(const struct stat *st) {
+    uint64_t pair[2] = {(uint64_t)st->st_dev, (uint64_t)st->st_ino};
+    return fnv((const uint8_t *)pair, sizeof pair);
 }
 
-/* Returns 0 when there is no desktop, and `RUNNING` when the app runs already with the data that
- * `name` stands for. That one comes to the front then. */
+/* Acquires a non-blocking exclusive flock on `path`, verifying that `path` still names the locked
+ * inode so a concurrent close that unlinks while holding flock can never leave a lock on an
+ * unlinked orphan. Returns >= 0 on success, -1 if already locked, or -2 on OS error. */
+static int acquire_lock(const char *path, pid_t *other_pid, int *err_out) {
+    *other_pid = 0;
+    *err_out = 0;
+    for (int tries = 0; tries < 64; tries++) {
+        int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            *err_out = errno;
+            return -2;
+        }
+        int held;
+        do held = flock(fd, LOCK_EX | LOCK_NB);
+        while (held != 0 && errno == EINTR);
+        if (held != 0) {
+            if (errno == EWOULDBLOCK) {
+                char text[32] = {0};
+                ssize_t got = pread(fd, text, sizeof text - 1, 0);
+                close(fd);
+                *other_pid = got > 0 ? (pid_t)atoi(text) : 0;
+                return -1;
+            }
+            *err_out = errno;
+            close(fd);
+            return -2;
+        }
+        struct stat st_fd, st_path;
+        if (fstat(fd, &st_fd) != 0) {
+            *err_out = errno;
+            close(fd);
+            return -2;
+        }
+        if (stat(path, &st_path) == 0 && st_fd.st_dev == st_path.st_dev && st_fd.st_ino == st_path.st_ino) {
+            char text[32];
+            int length = snprintf(text, sizeof text, "%d\n", (int)getpid());
+            if (ftruncate(fd, 0) == 0) (void)pwrite(fd, text, (size_t)length, 0);
+            return fd;
+        }
+        close(fd);
+    }
+    *err_out = EAGAIN;
+    return -2;
+}
+
+/* Unlinks the lock file while still holding flock, then closes the descriptor. */
+static void release_lock(int *fd, NSString *path) {
+    if (*fd < 0) return;
+    if (path.length > 0) (void)unlink(path.fileSystemRepresentation);
+    close(*fd);
+    *fd = -1;
+}
+
+static void activate_other(pid_t other, NSString *front) {
+    if (other > 0) [[NSRunningApplication runningApplicationWithProcessIdentifier:other] activateWithOptions:NSApplicationActivateAllWindows];
+    if (front.length > 0) [NSDistributedNotificationCenter.defaultCenter postNotificationName:front object:nil userInfo:nil deliverImmediately:YES];
+}
+
+static void reply_quits(MeetilyDesktop *h, BOOL allow) {
+    if (!h || h.quits.count == 0) return;
+    NSArray<NSValue *> *pending = [h.quits copy];
+    [h.quits removeAllObjects];
+    NSAppleEventManager *manager = NSAppleEventManager.sharedAppleEventManager;
+    for (NSValue *value in pending) {
+        NSAppleEventManagerSuspensionID suspended = (NSAppleEventManagerSuspensionID)value.pointerValue;
+        if (!suspended) continue;
+        if (!allow) {
+            NSAppleEventDescriptor *reply = [manager replyAppleEventForSuspensionID:suspended];
+            [reply setDescriptor:[NSAppleEventDescriptor descriptorWithInt32:userCanceledErr] forKeyword:keyErrorNumber];
+        }
+        [manager resumeWithSuspensionID:suspended];
+    }
+}
+
+void meetily_desktop_close(uint64_t handle) {
+    @autoreleasepool {
+        MeetilyDesktop *h = (__bridge_transfer MeetilyDesktop *)(void *)(uintptr_t)handle;
+        [NSDistributedNotificationCenter.defaultCenter removeObserver:h];
+        [NSNotificationCenter.defaultCenter removeObserver:h];
+        [NSAppleEventManager.sharedAppleEventManager removeEventHandlerForEventClass:kCoreEventClass andEventID:kAEQuitApplication];
+        if (h.item) [NSStatusBar.systemStatusBar removeStatusItem:h.item];
+        if (bundled() && UNUserNotificationCenter.currentNotificationCenter.delegate == h) UNUserNotificationCenter.currentNotificationCenter.delegate = nil;
+        int ilock = h.inoLock;
+        h.inoLock = -1;
+        release_lock(&ilock, h.inoLockPath);
+        int plock = h.lock;
+        h.lock = -1;
+        release_lock(&plock, h.lockPath);
+        if (the == h) the = nil;
+        /* Reply to any suspended quit AppleEvents after cleanup and lock release. */
+        reply_quits(h, YES);
+    }
+}
+
+/* Returns `RUNNING` when the app runs already with the database at the path `name`. That one comes to
+ * the front then. Returns `UNGUARDED`, and says so, when that can't be found out: two of them would take
+ * each other's running recording for one that was cut off. */
 uint64_t meetily_desktop_open(const uint8_t *name, size_t size) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        uint64_t key = fnv(name, size);
-        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"meetily-blood-%016llx.lock", (unsigned long long)key]];
-        NSString *front = [NSString stringWithFormat:@"org.meetily.blood.front.%016llx", (unsigned long long)key];
-        int lock = open(path.fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) {
-            char text[32] = {0};
-            ssize_t got = pread(lock, text, sizeof text - 1, 0);
-            close(lock);
-            pid_t other = got > 0 ? (pid_t)atoi(text) : 0;
-            if (other > 0) [[NSRunningApplication runningApplicationWithProcessIdentifier:other] activateWithOptions:NSApplicationActivateAllWindows];
-            [NSDistributedNotificationCenter.defaultCenter postNotificationName:front object:nil userInfo:nil deliverImmediately:YES];
+        NSString *given = [[NSString alloc] initWithBytes:name length:size encoding:NSUTF8StringEncoding];
+        NSString *resolved = given ? settled(given) : nil;
+        const char *file = resolved ? resolved.fileSystemRepresentation : NULL;
+        uint64_t pkey = file ? fnv((const uint8_t *)file, strlen(file)) : fnv(name, size);
+        NSString *ppath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"meetily-blood-p-%016llx.lock", (unsigned long long)pkey]];
+        NSString *pfront = [NSString stringWithFormat:@"org.meetily.blood.front.p.%016llx", (unsigned long long)pkey];
+
+        int ilock = -1;
+        NSString *ipath = nil;
+        NSString *ifront = nil;
+        struct stat dbst;
+        pid_t other = 0;
+        int err = 0;
+        if (file && stat(file, &dbst) == 0 && S_ISREG(dbst.st_mode)) {
+            uint64_t ikey = inode_key(&dbst);
+            ipath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"meetily-blood-i-%016llx.lock", (unsigned long long)ikey]];
+            ifront = [NSString stringWithFormat:@"org.meetily.blood.front.i.%016llx", (unsigned long long)ikey];
+            ilock = acquire_lock(ipath.fileSystemRepresentation, &other, &err);
+            if (ilock == -1) {
+                activate_other(other, ifront);
+                return RUNNING;
+            }
+            if (ilock == -2) {
+                complain(err);
+                return UNGUARDED;
+            }
+        }
+
+        int plock = acquire_lock(ppath.fileSystemRepresentation, &other, &err);
+        if (plock == -1) {
+            release_lock(&ilock, ipath);
+            activate_other(other, pfront);
             return RUNNING;
         }
-        if (lock >= 0) {
-            char text[32];
-            int length = snprintf(text, sizeof text, "%d\n", (int)getpid());
-            if (ftruncate(lock, 0) == 0) (void)pwrite(lock, text, (size_t)length, 0);
+        if (plock == -2) {
+            release_lock(&ilock, ipath);
+            complain(err);
+            return UNGUARDED;
         }
+
         MeetilyDesktop *h = [MeetilyDesktop new];
-        h.lock = lock;
-        h.front = front;
+        h.lock = plock;
+        h.lockPath = ppath;
+        h.front = pfront;
+        h.inoLock = ilock;
+        h.inoLockPath = ipath;
+        h.inoFront = ifront;
         h.dark = wants_dark();
         h.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
         h.item.menu = [NSMenu new];
         show(h);
         NSDistributedNotificationCenter *everyone = NSDistributedNotificationCenter.defaultCenter;
-        [everyone addObserver:h selector:@selector(other:) name:front object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+        [everyone addObserver:h selector:@selector(other:) name:pfront object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+        if (ifront) [everyone addObserver:h selector:@selector(other:) name:ifront object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
         [everyone addObserver:h selector:@selector(look:) name:@"AppleInterfaceThemeChangedNotification" object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+        [NSNotificationCenter.defaultCenter addObserver:h selector:@selector(launched:) name:NSApplicationDidFinishLaunchingNotification object:NSApp];
+        [h installQuitHandler];
         if (bundled()) UNUserNotificationCenter.currentNotificationCenter.delegate = h;
-        hear_dock();
+        hear_app();
         the = h;
+        /* The app asks for the theme and the item only when it hears of news. */
+        tell(CHANGED);
         return (uint64_t)(uintptr_t)(__bridge_retained void *)h;
     }
+}
+
+/* Acquires the inode lock once a newly created database exists on disk, so hard links to it map to
+ * the same single-instance lock. Returns `RUNNING` if another copy already owns the inode. */
+uint64_t meetily_desktop_bind(uint64_t handle, const uint8_t *name, size_t size) {
+    @autoreleasepool {
+        MeetilyDesktop *h = (__bridge MeetilyDesktop *)(void *)(uintptr_t)handle;
+        if (!h || h.inoLock >= 0) return 0;
+        NSString *given = [[NSString alloc] initWithBytes:name length:size encoding:NSUTF8StringEncoding];
+        NSString *resolved = given ? settled(given) : nil;
+        const char *file = resolved ? resolved.fileSystemRepresentation : NULL;
+        struct stat dbst;
+        if (!file || stat(file, &dbst) != 0 || !S_ISREG(dbst.st_mode)) return 0;
+        uint64_t ikey = inode_key(&dbst);
+        NSString *ipath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"meetily-blood-i-%016llx.lock", (unsigned long long)ikey]];
+        NSString *ifront = [NSString stringWithFormat:@"org.meetily.blood.front.i.%016llx", (unsigned long long)ikey];
+        pid_t other = 0;
+        int err = 0;
+        int ilock = acquire_lock(ipath.fileSystemRepresentation, &other, &err);
+        if (ilock == -1) {
+            activate_other(other, ifront);
+            return RUNNING;
+        }
+        if (ilock < 0) return 0;
+        h.inoLock = ilock;
+        h.inoLockPath = ipath;
+        h.inoFront = ifront;
+        [NSDistributedNotificationCenter.defaultCenter addObserver:h selector:@selector(other:) name:ifront object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+        return 0;
+    }
+}
+
+/* Replies userCanceledErr (-128) to any suspended quit AppleEvents when the user chooses to stay. */
+void meetily_desktop_stay(uint64_t handle) {
+    MeetilyDesktop *h = (__bridge MeetilyDesktop *)(void *)(uintptr_t)handle;
+    if (!h) return;
+    on_main(^{
+        reply_quits(h, NO);
+    });
 }
 
 /* Returns the next event, or 0 when there is none. */
@@ -340,13 +595,14 @@ static Class droppable(Class base) {
     return made;
 }
 
-/* The app has a new window: the newest one that is AppKit's own kind, not a panel. Lets files be
- * dropped on it. The icon comes from the bundle. */
+/* The app has a new window: the newest one that has a title bar and isn't a panel. It may not be on the
+ * screen yet. Lets files be dropped on it. The icon comes from the bundle. */
 void meetily_desktop_opened(void) {
     on_main(^{
+        if (the) [the installQuitHandler];
         NSWindow *window = nil;
         for (NSWindow *w in NSApp.windows)
-            if (w.visible && ![w isKindOfClass:NSPanel.class] && w.contentView) window = w;
+            if ((w.styleMask & NSWindowStyleMaskTitled) && ![w isKindOfClass:NSPanel.class] && w.contentView) window = w;
         NSView *root = window.contentView;
         if (!root) return;
         if (![NSStringFromClass(object_getClass(root)) hasPrefix:@"MeetilyDrop_"]) {

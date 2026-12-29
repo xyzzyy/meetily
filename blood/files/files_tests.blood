@@ -114,3 +114,69 @@ test "live: import a file" {
         desk.release_mutex()
     }
 }
+
+/// Stands in for the engine. It is ready at once, and never answers when it gets something to write down.
+const STUCK: str = r#"#!/usr/bin/env python3
+import http.server, sys, time
+class Stuck(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def do_POST(self):
+        open(sys.argv[0] + ".asked", "w").close()
+        time.sleep(600)
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Stuck).serve_forever()
+"#
+
+fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)) is .Ok(true) }
+
+/// Waits up to 30 s for a file.
+fn appears(path: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..1500 { if there(path) { return true }; std.sys.Clock.sleep(std.time.millis(20)) }
+    false
+}
+
+test "a recording goes first, and cancelling doesn't wait for the engine's answer" {
+    // Only macOS has a voice to make speech with.
+    if !std.os.macos() { return }
+    provide { std.sys.Host, Dialog, http.LiteralLookup, std.tasks.PoolTasks, meetily.speech.Silero } {
+        let folder = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let program = std.path.join(folder, "speakers")
+        let engine = std.path.join(folder, "models/runtime/engine")
+        std.sys.Fs.make_dir_all(std.path.join(folder, "models/runtime"))?
+        std.sys.Fs.write(program, std.bytes.of_str(PROGRAM_STANDS_IN))?
+        std.sys.Fs.write(engine, std.bytes.of_str(STUCK))?
+        let _made: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(["chmod", "+x", program.clone(), engine.clone()]))
+        let sound = std.path.join(folder, "talk.wav")
+        let _said: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(["/usr/bin/say", "--data-format=LEI16@22050", "-o", sound.clone(), "Good morning. Today we go through the costs of the new servers."]))
+        let env = std.sys.Env.snapshot().set("MEETILY_SPEAKER_PROGRAM", program)?
+        let nothing = meetily.local.Pinned { url: "", bytes: 0, sha256: "" }
+        let library = meetily.local.Library { root: std.path.join(folder, "models"), models: [], runtime: .Some(meetily.local.Runtime { version: "1", folder: "", program: "engine", archive: nothing }) }
+        let desk = new_desk()
+        let jobs = std.sync.Channel.unbounded<Job>()
+        provide { std.sys.Env.Fixed(env), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Live(desk, jobs) } {
+            scope {
+                let worker = fork { run(library, library, std.path.join(folder, "recordings"), jobs, desk) }
+                Files.order(.Hold(true))
+                Files.order(.Import(Import { path: sound, title: "Talk", ear: Ear { model: "m", language: "auto", speakers: true } }))
+                std.sys.Clock.sleep(std.time.millis(1500))
+                assert Files.news().work is .Some(w) && w.stage is .Waiting && !there("$program.asked")
+                Files.order(.Hold(false))
+                assert appears("$program.asked") && appears("$engine.asked")
+                let began = std.sys.Clock.now()
+                Files.order(.Cancel)
+                while Files.news().work.is_some() { std.sys.Clock.sleep(std.time.millis(20)) }
+                assert std.sys.Clock.now() - began < 3_000_000_000
+                let news = Files.news()
+                assert news.problem == "" && news.imported.is_empty()
+                jobs.close()
+                worker.join_ok()
+            }
+        }
+        jobs.release()
+        desk.release_mutex()
+    }
+}

@@ -12,6 +12,83 @@ test "turns become windows, and overlaps windows of their own" {
     assert windows([]).is_empty()
 }
 
+test "the program's answer is found among other messages" {
+    let answer = "{\"ok\":true,\"intervals\":[{\"speakerId\":\"S1\",\"start\":0.5,\"end\":2.0}]}"
+    let turns: Vec<(str, f64, f64)> = [("S1", 0.5, 2.0)]
+    assert turns_of(answer) == turns
+    assert turns_of("Loading models\n{not an answer\n  $answer  \r\nE5RT: a message { of a library }\n\n") == turns
+    assert turns_of("Loading models\n$answer\n{debug: something}\n") == turns
+    assert turns_of("Loading models\n$answer\n{\"unrelated\":1}\n") == turns
+    assert turns_of("$answer\n{\"ok\":true}\n") == turns
+    assert turns_of("$answer\n{\"ok\":false,\"intervals\":[],\"error\":\"no speech\"}\n").is_empty()
+    assert turns_of("{\"ok\":false,\"error\":\"no speech\"}").is_empty()
+    assert turns_of("{\"ok\":false,\"intervals\":[],\"error\":\"no speech\"}").is_empty()
+    assert turns_of("").is_empty() && turns_of("Killed").is_empty()
+}
+
+/// A speaker program that says whether it was given a WAV file of one channel at 16 kHz, and writes down
+/// where that was.
+const PROGRAM_STANDS_IN: str = r#"#!/bin/sh
+sound=$(cat | sed 's/.*"path":"\([^"]*\)".*/\1/' | sed 's,\\/,/,g')
+printf %s "$sound" > "$0.asked"
+echo "loading"
+[ "$(head -c 4 "$sound")" = RIFF ] && [ "$(od -An -tu2 -j22 -N2 "$sound" | tr -d ' ')" = 1 ] && [ "$(od -An -tu4 -j24 -N4 "$sound" | tr -d ' ')" = 16000 ] || exit 1
+echo '{"ok":true,"intervals":[{"speakerId":"S1","start":0,"end":2}]}'
+echo "done"
+"#
+
+test "the speaker program gets every kind of file as sound that it can read" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let folder = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let program = std.path.join(folder, "program")
+        std.sys.Fs.write(program, std.bytes.of_str(PROGRAM_STANDS_IN))?
+        let _made: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(["chmod", "+x", program.clone()]))
+        for kind in KINDS {
+            let path = std.path.join(folder, "a 'b' %d.$kind")
+            make(path, [])
+            assert turns_in(program, folder, path) { => true }? == [Window { start: 0.0, end: 2.0, speaker: "S1", candidates: ["S1"] }]
+            // Nothing of it stays behind.
+            let sound = std.sys.Fs.read_text("$program.asked")?
+            assert sound.ends_with("/sound.wav") && !std.sys.Fs.exists(std.path.parent(sound) ?? "/")?
+        }
+        // What can't be read has no turns, and somebody who gives up gets none either.
+        assert turns_in(program, folder, program) { => true }?.is_empty()
+        let how = try { turns_in(program, folder, std.path.join(folder, "a 'b' %d.wav")) { => false }?; "done" } catch { _ => "cancelled" }
+        assert how == "cancelled"
+    }
+}
+
+/// A speaker program that writes its JSON reply to `outputPath` and emits noisy lines on stdout,
+/// including lines starting with `{` and a conflicting reply.
+priv const PROGRAM_WRITES_OUTPUT: str = r#"#!/bin/sh
+req=$(cat)
+out=$(printf %s "$req" | sed 's/.*"outputPath":"\([^"]*\)".*/\1/' | sed 's,\\/,/,g')
+printf %s "$out" > "$0.out"
+printf '%s\n' '{"ok":true,"intervals":[{"speakerId":"S2","start":1.0,"end":2.5}]}' > "$out"
+echo "loading"
+echo '{"ok":false,"intervals":[],"error":"stdout noise"}'
+echo '{debug: trailing}'
+echo '{"unrelated":1}'
+"#
+
+test "the speaker program's output file wins over noisy stdout" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let folder = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let program = std.path.join(folder, "program")
+        std.sys.Fs.write(program, std.bytes.of_str(PROGRAM_WRITES_OUTPUT))?
+        let _made: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(["chmod", "+x", program.clone()]))
+        let path = std.path.join(folder, "sample.wav")
+        make(path, [])
+        assert turns_in(program, folder, path) { => true }? == [Window { start: 1.0, end: 2.5, speaker: "S2", candidates: ["S2"] }]
+        let out = std.sys.Fs.read_text("$program.out")?
+        assert out.ends_with("/reply.json") && !std.sys.Fs.exists(out)? && !std.sys.Fs.exists(std.path.parent(out) ?? "/")?
+    }
+}
+
 test "a word belongs to the window that it overlaps most" {
     let w = windows([("a", 0.0, 2.0), ("b", 2.0, 5.0)])
     assert key_at(w, 1.5, 2.2) == "a"

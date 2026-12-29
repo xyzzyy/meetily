@@ -2,6 +2,9 @@
  * without a window toolkit can open. */
 #include <stdint.h>
 
+/* Only the dialog of macOS needs this. */
+void meetily_files_dismiss(void) {}
+
 #define NONE 0    /* the user changed their mind */
 #define BROKEN (-1)
 #define ABSENT (-2)

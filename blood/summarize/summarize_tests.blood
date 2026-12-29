@@ -342,7 +342,7 @@ test "live: write a report" {
         let installs = std.sync.Channel.unbounded<str>()
         provide { std.sys.Env.Fixed(std.sys.Env.snapshot()), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             scope {
-                let worker = fork { run(l, jobs, desk) }
+                let worker = fork { run(l, jobs, shelf, desk) }
                 provide { Live(shelf, desk, jobs, queries, installs) } {
                     let began = std.sys.Clock.now()
                     Reports.order(.Write(r))

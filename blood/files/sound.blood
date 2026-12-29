@@ -138,7 +138,12 @@ fn copy_pieces(from: str, to: str, wanted: || -> bool) needs { std.sys.Fs } fail
 
 pub shareable extern service Dialog {
     priv fn choose(title: [u8], kinds: [u8], mut out: [u8]) -> i64 = "meetily_files_choose";
+    priv fn dismiss() = "meetily_files_dismiss";
 }
+
+/// The app ends: closes a dialog that is open, and opens none anymore. Only on a Mac, where the dialog
+/// needs the thread that has the window. That thread calls this before it waits for `choose`.
+pub fn dismiss() needs { Dialog } { Dialog.dismiss() }
 
 /// Lets the user pick a file, with the dialog of their desktop. Nothing when they change their mind.
 pub fn choose() -> Option<str> needs { Dialog, std.sys.Process } fails { meetily.local.Problem } {
@@ -148,7 +153,9 @@ pub fn choose() -> Option<str> needs { Dialog, std.sys.Process } fails { meetily
     if length == 0 { return .None }
     if length > 0 {
         out.truncate(length.to_u64())
-        return .Some(std.sys.decode_utf8_lossy(out).replace("\\", "/"))
+        let path = std.sys.decode_utf8_lossy(out)
+        // Elsewhere a name may have a backslash in it.
+        return .Some(if std.os.windows() { path.replace("\\", "/") } else { path })
     }
     if length == FAILED { fail meetily.local.Problem { why: "Couldn't open a file dialog." } }
     let cmd = std.sys.argv_command(["sh", "-c", CHOOSER, "sh", patterns])

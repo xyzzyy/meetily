@@ -1,4 +1,4 @@
-"""Makes the sounds `live.sh` plays, and checks what was recorded."""
+"""Makes the sounds that `live.sh` and `live_mac.sh` play, and checks what was recorded."""
 import array
 import glob
 import json
@@ -21,6 +21,13 @@ def loudness(samples, hz, at):
     a = sum(x * math.cos(2 * math.pi * hz * i / RATE) for i, x in enumerate(part))
     b = sum(x * math.sin(2 * math.pi * hz * i / RATE) for i, x in enumerate(part))
     return 2 * math.hypot(a, b) / count
+
+
+def rest(samples, hz, at):
+    """How loud everything but `hz` is in the 50 ms from `at` seconds, as a tone of that loudness."""
+    start, count = int(at * RATE), RATE // 20
+    power = 2 * sum(x * x for x in samples[start:start + count]) / count
+    return math.sqrt(max(power - loudness(samples, hz, at) ** 2, 0))
 
 
 def main():
@@ -51,11 +58,24 @@ def main():
         print(f"{len(heard)} clicks, milliseconds between the two sources: {[round(x, 1) for x in apart]}")
         return
     times = [t / 20 for t in range(int(length * 20) - 1)]
+    heard = {}
     for name, hz in ("microphone", 1000), ("system", 3000):
         gaps = [t for t in times if loudness(samples, hz, t) < 0.02]
-        print(f"{name}: silent for {len(gaps) / 20:.2f} s, at {gaps[0] if gaps else None} to {gaps[-1] if gaps else None}")
+        heard[name] = (len(times) - len(gaps)) / 20
+        print(f"{name}: heard for {heard[name]:.2f} s, silent for {len(gaps) / 20:.2f} s, at {gaps[0] if gaps else None} to {gaps[-1] if gaps else None}")
     assert about["status"] == "completed" and abs(length - about["duration_seconds"]) < 0.05
     assert seconds - 0.2 < length < seconds + 0.5
+    assert heard["system"] >= length / 2, "the recording has too little of the sound that was played"
+    if case == "tap":
+        # Only the process that plays the tone is recorded, and no microphone.
+        assert about["devices"]["microphone"] is None, "a microphone was recorded"
+        assert heard["microphone"] == 0, "the recording has a sound that nobody played"
+        loud = [rest(samples, 3000, t) for t in times]
+        print(f"everything but the tone: {max(loud):.4f} at the most")
+        # Where the tone starts it isn't a pure one.
+        assert sum(x > 0.02 for x in loud) <= 2, "the recording has more than the tone"
+    else:
+        assert heard["microphone"] >= length / 2, "the recording has too little of the microphone"
 
 
 main()

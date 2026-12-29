@@ -112,9 +112,67 @@ test "timed words make up the text again" {
     assert out.len() == 3
     assert out[0].text == "Hello, " && out[1].text == "world. " && out[2].text == "Bye"
     assert out[2].start == 1.2
-    let joined = spaced("Other words", words)
-    assert joined.len() == 3 && joined[1].text == " world."
     assert spaced("", []).is_empty()
+    // The engine's words differ in case and punctuation, and some are only punctuation.
+    let bare: Vec<TimedWord> = [TimedWord { word: "hello", start: 0.0, end: 0.4 }, TimedWord { word: "...", start: 0.9, end: 0.4 }, TimedWord { word: "WORLD", start: 0.5, end: 0.9 }, TimedWord { word: "Bye!", start: 1.2, end: 1.2 }]
+    assert spaced("“Hello” – world: bye…", bare).map({ w => w.text.clone() }) == ["“Hello” – ", "world: ", "bye…"]
+    // Chinese has no spaces, and the engine times each character.
+    let han: Vec<TimedWord> = [TimedWord { word: "你", start: 0.0, end: 0.2 }, TimedWord { word: "好", start: 0.2, end: 0.4 }, TimedWord { word: "吗", start: 0.5, end: 0.7 }]
+    assert spaced("你好，吗？", han).map({ w => w.text.clone() }) == ["你", "好，", "吗？"]
+}
+
+fn word(w: str, start: f64, end: f64) -> TimedWord { TimedWord { word: w.clone(), start, end } }
+
+/// One minute of Nemotron's text from `start`.
+fn part(text: str, words: Vec<Word>, start: f64) -> Part { Part { text: text.clone(), words: words.clone(), start, end: start + 60.0 } }
+
+test "words that aren't the whole text don't replace it" {
+    let text = "We don't ship on Friday."
+    let all: Vec<TimedWord> = [word("We", 0.0, 0.1), word("don't", 0.1, 0.4), word("ship", 0.4, 0.6), word("on", 0.6, 0.7), word("Friday", 0.7, 1.0)]
+    assert spaced(text, all).len() == 5
+    // One is missing, at each place.
+    for gone in 0..all.len() {
+        let left: Vec<TimedWord> = []
+        for i in 0..all.len() { if i != gone { left.push(all[i].clone()) } }
+        assert spaced(text, left).is_empty()
+    }
+    // Another word of the same length, one too many, and the wrong order.
+    let other = all.clone()
+    other[4] = word("Monday", 0.7, 1.0)
+    assert spaced(text, other).is_empty()
+    let more = all.clone()
+    more.push(word("no", 1.0, 1.1))
+    assert spaced(text, more).is_empty()
+    assert spaced(text, [all[1].clone(), all[0].clone(), all[2].clone(), all[3].clone(), all[4].clone()]).is_empty()
+    // Times that can't be.
+    let back = all.clone()
+    back[2] = word("ship", 0.6, 0.4)
+    assert spaced(text, back).is_empty()
+    let never = all.clone()
+    never[2] = word("ship", 0.0 / 0.0, 0.4)
+    assert spaced(text, never).is_empty()
+    assert spaced(text, []).is_empty()
+}
+
+fn all_of(words: Vec<Word>) -> str {
+    let out = ""
+    for w in words { out.push(w.text) }
+    out
+}
+
+test "a part of Nemotron's text without times keeps its words" {
+    let first: Vec<Word> = [Word { text: "Good ", start: 1.0, end: 1.5 }, Word { text: "morning.", start: 1.5, end: 2.0 }]
+    let parts: Vec<Part> = [part("Good morning.", first, 0.0), part("We begin.", [], 60.0), part("", [], 120.0), part("Good morning.", first, 180.0)]
+    let (text, words) = joined(parts, true)
+    assert text == "Good morning. We begin. Good morning." && all_of(words) == text
+    assert words.len() == 5 && words[2] == Word { text: " We begin.", start: 60.0, end: 120.0 }
+    assert words[3].text == " Good " && words[3].start == 181.0
+    assert joined([part("Alone.", [], 0.0)], true).1 == [Word { text: "Alone.", start: 0.0, end: 60.0 }]
+    assert joined(parts, false).0 == text && joined(parts, false).1.is_empty()
+    // What the engine gave no proper times for is a part without words.
+    let partial = part("We don't begin.", spaced("We don't begin.", [TimedWord { word: "We", start: 0.0, end: 0.2 }, TimedWord { word: "begin.", start: 0.5, end: 0.8 }]), 60.0)
+    let (text, words) = joined([part("Good morning.", first, 0.0), partial], true)
+    assert text == "Good morning. We don't begin." && all_of(words) == text
 }
 
 test "Nemotron hears at most a minute at a time, cut where it is quiet" {
@@ -152,7 +210,7 @@ test "live: transcribe a recording" {
         let voice_installs = std.sync.Channel.unbounded<str>()
         provide { std.sys.Env.Fixed(std.sys.Env.snapshot()), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             scope {
-                let worker = fork { run(l, voice_library("$root/speakers"), jobs, shelf, desk) }
+                let worker = fork { run(l, voice_library("$root/speakers"), jobs, shelf, voice_shelf, desk) }
                 provide { Live(shelf, desk, jobs, installs, voice_shelf, voice_installs) } {
                     Models.order(.Model(std.sys.Env.var("MEETILY_MODEL") ?? models()[0].id.clone()))
                     if std.sys.Env.var("MEETILY_LANGUAGE") is .Some(code) { Models.order(.Language(code.clone())) }

@@ -201,6 +201,14 @@ fn screens(mut s: State, id: str, words: str, folder: str, mut h: Hidden) needs 
     })
     on(mut s, .Tick)
     shot(s, mut h, folder, "paused")
+    Script.report(meetily.record.Status { phase: .Recording, seconds: 12.0, refused: [.Microphone, .System], system: meetily.record.Meter { label: "MacBook Pro Speakers", level: 0.0 } })
+    on(mut s, .Tick)
+    shot(s, mut h, folder, "refused")
+    s.problem = meetily.record.refusal(.Microphone)
+    shot(s, mut h, folder, "refused_microphone")
+    s.problem = ""
+    Script.report(meetily.record.Status { phase: .Paused })
+    on(mut s, .Tick)
     on(mut s, .Leave)
     shot(s, mut h, folder, "leave")
 }
@@ -212,6 +220,58 @@ test "every screen draws" {
         let h = hidden()
         defer h.window.close()
         screens(mut s, "a", "costs", "", mut h)?
+    }
+}
+
+priv fn hidden_sized(w: f32, h: f32) -> Hidden needs { ui.WindowHost } {
+    let win = Hidden { scene: ui.Scene.open<Msg>(1024, w, h), window: ui.Window.open(w, h, "Meetily", .Dark, .Headless {}) }
+    win.scene.prefer(.Instant)
+    win
+}
+
+priv fn node_at(ids: Vec<ui.Id>, wanted: ui.Id) -> u64 {
+    for i in 0..ids.len() { if ids[i] == wanted { return i } }
+    assert false
+    0
+}
+
+test "toolbars align and fit at minimum width with a long provider name" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+        let light_knob = meetily.view.switch_thumb_ink(.Light)
+        assert light_knob.r > 0.9 && light_knob.g > 0.9 && light_knob.b > 0.9
+        assert meetily.view.placeholder_ink(.Light) != ui.Theme.light().text
+        assert meetily.view.placeholder_ink(.Dark) != ui.Theme.dark().text
+        if ui.host_capabilities().is_empty() { return }
+        let s = sample()?
+        on(mut s, .Open("a"))
+        on(mut s, .Ask(.Summary))
+        on(mut s, .Summary(.Page(.Provider)))
+        on(mut s, .Summary(.Provider(.Custom)))
+        s.writer.model.set("m2")
+        on(mut s, .Summary(.Page(.Overview)))
+        on(mut s, .Ask(.Nothing))
+        let split = ui.key("root").child("panes").child("main").child("split")
+        let t_orders = split.child("transcript").child("orders")
+        let r_orders = split.child("report").child("orders")
+        for size in [(1100.0f32, 720.0f32), (900.0f32, 560.0f32)] {
+            let h = hidden_sized(size.0, size.1)
+            defer h.window.close()
+            frame(s, mut h)
+            let ids = h.scene.slab.v.decl.id
+            let target = h.scene.slab.laid.target
+            let nat = h.scene.slab.laid.nat
+            let ti = node_at(ids, t_orders)
+            let ri = node_at(ids, r_orders)
+            let by = node_at(ids, r_orders.child("by"))
+            assert std.f32.abs(target[ti].y - target[ri].y) < 0.5
+            assert std.f32.abs(target[ti].h - meetily.view.TOOLBAR_H) < 0.5
+            assert std.f32.abs(target[ri].h - meetily.view.TOOLBAR_H) < 0.5
+            assert target[by].h == 18.0 && target[by].w > 20.0
+            for key in ["copy", "edit", "options", "write"] {
+                let bi = node_at(ids, r_orders.child(key))
+                assert target[bi].w + 0.5 >= nat[bi].w
+            }
+        }
     }
 }
 

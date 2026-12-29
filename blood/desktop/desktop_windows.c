@@ -341,3 +341,10 @@ uint64_t meetily_desktop_graphics(void) {
     IDXGIFactory1_Release(factory);
     return most / (1024 * 1024);
 }
+
+uint64_t meetily_desktop_bind(uint64_t handle, const uint8_t *name, size_t size) {
+    (void)handle, (void)name, (void)size;
+    return 0;
+}
+
+void meetily_desktop_stay(uint64_t handle) { (void)handle; }

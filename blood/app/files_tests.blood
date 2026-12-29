@@ -19,7 +19,7 @@ layer Reading: meetily.files.Files, ReadScript {
             .Import(i) => "import ${i.path} as ${i.title} with ${i.ear.model} ${i.ear.language};"
             .Again(a) => {
                 tape.with_mutex { mut t => t.status.work = .Some(meetily.files.Work { meeting: a.meeting.clone() }) }
-                "again ${a.meeting} ${a.folder};"
+                "again ${a.meeting} ${a.folder}${if a.ear.speakers { if a.ear.keep { " divide" } else { " anew" } } else { "" }};"
             }
             .Listen(l) => {
                 tape.with_mutex { mut t => t.status.work = .Some(meetily.files.Work { meeting: l.meeting.clone(), stage: .Voices }) }

@@ -13,7 +13,19 @@ pub fn window(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
             ui.kit.divider_v(mut v, "edge", look)
             v.col("main", ui.Box { h: .Fill }) { mut v =>
                 if !s.problem.is_empty() && !(s.ask is .General || s.ask is .Recordings || s.ask is .Speech || s.ask is .Summary || s.ask is .Import || s.ask is .Speakers || s.ask is .Person) {
-                    v.col("problem", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => ui.kit.callout(mut v, "text", .Danger, "", s.problem, look) }
+                    v.col("problem", ui.Box { pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+                        ui.kit.callout(mut v, "text", .Danger, "", s.problem, look)
+                        if s.problem == meetily.record.refusal(.Microphone) { allow(look, .Microphone, mut v) }
+                    }
+                }
+                if s.recording() {
+                    for source in s.live.refused {
+                        if s.problem == meetily.record.refusal(source) { continue }
+                        v.col(if source is .Microphone { "no_microphone" } else { "no_system" }, ui.Box { pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+                            ui.kit.callout(mut v, "text", .Warn, "", meetily.record.refusal(source), look)
+                            allow(look, source, mut v)
+                        }
+                    }
                 }
                 if !s.notice.is_empty() { v.col("notice", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => ui.kit.callout(mut v, "text", if s.good { .Info } else { .Warn }, "", s.notice, look) } }
                 if s.open is .Some(o) { meeting(s, o, mut v) }
@@ -46,7 +58,7 @@ priv fn sidebar(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
     // On macOS the window's buttons are drawn over its top left corner.
     let pad = ui.Insets { top: if std.os.macos() { TITLE_BAR } else { 12.0 }, ..ui.Insets.all(12.0) }
     v.col("side", ui.Box { w: .Fixed(256.0), h: .Fill, gap: 8.0, style: side, pad }) { mut v =>
-        ui.kit.field(mut v, "search", "Search meetings", s.search, look) { move c => meetily.app.Msg.Search(move c) }
+        field(mut v, "search", "Search meetings", s.search, look) { move c => meetily.app.Msg.Search(move c) }
         v.scroll("list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
             if s.shown.is_empty() && !s.search.value.is_empty() { v.text("none", "No matches", faint) }
             for i in 0..s.shown.len() {
@@ -92,6 +104,11 @@ priv fn recording(look: ui.tokens.Theme, live: meetily.record.Status, hidden: bo
         }
         if hidden { ui.kit.button(mut v, "live", "Show live transcript", ui.kit.ButtonStyle { fill: true }, look, meetily.app.Msg.ShowLive) }
     }
+}
+
+/// Leads to where the user can let the app record.
+priv fn allow(look: ui.tokens.Theme, source: meetily.audio.Source, mut v: ui.View<meetily.app.Msg>) {
+    v.row("allow", ui.Box {}) { mut v => ui.kit.button(mut v, "go", "Open System Settings", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Allow(source)) }
 }
 
 /// What a source records from, and how loud it is.
@@ -145,7 +162,7 @@ priv fn dialogs(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
     import_dialog(s, body, mut v)
     speaker_dialogs(s, body, mut v)
     ui.kit.dialog(mut v, "rename", s.ask is .Rename, "Rename meeting", look, meetily.app.Msg.Ask(.Nothing)) { mut v =>
-        ui.kit.field(mut v, "title", "Title", s.title, look) { move c => meetily.app.Msg.Title(move c) }
+        field(mut v, "title", "Title", s.title, look) { move c => meetily.app.Msg.Title(move c) }
         choices(look, mut v, "Save", .Primary, std.text.trim(s.title.value).is_empty(), .Rename)
     }
     ui.kit.dialog(mut v, "leave", s.ask is .Leave, "Stop recording?", look, meetily.app.Msg.Ask(.Nothing)) { mut v =>

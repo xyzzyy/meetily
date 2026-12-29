@@ -62,7 +62,7 @@ priv fn files(mut s: State, move act: FileAct) needs { meetily.files.Files, meet
                 s.problem = meetily.files.unusable(path)
                 if !s.problem.is_empty() { return }
                 let typed = s.desk.name.value.trim()
-                meetily.files.Files.order(.Import(meetily.files.Import { path, title: if typed.is_empty() { name_of(path) } else { typed }, ear: s.ear(s.desk.model) }))
+                hand_in(s, .Import(meetily.files.Import { path, title: if typed.is_empty() { name_of(path) } else { typed }, ear: s.ear(s.desk.model) }))
                 s.desk.path.set("")
                 s.desk.name.set("")
                 s.ask = .Nothing
@@ -70,7 +70,7 @@ priv fn files(mut s: State, move act: FileAct) needs { meetily.files.Files, meet
         }
         .Again => {
             if s.open is .Some(o) && o.meeting.folder_path is .Some(folder) && let_in(mut s) {
-                meetily.files.Files.order(.Again(meetily.files.Again { meeting: o.meeting.id.clone(), folder: folder.clone(), ear: s.ear_again(s.desk.model, o.meeting.id)? }))
+                hand_in(s, .Again(meetily.files.Again { meeting: o.meeting.id.clone(), folder: folder.clone(), ear: s.ear_again(s.desk.model, o.meeting.id)? }))
                 s.ask = .Nothing
             }
         }
@@ -105,15 +105,21 @@ priv fn let_in(mut s: State) -> bool {
     false
 }
 
-priv fn State.ear(s: State, model: str) -> meetily.files.Ear {
+fn State.ear(s: State, model: str) -> meetily.files.Ear {
     let model = if s.speech.shelf.installed.contains(model) { model } else { s.speech.shelf.model.clone() }
     meetily.files.Ear { language: meetily.transcribe.heard_as(model, s.speech.language), model, speakers: s.tells_speakers(), known: s.known() }
 }
 
-/// The same for a meeting that is there. If it has speakers they are kept.
+/// The same for a meeting that is there. If it has speakers they are kept, unless the speaker program
+/// divides the transcript between them.
 priv fn State.ear_again(s: State, model: str, meeting: str) -> meetily.files.Ear needs { sql.Db } fails { sql.Error } {
-    let has = !meetily.store.people(meeting)?.is_empty()
-    meetily.files.Ear { speakers: s.tells_speakers() && !has, ..s.ear(model) }
+    meetily.files.Ear { keep: !meetily.store.people(meeting)?.is_empty(), ..s.ear(model) }
+}
+
+/// Orders work on a file. It has to know from the start whether a recording runs, which goes first.
+priv fn hand_in(s: State, o: meetily.files.Order) needs { meetily.files.Files } {
+    meetily.files.Files.order(.Hold(s.recording()))
+    meetily.files.Files.order(o)
 }
 
 /// A path as people paste it: with quotes, or as the address that a file manager copies.
@@ -176,7 +182,7 @@ priv fn go_on(mut s: State) needs { meetily.files.Files, meetily.summarize.Repor
     if s.desk.now.work.is_none() && (try s.desk.next.remove(0)) is .Ok(n) {
         let Next { meeting, folder, person } = n.clone()
         try {
-            meetily.files.Files.order(if person.is_empty() { .Again(meetily.files.Again { ear: s.ear_again(s.second_model(), meeting)?, meeting, folder }) }
+            hand_in(s, if person.is_empty() { .Again(meetily.files.Again { ear: s.ear_again(s.second_model(), meeting)?, meeting, folder }) }
                 else { .Listen(meetily.files.Listen { stretches: clearly(meeting, person)?, meeting, folder, person }) })
         } catch { _ => s.problem = "Couldn't read the transcript of ${s.title_of(n.meeting)}." }
         s.desk.now = meetily.files.Files.news()
@@ -192,12 +198,15 @@ priv fn go_on(mut s: State) needs { meetily.files.Files, meetily.summarize.Repor
 priv fn take_rewritten(mut s: State, done: meetily.files.Rewritten) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let old = meetily.store.transcript(done.meeting)?
     let speakers = old.any({ l => !l.speaker.is_empty() })
-    let new = if speakers { meetily.store.carry_over(old, to_store(done.lines)) } else { to_store(done.lines) }
-    if !meetily.store.replace_transcript(done.meeting, new, if speakers { [] } else { named_in(done.lines) })? { return }
+    let nobody: Vec<meetily.store.Named> = []
+    let (new, named) = if !speakers { (to_store(done.lines), named_in(done.lines)) }
+        else if done.divided { meetily.store.keep_confirmed(old, meetily.store.people(done.meeting)?, to_store(done.lines), named_in(done.lines)) }
+        else { (meetily.store.carry_over(old, to_store(done.lines)), nobody) }
+    if !meetily.store.replace_transcript(done.meeting, new, named)? { return }
     wrote(done.meeting, done.model)?
     let open = s.open_id() == .Some(done.meeting.clone())
     if open { s.changes = .None; s.cast.picked = .None }
-    meetily.record.replace_transcript(done.folder, done.lines)
+    meetily.record.replace_transcript(done.folder, with_names(done.meeting)?)
     let gaps = lost(old, new)
     s.good = gaps.is_empty()
     let which = if open { "The new transcript" } else { "The new transcript of ${s.title_of(done.meeting)}" }
@@ -226,15 +235,20 @@ pub fn to_store(lines: Vec<meetily.speech.Line>) -> Vec<meetily.store.Line> {
 priv fn rewrite_folder(mut s: State, id: str) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     s.cast.picked = .None
     if s.open is .Some(o) && o.meeting.folder_path is .Some(folder) {
-        let lines: Vec<meetily.speech.Line> = []
-        let people = meetily.store.people(id)?
-        for line in meetily.store.transcript(id)? {
-            let start = line.audio_start_time ?? 0.0
-            lines.push(meetily.speech.Line { text: line.transcript.clone(), start, end: line.audio_end_time ?? start, by: meetily.speech.Speaker { id: line.speaker.clone(), name: name_in(people, line.speaker).0, sure: line.sure } })
-        }
-        if (try std.sys.Fs.exists(folder)) is .Ok(true) { meetily.record.replace_transcript(folder, lines) }
+        if (try std.sys.Fs.exists(folder)) is .Ok(true) { meetily.record.replace_transcript(folder, with_names(id)?) }
     }
     reopen(mut s, id)?
+}
+
+/// A meeting's transcript as its folder has it, with the names of the speakers.
+priv fn with_names(id: str) -> Vec<meetily.speech.Line> needs { sql.Db } fails { sql.Error } {
+    let lines: Vec<meetily.speech.Line> = []
+    let people = meetily.store.people(id)?
+    for line in meetily.store.transcript(id)? {
+        let start = line.audio_start_time ?? 0.0
+        lines.push(meetily.speech.Line { text: line.transcript.clone(), start, end: line.audio_end_time ?? start, by: meetily.speech.Speaker { id: line.speaker.clone(), name: name_in(people, line.speaker).0, sure: line.sure } })
+    }
+    lines
 }
 
 /// Seconds that the times of two transcripts may differ by.

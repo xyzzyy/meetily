@@ -119,8 +119,8 @@ priv fn take_order(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, 
         }
         .Cancel => shelf.with_mutex { mut s => s.cancel() }
         .Remove(id) => {
-            shelf.with_mutex { mut s => s.forget(id) }
-            let _ = jobs.send(.Remove(id.clone()))
+            let free = shelf.with_mutex { mut s => s.remove(id) }
+            if free { let _ = jobs.send(.Remove(id.clone())) }
         }
         .Speakers(on, known) => desk.with_mutex { mut d =>
             d.speakers = on
@@ -132,14 +132,14 @@ priv fn take_order(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, 
         }
         .CancelVoices => voices.with_mutex { mut s => s.cancel() }
         .RemoveVoices => {
-            voices.with_mutex { mut s => s.forget(VOICES) }
-            let _ = jobs.send(.RemoveVoices)
+            let free = voices.with_mutex { mut s => s.remove(VOICES) }
+            if free { let _ = jobs.send(.RemoveVoices) }
         }
     }
 }
 
 /// Transcribes until `jobs` closes. The engine only runs during a recording.
-pub fn run(l: meetily.local.Library, voices: meetily.local.Library, jobs: std.sync.Channel<Job>, shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+pub fn run(l: meetily.local.Library, voices: meetily.local.Library, jobs: std.sync.Channel<Job>, shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, voice_shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
     let engine: Option<Engine> = .None
     // An engine that can't start won't start for the next piece either.
     let hopeless = false
@@ -175,11 +175,13 @@ pub fn run(l: meetily.local.Library, voices: meetily.local.Library, jobs: std.sy
             .Remove(id) => {
                 if engine is .Some(e) && e.model == id { stop(mut engine) }
                 l.remove(id)
+                shelf.with_mutex { mut s => s.removed(id) }
                 save(l, shelf, desk)
             }
             .RemoveVoices => {
                 ear = .None
                 voices.remove(VOICES)
+                voice_shelf.with_mutex { mut s => s.removed(VOICES) }
             }
         }
     }

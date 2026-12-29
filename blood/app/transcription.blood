@@ -9,14 +9,17 @@ priv fn look(mut s: State) needs { meetily.summarize.Reports, meetily.transcribe
     if !s.writer.now.problem.is_empty() { s.problem = s.writer.now.problem.clone() }
 }
 
-priv fn order_speech(move o: ModelAct) needs { meetily.transcribe.Models } {
+priv fn order_speech(s: State, move o: ModelAct) needs { meetily.transcribe.Models } {
     match move o {
         .Use(id) => meetily.transcribe.Models.order(.Model(id))
         .Get(id) => meetily.transcribe.Models.order(.Install(id))
         .Cancel => meetily.transcribe.Models.order(.Cancel)
-        .Remove(id) => meetily.transcribe.Models.order(.Remove(id))
+        .Remove(id) => { if !s.listens() { meetily.transcribe.Models.order(.Remove(id)) } }
     }
 }
+
+/// Whether the models are in use, or are about to be: during a recording, and for the work on files.
+pub fn State.listens(s: State) -> bool { s.recording() || s.desk.now.work.is_some() || !s.desk.next.is_empty() }
 
 /// `504 MB` or `1.5 GB`.
 pub fn size(bytes: u64) -> str {
