@@ -46,6 +46,22 @@ async function completeRecordingSave(saveToken: string, saveSucceeded: boolean):
   }
 }
 
+/** Write queued segments to recovery storage. Never throws, so the quit guard can still be released. */
+async function flushTranscriptRecovery(): Promise<void> {
+  const toastId = 'recording-recovery-write-failed';
+  try {
+    await indexedDBService.flushPendingTranscripts(true);
+    toast.dismiss(toastId);
+  } catch (error) {
+    console.error('Could not write the last transcript segments to recovery storage:', error);
+    toast.error('Could not save the full transcript for recovery', {
+      id: toastId,
+      description: 'If you close the app now, the last part of the transcript may be lost.',
+      duration: 20000,
+    });
+  }
+}
+
 /** Merge transcript snapshots by sequence ID. Later copies win; ids stay stable. */
 function mergeTranscripts(base: Transcript[], updates: Transcript[]): Transcript[] {
   const bySequence = new Map(base.map(t => [t.sequence_id ?? t.id, t]));
@@ -405,6 +421,9 @@ export function useRecordingStop(
       setStatus(RecordingStatus.ERROR);
       if (isMountedRef.current) setIsRecordingDisabled(false);
     } finally {
+      // Without a SQLite copy, recovery storage is the only copy that survives a quit.
+      // Commit its batched writes while the save token still blocks exit.
+      if (!savedToSQLite) await flushTranscriptRecovery();
       // Release only this stop's token, after SQLite save or reported failure.
       if (stopSession.saveToken) {
         await completeRecordingSave(stopSession.saveToken, savedToSQLite && !stopFailed);

@@ -21,6 +21,9 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
   const [isSaving, setIsSaving] = useState(false);
   const [isSummaryDirty, setIsSummaryDirty] = useState(false);
   const legacyEditVersionRef = useRef(0);
+  const isSavingRef = useRef(false);
+  // Saved content that is older than what the mounted BlockNote editor shows.
+  const supersededSaveRef = useRef<MeetingSummary | null>(null);
   const blockNoteSummaryRef = useRef<BlockNoteSummaryViewRef>(null);
   const { setCurrentMeeting, setMeetings, meetings: sidebarMeetings } = useSidebar();
 
@@ -36,6 +39,7 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
   // Backend replacements are saved content. User edits use handleSummaryChange.
   const setAiSummary = useCallback((summary: MeetingSummary | null) => {
     legacyEditVersionRef.current += 1;
+    supersededSaveRef.current = null;
     setAiSummaryContent(summary);
     setIsSummaryDirty(false);
   }, []);
@@ -51,7 +55,22 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
     setIsSummaryDirty(true);
   }, []);
 
-  const handleSaveSummary = useCallback(async (summary: MeetingSummary) => {
+  // The BlockNote editor reports clean after a save and when it mounts. If it mounts
+  // again after its newer edits were discarded, show the last saved content.
+  const handleEditorDirtyChange = useCallback((isDirty: boolean) => {
+    setIsSummaryDirty(isDirty);
+    if (!isDirty && supersededSaveRef.current) {
+      setAiSummaryContent(supersededSaveRef.current);
+      supersededSaveRef.current = null;
+    }
+  }, []);
+
+  // BlockNote edits live in the editor, so it supplies `isCurrent` to report whether
+  // the saved snapshot still matches them.
+  const handleSaveSummary = useCallback(async (
+    summary: MeetingSummary,
+    isCurrent: () => boolean = () => true,
+  ) => {
     if (!hasVisibleSummaryContent(summary)) {
       throw new Error('Summary contains no visible content to save.');
     }
@@ -67,25 +86,39 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
     // Keep the saved text. Otherwise the next Save, or an editor that mounts again,
     // brings back the summary from before the edit. A summary that arrived during
     // the save is newer and stays.
-    if (legacyEditVersionRef.current === editVersion) setAiSummaryContent(summary);
+    if (legacyEditVersionRef.current !== editVersion) return;
+    if (isCurrent()) {
+      supersededSaveRef.current = null;
+      setAiSummaryContent(summary);
+    } else {
+      // Applying this now would replace the newer edit in the open editor.
+      supersededSaveRef.current = summary;
+    }
   }, [meeting.id, meetingTitle]);
 
   const saveAllChanges = useCallback(async () => {
+    // Overlapping saves could finish out of order and store the older content.
+    if (isSavingRef.current) return;
+    isSavingRef.current = true;
     setIsSaving(true);
     const editVersion = legacyEditVersionRef.current;
+    let savedLatestEdit = true;
     try {
       if (blockNoteSummaryRef.current?.isDirty) {
-        await blockNoteSummaryRef.current.saveSummary();
+        savedLatestEdit = await blockNoteSummaryRef.current.saveSummary();
       } else if (aiSummary) {
         await handleSaveSummary(aiSummary);
       }
 
-      if (legacyEditVersionRef.current === editVersion) setIsSummaryDirty(false);
+      if (savedLatestEdit && legacyEditVersionRef.current === editVersion) {
+        setIsSummaryDirty(false);
+      }
       toast.success("Changes saved successfully");
     } catch (error) {
       console.error('Failed to save changes:', error);
       toast.error("Failed to save changes", { description: String(error) });
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   }, [aiSummary, handleSaveSummary]);
@@ -107,7 +140,7 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
     isSummaryDirty,
     blockNoteSummaryRef,
     setAiSummary,
-    setIsSummaryDirty,
+    handleEditorDirtyChange,
     handleSummaryChange,
     handleSaveSummary,
     saveAllChanges,

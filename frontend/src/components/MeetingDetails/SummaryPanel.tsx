@@ -41,7 +41,7 @@ interface SummaryPanelProps {
   onGenerateSummary: (customPrompt: string) => Promise<void>;
   onStopGeneration: () => void;
   customPrompt: string;
-  onSaveSummary: (summary: MeetingSummary) => Promise<void>;
+  onSaveSummary: (summary: MeetingSummary, isCurrent?: () => boolean) => Promise<void>;
   onSummaryChange: (summary: Summary) => void;
   onDirtyChange: (isDirty: boolean) => void;
   summaryError: string | null;

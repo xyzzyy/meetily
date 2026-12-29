@@ -17,7 +17,11 @@ const Editor = dynamic(() => import('../BlockNoteEditor/Editor'), { ssr: false }
 
 interface BlockNoteSummaryViewProps {
   summaryData: SummaryDataResponse | Summary | null;
-  onSave?: (data: { markdown?: string; summary_json?: BlockNoteBlock[] }) => Promise<void>;
+  /** `isCurrent` returns false once the editor holds an edit newer than `data`. */
+  onSave?: (
+    data: { markdown?: string; summary_json?: BlockNoteBlock[] },
+    isCurrent: () => boolean,
+  ) => Promise<void>;
   onSummaryChange?: (summary: Summary) => void;
   status?: 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
   error?: string | null;
@@ -27,7 +31,8 @@ interface BlockNoteSummaryViewProps {
 }
 
 export interface BlockNoteSummaryViewRef {
-  saveSummary: () => Promise<void>;
+  /** Resolves to false when a newer edit arrived during the save and is still unsaved. */
+  saveSummary: () => Promise<boolean>;
   getMarkdown: () => Promise<string>;
   isDirty: boolean;
 }
@@ -72,7 +77,10 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
   const { resolvedTheme } = useTheme();
   const { format, data } = detectSummaryFormat(summaryData);
   const [isDirty, setIsDirty] = useState(false);
-  const [currentBlocks, setCurrentBlocks] = useState<Block[]>([]);
+  // Refs keep the blocks and their revision in step, so a save cannot pair old blocks
+  // with a newer revision.
+  const currentBlocksRef = useRef<Block[]>([]);
+  const editRevisionRef = useRef(0);
   const isContentLoaded = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -138,7 +146,8 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
   const handleEditorChange = useCallback((blocks: Block[]) => {
     // Only set dirty flag if content has finished loading
     if (isContentLoaded.current) {
-      setCurrentBlocks(blocks);
+      currentBlocksRef.current = blocks;
+      editRevisionRef.current += 1;
       setIsDirty(true);
     }
   }, []);
@@ -152,7 +161,11 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
   }, [format, isDirty, onDirtyChange]);
 
   const handleSave = useCallback(async () => {
-    if (!onSave || !isDirty) return;
+    if (!onSave || !isDirty) return true;
+
+    const currentBlocks = currentBlocksRef.current;
+    const savedRevision = editRevisionRef.current;
+    const isCurrent = () => editRevisionRef.current === savedRevision;
 
     // Generate markdown from current blocks; preserve BlockNote JSON even if markdown conversion fails.
     const markdownResult = await blocksToMarkdownSafely(editor, currentBlocks, {
@@ -167,9 +180,11 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
       saveData.markdown = markdownResult.markdown;
     }
 
-    await onSave(saveData);
+    await onSave(saveData, isCurrent);
+    if (!isCurrent()) return false;
     setIsDirty(false);
-  }, [onSave, isDirty, currentBlocks, editor]);
+    return true;
+  }, [onSave, isDirty, editor]);
 
   // Expose methods to parent via ref
   useImperativeHandle(ref, () => ({
@@ -185,8 +200,9 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
           return markdownResult.markdown || '';
         }
 
-        // For blocknote format - use currentBlocks state
+        // For blocknote format - use the latest edited blocks
         if (format === 'blocknote') {
+          const currentBlocks = currentBlocksRef.current;
           const blocks = currentBlocks.length > 0
             ? currentBlocks
             : (data?.summary_json as unknown as Block[] | undefined) || [];
@@ -213,7 +229,7 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
       }
     },
     isDirty
-  }), [handleSave, isDirty, editor, format, currentBlocks, data]);
+  }), [handleSave, isDirty, editor, format, data]);
 
   // Render legacy format
   if (format === 'legacy') {

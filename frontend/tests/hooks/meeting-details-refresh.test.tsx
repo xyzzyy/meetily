@@ -240,7 +240,7 @@ describe('meeting route transcript refresh', () => {
   test('saving via BlockNote editor does not trigger a duplicate legacy summary save', async () => {
     savedSummary = { ...savedSummary, status: 'completed', data: { markdown: 'Original markdown' } };
     await show();
-    const blockNoteSave = mock(async () => {});
+    const blockNoteSave = mock(async () => true);
     (meetingData.blockNoteSummaryRef as any).current = { isDirty: true, saveSummary: blockNoteSave };
     invoke.mockClear();
     await act(async () => { await meetingData.saveAllChanges(); });

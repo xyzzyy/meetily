@@ -209,7 +209,7 @@ export default function PageContent({
               customPrompt={customPrompt}
               onSaveSummary={meetingData.handleSaveSummary}
               onSummaryChange={meetingData.handleSummaryChange}
-              onDirtyChange={meetingData.setIsSummaryDirty}
+              onDirtyChange={meetingData.handleEditorDirtyChange}
               summaryError={summaryGeneration.summaryError}
               getSummaryStatusMessage={summaryGeneration.getSummaryStatusMessage}
               availableTemplates={templates.availableTemplates}

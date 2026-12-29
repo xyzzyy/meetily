@@ -141,7 +141,7 @@ pub async fn builtin_ai_cancel_download<R: Runtime>(
     Ok(())
 }
 
-/// Delete a corrupted or available model file
+/// Delete a model file or its partial download
 #[tauri::command]
 pub async fn builtin_ai_delete_model<R: Runtime>(
     app: AppHandle<R>,

@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import React from 'react';
 import { act, create } from 'react-test-renderer';
+import { loadTsModule } from '../helpers/load-ts-module.mjs';
 
 /** Mount the real hook with test event, storage, and status services. */
 async function loadHook({
@@ -17,6 +18,7 @@ async function loadHook({
   deferNavigation = false,
   deferDelayMs,
   loadStored = async () => [],
+  flushRecovery = async () => {},
   autoEnhance = async () => false,
   acknowledge = async () => {},
   trayNavigation = false,
@@ -97,6 +99,7 @@ async function loadHook({
     } };
     if (name === '@/services/indexedDBService') return { indexedDBService: {
       getTranscripts: async id => { calls.recoveryReads.push(id); return loadStored(id); },
+      flushPendingTranscripts: rethrow => flushRecovery(rethrow),
     } };
     if (name === '@/lib/summary-language-preferences') return {
       applyPinnedSummaryLanguageToMeeting: async () => true,
@@ -843,4 +846,85 @@ test('tray Settings then Start preserves the save-status Retry after an acknowle
     { saveToken: 'retry-token', saveSucceeded: true },
   ]);
   assert.equal(state.activeToasts.has(options.id), false);
+});
+
+/** Load the real recovery service with one segment still waiting for the batch timer. */
+async function recoveryWithPendingSegment() {
+  const stored = [];
+  const state = { stored, failWrites: false };
+  const complete = result => {
+    const request = { result };
+    queueMicrotask(() => request.onsuccess?.());
+    return request;
+  };
+  const database = { transaction: () => {
+    if (state.failWrites) throw new Error('Storage is full');
+    return { objectStore: name => name === 'transcripts'
+      ? { add: value => { stored.push(value.text); return complete(stored.length); } }
+      : { get: () => complete(undefined) } };
+  } };
+  const { indexedDBService } = loadTsModule(
+    new URL('../../src/services/indexedDBService.ts', import.meta.url),
+    name => { throw new Error(`Unexpected import: ${name}`); },
+    {
+      console: { log() {}, warn() {}, error() {} },
+      indexedDB: { open: () => complete(database) },
+      // The app closes before the batch timer can run.
+      setTimeout: () => 1, clearTimeout() {},
+    },
+  );
+  await indexedDBService.saveTranscript('old-recording', { sequence_id: 1, text: 'First segment' });
+  await indexedDBService.saveTranscript('old-recording', { sequence_id: 2, text: 'Last segment' });
+  assert.deepEqual(stored, ['First segment'], 'the last segment must still be in the batch');
+  state.flush = rethrow => indexedDBService.flushPendingTranscripts(rethrow);
+  return state;
+}
+
+const failedStops = {
+  'an audio save error before post-processing': { payload: { save_error: 'Audio save failed' }, callApi: false },
+  'an audio save error during post-processing': { payload: {}, lateError: 'Late audio failure', callApi: true },
+  'a database save error': { payload: {}, save: async () => { throw new Error('Database is locked'); }, callApi: true },
+  'a stop without a database save': { payload: {}, callApi: false },
+};
+
+for (const [name, { payload, lateError, save, callApi }] of Object.entries(failedStops)) {
+  test(`${name} stores the last segment before it releases the save token`, async t => {
+    const recovery = await recoveryWithPendingSegment();
+    let storedAtRelease;
+    const state = await loadHook({
+      save,
+      flushRecovery: recovery.flush,
+      loadStored: async () => {
+        if (lateError) state.listeners.get('recording-stopped')({ payload: { save_error: lateError, save_token: 'stop-1' } });
+        return [];
+      },
+      acknowledge: async () => { storedAtRelease = [...recovery.stored]; },
+    });
+    t.after(state.unmount);
+    await state.listeners.get('recording-stopped')({ payload: { ...payload, save_token: 'stop-1' } });
+    await state.hook.handleRecordingStop(callApi);
+    assert.deepEqual(storedAtRelease, ['First segment', 'Last segment']);
+    assert.deepEqual(state.calls.saveAckResults, [{ saveToken: 'stop-1', saveSucceeded: false }]);
+    assert.equal(state.calls.markSaved, 0);
+    assert.equal(state.activeToasts.has('recording-recovery-write-failed'), false);
+  });
+}
+
+test('a failed recovery write is reported, releases the save token, and clears after a retry', async t => {
+  const recovery = await recoveryWithPendingSegment();
+  recovery.failWrites = true;
+  const state = await loadHook({ flushRecovery: recovery.flush });
+  t.after(state.unmount);
+  await state.listeners.get('recording-stopped')({ payload: { save_error: 'Audio save failed', save_token: 'stop-1' } });
+  await state.hook.handleRecordingStop(false);
+  assert.equal(state.activeToasts.get('recording-recovery-write-failed')[0], 'Could not save the full transcript for recovery');
+  assert.ok(state.activeToasts.has('recording-save-failed'), 'the audio error must stay visible');
+  assert.deepEqual(state.calls.saveAckResults, [{ saveToken: 'stop-1', saveSucceeded: false }]);
+  assert.equal(state.statuses.at(-1).status, 'ERROR');
+
+  // The page and the global provider can both process one failed stop.
+  recovery.failWrites = false;
+  await state.hook.handleRecordingStop(false);
+  assert.deepEqual(recovery.stored, ['First segment', 'Last segment']);
+  assert.equal(state.activeToasts.has('recording-recovery-write-failed'), false);
 });

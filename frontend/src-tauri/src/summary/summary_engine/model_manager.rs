@@ -71,6 +71,8 @@ pub struct ModelInfo {
     pub context_size: u32,
     pub description: String,
     pub gguf_file: String,
+    /// Deletion would remove only an unfinished download, not a model file
+    pub has_partial_download: bool,
 }
 
 pub struct ModelManager {
@@ -142,6 +144,9 @@ impl ModelManager {
             }
         };
 
+        let owned_path = self.models_dir.join(&model.gguf_file);
+        let has_partial_download = partial(&owned_path).exists() && !owned_path.exists();
+
         // Lock order: active_downloads, then models.
         let active = lock(&self.active_downloads);
         let mut models = lock(&self.models);
@@ -159,6 +164,7 @@ impl ModelManager {
                 context_size: model.context_size,
                 description: model.description.clone(),
                 gguf_file: model.gguf_file.clone(),
+                has_partial_download,
             },
         );
         Ok(())
@@ -291,14 +297,19 @@ impl ModelManager {
         result: Result<()>,
     ) -> Result<()> {
         lock(&self.active_downloads).remove(&model.name);
+        // A cancelled or failed download can leave a partial file that the user may delete.
+        let refreshed = self.refresh_model(model);
         match result {
             Ok(()) => {
                 log::info!("Download completed for model: {}", model.name);
-                self.refresh_model(model)
+                refreshed
             }
             Err(_) if cancel.load(Ordering::SeqCst) => {
                 log::info!("Download cancelled for model: {}", model.name);
-                set_status(&self.models, &model.name, ModelStatus::NotDownloaded);
+                if let Err(e) = refreshed {
+                    log::error!("Failed to refresh model {}: {}", model.name, e);
+                    set_status(&self.models, &model.name, ModelStatus::NotDownloaded);
+                }
                 // The frontend uses this prefix to tell a cancellation from an error.
                 Err(anyhow!("CANCELLED: Download cancelled by user"))
             }
@@ -322,7 +333,7 @@ impl ModelManager {
         }
     }
 
-    /// Delete a corrupted or available model file
+    /// Delete the owned model file and its partial download. Shared files are never removed.
     pub async fn delete_model(&self, model_name: &str) -> Result<()> {
         log::info!("Deleting model: {}", model_name);
 
@@ -331,15 +342,18 @@ impl ModelManager {
         if lock(&self.active_downloads).contains_key(model_name) {
             return Err(anyhow!("The model is still downloading. Cancel the download first."));
         }
-        if self
-            .get_model_info(model_name)
-            .is_some_and(|info| !info.path.starts_with(&self.models_dir))
+        let file_path = self.models_dir.join(&model.gguf_file);
+        let part_path = partial(&file_path);
+        // An owned partial download can exist next to a shared model.
+        if !part_path.exists()
+            && self
+                .get_model_info(model_name)
+                .is_some_and(|info| !info.path.starts_with(&self.models_dir))
         {
             return Err(anyhow!("Shared models are read-only and cannot be deleted"));
         }
 
-        let file_path = self.models_dir.join(&model.gguf_file);
-        remove_if_present(&partial(&file_path)).await?;
+        remove_if_present(&part_path).await?;
         remove_if_present(&file_path).await?;
 
         // The official app may still have a shared copy.
@@ -488,7 +502,81 @@ mod tests {
         server.await.unwrap();
         assert!(result.unwrap_err().to_string().starts_with("CANCELLED:"));
         assert!(lock(&manager.active_downloads).is_empty());
-        assert_eq!(manager.get_model_info(MODEL).unwrap().status, ModelStatus::NotDownloaded);
+        assert!(partial(&dir.path().join(&model.gguf_file)).exists());
+        // The partial download is visible immediately and after a restart.
+        for manager in [&manager, &self::manager(dir.path())] {
+            let info = manager.get_model_info(MODEL).unwrap();
+            assert_eq!(info.status, ModelStatus::NotDownloaded);
+            assert!(info.has_partial_download);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_exposes_its_partial_file() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc")
+                .await
+                .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path());
+        assert!(!manager.get_model_info(MODEL).unwrap().has_partial_download);
+        let mut model = get_model_by_name(MODEL).unwrap();
+        model.download_url = format!("http://{endpoint}/model");
+        assert!(manager.download_model_from_definition(&model, None).await.is_err());
+        server.await.unwrap();
+
+        assert_eq!(std::fs::read(partial(&dir.path().join(&model.gguf_file))).unwrap(), b"abc");
+        let wire = serde_json::to_value(manager.get_model_info(MODEL).unwrap()).unwrap();
+        assert_eq!(wire["status"]["type"], "error");
+        assert_eq!(wire["has_partial_download"], true);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_partial_download_removes_the_file_and_the_indicator() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = partial(&dir.path().join(get_model_by_name(MODEL).unwrap().gguf_file));
+        std::fs::write(&part, b"abc").unwrap();
+        let manager = manager(dir.path());
+        assert!(manager.get_model_info(MODEL).unwrap().has_partial_download);
+
+        manager.delete_model(MODEL).await.unwrap();
+        assert!(!part.exists());
+        let info = manager.get_model_info(MODEL).unwrap();
+        assert_eq!(info.status, ModelStatus::NotDownloaded);
+        assert!(!info.has_partial_download);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_partial_download_keeps_the_shared_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (owned, shared) = (dir.path().join("owned"), dir.path().join("shared"));
+        std::fs::create_dir_all(&owned).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let model = get_model_by_name(MODEL).unwrap();
+        let shared_model = shared.join(&model.gguf_file);
+        create_sparse(&shared_model, model.official_size_bytes.unwrap());
+        let part = partial(&owned.join(&model.gguf_file));
+        std::fs::write(&part, b"abc").unwrap();
+        let manager = ModelManager::new(owned, Some(shared));
+        manager.scan_models().unwrap();
+        let info = manager.get_model_info(MODEL).unwrap();
+        assert_eq!(info.status, ModelStatus::Available);
+        assert!(info.has_partial_download);
+
+        manager.delete_model(MODEL).await.unwrap();
+        assert!(!part.exists() && shared_model.exists());
+        let info = manager.get_model_info(MODEL).unwrap();
+        assert_eq!(info.status, ModelStatus::Available);
+        assert!(!info.has_partial_download);
+        assert!(manager.delete_model(MODEL).await.is_err());
+        assert!(shared_model.exists());
     }
 
     #[tokio::test]
