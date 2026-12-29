@@ -130,8 +130,6 @@ class Stuck(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Stuck).serve_forever()
 "#
 
-fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)) is .Ok(true) }
-
 /// Waits up to 30 s for a file.
 fn appears(path: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
     for _ in 0..1500 { if there(path) { return true }; std.sys.Clock.sleep(std.time.millis(20)) }
@@ -176,6 +174,447 @@ test "a recording goes first, and cancelling doesn't wait for the engine's answe
                 worker.join_ok()
             }
         }
+        jobs.release()
+        desk.release_mutex()
+    }
+}
+
+/// Loudness that goes up and down like speech does, tick by tick, from 0.1 to 1.
+fn syllables(seed: u64, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let x = seed
+    let level: f32 = 0.0
+    for i in 0..count {
+        if i % 9 == 0 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            level = 0.1 + 0.9 * (x / 65536 % 100).to_f32() / 100.0
+        }
+        out.push(level)
+    }
+    out
+}
+
+/// Sound that is as loud as `levels` times `volume`, `late` ticks later.
+fn sounding(levels: Vec<f32>, volume: f32, late: u64 = 0) -> Loudness {
+    let l = Loudness {}
+    for i in 0..levels.len() {
+        let level = if i < late { 0.0 } else { levels[i - late] * volume }
+        l.push(Vec.filled(TICK, level))
+    }
+    l
+}
+
+/// A stretch between two times in seconds.
+fn between(start: f64, end: f64) -> Stretch { Stretch { start: (start * 16000.0).to_u64(), end: (end * 16000.0).to_u64() } }
+
+test "the microphone picks up the loudspeakers loudly" {
+    let played = syllables(7, 1200)
+    let system = sounding(played, 0.1)
+    // Louder or quieter than what is played, and a little later.
+    assert loud_pickup(sounding(played, 0.03, 12), system)
+    assert loud_pickup(sounding(played, 0.3, 40), system)
+    // Someone else, who is as loud.
+    assert !loud_pickup(sounding(syllables(99, 1200), 0.1), system)
+    // Ten times quieter is a weak echo, which `separate` takes care of.
+    assert !loud_pickup(sounding(played, 0.008, 12), system)
+    // Nothing is played, or there is too little to tell.
+    assert !loud_pickup(sounding(played, 0.0005), sounding(played, 0.0005))
+    assert !loud_pickup(sounding(syllables(7, 90), 0.05), sounding(syllables(7, 90), 0.1))
+    assert !loud_pickup(Loudness {}, system)
+}
+
+test "a loud pickup in one stretch is enough" {
+    let played = syllables(7, 1800)
+    let heard = syllables(99, 1800)
+    for i in 610u64..1200 { heard[i] = played[i - 10] }
+    assert loud_pickup(sounding(heard, 0.05), sounding(played, 0.1))
+}
+
+test "a weak echo isn't written down twice, but quiet speech is" {
+    // The system speaks from 14 to 17 s. The microphone has two loud stretches, that echo, and
+    // someone quiet while hardly anything is played.
+    let own: Vec<f32> = []
+    let played: Vec<f32> = []
+    let voice = syllables(7, 4000)
+    let other = syllables(99, 4000)
+    for i in 0u64..4000 {
+        let at = i.to_f64() / 100.0
+        let echo = at >= 14.0 && at < 17.0
+        own.push(if at < 9.0 || at >= 30.0 && at < 39.0 { voice[i] * 0.1 } else if echo { other[i - 5] * 0.005 } else if at >= 22.0 && at < 24.0 { voice[i] * 0.005 } else { 0.0 })
+        played.push(if echo { other[i] * 0.1 } else { 0.0002 })
+    }
+    let microphone = Scan { speech: [between(0.0, 9.0), between(14.0, 17.0), between(22.0, 24.0), between(30.0, 39.0)], loudness: sounding(own, 1.0) }
+    let system = Scan { speech: [between(14.0, 17.0)], loudness: sounding(played, 1.0) }
+    let cuts = separate(microphone, system, longest_for("whisper-base"))
+    // In the order in which it is said.
+    assert cuts.map({ c => c.track }) == [0, 1, 0, 0]
+    assert cuts.map({ c => c.whole.start / 16000 }) == [0, 14, 22, 30]
+}
+
+test "what is said at the same time comes from the microphone first" {
+    let l = sounding(syllables(7, 500), 0.1)
+    let cuts = separate(Scan { speech: [between(1.0, 3.0)], loudness: l.clone() }, Scan { speech: [between(1.0, 2.0)], loudness: l }, longest_for("whisper-base"))
+    assert cuts.map({ c => c.track }) == [0, 1]
+}
+
+test "short pieces go together until there are 8 seconds of context" {
+    let longest = longest_for("whisper-base")
+    // 3 s, then 2 s of silence, and so on: the second makes it 8 s, so the third is on its own.
+    let cuts = joined([between(0.0, 3.0), between(5.0, 8.0), between(10.0, 13.0), between(17.0, 18.0)], longest)
+    assert cuts.len() == 2
+    assert cuts[0].whole == between(0.0, 8.0) && cuts[0].parts == [between(0.0, 3.0), between(5.0, 8.0)]
+    // A pause of 4 s is still in one piece.
+    assert cuts[1].whole == between(10.0, 18.0)
+    // A longer one is not.
+    assert joined([between(0.0, 3.0), between(7.1, 8.0)], longest).len() == 2
+    // Speech that touches is one utterance, also after 8 s.
+    let cuts = joined([between(0.0, 9.0), between(9.0, 11.0), between(11.5, 12.0)], longest)
+    assert cuts.len() == 2 && cuts[0].whole == between(0.0, 11.0)
+    assert joined([], longest).is_empty()
+}
+
+test "Parakeet hears up to a minute at once, and the others half of one" {
+    let rate = meetily.speech.RATE
+    for id in ["parakeet-tdt-0.6b-v3-q8_0", "parakeet-anything"] { assert longest_for(id) == 60 * rate }
+    for id in ["whisper-base", "cohere-transcribe-2-nano-q8_0", "funasr-nano"] { assert longest_for(id) == 30 * rate }
+    let speech: Vec<Stretch> = [between(0.0, 20.0), between(20.0, 40.0), between(40.0, 60.0), between(60.0, 61.0)]
+    let cuts = joined(speech, 60 * rate)
+    assert cuts.len() == 2 && cuts[0].whole == between(0.0, 60.0)
+    let cuts = joined(speech, 30 * rate)
+    assert cuts.len() == 3 && cuts[2].whole == between(40.0, 61.0)
+}
+
+test "speech without a pause is cut where it is quietest" {
+    let levels: Vec<f32> = Vec.filled(7000, 0.1)
+    levels[2500] = 0.01
+    levels[5000] = 0.02
+    // Before the back half, so it doesn't count.
+    levels[600] = 0.0
+    let parts = bounded([between(0.0, 70.0)], sounding(levels, 1.0), 30 * meetily.speech.RATE)
+    assert parts == [between(0.0, 25.0), between(25.0, 50.0), between(50.0, 70.0)]
+    assert bounded([between(0.0, 60.0)], sounding(levels, 1.0), 60 * meetily.speech.RATE).len() == 1
+}
+
+/// A recording of 15 s: public speech on the microphone at its start and on the system 6 s later.
+fn make_talk(folder: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    for pair in [("source_mic", "anull"), ("source_system", "adelay=6000"), ("audio", "asplit[a][b];[b]adelay=6000[c];[a][c]amix=inputs=2:normalize=0")] {
+        let done = std.sys.Process.run_status(std.sys.argv_command(["ffmpeg", "-v", "error", "-y", "-f", "s16le", "-ar", "16000", "-ac", "1", "-i", "speech/testdata/speech.s16", "-filter_complex", "${pair.1},apad=whole_dur=15", "-ar", "48000", std.path.join(folder, "${pair.0}.mp4")]))?
+        assert done.status is .Code { code: 0 }
+    }
+}
+
+test "a recording is heard source by source, or whole when the microphone has it all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, meetily.speech.Silero } {
+        let folder = temp_folder()?
+        make_talk(folder)?
+        let audio = std.path.join(folder, "audio.mp4")
+        let desk = new_desk()
+        defer desk.release_mutex()
+        let sources = sources_of(folder, audio)
+        assert sources.map({ s => s.kind.clone() }) == [MICROPHONE, SYSTEM]
+        let both = plan(sources, audio, "whisper-base", desk)?
+        assert both.sources.len() == 2 && both.cuts.map({ c => c.track }) == [0, 1]
+        assert both.cuts[0].whole.end < 6 * 16000 && both.cuts[1].whole.start > 7 * 16000
+
+        // The pieces have the sound of their own source.
+        let found = std.sync.Channel.unbounded<Found>()
+        defer found.release()
+        read_cuts(both, found)?
+        let pieces: Vec<Piece> = []
+        while found.try_recv() is .Ok(f) { if f is .Piece(p) { pieces.push(p.clone()) } }
+        assert pieces.len() == 2
+        for i in 0..2u64 {
+            let whole = both.cuts[i].whole
+            assert pieces[i].speech.start == whole.start && pieces[i].speech.samples.len() == whole.end - whole.start
+            assert pieces[i].speech.samples.any({ x => std.f32.abs(x) > 0.05 })
+        }
+        assert pieces[0].speech.from is .Microphone && pieces[1].speech.from is .System
+
+        // The microphone hears what the system plays.
+        let loud: Vec<Source> = [Source { kind: MICROPHONE, path: audio.clone() }, Source { kind: SYSTEM, path: audio.clone() }]
+        let once = plan(loud, audio, "whisper-base", desk)?
+        assert once.sources == [Source { kind: MIXED, path: audio.clone() }] && once.cuts.len() == 1
+        // The pause between the two is short enough.
+        assert once.cuts[0].parts.len() >= 2 && once.cuts[0].whole.end > 10 * 16000
+
+        assert scanned("$folder/none.mp4", desk) is .Err(.Failed(_))
+        desk.with_mutex { mut d => d.cancelled = true }
+        assert scanned(audio, desk) is .Err(.GivenUp)
+    }
+}
+
+fn voices_in(folder: str) -> meetily.local.Library { meetily.transcribe.voice_library("$folder/speakers") }
+
+test "the lines of both sources are in the order in which they are said" {
+    provide { std.sys.Host } {
+        let sources: Vec<Source> = [Source { kind: MICROPHONE, path: "none" }, Source { kind: SYSTEM, path: "none" }]
+        let turns: Vec<TurnInterval> = [
+            TurnInterval { source: SYSTEM, speaker: "s0", start: 0.0, end: 4.0 }
+            TurnInterval { source: MICROPHONE, speaker: "m0", start: 3.0, end: 6.0 }
+        ]
+        let notes = Notes.new(sources, turns)
+        let piece = piece_at(1, 0.0, 4.0)
+        notes.take(piece, meetily.speech.Line { text: "Hello there.", start: 0.0, end: 4.0 }, [word("Hello", 0.0, 1.0), word(" there.", 3.2, 3.9)], [])
+        let piece = piece_at(0, 3.0, 6.0)
+        notes.take(piece, meetily.speech.Line { text: "Hi.", start: 3.0, end: 6.0 }, [], [])
+        let desk = new_desk()
+        defer desk.release_mutex()
+        let lines = notes.lines(voices_in("none"), Turns { sources, turns }, Ear { model: "whisper-base", language: "auto", speakers: true }, desk)?
+        // Both talk from 3 to 4 s, but each source has only its own speaker.
+        assert lines.map({ l => "${l.by.name}: ${l.text}" }) == ["Speaker 1: Hello", "Speaker 2: Hi.", "Speaker 1: there."]
+    }
+}
+
+test "without the speaker program the voices of the parts name the lines" {
+    let notes = Notes.new([Source { kind: MIXED, path: "none" }], [])
+    let a = meetily.speech.Speaker { id: "speaker-1", name: "Speaker 1", sure: 1.0 }
+    let b = meetily.speech.Speaker { id: "speaker-2", name: "Speaker 2", sure: 1.0 }
+    let piece = Piece { track: 0, speech: meetily.speech.Speech { start: 0, samples: [], from: .Anywhere }, parts: [between(0.0, 2.0), between(3.0, 5.0)] }
+    notes.take(piece, meetily.speech.Line { text: "One two", start: 0.0, end: 5.0 }, [word("One", 0.5, 1.5), word(" two", 3.5, 4.5)], [a.clone(), b.clone()])
+    let rows = notes.rows(limits("whisper-base"))
+    assert rows.map({ r => r.text.clone() }) == ["One", "two"] && notes.heard == [a, b]
+    assert rows[0].key == "0" && rows[1].key == "1"
+}
+
+fn piece_at(track: u64, start: f64, end: f64) -> Piece { Piece { track, speech: meetily.speech.Speech { start: between(start, end).start, samples: [], from: .Anywhere }, parts: [between(start, end)] } }
+
+test "a recording can only be cut down to a part of it" {
+    let (start, end) = (1.0f64, 2.0f64)
+    assert bad_range(start, end, 3.0) == "" && bad_range(0.0, end, 3.0) == "" && bad_range(start, 3.0, 3.0) == ""
+    // The length may be a little off.
+    assert bad_range(start, 3.01, 3.0) == ""
+    let zero = 0.0f64
+    for pair in [(2.0f64, 2.0f64), (2.0, 1.0), (-1.0, 2.0), (1.0, 3.5), (zero / zero, 2.0), (1.0, 1.0 / zero)] { assert bad_range(pair.0, pair.1, 3.0).contains("within the recording") }
+    assert bad_range(0.0, 3.0, 3.0).contains("Change the start or end") && bad_range(0.0, 2.99, 3.0).contains("Change the start or end")
+}
+
+/// A finished recording of 3 s that is only loud between its first and second one.
+fn make_recording(folder: str, name: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let quiet: [str; 2] = ["-af", "volume=0:enable='not(between(t,1,2))'"]
+    for n in [name.clone(), MICROPHONE_FILE, SYSTEM_FILE] { make(std.path.join(folder, n), quiet) }
+    std.sys.Fs.write_atomic("$folder/metadata.json", "{\"version\":\"1.0\",\"created_at\":\"2026-01-01T00:00:00Z\",\"meeting_name\":\"Tone\",\"audio_file\":\"$name\",\"duration_seconds\":3.0,\"later\":{\"kept\":[1]}}")?
+    std.sys.Fs.write_atomic("$folder/transcripts.json", "{\"old\":\"words\"}")?
+    std.sys.Fs.make_dir_all("$folder/.diarization")?
+    std.sys.Fs.write_atomic("$folder/.diarization/microphone.flac", "x")?
+}
+
+fn trim_of(folder: str, start_s: f64, end_s: f64) -> Trim { Trim { meeting: "m", folder: folder.clone(), start_s, end_s, ear: Ear { model: "whisper-base", language: "auto" } } }
+
+fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = std.sys.Fs.list(folder)?.map({ e => e.name.clone() })
+    names.sort()
+    names
+}
+
+/// Why it can't be trimmed, "cancelled", or nothing.
+fn trimming(t: Trim, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } { try { cut_down(t, desk)?; "" } catch { meetily.local.Problem { why } => why, meetily.local.Cancelled {} => "cancelled" } }
+
+test "a trimmed recording has only the part, in all its files" {
+    provide { std.sys.Host } {
+        let folder = temp_folder()?
+        make_recording(folder, "audio.mp3")?
+        let desk = new_desk()
+        defer desk.release_mutex()
+        assert trimming(trim_of(folder, 1.05, 1.95), desk) == ""
+        assert names_in(folder)? == ["audio.mp4", "metadata.json", "source_mic.mp4", "source_system.mp4", "transcripts.json"]
+        for name in ["audio.mp4", MICROPHONE_FILE, SYSTEM_FILE] {
+            let path = std.path.join(folder, name)
+            assert std.f64.abs(length(path)? - 0.9) < 0.05
+            let l = Loudness {}
+            let sound = Sound.open(path)?
+            loop {
+                let got = (try sound.read()).ok() ?? []
+                if got.is_empty() { break }
+                l.push(got)
+            }
+            assert sound.close()
+            // Nothing of the silence on either side is left.
+            assert l.squares.len() >= 88 && l.squares[2] > 0.003 && l.squares[86] > 0.003
+        }
+        let about = std.sys.Fs.read_text("$folder/metadata.json")?
+        assert about.contains("\"audio.mp4\"") && std.json.decode<meetily.record.Metadata>(about)?.duration_seconds == .Some(0.9) && about.contains("Tone") && about.contains("kept") && !about.contains("mp3")
+        assert !std.sys.Fs.read_text("$folder/transcripts.json")?.contains("words")
+        assert meetily.record.audio_in(folder) == .Some(std.path.join(folder, "audio.mp4"))
+    }
+}
+
+test "a recording that isn't trimmed stays as it was" {
+    provide { std.sys.Host } {
+        let folder = temp_folder()?
+        make_recording(folder, "audio.mp4")?
+        let desk = new_desk()
+        defer desk.release_mutex()
+        let before = std.sys.Fs.read("$folder/audio.mp4")?
+        let names = names_in(folder)?
+        assert trimming(trim_of(folder, 2.0, 1.0), desk).contains("within the recording")
+        assert trimming(trim_of(folder, 1.0, 9.0), desk).contains("within the recording")
+        assert trimming(trim_of(folder, 0.0, 3.0), desk).contains("Change the start or end")
+        assert trimming(trim_of("$folder/none", 1.0, 2.0), desk).contains("gone")
+        desk.with_mutex { mut d => d.cancelled = true }
+        assert trimming(trim_of(folder, 1.0, 2.0), desk) == "cancelled"
+        desk.with_mutex { mut d => d.cancelled = false }
+        // A source that can't be read fails before anything is replaced.
+        let source = std.sys.Fs.read("$folder/source_mic.mp4")?
+        std.sys.Fs.write_atomic("$folder/source_mic.mp4", "broken")?
+        assert trimming(trim_of(folder, 1.0, 2.0), desk).contains("stays as it was")
+        std.sys.Fs.write_atomic("$folder/source_mic.mp4", source)?
+        assert names_in(folder)? == names && std.sys.Fs.read("$folder/audio.mp4")? == before
+        // Somebody's own file, which the trim wouldn't reach.
+        make("$folder/other.wav", [])
+        assert trimming(trim_of(folder, 1.0, 2.0), desk).contains("more than one audio file")
+        assert std.sys.Fs.read("$folder/audio.mp4")? == before
+    }
+}
+
+/// How a job ends when the engine isn't there.
+fn work_through(folder: str, move job: Job) -> Status needs { std.sys.Env, Dialog, http.Client, meetily.speech.Silero, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let desk = new_desk()
+    let jobs = std.sync.Channel.unbounded<Job>()
+    desk.with_mutex { mut d => d.status.work = .Some(Work {}) }
+    let _ = jobs.send(move job)
+    jobs.close()
+    run(meetily.transcribe.library("$folder/models", false), voices_in(folder), folder, jobs, desk)
+    let news = desk.with_mutex { mut d => take_news(mut d.status) }
+    jobs.release()
+    desk.release_mutex()
+    news
+}
+
+test "a trim whose transcript fails says that the sound is new" {
+    provide { std.sys.Host, Dialog, http.LiteralLookup, std.tasks.PoolTasks, meetily.speech.Silero } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let folder = temp_folder()?
+            make_talk(folder)?
+            let news = work_through(folder, .Trim(trim_of(folder, 0.0, 6.0)))
+            assert news.work.is_none() && news.problem == "" && news.trimmed.len() == 1
+            let done = news.trimmed[0]
+            assert done.audio_replaced && done.lines.is_empty() && done.meeting == "m" && done.folder == folder && done.model == "whisper-base"
+            assert done.problem.starts_with("The recording is trimmed, but it has no new transcript yet")
+            assert std.f64.abs(length("$folder/audio.mp4")? - 6.0) < 0.05
+
+            // Before anything is replaced, it is an ordinary problem.
+            let news = work_through(folder, .Trim(trim_of(folder, 5.0, 60.0)))
+            assert news.trimmed.is_empty() && news.problem.contains("within the recording")
+            assert std.f64.abs(length("$folder/audio.mp4")? - 6.0) < 0.05
+        }
+    }
+}
+
+test "a trim that is cancelled after the sound is new says so" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks, meetily.speech.Silero } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let folder = temp_folder()?
+            make_talk(folder)?
+            let desk = new_desk()
+            defer desk.release_mutex()
+            let t = trim_of(folder, 0.0, 6.0)
+            cut_down(t, desk)?
+            desk.with_mutex { mut d => d.cancelled = true }
+            let done = after_trim(meetily.transcribe.library("$folder/models", false), voices_in(folder), t, desk)
+            assert done.audio_replaced && done.lines.is_empty() && done.problem.contains("cancelled")
+        }
+    }
+}
+
+/// Who is found by the speaker program that answers with `intervals`, for four lines.
+fn refining(folder: str, intervals: str) -> Result<Vec<str>, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let program = stand_in(folder, "{\"ok\":true,\"intervals\":[$intervals]}", 0)?
+    let r = Refine { meeting: "m", folder: folder.clone(), stretches: [(0.0, 1.0), (1.0, 2.0), (2.0, 2.8), (9.0, 9.2)], known: [], speaker_model: "pyannote" }
+    let desk = new_desk()
+    defer desk.release_mutex()
+    try { .Ok(refine(voices_in(folder), program, r, desk)?.map({ s => s.name.clone() })) } catch {
+        meetily.local.Problem { why } => .Err(why)
+        meetily.local.Cancelled {} => .Err("cancelled")
+    }
+}
+
+test "lines get their speakers from the turns, or from the voices when those say too little" {
+    provide { std.sys.Host, Dialog, http.LiteralLookup, std.tasks.PoolTasks, meetily.speech.Silero } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let folder = temp_folder()?
+            make("$folder/audio.mp4", [])
+            let turns = "{\"speakerId\":\"b\",\"start\":0,\"end\":1},{\"speakerId\":\"a\",\"start\":1,\"end\":2},{\"speakerId\":\"b\",\"start\":2,\"end\":2.8}"
+            // The last line is far from any turn.
+            assert refining(folder, turns)? == .Ok(["Speaker 1", "Speaker 2", "Speaker 1", "Unknown speaker"])
+            assert asked(folder)?.model == "pyannote"
+            // Less than three quarters of the lines have a turn, so their voices count. There is no model
+            // for those here.
+            assert refining(folder, "{\"speakerId\":\"b\",\"start\":0,\"end\":2}")? is .Err(why) && why.contains("model for speaker recognition")
+            assert refining(folder, "")? is .Err(why) && why.contains("model for speaker recognition")
+            let news = work_through(folder, .Refine(Refine { meeting: "m", folder: "$folder/none", stretches: [(0.0, 1.0)], known: [] }))
+            assert news.refined.is_empty() && news.problem.contains("gone")
+            let news = work_through(folder, .Refine(Refine { meeting: "m", folder: folder.clone(), stretches: [], known: [] }))
+            assert news.refined == [Refined { meeting: "m", speakers: [] }]
+        }
+    }
+}
+
+test "the voices say who it is, and a short line goes with the one before" {
+    let ann: Vec<f32> = Vec.filled(meetily.voices.WIDTH, 0.0)
+    ann[0] = 1.0
+    let other: Vec<f32> = Vec.filled(meetily.voices.WIDTH, 0.0)
+    other[1] = 1.0
+    let by = one_by_one([[], ann.clone(), [], other.clone(), ann.clone()], [meetily.voices.Known { id: "v", name: "Ann", print: ann.clone() }])
+    assert by.map({ s => s.name.clone() }) == ["Unknown speaker", "Ann", "Ann", "Speaker 1", "Ann"]
+    assert by[1].id == "v" && by[2].sure == 0.0
+}
+
+test "refining, trimming and getting a model ready are jobs like the others" {
+    let desk = new_desk()
+    let jobs = std.sync.Channel.unbounded<Job>()
+    provide { Live(desk, jobs) } {
+        Files.refine(Refine { meeting: "1", folder: "f", stretches: [(0.0, 1.0)], known: [] })
+        assert Files.news().work is .Some(w) && w.meeting == "1" && w.stage is .Speakers
+        // One at a time.
+        Files.trim(trim_of("f", 1.0, 2.0))
+        assert jobs.try_recv() is .Ok(.Refine(r)) && r.meeting == "1" && r.speaker_model == "wespeaker"
+        assert jobs.try_recv().is_err()
+        desk.with_mutex { mut d => d.status.work = .None }
+        Files.trim(trim_of("f", 1.0, 2.0))
+        assert Files.news().work is .Some(w) && w.meeting == "m" && w.stage is .Trimming
+        assert jobs.try_recv() is .Ok(.Trim(t)) && t.end_s == 2.0
+        desk.with_mutex { mut d => d.status.work = .None }
+        Files.prepare_speaker_model("pyannote")
+        assert Files.news().work.is_some()
+        assert jobs.try_recv() is .Ok(.PrepareSpeakerModel(m)) && m == "pyannote"
+        desk.with_mutex { mut d =>
+            d.status.refined.push(Refined { meeting: "1", speakers: [] })
+            d.status.trimmed.push(Trimmed { meeting: "m", folder: "f", lines: [], audio_replaced: true })
+            d.status.prepared = "pyannote"
+        }
+        let news = Files.news()
+        assert news.refined.len() == 1 && news.trimmed.len() == 1 && news.prepared == "pyannote"
+        let news = Files.news()
+        assert news.refined.is_empty() && news.trimmed.is_empty() && news.prepared == ""
+    }
+    jobs.release()
+    desk.release_mutex()
+}
+
+/// Works on a recording with the real models in MEETILY_MODELS.
+test "live: enhance, refine and trim" {
+    provide { std.sys.Host, Dialog, http.LiteralLookup, std.tasks.PoolTasks, meetily.speech.Silero } {
+        let root = std.sys.Env.var("MEETILY_MODELS") ?? ""
+        if root.is_empty() { return }
+        let folder = temp_folder()?
+        make_talk(folder)?
+        let desk = new_desk()
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let ear = Ear { model: std.sys.Env.var("MEETILY_MODEL") ?? "whisper-base", language: "en", speakers: true }
+        let _ = jobs.send(.Again(Again { meeting: "m", folder: folder.clone(), ear: ear.clone() }))
+        let _ = jobs.send(.Refine(Refine { meeting: "m", folder: folder.clone(), stretches: [(1.5, 4.2), (7.5, 10.2)], known: [] }))
+        let _ = jobs.send(.Trim(Trim { ear, ..trim_of(folder, 0.0, 6.0) }))
+        jobs.close()
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { run(meetily.transcribe.library(root, false), meetily.transcribe.voice_library("$root/speakers"), folder, jobs, desk) }
+        let news = desk.with_mutex { mut d => take_news(mut d.status) }
+        for w in news.rewritten { for l in w.lines { std.sys.Stdio.eprintln("again ${l.start} ${l.end} ${l.by.name} ${l.text}") } }
+        for r in news.refined { for s in r.speakers { std.sys.Stdio.eprintln("refined ${s.name} ${s.sure}") } }
+        for t in news.trimmed { for l in t.lines { std.sys.Stdio.eprintln("trimmed ${l.start} ${l.end} ${l.by.name} ${l.text}") } }
+        assert news.problem == ""
+        // The same person says the same on both sources.
+        assert news.rewritten.len() == 1 && news.rewritten[0].lines.any({ l => l.start < 5.0 }) && news.rewritten[0].lines.any({ l => l.start > 7.0 })
+        assert news.refined.len() == 1 && news.refined[0].speakers.len() == 2 && news.refined[0].speakers[0].id == news.refined[0].speakers[1].id
+        assert news.trimmed.len() == 1 && news.trimmed[0].problem == "" && !news.trimmed[0].lines.is_empty() && news.trimmed[0].lines.all({ l => l.end <= 6.1 })
         jobs.release()
         desk.release_mutex()
     }

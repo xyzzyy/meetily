@@ -1,0 +1,109 @@
+/// Makes lines out of timed words, each said by one speaker.
+namespace meetily.files
+
+/// What the speaker program found, and in which files.
+pub struct Turns { pub sources: Vec<Source>, pub turns: Vec<TurnInterval> }
+
+/// What is written down of one source.
+struct Track {
+    turns: Vec<TurnInterval>
+    /// Who speaks when. The key of a window is that of a turn, or a place in `Notes.heard`.
+    windows: Vec<Window>
+    words: Vec<meetily.transcribe.Word> = []
+    /// The place of the last voice that was heard here.
+    last: Option<u64> = .None
+}
+
+/// The words of a recording so far.
+struct Notes {
+    tracks: Vec<Track>
+    /// Whether the speaker program said who speaks when.
+    told: bool
+    /// Otherwise, whose voices were heard.
+    heard: Vec<meetily.speech.Speaker> = []
+}
+
+/// For the sources that are written down. Turns that were found on both sources of a recording also
+/// serve for all of it. If they are written down one by one, someone who talks on the other source
+/// meanwhile doesn't matter.
+fn Notes.new(sources: Vec<Source>, turns: Vec<TurnInterval>) -> Notes {
+    let tracks: Vec<Track> = []
+    for s in sources {
+        let own = if sources.len() == 1 { turns.clone() } else { turns.filter({ t => t.source == s.kind }) }
+        let windows = windows(as_turns(if sources.len() == 1 { filter_mic_echo(turns) } else { own.clone() }))
+        tracks.push(Track { turns: own, windows })
+    }
+    Notes { tracks, told: !turns.is_empty() }
+}
+
+/// Adds the words of a piece, and who says each of its parts if somebody listened to the voices.
+fn Notes.take(mut n: Notes, piece: Piece, line: meetily.speech.Line, words: Vec<meetily.transcribe.Word>, by: Vec<meetily.speech.Speaker>) {
+    n.tracks[piece.track].words.append_move(on_timeline(line, words))
+    for i in 0..by.len() {
+        // Someone who goes on talking keeps their line.
+        let same = n.tracks[piece.track].last is .Some(k) && n.heard[k].id == by[i].id
+        if !same {
+            n.tracks[piece.track].last = .Some(n.heard.len())
+            n.heard.push(by[i].clone())
+        }
+        let part = piece.parts[i]
+        let key = "${n.tracks[piece.track].last ?? 0}"
+        n.tracks[piece.track].windows.push(Window { start: seconds_at(part.start), end: seconds_at(part.end), speaker: key.clone(), candidates: [key] })
+    }
+}
+
+priv fn seconds_at(sample: u64) -> f64 { sample.to_f64() / meetily.speech.RATE.to_f64() }
+
+/// The lines of all sources in the order in which they are said, with their speakers named.
+fn Notes.lines(n: Notes, voices: meetily.local.Library, t: Turns, ear: Ear, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Vec<meetily.speech.Line> needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let all = n.rows(limits(ear.model))
+    let keys: Vec<str> = []
+    let names = n.heard.clone()
+    if n.told {
+        keys = speakers_in(all)
+        tell(desk, .Voices, 1.0)
+        names = names_of(voices, ear.known, t, keys) { => wanted(desk) }?
+    } else { for i in 0..names.len() { keys.push("$i") } }
+    // Without this, nobody looked for the speakers.
+    let looked = n.told || !names.is_empty()
+    all.map({ r => meetily.speech.Line { text: r.text.clone(), start: r.start, end: r.end, by: if looked { speaker_for(r.key, keys, names) } else { meetily.speech.Speaker {} } } })
+}
+
+fn Notes.rows(n: Notes, limits: Limits) -> Vec<Row> {
+    let all: Vec<Row> = []
+    for t in n.tracks { all.append_move(rows(t.words, t.windows, limits)) }
+    // The microphone comes first of what begins at the same time.
+    all.sort_by { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } }
+    all
+}
+
+priv fn limits(model: str) -> Limits { if meetily.transcribe.family(model) is .Nemotron { NEMOTRON_LIMITS } else { LIMITS } }
+
+/// The speaker with a key of a window.
+priv fn speaker_for(key: str, keys: Vec<str>, names: Vec<meetily.speech.Speaker>) -> meetily.speech.Speaker {
+    if key.starts_with("overlap:") { return meetily.speech.several() }
+    if keys.find_index({ k => k == key }) is .Some(i) { names[i].clone() } else { meetily.speech.unknown() }
+}
+
+/// Who the speakers with these keys are: remembered voices, or "Speaker 1" and so on in this order.
+/// Each is heard in the source that they speak on, where nobody else speaks at the same time.
+priv fn names_of(voices: meetily.local.Library, known: Vec<meetily.voices.Known>, t: Turns, keys: Vec<str>, wanted: || -> bool) -> Vec<meetily.speech.Speaker> needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let listener: Option<meetily.voices.Listener> = try { .Some(meetily.voices.Listener.load(voices.model_path(meetily.transcribe.VOICES))?) } catch { _ => .None }
+    let prints: Vec<Vec<f32>> = []
+    for _ in keys { prints.push([]) }
+    if listener is .Some(hears) {
+        let windows = windows(as_turns(filter_mic_echo(t.turns)))
+        for s in t.sources {
+            let own = keys.filter({ k => t.turns.any({ i => i.speaker == k && i.source == s.kind }) })
+            if own.is_empty() { continue }
+            let said = alone(s.path, windows, own, wanted)?
+            for i in 0..keys.len() {
+                if own.find_index({ k => k == keys[i] }) is .Some(j) && said[j].len() >= meetily.voices.ENOUGH { prints[i] = hears.print(said[j]) }
+            }
+        }
+    }
+    let people = meetily.voices.People.new(known)
+    let names: Vec<meetily.speech.Speaker> = []
+    for p in prints { names.push(people.name(p)) }
+    names
+}

@@ -1,0 +1,57 @@
+/// A log on this computer, for finding out later what went wrong.
+namespace meetily.desktop
+
+/// When the log starts over, in bytes. The one before it stays as `meetily.log.old`.
+pub const LOG_BYTES: u64 = 2 * 1024 * 1024
+
+/// Adds a line with the time in UTC to `logs/meetily.log` in `folder`. `message` says what the app did
+/// in its own words, never what was said in a meeting, what a report says, or a key. In case one slips
+/// in, it is cut short, and what looks like a key or an address is left out. Nothing happens when the
+/// log can't be written, because the app is worth more than its log.
+pub fn log_line(folder: str, level: str, message: str) needs { std.sys.Clock, std.sys.Fs } { write_line(folder, level, message, LOG_BYTES) }
+
+fn write_line(folder: str, level: str, message: str, most: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let line = "${std.time.format_rfc3339(std.sys.Clock.wall())} ${plain(level, 8)} ${plain(message, 500)}\n"
+    let logs = std.path.join(folder, "logs")
+    let path = std.path.join(logs, "meetily.log")
+    try {
+        std.sys.Fs.make_dir_all(logs)?
+        // Two threads that start a new log at once would lose the old one.
+        std.sys.Fs.with_lock(std.path.join(logs, "meetily.lock"), .Exclusive) {
+            let size = if std.sys.Fs.exists(path)? { std.sys.Fs.stat(path)?.len } else { 0 }
+            if size > 0 && size + line.len() > most { std.sys.Fs.rename(path, "$path.old")? }
+            let file = std.sys.Fs.open(path, .Append)?
+            defer std.sys.Fs.close_quiet(move file)
+            std.sys.Fs.write_all(file, std.bytes.of_str(line))?
+        }?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+/// One short line without what could be a key or an address.
+priv fn plain(text: str, most: u64) -> str {
+    let words: Vec<str> = []
+    let length: u64 = 0
+    let after_name = false
+    for word in text.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
+        if word.is_empty() { continue }
+        let kept = if after_name || looks_secret(word) { "…" } else { word.clone() }
+        let small = std.text.ascii_lower_str(word)
+        after_name = small == "bearer" || small.ends_with("key:") || small.ends_with("token:") || small.ends_with("password:")
+        if length + kept.len() > most {
+            words.push("…")
+            break
+        }
+        length = length + kept.len() + 1
+        words.push(kept)
+    }
+    std.text.join(words, " ")
+}
+
+/// Whether it could be an address, a key or a parameter. Keys are long and have digits in them.
+priv fn looks_secret(word: str) -> bool {
+    for mark in ["://", "@", "=", "sk-", "gsk_"] { if word.contains(mark) { return true } }
+    if word.len() < 20 { return false }
+    let bytes: [u8] = word
+    for b in bytes { if b >= '0' && b <= '9' { return true } }
+    false
+}

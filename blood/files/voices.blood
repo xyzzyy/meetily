@@ -59,3 +59,50 @@ priv fn hear(l: meetily.voices.Listener, mut sound: Sound, a: Listen, desk: std.
 }
 
 priv fn position(seconds: f64) -> u64 { (seconds.max(0.0) * meetily.speech.RATE.to_f64()).to_u64() }
+
+/// How much of the lines the turns must cover to go by them.
+priv const COVERED: f64 = 0.75
+
+/// Who says each stretch of a finished recording: whoever the speaker program hears there, or else,
+/// as on Windows and Linux, whoever sounds like it. Remembered voices go by their names.
+/// Port of `run_inner` in `diarization/finalize.rs`.
+priv fn refine(l: meetily.local.Library, program: str, r: Refine, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Vec<meetily.speech.Speaker> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let .Some(path) = meetily.record.audio_in(r.folder) else { fail meetily.local.Problem { why: "The recording's sound is gone from ${r.folder}." } }
+    if r.stretches.is_empty() { return [] }
+    wait_for_recording(desk)?
+    if !program.is_empty() {
+        tell(desk, .Speakers, 0.0)
+        let sources = sources_of(r.folder, path)
+        let turns = intervals_in(program, speaker_models_root(l), sources, r.speaker_model) { => wanted(desk) }?
+        let windows = windows(as_turns(filter_mic_echo(turns)))
+        if covers(windows, r.stretches) {
+            let spoken = r.stretches.map({ s => key_at(windows, s.0, s.1) })
+            let keys: Vec<str> = []
+            for k in spoken { if !k.is_empty() && !k.starts_with("overlap:") && !keys.contains(k) { keys.push(k.clone()) } }
+            tell(desk, .Voices, 1.0)
+            let names = names_of(l, r.known, Turns { sources, turns }, keys) { => wanted(desk) }?
+            return spoken.map({ k => speaker_for(k, keys, names) })
+        }
+    }
+    let heard = listen(l, Listen { meeting: r.meeting.clone(), folder: r.folder.clone(), stretches: r.stretches.clone() }, desk)?
+    one_by_one(heard.prints, r.known)
+}
+
+/// Whether someone speaks in most of the time of the stretches.
+priv fn covers(windows: Vec<Window>, stretches: Vec<(f64, f64)>) -> bool {
+    let all = 0.0
+    let covered = 0.0
+    for s in stretches {
+        all = all + std.f64.max(s.1 - s.0, 0.0)
+        for w in windows { covered = covered + std.f64.max(std.f64.min(s.1, w.end) - std.f64.max(s.0, w.start), 0.0) }
+    }
+    covered > 0.0 && covered >= all * COVERED
+}
+
+/// Who says each line, going by one voice print for each. A line without one goes with the one before.
+priv fn one_by_one(prints: Vec<Vec<f32>>, known: Vec<meetily.voices.Known>) -> Vec<meetily.speech.Speaker> {
+    let people = meetily.voices.People.new(known)
+    let out: Vec<meetily.speech.Speaker> = []
+    for p in prints { out.push(people.who(.Anywhere, p)) }
+    out
+}

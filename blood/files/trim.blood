@@ -1,0 +1,159 @@
+/// Cuts a finished recording down to a part of it, and has that part written down again.
+/// Port of `audio/trim.rs` of https://github.com/xyzzyy/meetily/pull/99, without its database work.
+namespace meetily.files
+
+/// The files of a recording while they are trimmed. The old ones stay until all of these are complete.
+priv const NEW_MIX: str = ".trim-audio.mp4"
+priv const NEW_MICROPHONE: str = ".trim-mic.mp4"
+priv const NEW_SYSTEM: str = ".trim-system.mp4"
+
+/// The sources of a recording, as `meetily.record.source_stems` finds them.
+priv const MICROPHONE_FILE: str = "source_mic.mp4"
+priv const SYSTEM_FILE: str = "source_system.mp4"
+
+/// How far the length that a file claims may be off, in seconds. FFmpeg gives hundredths.
+priv const ROUNDING: f64 = 0.02
+
+/// Why a recording of `total` seconds can't be cut down to this part, or nothing when it can. `total`
+/// is 0 when nobody knows.
+pub fn bad_range(start: f64, end: f64, total: f64) -> str {
+    if !std.f64.is_finite(start) || !std.f64.is_finite(end) || start < 0.0 || end <= start || total > 0.0 && end > total + ROUNDING { return "Set a start and end time within the recording. The end must be after the start." }
+    if total > 0.0 && start == 0.0 && end >= total - ROUNDING { "Change the start or end time to trim the recording." } else { "" }
+}
+
+/// Whether there is sound in the folder that isn't part of the recording at `audio`.
+priv fn has_other_sound(folder: str, audio: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let own = std.text.ascii_lower_str(std.path.file_name(audio) ?? "")
+    for entry in std.sys.Fs.list(folder)? {
+        let name = std.text.ascii_lower_str(entry.name)
+        let ending = std.path.extension(name) ?? ""
+        if !KINDS.any({ k => k == ending }) || name == own { continue }
+        if ![MICROPHONE_FILE, SYSTEM_FILE, NEW_MIX, NEW_MICROPHONE, NEW_SYSTEM, "audio.part.mp4", "source_mic.part.mp4", "source_system.part.mp4"].any({ n => n == name }) { return true }
+    }
+    false
+}
+
+/// Trims the sound of a recording for good. Until everything is ready to take the place of the old
+/// files, a failure leaves the recording as it was.
+priv fn cut_down(t: Trim, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let bad = bad_range(t.start_s, t.end_s, 0.0)
+    if !bad.is_empty() { fail meetily.local.Problem { why: bad } }
+    let .Some(audio) = meetily.record.audio_in(t.folder) else { fail meetily.local.Problem { why: "The recording's sound is gone from ${t.folder}." } }
+    let (plain, extra) = try { (std.sys.Fs.stat(audio)?.kind is .File, has_other_sound(t.folder, audio)?) } catch { _ => fail meetily.local.Problem { why: "Couldn't look into the recording's folder at ${t.folder}." } }
+    if !plain { fail meetily.local.Problem { why: "The saved sound must be an ordinary file." } }
+    if extra { fail meetily.local.Problem { why: "The recording's folder has more than one audio file. Move the others out of ${t.folder} before you trim it." } }
+    let total = length(audio)?
+    let bad = bad_range(t.start_s, t.end_s, total)
+    if !bad.is_empty() { fail meetily.local.Problem { why: bad } }
+    wait_for_recording(desk)?
+    tell(desk, .Trimming, 0.0)
+    // What a crash left behind mustn't become a source.
+    clear_away(t.folder)
+    let (microphone, system) = meetily.record.source_stems(t.folder)
+    // A readable stem that is shorter or longer than the mix (e.g. after crash recovery) is dropped
+    // rather than aborting the trim; an unreadable/corrupt stem still fails before replacing anything.
+    let trim_mic = if microphone is .Some(path) { stem_matches(path, total) } else { false }
+    let trim_sys = if system is .Some(path) { stem_matches(path, total) } else { false }
+    try {
+        trimmed(audio, t, NEW_MIX, "192k", desk)?
+        tell(desk, .Trimming, 0.6)
+        if trim_mic && microphone is .Some(path) { trimmed(path, t, NEW_MICROPHONE, "96k", desk)? }
+        tell(desk, .Trimming, 0.8)
+        if trim_sys && system is .Some(path) { trimmed(path, t, NEW_SYSTEM, "96k", desk)? }
+        if !wanted(desk) { fail meetily.local.Cancelled {} }
+        put(t.folder, NEW_MIX, meetily.record.AUDIO)?
+    } catch {
+        meetily.local.Problem { why } => { clear_away(t.folder); fail meetily.local.Problem { why } }
+        meetily.local.Cancelled {} => { clear_away(t.folder); fail meetily.local.Cancelled {} }
+    }
+    // From here on the trimmed sound is the recording, whatever happens.
+    note_trim(t.folder, t.end_s - t.start_s)
+    if std.text.ascii_lower_str(audio) != std.text.ascii_lower_str(std.path.join(t.folder, meetily.record.AUDIO)) { let _ = try std.sys.Fs.remove(audio) }
+    for pair in [(NEW_MICROPHONE, MICROPHONE_FILE), (NEW_SYSTEM, SYSTEM_FILE)] {
+        // An old source that stays has sound that should be gone, so it goes even without a new one.
+        if !((try put(t.folder, pair.0, pair.1)) is .Ok(_)) { let _ = try std.sys.Fs.remove(std.path.join(t.folder, pair.1)) }
+    }
+    // The Rust app's sources and unfinished pieces are of the whole recording too.
+    for old in [".diarization", ".checkpoints"] { let _ = try std.sys.Fs.remove_tree(std.path.join(t.folder, old)) }
+    for part in ["audio.part.mp4", "source_mic.part.mp4", "source_system.part.mp4"] { let _ = try std.sys.Fs.remove(std.path.join(t.folder, part)) }
+    clear_away(t.folder)
+    // So are the words.
+    meetily.record.replace_transcript(t.folder, [])
+}
+
+/// Whether a stem should be trimmed alongside the mix. Returns false only when the stem is readable
+/// and its length doesn't match the mix (within `APART`).
+priv fn stem_matches(path: str, total: f64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if (try length(path)) is .Ok(sec) { std.f64.abs(sec - total) <= APART } else { true }
+}
+
+/// Writes the part of the sound at `from` into a new file in the folder. It is decoded and encoded
+/// again, so that it begins and ends exactly where it should.
+priv fn trimmed(from: str, t: Trim, name: str, rate: str, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let to = std.path.join(t.folder, name)
+    let words: Vec<str> = [
+        meetily.record.ffmpeg_path(), "-nostdin", "-v", "error", "-y", "-protocol_whitelist", ONLY_FILES, "-i", "file:$from"
+        "-map", "0:a:0", "-ss", micros(t.start_s), "-to", micros(t.end_s), "-c:a", "aac", "-b:a", rate.clone()
+        "-map_metadata", "-1", "-movflags", "+faststart", "-f", "mp4", "file:$to"
+    ]
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let ffmpeg = try { std.sys.spawn_io(std.sys.argv_command(words), options)? } catch { _ => fail meetily.local.Problem { why: NO_FFMPEG } }
+    loop {
+        let ended = try { ffmpeg.wait_within(100_000_000)?.is_some() } catch { _ => true }
+        if ended { break }
+        if !wanted(desk) {
+            ffmpeg.abort()
+            fail meetily.local.Cancelled {}
+        }
+    }
+    if !((try ffmpeg.close()) is .Ok(done) && done.status is .Code { code: 0 }) { fail meetily.local.Problem { why: "Couldn't trim the recording. Is the disk full? The recording stays as it was." } }
+    if std.f64.abs(length(to)? - (t.end_s - t.start_s)) > APART { fail meetily.local.Problem { why: "The trimmed sound didn't get the right length. The recording stays as it was." } }
+    // The old sound goes away for this, so it has to be on the disk.
+    try {
+        let file = std.sys.Fs.open(to, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.sync(file, .Stable)?
+    } catch { _ => fail meetily.local.Problem { why: "Couldn't save the trimmed sound. The recording stays as it was." } }
+}
+
+/// A time as FFmpeg takes it, without an exponent.
+priv fn micros(seconds: f64) -> str { "${std.f64.round(seconds * 1_000_000.0).to_u64()}us" }
+
+/// Lets a finished file take the place of another one.
+priv fn put(folder: str, name: str, target: str) needs { std.sys.Fs } fails { meetily.local.Problem } {
+    try { std.sys.Fs.rename(std.path.join(folder, name), std.path.join(folder, target))? } catch { _ => fail meetily.local.Problem { why: "Couldn't replace the recording's sound. Another program may have it open. The recording stays as it was." } }
+}
+
+priv fn clear_away(folder: str) needs { std.sys.Fs } { for name in [NEW_MIX, NEW_MICROPHONE, NEW_SYSTEM] { let _ = try std.sys.Fs.remove(std.path.join(folder, name)) } }
+
+/// Keeps the new length and name of the sound in `metadata.json`, and leaves everything else in it
+/// alone. Without a readable one, `audio_in` finds the sound by its usual name.
+priv fn note_trim(folder: str, seconds: f64) needs { std.sys.Fs } {
+    let path = std.path.join(folder, "metadata.json")
+    let old = try { std.json.Value.parse(std.sys.Fs.read_text(path)?)? } catch { _ => return }
+    let .Object { keys, values } = old else { return }
+    let new = std.json.object()
+    for i in 0..keys.len() { if keys[i] != "audio_file" && keys[i] != "duration_seconds" { new.push(keys[i], values[i]) } }
+    new.push("audio_file", std.json.Value.Str { value: meetily.record.AUDIO.clone() })
+    new.push("duration_seconds", std.json.Value.from_f64(std.f64.round(seconds * 1_000_000.0) / 1_000_000.0))
+    let text = new.finish().encode()
+    let _ = try std.sys.Fs.write_atomic(path, (try std.json.format_pretty(text)).ok() ?? text)
+}
+
+/// Writes down what is left of a trimmed recording.
+priv fn rewrite(l: meetily.local.Library, voices: meetily.local.Library, t: Trim, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Vec<meetily.speech.Line> needs { std.sys.Env, http.Client, meetily.speech.Silero, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let .Some(sound) = meetily.record.audio_in(t.folder) else { fail meetily.local.Problem { why: "Its sound is gone from ${t.folder}." } }
+    let lines = write_again(l, voices, t.folder, sound, t.ear, desk)?
+    if lines.is_empty() { fail meetily.local.Problem { why: "Found no speech in what is left." } }
+    lines
+}
+
+/// Writes down what is left, and says how that went. The trimmed sound stays in any case.
+priv fn after_trim(l: meetily.local.Library, voices: meetily.local.Library, t: Trim, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Trimmed needs { std.sys.Env, http.Client, meetily.speech.Silero, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let done = Trimmed { meeting: t.meeting.clone(), folder: t.folder.clone(), lines: [], model: t.ear.model.clone(), audio_replaced: true }
+    try { done.lines = rewrite(l, voices, t, desk)? } catch {
+        meetily.local.Problem { why } => done.problem = "The recording is trimmed, but it has no new transcript yet: $why"
+        meetily.local.Cancelled {} => done.problem = "The recording is trimmed, but its new transcript was cancelled. You can transcribe it again."
+    }
+    done
+}

@@ -1,7 +1,7 @@
 namespace meetily.app
 
 test "choices are kept, and a recording follows them" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         assert s.choices.save_audio && s.choices.remind && s.choices.notify && s.choices.microphone.is_none() && s.look() is .Dark
         for c in [Choice.Theme(.Light), .SaveAudio, .Remind, .Notify, .Microphone(.Some(meetily.record.Device { name: "usb.1", label: "USB Mic" }))] { on(mut s, .Choose(c.clone())) }
@@ -23,7 +23,7 @@ fn heard(folder: str) -> meetily.record.Status {
 }
 
 test "a recording is transcribed again before it is summarized" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-again")?)
         defer { let _ = try std.sys.Fs.remove_tree(folder) }
         std.sys.Fs.write(std.path.join(folder, "audio.mp4"), std.bytes.of_str("sound"))?

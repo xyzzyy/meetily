@@ -34,6 +34,7 @@ layer Pen: meetily.summarize.Reports, PenScript {
             }
         }
     }
+    fn delete_ollama(a: meetily.summarize.Access) { let word = "delete ${a.model};"; pad.with_mutex { mut p => p.others.push(word) } }
     fn news() -> meetily.summarize.Status {
         pad.with_mutex { mut p =>
             meetily.summarize.Status {
@@ -54,7 +55,7 @@ fn report_for(id: str, title: str) -> meetily.summarize.Outcome {
 }
 
 test "a report is ordered with the choices of the user, and shown when it is done" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         PenScript.tell(with_model())
         let s = sample()?
         on(mut s, .Open("a"))
@@ -86,7 +87,7 @@ test "a report is ordered with the choices of the user, and shown when it is don
 }
 
 test "a report names a meeting that has no name yet" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         let _ = meetily.store.rename("a", "Meeting 23 Dec 2026, 14:05")?
         on(mut s, .Search(ui.FieldChange { operation: .Select, selection: ui.FieldSelection {} }))
@@ -95,12 +96,14 @@ test "a report names a meeting that has no name yet" {
         on(mut s, .Tick)
         assert s.problem == "" && s.open is .Some(o) && o.meeting.title == "Budget cuts"
         assert s.shown[1].meeting.title == "Budget cuts"
+        assert is_default_title("Meeting 2026-12-23_14-05-09") && is_default_title("Meeting 23_12_26_14_05_09")
+        assert !is_default_title("Meeting 2026-12-23_14-05-0x") && !is_default_title("Meetings 2026-12-23_14-05-0") && !is_default_title("Meeting ab_12_26_14_05_09")
         assert is_default_title("Meeting 01 Jan 2026, 00:00") && !is_default_title("Meeting with Ana about food")
     }
 }
 
 test "without a model the choice of one opens, and a failure keeps the report" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         on(mut s, .Open("a"))
         on(mut s, .Summary(.Write))
@@ -113,7 +116,7 @@ test "without a model the choice of one opens, and a failure keeps the report" {
 }
 
 test "stopping and deleting end the writing" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         PenScript.tell(with_model())
         let s = sample()?
         on(mut s, .Open("a"))
@@ -126,7 +129,7 @@ test "stopping and deleting end the writing" {
 }
 
 test "each provider keeps its key and its model" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         on(mut s, .Ask(.Summary))
         on(mut s, .Summary(.Page(.Provider)))
@@ -153,12 +156,14 @@ test "each provider keeps its key and its model" {
         assert again.writer.access() == meetily.summarize.Access { provider: .Claude, model: "claude-x", key: "k1" }
         assert meetily.view.summary_model_label(again.writer) == "Claude, claude-x"
         on(mut again, .Summary(.ForgetKey))
+        assert again.ask is .Sure && again.question().1.contains("Claude") && meetily.store.summary_settings()?.claude_key == "k1"
+        on(mut again, .Sure)
         assert meetily.store.summary_settings()?.claude_key == "" && again.problem == ""
     }
 }
 
 test "a service gets its limits, and is tried" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         on(mut s, .Ask(.Summary))
         on(mut s, .Summary(.Provider(.Custom)))
@@ -189,7 +194,7 @@ test "a service gets its limits, and is tried" {
 }
 
 test "a meeting can have a summary in its own language" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         PenScript.tell(with_model())
         let s = sample()?
         on(mut s, .Open("a"))
@@ -209,7 +214,7 @@ test "a meeting can have a summary in its own language" {
 }
 
 test "every recording is summarized when the user wants that" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         PenScript.tell(with_model())
         let s = sample()?
         let one = finished()
@@ -225,5 +230,88 @@ test "every recording is summarized when the user wants that" {
         Script.report(finished())
         on(mut s, .Tick)
         assert PenScript.requests().len() == 1
+    }
+}
+
+fn listing(provider: meetily.summarize.Provider, models: Vec<str>) -> meetily.summarize.Status { meetily.summarize.Status { listed: .Some(meetily.summarize.Listed { provider, models: models.clone() }) } }
+
+test "the models of a provider are listed without being asked for" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let s = sample()?
+        on(mut s, .Ask(.Summary))
+        on(mut s, .Summary(.Page(.Provider)))
+        // A model on this computer needs no list, and Claude tells nobody without a key.
+        on(mut s, .Summary(.Provider(.Claude)))
+        assert PenScript.others() == "" && !s.waits()
+        on(mut s, .Summary(.Provider(.OpenRouter)))
+        assert PenScript.others() == "list openrouter  ;" && s.writer.searching
+        // An answer for the page before doesn't count, and one that nobody asked for makes no fuss.
+        on(mut s, .Summary(.Provider(.Ollama)))
+        PenScript.tell(listing(.OpenRouter, ["x"]))
+        on(mut s, .Tick)
+        assert s.writer.found.is_empty() && s.writer.searching
+        PenScript.tell(meetily.summarize.Status { listed: .Some(meetily.summarize.Listed { provider: .Ollama, problem: "Ollama isn't running." }) })
+        on(mut s, .Tick)
+        assert s.problem == "" && !s.writer.searching
+        on(mut s, .Summary(.Find))
+        PenScript.tell(meetily.summarize.Status { listed: .Some(meetily.summarize.Listed { provider: .Ollama, problem: "Ollama isn't running." }) })
+        on(mut s, .Tick)
+        assert s.problem == "Ollama isn't running."
+    }
+}
+
+test "LM Studio is one press away, and needs a model" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let s = sample()?
+        on(mut s, .Ask(.Summary))
+        on(mut s, .Summary(.Page(.Provider)))
+        on(mut s, .Summary(.Provider(.Custom)))
+        on(mut s, .Summary(.LmStudio))
+        assert s.writer.address.value == meetily.summarize.LM_STUDIO_ADDRESS && s.writer.access().address == meetily.summarize.LM_STUDIO_ADDRESS
+        assert PenScript.others() == "list custom-openai ${meetily.summarize.LM_STUDIO_ADDRESS} ;"
+        PenScript.tell(listing(.Custom, ["local-model"]))
+        on(mut s, .Tick)
+        on(mut s, .Summary(.Try))
+        assert s.problem == "Enter the name of a model first." && !PenScript.others().contains("try")
+        on(mut s, .Summary(.Pick("local-model")))
+        on(mut s, .Summary(.Try))
+        assert s.problem == "" && PenScript.others().ends_with("try local-model;")
+        // An empty field doesn't take a model away that works.
+        s.writer.model.set(" ")
+        on(mut s, .Summary(.Page(.Overview)))
+        assert s.problem == "" && s.writer.model_id() == "local-model" && start("", "/recordings").writer.model_id() == "local-model"
+    }
+}
+
+test "somebody else writes when the first can't, and the summary says who" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        PenScript.tell(with_model())
+        let s = sample()?
+        on(mut s, .Open("a"))
+        on(mut s, .Ask(.Summary))
+        on(mut s, .Summary(.Page(.Fallback)))
+        on(mut s, .Summary(.Fallback(.Some(.Ollama))))
+        s.writer.spare.set("b:4b")
+        on(mut s, .Summary(.Page(.Overview)))
+        assert s.writer.fallback_title() == "Ollama, b:4b" && start("", "/recordings").writer.fallback_title() == "Ollama, b:4b"
+        on(mut s, .Summary(.Write))
+        let r = PenScript.requests()[0].clone()
+        assert r.access.provider is .Local && r.fallbacks == [meetily.summarize.Access { provider: .Ollama, model: "b:4b" }]
+        let done = with_model()
+        done.done = [meetily.summarize.Outcome { provider: .Ollama, model: "b:4b", ..report_for("a", "") }]
+        PenScript.tell(done)
+        on(mut s, .Tick)
+        assert s.open is .Some(o) && o.by == "Ollama, b:4b"
+        on(mut s, .Open("b"))
+        on(mut s, .Open("a"))
+        assert s.open is .Some(o) && o.by == "Ollama, b:4b"
+        // One without a key is no help, and neither is the one that has just failed.
+        on(mut s, .Summary(.Fallback(.Some(.Claude))))
+        on(mut s, .Summary(.FallbackModel("claude-x")))
+        assert s.writer.spares().is_empty()
+        on(mut s, .Summary(.Fallback(.Some(.Local))))
+        assert s.writer.fallback_model == "qwen3.5:2b" && s.writer.spares().is_empty()
+        on(mut s, .Summary(.Fallback(.None)))
+        assert s.writer.fallback_title() == "Nobody" && start("", "/recordings").writer.fallback == ""
     }
 }

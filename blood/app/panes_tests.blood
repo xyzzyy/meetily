@@ -1,0 +1,173 @@
+/// The sidebar that folds away, and the line that moves, in a hidden window.
+namespace meetily.app
+
+/// Does what the mouse or a key does, and draws what comes of it.
+fn act_on(mut s: State, mut h: Hidden, what: ui.Input) needs { sql.sqlite.Sqlite, Clipboard, System, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.transcribe.Models, meetily.summarize.Reports, ui.WindowHost, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    // `on` needs more than a block may use here.
+    let sent = std.sync.Shared.new_mutex<Vec<Msg>>([])
+    h.scene.input_with(mut s, what, meetily.view.window) { mut _, move msg, move cmds => sent.with_mutex { mut q => q.push(msg.clone()) }; move cmds }
+    let said = sent.with_mutex { mut q => std.mem.replace(mut q, []) }
+    sent.release_mutex()
+    for msg in move said { on(mut s, move msg) }
+    // What was drawn is where things are only from the next frame on.
+    for _ in 0..2 { frame(s, mut h) }
+}
+
+fn middle(h: Hidden, id: ui.Id) -> (f32, f32) {
+    let .Some(r) = h.scene.rect_of(id) else { assert false; return (0.0, 0.0) }
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn press(mut s: State, mut h: Hidden, id: ui.Id) needs { sql.sqlite.Sqlite, Clipboard, System, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.transcribe.Models, meetily.summarize.Reports, ui.WindowHost, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let (x, y) = middle(h, id)
+    act_on(mut s, mut h, .Down { x, y })
+    act_on(mut s, mut h, .Up { x, y })
+}
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.011 }
+
+fn panes_place() -> ui.Id { ui.key("root").child("panes") }
+
+fn split_place() -> ui.Id { panes_place().child("main").child("split") }
+
+test "both sides stay wide enough in every window" {
+    let s = State {}
+    for window in [900.0f32, 1100.0, 2400.0] {
+        for folded in [false, true] {
+            s.panes.folded = folded
+            for share in [0.0f32, 0.3, 0.5, 0.64, 0.7, 5.0] {
+                s.panes.share = share
+                let (left, right) = s.sides(window)
+                assert left >= 300.0 && right >= 300.0 && left == std.f32.floor(left)
+                assert s.side() + left + HANDLE + right == window
+            }
+        }
+    }
+    s.panes = Panes {}
+    let (left, right) = s.sides(1100.0)
+    assert std.f32.abs(left - right) <= 1.0
+    // A large window lets the line go as far as it may.
+    assert near(s.share_at(0.0, 2400.0), LEAST_SHARE) && near(s.share_at(2400.0, 2400.0), MOST_SHARE)
+}
+
+test "the sidebar and the line stay as they were left" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let s = sample()?
+        assert !s.panes.folded && s.panes.share == EVEN
+        s.notice = "Something to know"
+        on(mut s, .Pane(.Fold))
+        on(mut s, .Pane(.Drag(0.4)))
+        // Nothing moves that isn't held, and moving things leaves the notice where it is.
+        assert s.panes.share == EVEN && s.notice == "Something to know"
+        on(mut s, .Pane(.Hold(4.0)))
+        on(mut s, .Pane(.Drag(0.4)))
+        assert start("", "/recordings").panes.share == EVEN
+        on(mut s, .Pane(.Drop))
+        let again = start("", "/recordings")
+        assert again.panes.folded && near(again.panes.share, 0.4) && again.panes.held.is_none()
+        on(mut again, .Pane(.Fold))
+        on(mut again, .Pane(.Put(EVEN)))
+        again = start("", "/recordings")
+        assert !again.panes.folded && again.panes.share == EVEN && s.problem == ""
+        for odd in ["", "wide", "-3", "99999999999999999999999"] {
+            meetily.store.prefer("transcript share", odd)?
+            assert start("", "/recordings").panes.share == EVEN
+        }
+        meetily.store.prefer("transcript share", "4000")?
+        assert start("", "/recordings").panes.share == MOST_SHARE
+    }
+}
+
+test "the line follows the mouse and the arrow keys" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        if ui.host_capabilities().is_empty() { return }
+        let s = sample()?
+        on(mut s, .Open("a"))
+        let h = hidden()
+        defer h.window.close()
+        for _ in 0..2 { frame(s, mut h) }
+        let line = meetily.view.line_between()
+        let (x, y) = middle(h, line)
+        act_on(mut s, mut h, .Move { x, y })
+        assert h.scene.hovered() == line && s.panes.share == EVEN
+        act_on(mut s, mut h, .Down { x, y })
+        assert s.panes.held.is_some()
+        act_on(mut s, mut h, .Move { x: x - 60.0, y })
+        act_on(mut s, mut h, .Move { x: x - 83.0, y: y + 40.0 })
+        assert std.f32.abs(middle(h, line).0 - (x - 83.0)) <= 1.0
+        act_on(mut s, mut h, .Up { x: x - 83.0, y })
+        assert s.panes.held.is_none() && near(start("", "/recordings").panes.share, s.panes.share) && s.panes.share < 0.42
+        // It stops where the buttons would no longer fit.
+        act_on(mut s, mut h, .Down { x: x - 83.0, y })
+        act_on(mut s, mut h, .Move { x: 5.0, y })
+        act_on(mut s, mut h, .Up { x: 5.0, y })
+        let .Some(left) = h.scene.rect_of(split_place().child("transcript")) else { assert false; return }
+        assert left.w >= LEAST_PANE && left.w <= LEAST_PANE + 1.0
+        let before = s.panes.share
+        act_on(mut s, mut h, .Key { key: .Right })
+        assert near(s.panes.share, before + NUDGE)
+        act_on(mut s, mut h, .Key { key: .Left })
+        assert near(s.panes.share, before)
+        on(mut s, .Pane(.Put(0.6)))
+        for _ in 0..2 { frame(s, mut h) }
+        h.scene.now_ns += 1_000_000_000
+        for _ in 0..2 { press(mut s, mut h, line) }
+        assert s.panes.share == EVEN && s.panes.held.is_none()
+    }
+}
+
+test "the sidebar folds away and comes back by mouse and by key" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        if ui.host_capabilities().is_empty() { return }
+        let s = sample()?
+        on(mut s, .Open("a"))
+        let fold = panes_place().child("side").child("top").child("fold").child("action")
+        for mac in [false, true] {
+            s.mac = mac
+            let h = hidden_sized(900.0, 560.0)
+            defer h.window.close()
+            for _ in 0..2 { frame(s, mut h) }
+            press(mut s, mut h, fold)
+            assert s.panes.folded
+            let (Option.Some(side), Option.Some(button), Option.Some(head)) = (h.scene.rect_of(panes_place().child("side")), h.scene.rect_of(fold), h.scene.rect_of(panes_place().child("main").child("head"))) else { assert false; return }
+            assert side.w == STRIP && button.x >= 0.0 && button.x + button.w <= STRIP
+            // The window's buttons on macOS are in the top left corner, 28 points high.
+            if mac { assert button.y >= 28.0 && head.y >= 28.0 } else { assert head.y == 0.0 }
+            // The button kept the keys, and brings the sidebar back.
+            assert h.scene.focused() == fold
+            act_on(mut s, mut h, .Key { key: .Enter })
+            assert !s.panes.folded && h.scene.focused() == fold
+        }
+    }
+}
+
+test "every button over the transcript and the summary fits, wherever the line is" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        if ui.host_capabilities().is_empty() { return }
+        let s = sample()?
+        on(mut s, .Open("a"))
+        if move s.open.take() is .Some(o) { s.open = .Some(Open { meeting: meetily.store.Meeting { folder_path: .Some("/recordings/a"), ..o.meeting }, ..o }) }
+        for folded in [false, true] {
+            s.panes.folded = folded
+            for copied in [Option<Part>.None, Option.Some(Part.Transcript), Option.Some(Part.Summary)] {
+                s.copied = copied
+                for share in [LEAST_SHARE, EVEN, MOST_SHARE] {
+                    s.panes.share = share
+                    let h = hidden_sized(900.0, 560.0)
+                    defer h.window.close()
+                    for _ in 0..2 { frame(s, mut h) }
+                    let ids = h.scene.slab.v.decl.id
+                    for (pane, keys) in [("transcript", ["copy", "people", "again", "trim"]), ("report", ["copy", "edit", "options", "write"])] {
+                        let place = split_place().child(pane)
+                        let p = h.scene.slab.laid.target[node_at(ids, place)]
+                        for key in keys {
+                            let i = node_at(ids, place.child("orders").child(key))
+                            let at = h.scene.slab.laid.target[i]
+                            assert at.w + 0.5 >= h.scene.slab.laid.nat[i].w && at.x >= p.x && at.x + at.w <= p.x + p.w
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

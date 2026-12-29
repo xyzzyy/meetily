@@ -1,0 +1,105 @@
+/// What the window does about trimming. The cutting itself is tested in `files`.
+namespace meetily.app
+
+test "times are read as people write them" {
+    assert time_in("01:05") == .Some(65.0) && time_in(" 1:02:03 ") == .Some(3723.0) && time_in("90:00") == .Some(5400.0) && time_in("0:0") == .Some(0.0)
+    for bad in ["", "5", "1:60", "1:60:00", "1:2:3:4", "a:10", "-1:10", "1:", ":10", "1.5:10", "1:005", "99999:00"] { assert time_in(bad).is_none() }
+    let d = Desk { length: 90.6 }
+    d.from.set("00:10")
+    d.to.set("01:30")
+    // The field can't say 90.6 seconds, but the end is meant.
+    assert d.range() == (10.0, 90.6, "")
+    d.to.set("01:20")
+    assert d.range() == (10.0, 80.0, "")
+    for (from, to) in [("00:10", "00:10"), ("00:20", "00:10"), ("00:10", "05:00"), ("00:00", "01:30"), ("x", "01:00"), ("00:10", "")] {
+        d.from.set(from)
+        d.to.set(to)
+        assert !d.range().2.is_empty()
+    }
+}
+
+/// A recorded meeting that was summarized, and transcribed twice.
+fn recorded(folder: str) -> State needs { sql.sqlite.Sqlite, std.sys.Fs, meetily.desktop.Desktop, System, Clipboard, meetily.record.Recording, meetily.files.Files, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Process, std.sys.Random } fails { sql.Error } {
+    let s = sample()?
+    meetily.store.save(meetily.store.NewMeeting { id: "c", title: "Call", created_at: "2026-12-03T09:00:00Z", folder_path: .Some(folder.clone()), lines: [spoken_line("Older", 0.0, 50.0, "")], markdown: .Some("# Old summary") })?
+    let _ = meetily.store.replace_transcript("c", [spoken_line("Old", 0.0, 50.0, "")], [])?
+    meetily.store.prefer(own_model("c"), "whisper-base")?
+    on(mut s, .Search(ui.FieldChange { operation: .Select, selection: ui.FieldSelection {} }))
+    on(mut s, .Open("c"))
+    on(mut s, .Ask(.Trim))
+    s.desk.from.set("00:10")
+    s.desk.to.set("00:40")
+    s
+}
+
+fn trimmed_to(folder: str, lines: Vec<meetily.speech.Line>, problem: str) -> meetily.files.Status {
+    meetily.files.Status { trimmed: [meetily.files.Trimmed { meeting: "c", folder: folder.clone(), lines: lines.clone(), model: "whisper-small", audio_replaced: true, problem: problem.clone() }] }
+}
+
+test "a trimmed recording has a new transcript and nothing of the old one" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-app")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let s = recorded(folder)?
+        // Nobody knows how long this one is.
+        assert s.ask is .Trim && s.desk.length == 0.0
+        s.desk.to.set("00:05")
+        on(mut s, .File(.Trim))
+        assert s.ask is .Trim && s.problem.contains("start") && ReadScript.file_orders() == ""
+        s.desk.to.set("00:40")
+        on(mut s, .File(.Trim))
+        assert s.ask is .Nothing && s.problem == "" && ReadScript.file_orders() == "trim c 10.0-40.0;" && s.desk.doing is .Trim
+        assert meetily.store.summary("c")?.is_some()
+        ReadScript.finish(trimmed_to(folder, [meetily.speech.Line { text: "What is left", start: 1.0, end: 5.0 }], ""))
+        on(mut s, .Tick)
+        assert s.problem == "" && s.good && s.notice.contains("Call") && s.notice_meeting.is_none()
+        assert s.open is .Some(o) && o.lines.len() == 1 && o.lines[0].text == "What is left" && o.report.is_empty() && !o.earlier
+        assert meetily.store.summary("c")?.is_none() && meetily.store.earlier_transcript("c")?.is_none()
+        assert meetily.store.preference(own_model("c"))? == "whisper-small" && PenScript.others().contains("stop c;")
+        assert std.sys.Fs.read_text(std.path.join(folder, "transcripts.json"))?.contains("What is left")
+    }
+}
+
+test "a trim without a new transcript says so, and leaves nothing of the old one" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-app")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let s = recorded(folder)?
+        on(mut s, .File(.Trim))
+        on(mut s, .Open("a"))
+        let late = trimmed_to(folder, [], "The model couldn't be loaded.")
+        ReadScript.finish(late)
+        PenScript.tell(meetily.summarize.Status { writing: [meetily.summarize.Progress { meeting: "c" }] })
+        on(mut s, .Tick)
+        assert !s.good && s.notice.contains("trimmed recording of Call is saved") && s.notice.contains("Transcribe again") && s.notice.contains("couldn't be loaded")
+        assert s.open_id() == .Some("a") && s.notice_meeting == .Some("c")
+        assert meetily.store.transcript("c")?.is_empty() && meetily.store.summary("c")?.is_none() && meetily.store.preference(own_model("c"))? == ""
+        // The notice leads there.
+        on(mut s, .View("c"))
+        assert s.open is .Some(o) && o.meeting.id == "c" && o.lines.is_empty() && !o.earlier && s.notice == "" && s.notice_meeting.is_none()
+        // A new transcript takes the place of nothing.
+        on(mut s, .Ask(.Again))
+        on(mut s, .File(.Again))
+        ReadScript.finish(meetily.files.Status { rewritten: [meetily.files.Rewritten { meeting: "c", folder: folder.clone(), lines: [meetily.speech.Line { text: "At last", start: 1.0, end: 2.0 }] }] })
+        on(mut s, .Tick)
+        assert s.open is .Some(o) && o.lines[0].text == "At last" && !o.earlier && s.notice == "The new transcript is ready."
+        // One that failed before it cut anything changes nothing.
+        ReadScript.finish(meetily.files.Status { problem: "Is the disk full?" })
+        on(mut s, .Tick)
+        assert s.problem == "Is the disk full?" && meetily.store.transcript("c")?.len() == 1
+    }
+}
+
+test "a recording that two meetings share isn't trimmed" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-app")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let s = recorded(folder)?
+        meetily.store.save(meetily.store.NewMeeting { id: "d", title: "Copy", created_at: "2026-12-04T09:00:00Z", folder_path: .Some("$folder/"), lines: [], markdown: .None })?
+        on(mut s, .File(.Trim))
+        assert s.problem.contains("“Copy”") && s.ask is .Trim && ReadScript.file_orders() == ""
+        let _ = meetily.store.delete("d")?
+        on(mut s, .File(.Trim))
+        assert s.problem == "" && ReadScript.file_orders() == "trim c 10.0-40.0;"
+    }
+}

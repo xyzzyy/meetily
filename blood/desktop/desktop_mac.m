@@ -177,8 +177,12 @@ static NSApplicationTerminateReply terminate(id me, SEL name, NSApplication *app
 /* Quit in the app's menu, which is also Command-Q. */
 static IMP blood_quit;
 static void quit(id me, SEL name, id sender) {
-    if (the) tell(QUIT);
-    else if (blood_quit) ((void (*)(id, SEL, id))blood_quit)(me, name, sender);
+    if (the) {
+        /* Holding the keys down isn't an answer to the question. */
+        NSEvent *now = NSApp.currentEvent;
+        if (now.type == NSEventTypeKeyDown && now.isARepeat) return;
+        tell(QUIT);
+    } else if (blood_quit) ((void (*)(id, SEL, id))blood_quit)(me, name, sender);
 }
 
 /* Puts `mine` in the place of a method. Returns the one that was there, if any. */
@@ -307,8 +311,11 @@ static void reply_quits(MeetilyDesktop *h, BOOL allow) {
     }
 }
 
+static void dismiss_folder(void);
+
 void meetily_desktop_close(uint64_t handle) {
     @autoreleasepool {
+        dismiss_folder();
         MeetilyDesktop *h = (__bridge_transfer MeetilyDesktop *)(void *)(uintptr_t)handle;
         [NSDistributedNotificationCenter.defaultCenter removeObserver:h];
         [NSNotificationCenter.defaultCenter removeObserver:h];
@@ -637,4 +644,82 @@ uint64_t meetily_desktop_dropped(uint8_t *out, uint64_t room) {
         files = nil;
     }
     return size;
+}
+
+/* Opens a page of the privacy settings. Returns 1 if it did. */
+int32_t meetily_desktop_privacy(const uint8_t *pane, size_t size) {
+    @autoreleasepool {
+        NSString *name = [[NSString alloc] initWithBytes:pane length:size encoding:NSUTF8StringEncoding];
+        NSURL *url = name ? [NSURL URLWithString:[@"x-apple.systempreferences:com.apple.preference.security?" stringByAppendingString:name]] : nil;
+        return url && [NSWorkspace.sharedWorkspace openURL:url] ? 1 : 0;
+    }
+}
+
+/* Dismisses any open folder panel so a worker waiting on it can exit during shutdown. */
+static os_unfair_lock folder_guard = OS_UNFAIR_LOCK_INIT;
+static BOOL folder_closing;
+static dispatch_semaphore_t folder_answered;
+static NSOpenPanel *folder_shown;
+
+static void dismiss_folder(void) {
+    os_unfair_lock_lock(&folder_guard);
+    folder_closing = YES;
+    dispatch_semaphore_t worker = folder_answered;
+    os_unfair_lock_unlock(&folder_guard);
+    if (worker) dispatch_semaphore_signal(worker);
+    if (NSThread.isMainThread) [folder_shown cancel:nil];
+}
+
+void meetily_desktop_dismiss_folder(void) { dismiss_folder(); }
+
+/* Lets the user pick a folder, or make one. Writes its path into `out` and returns how long it is, 0
+ * when they change their mind, or -1 when it doesn't work. AppKit opens the dialog on the main thread
+ * without blocking its loop, so the window still works and quitting dismisses it cleanly. */
+int64_t meetily_desktop_folder(const uint8_t *title, size_t title_size, uint8_t *out, size_t room) {
+    @autoreleasepool {
+        if (NSThread.isMainThread) return -1;
+        NSString *caption = [[NSString alloc] initWithBytes:title length:title_size encoding:NSUTF8StringEncoding] ?: @"";
+        __block NSString *picked = nil;
+        __block BOOL ok = NO;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        os_unfair_lock_lock(&folder_guard);
+        BOOL late = folder_closing;
+        if (!late) folder_answered = done;
+        os_unfair_lock_unlock(&folder_guard);
+        if (late) return 0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            os_unfair_lock_lock(&folder_guard);
+            BOOL stop = folder_closing;
+            os_unfair_lock_unlock(&folder_guard);
+            if (stop) return;
+            NSOpenPanel *panel = [NSOpenPanel openPanel];
+            panel.title = caption;
+            panel.message = caption;
+            panel.canChooseFiles = NO;
+            panel.canChooseDirectories = YES;
+            panel.canCreateDirectories = YES;
+            panel.allowsMultipleSelection = NO;
+            panel.resolvesAliases = YES;
+            panel.level = NSModalPanelWindowLevel;
+            folder_shown = panel;
+            [NSApp activateIgnoringOtherApps:YES];
+            [panel beginWithCompletionHandler:^(NSModalResponse response) {
+                ok = response == NSModalResponseOK;
+                if (ok) picked = panel.URL.path;
+                if (folder_shown == panel) folder_shown = nil;
+                dispatch_semaphore_signal(done);
+            }];
+        });
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        os_unfair_lock_lock(&folder_guard);
+        folder_answered = nil;
+        late = folder_closing;
+        os_unfair_lock_unlock(&folder_guard);
+        if (late || !ok) return 0;
+        const char *path = picked.fileSystemRepresentation;
+        size_t size = path ? strlen(path) : 0;
+        if (size == 0 || size > room) return -1;
+        memcpy(out, path, size);
+        return (int64_t)size;
+    }
 }

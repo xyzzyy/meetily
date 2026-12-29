@@ -1,5 +1,6 @@
 /// A recording's folder. It has the files the Rust app writes: `audio.mp4`, `metadata.json` and
-/// `transcripts.json`. Port of the folder handling in `audio/recording_saver.rs`.
+/// `transcripts.json`. The sources on their own are `source_mic.mp4` and `source_system.mp4`.
+/// Port of the folder handling in `audio/recording_saver.rs`.
 namespace meetily.record
 
 @derive(std.Json, Eq)
@@ -83,6 +84,19 @@ pub fn audio_in(folder: str) -> Option<str> needs { std.sys.Fs } {
         if !m.audio_file.contains("/") && !m.audio_file.contains("\\") { names.push(m.audio_file.clone()) }
     }
     for n in OLD_NAMES { names.push(n.clone()) }
+    first_in(folder, names)
+}
+
+/// Where the Rust app keeps the sources, at 16 kHz.
+priv const OLD_STEMS: str = ".diarization"
+
+/// The sound of the microphone and of the system on their own, as far as a finished recording has them.
+/// Both run in time with `audio_in`. A source that was silent throughout has no file.
+pub fn source_stems(folder: str) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+    (first_in(folder, ["$MICROPHONE_STEM.mp4", "$OLD_STEMS/microphone.flac"]), first_in(folder, ["$SYSTEM_STEM.mp4", "$OLD_STEMS/system.flac"]))
+}
+
+priv fn first_in(folder: str, names: [str]) -> Option<str> needs { std.sys.Fs } {
     for name in names {
         let path = std.path.join(folder, name)
         if (try std.sys.Fs.exists(path)) is .Ok(true) { return .Some(path) }
@@ -132,10 +146,13 @@ pub fn Folder.discard(move f: Folder) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree(path)
 }
 
-/// Finishes the audio and marks the recording complete. The unfinished audio stays when that fails.
+/// Finishes the audio and its sources, and marks the recording complete. The unfinished audio stays when
+/// that fails.
 pub fn Folder.complete(move f: Folder, seconds: Option<f64>, lines: Vec<meetily.speech.Line>) -> Saved needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
     let Folder { path, metadata, lock } = move f
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    // The mix comes last: until it is finished, `recover` still finds a recording that is cut short here.
+    complete_stems(path)
     let failure = try { if !metadata.audio_file.is_empty() { complete_audio(path)? }; "" } catch { Problem { why } => why }
     metadata.status = if failure.is_empty() { "completed" } else { "error" }
     metadata.completed_at = if failure.is_empty() { .Some(now.clone()) } else { .None }

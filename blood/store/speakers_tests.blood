@@ -37,7 +37,7 @@ test "the user names, merges and corrects speakers" {
         let lines = transcript("a")?
         assert people("a")?[0].name == "Bo" && lines[0].checked && lines[4].checked && !lines[1].checked
         assign("a", [1, 2], "speaker-2", "")?
-        assert people("a")?.len() == 2 && transcript("a")?[2] == Line { checked: true, sure: 1.0, ..said("Both", 6.0, "speaker-2") }
+        assert people("a")?.len() == 2 && transcript("a")?[2] == Line { checked: true, finalized: true, sure: 1.0, ..said("Both", 6.0, "speaker-2") }
         assign("a", [1], "", "Cy")?
         assert people("a")?[1].name == "Cy" && people("a")?[1].lines == 1
         merge_people("a", "speaker-2", "speaker-1")?
@@ -157,5 +157,77 @@ test "speakers are carried over by when they spoke" {
     ]
     let got = carry_over(old, new)
     assert got[0].speaker == "ann" && got[0].sure == 0.7 && got[1].speaker == "ann"
+    assert !got[0].finalized && carry_over([Line { finalized: true, ..old[0].clone() }], new)[0].finalized
     assert got[2].speaker == "" && got[3].speaker == "" && got[4].speaker == "" && got[4].transcript == "no time"
+}
+
+test "guesses while recording are settled by an analysis or by the user" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare()?
+        talk("a")?
+        talk("b")?
+        assert !transcript("a")?.any({ l => l.finalized || l.checked }) && !has_manual_speaker_edits("a")?
+        // By the user, one line, one person or two people at a time.
+        assign("a", [2], "speaker-2", "")?
+        assert transcript("a")?.map({ l => l.finalized }) == [false, false, true, false, false]
+        assert has_manual_speaker_edits("a")? && !has_manual_speaker_edits("b")? && !has_manual_speaker_edits("gone")?
+        name_person("a", "speaker-1", "Bo", "")?
+        assert transcript("a")?.map({ l => l.finalized && l.checked }) == [true, false, true, false, true]
+        merge_people("a", "voice-ann", "speaker-1")?
+        assert transcript("a")?.map({ l => l.finalized && l.checked }) == [true, true, true, false, true]
+        // By an analysis, which is nobody's edit.
+        let lines = transcript("b")?
+        lines[3].speaker = ""
+        assert save_speakers("b", lines, [Named { id: "voice-ann", name: "Ann" }])?
+        assert transcript("b")?.map({ l => l.finalized }) == [true, true, true, false, true]
+        assert !transcript("b")?.any({ l => l.checked }) && !has_manual_speaker_edits("b")?
+        // Which also takes the place of what the user has said.
+        assert save_speakers("a", transcript("a")?.map({ l => Line { checked: false, ..l.clone() } }), [])?
+        assert !has_manual_speaker_edits("a")? && transcript("a")?[0].finalized
+    }
+}
+
+test "a new transcript keeps what is settled, and so does the one before" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare()?
+        talk("a")?
+        assign("a", [0], "speaker-2", "")?
+        let old = transcript("a")?
+        assert replace_transcript("a", carry_over(old, old.map({ l => Line { speaker: "", sure: 0.0, checked: false, finalized: false, ..l.clone() } })), [])?
+        assert transcript("a")?.map({ l => l.finalized }) == [true, false, false, false, false] && has_manual_speaker_edits("a")?
+        assert swap_transcript("a")? && transcript("a")? == old
+        // One that was kept before lines could be settled.
+        let _ = sql.exec("UPDATE earlier_transcripts SET lines = ?", [sql.text("[{\"transcript\":\"x\",\"audio_start_time\":1.0,\"audio_end_time\":2.0,\"speaker\":\"speaker-1\",\"sure\":0.5,\"checked\":false},{\"transcript\":\"y\",\"audio_start_time\":3.0,\"audio_end_time\":4.0,\"speaker\":\"speaker-1\",\"sure\":1.0,\"checked\":true}]")])?
+        assert swap_transcript("a")?
+        assert transcript("a")?.map({ l => l.transcript.clone() }) == ["x", "y"] && transcript("a")?.map({ l => l.finalized }) == [false, true]
+    }
+}
+
+test "a voice of an earlier version keeps its name and starts over with the next sample" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare()?
+        talk("a")?
+        talk("b")?
+        learn("voice-bo", "Bo", "a", "speaker-1", [1.0, 0.0], 10.0)?
+        learn("voice-bo", "Bo", "b", "speaker-1", [1.0, 0.0], 10.0)?
+        learn("voice-cy", "Cy", "b", "speaker-2", [1.0, 0.0], 10.0)?
+        name_person("a", "speaker-1", "Bo", "voice-bo")?
+        assert voices()?.all({ v => v.compatible })
+        for version in ["", LEGACY_VOICE_VERSION] {
+            let _ = sql.exec("UPDATE voices SET version = ? WHERE id = 'voice-bo'", [sql.text(version)])?
+            let all = voices()?
+            assert all.len() == 2 && !all[0].compatible && !all[0].print.is_empty() && !all[0].samples.is_empty() && all[1].compatible
+            // It can still be found by name, renamed and given to someone.
+            assert voice_named("bo")? is .Some(v) && v.id == "voice-bo" && !v.compatible
+            assert rename_voice("voice-bo", "Bo")? && !voices()?[0].compatible
+            // The meeting it was learned from is good for a new sample.
+            learn("voice-bo", "Bo", "a", "speaker-1", [0.0, 1.0], 8.0)?
+            let bo = voices()?[0].clone()
+            assert bo.compatible && bo.print == [0.0, 1.0] && bo.samples.len() == 1 && bo.seconds() == 8.0
+            assert people("a")?[0].voice == "voice-bo" && voices()?[1].samples.len() == 1
+        }
+        // From then on it learns more as always.
+        learn("voice-bo", "Bo", "b", "speaker-1", [0.0, 1.0], 10.0)?
+        assert voices()?[0].samples.len() == 2
+    }
 }

@@ -40,17 +40,20 @@ CREATE TABLE IF NOT EXISTS earlier_transcripts (
     FOREIGN KEY (meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
 );
 -- Who speaks: the people in each meeting, and who says each line. The Rust app has a database of
--- its own for this. `checked` lines are the ones that the user has confirmed or corrected.
+-- its own for this. `checked` lines are the ones that the user has confirmed or corrected, and
+-- `finalized` ones are those and the ones from an analysis of the whole recording. The others are
+-- what was guessed while recording.
 CREATE TABLE IF NOT EXISTS meeting_speakers (
     meeting_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, color TEXT NOT NULL,
     voice TEXT NOT NULL DEFAULT '', PRIMARY KEY (meeting_id, id)
 );
 CREATE TABLE IF NOT EXISTS line_speakers (
     transcript_id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT NOT NULL,
-    sure REAL NOT NULL, checked INTEGER NOT NULL
+    sure REAL NOT NULL, checked INTEGER NOT NULL, finalized INTEGER NOT NULL DEFAULT 0
 );
--- Remembered voices, and what they were learned from.
-CREATE TABLE IF NOT EXISTS voices (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+-- Remembered voices, and what they were learned from. `version` is how the prints of all their
+-- samples were made. It is empty for the ones from before it was kept.
+CREATE TABLE IF NOT EXISTS voices (id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS voice_samples (
     voice TEXT NOT NULL, meeting_id TEXT NOT NULL, speaker TEXT NOT NULL, print BLOB NOT NULL,
     seconds REAL NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (voice, meeting_id, speaker)
@@ -62,12 +65,30 @@ CREATE INDEX IF NOT EXISTS idx_line_speakers_meeting ON line_speakers(meeting_id
 CREATE INDEX IF NOT EXISTS idx_meetings_created_at ON meetings(created_at DESC);
 "#
 
-/// Creates missing tables. Call once after opening.
+/// Creates missing tables and columns. Call once after opening.
 pub fn prepare() needs { sql.Db } fails { sql.Error } {
     sql.exec_script(SCHEMA)?
     // Blood's SQLite doesn't wait with the first change after opening when another program is reading
     // the file, and fails. So that change is this one, which can be repeated and says nothing.
-    sql.tx_retry_write(FIRST_TRIES) { mut tx => try { let _ = tx.exec(sql"INSERT INTO preferences (name, value) VALUES ('opened', '1') ON CONFLICT(name) DO UPDATE SET value = 1 - value")? } }?
+    sql.tx_retry_write(FIRST_TRIES) { mut tx => try {
+        let _ = tx.exec(sql"INSERT INTO preferences (name, value) VALUES ('opened', '1') ON CONFLICT(name) DO UPDATE SET value = 1 - value")?
+        add_columns(mut tx)?
+    } }?
+}
+
+@derive(sql.Row)
+priv struct Column { pub name: str }
+
+/// Adds the columns that a database from an earlier version lacks. Nobody else can add them between
+/// the look and the change, because both are in one transaction.
+priv fn add_columns(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    if !tx.query_as<Column>(sql"PRAGMA table_info(voices)")?.any({ c => c.name == "version" }) {
+        let _ = tx.exec(sql"ALTER TABLE voices ADD COLUMN version TEXT NOT NULL DEFAULT ''")?
+    }
+    if !tx.query_as<Column>(sql"PRAGMA table_info(line_speakers)")?.any({ c => c.name == "finalized" }) {
+        let _ = tx.exec(sql"ALTER TABLE line_speakers ADD COLUMN finalized INTEGER NOT NULL DEFAULT 0")?
+        let _ = tx.exec(sql"UPDATE line_speakers SET finalized = 1 WHERE checked = 1")?
+    }
 }
 
 priv const FIRST_TRIES: u64 = 50

@@ -8,6 +8,8 @@ namespace meetily.audio
 /// Blocks quieter than -70 LUFS never count.
 priv const ABSOLUTE_GATE: f64 = 0.000000117246530458229809506033624374
 priv const TARGET_LUFS: f64 = -23.0
+/// Near-silence isn't raised by more than this, or a quiet room would become loud noise.
+priv const MOST_GAIN_DB: f32 = 24.0
 priv const ANALYZE_SAMPLES: u64 = 512
 /// Filter state below this is flushed to zero so silence never reaches slow denormal numbers.
 /// The crate sets the CPU's flush-to-zero flag instead. Neither can affect a gated block.
@@ -142,9 +144,13 @@ pub fn LoudnessMeter.integrated(m: LoudnessMeter) -> Option<f64> {
 }
 
 /// Brings speech to -23 LUFS using the loudness of everything heard so far, with a -1 dBTP limit.
+/// Unlike in the Rust app, the gain has a limit and moves to its new value over a block of 11 ms,
+/// because a jump clicks.
 pub struct LoudnessNormalizer {
     priv meter: LoudnessMeter
+    /// The gain that this block ends with, and the one that it began with.
     priv gain: f32 = 1.0
+    priv last_gain: f32 = 1.0
     priv pending: Vec<f32>
     priv limit: f32
     priv measured_blocks: u64 = 0
@@ -163,32 +169,40 @@ pub fn LoudnessNormalizer.process(mut n: LoudnessNormalizer, samples: [f32]) -> 
     let out = Vec.filled<f32>(samples.len(), 0.0)
     let done: u64 = 0
     while done < samples.len() {
-        let take = std.num.min(samples.len() - done, ANALYZE_SAMPLES - n.pending.len())
-        let next = done + take
+        let place = n.pending.len()
+        let next = done + std.num.min(samples.len() - done, ANALYZE_SAMPLES - place)
         append(mut n.pending, samples[done..next])
-        if n.pending.len() == ANALYZE_SAMPLES {
-            // The sample that completes a block already gets the new gain.
-            apply_gain(samples[done..next - 1], mut out.slice_mut(done, next - 1), n.gain, n.limit)
-            n.measure()
-            out[next - 1] = limit_true_peak(samples[next - 1] * n.gain, n.limit)
-        } else {
-            apply_gain(samples[done..next], mut out.slice_mut(done, next), n.gain, n.limit)
-        }
+        n.apply(samples[done..next], mut out.slice_mut(done, next), place)
+        if n.pending.len() == ANALYZE_SAMPLES { n.measure() }
         done = next
     }
     out
 }
 
+/// Ends a block, and finds the gain that the next one ends with.
 priv fn LoudnessNormalizer.measure(mut n: LoudnessNormalizer) {
     n.meter.add(n.pending.view_of())
     n.pending.clear()
+    n.last_gain = n.gain
     if n.meter.gated_blocks() == n.measured_blocks { return }
     n.measured_blocks = n.meter.gated_blocks()
     if n.meter.integrated() is .Some(lufs) && lufs < 0.0 {
-        n.gain = std.f32.pow(10.0, (TARGET_LUFS - lufs).to_f32() / 20.0)
+        n.gain = std.f32.pow(10.0, std.num.min((TARGET_LUFS - lufs).to_f32(), MOST_GAIN_DB) / 20.0)
     }
 }
 
-priv fn apply_gain(input: [f32], mut out: [f32], gain: f32, limit: f32) {
-    for i in 0..input.len() { out[i] = limit_true_peak(input[i] * gain, limit) }
+/// Amplifies samples that begin at `place` in their block. The gain depends only on the place, so the
+/// size of the deliveries makes no difference.
+priv fn LoudnessNormalizer.apply(n: LoudnessNormalizer, input: [f32], mut out: [f32], place: u64) {
+    let gain = n.gain
+    let limit = n.limit
+    if n.last_gain == gain {
+        for i in 0..input.len() { out[i] = limit_true_peak(input[i] * gain, limit) }
+        return
+    }
+    let step = (n.last_gain - gain) / ANALYZE_SAMPLES.to_f32()
+    for i in 0..input.len() {
+        let left = ANALYZE_SAMPLES - 1 - place - i
+        out[i] = limit_true_peak(input[i] * (gain + step * left.to_f32()), limit)
+    }
 }

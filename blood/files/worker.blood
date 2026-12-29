@@ -23,6 +23,8 @@ pub struct Ear {
     pub known: Vec<meetily.voices.Known> = []
     /// Whether the meeting has speakers already. They stay then, unless the speaker program finds others.
     pub keep: bool = false
+    /// Which of `SPEAKER_MODELS` finds who speaks when, where there is the speaker program.
+    pub speaker_model: str = "wespeaker"
 }
 
 /// Make a meeting out of a file.
@@ -35,10 +37,18 @@ pub struct Again { pub meeting: str, pub folder: str, pub ear: Ear }
 /// for all of them together when they are what `person` says. Times are in seconds and in order.
 pub struct Listen { pub meeting: str, pub folder: str, pub stretches: Vec<(f64, f64)>, pub person: str = "" }
 
-pub enum Job { Choose, Import(Import), Again(Again), Listen(Listen) }
+/// Find out again who says each line of a finished recording. `stretches` are the times of its lines,
+/// in seconds and in order. The words stay as they are.
+pub struct Refine { pub meeting: str, pub folder: str, pub stretches: Vec<(f64, f64)>, pub known: Vec<meetily.voices.Known>, pub speaker_model: str = "wespeaker" }
+
+/// Keep only what is between two times of a recording, in seconds, and write a new transcript of that.
+/// The rest is gone for good. No other meeting may use the folder.
+pub struct Trim { pub meeting: str, pub folder: str, pub start_s: f64, pub end_s: f64, pub ear: Ear }
+
+pub enum Job { Choose, Import(Import), Again(Again), Listen(Listen), Refine(Refine), Trim(Trim), PrepareSpeakerModel(str) }
 
 @derive(Copy, Eq)
-pub enum Stage { Choosing, Copying, Loading, Listening, Waiting, Voices, Speakers }
+pub enum Stage { Choosing, Copying, Loading, Listening, Waiting, Voices, Speakers, Trimming }
 
 /// The work that is going on.
 @derive(Eq)
@@ -61,6 +71,17 @@ pub struct Rewritten { pub meeting: str, pub folder: str, pub lines: Vec<meetily
 @derive(Eq)
 pub struct Heard { pub meeting: str, pub person: str, pub prints: Vec<Vec<f32>>, pub seconds: f64 = 0.0 }
 
+/// Who says each of the lines that somebody asked for, in their order.
+@derive(Eq)
+pub struct Refined { pub meeting: str, pub speakers: Vec<meetily.speech.Speaker> }
+
+/// What became of a trim. With `audio_replaced`, the old transcript and summary are about sound that is
+/// gone, also when a `problem` kept the new transcript from being written: then `lines` is empty, and
+/// the transcript can be written again from the trimmed sound. A trim that fails before it replaces
+/// anything is an ordinary `Status.problem`, or nothing when it was cancelled.
+@derive(Eq)
+pub struct Trimmed { pub meeting: str, pub folder: str, pub lines: Vec<meetily.speech.Line>, pub model: str = "", pub audio_replaced: bool = false, pub problem: str = "" }
+
 pub struct Status {
     pub work: Option<Work> = .None
     /// The file that was picked, and why the last work failed. Both are handed over once.
@@ -69,6 +90,10 @@ pub struct Status {
     pub imported: Vec<meetily.record.Saved> = []
     pub rewritten: Vec<Rewritten> = []
     pub heard: Vec<Heard> = []
+    pub refined: Vec<Refined> = []
+    pub trimmed: Vec<Trimmed> = []
+    /// The speaker model that has just become ready.
+    pub prepared: str = ""
 }
 
 /// The window's line to this work.
@@ -76,6 +101,11 @@ pub shareable service Files {
     fn order(o: Order)
     /// How things are now. Problems and results are handed over once.
     fn news() -> Status
+    // These are not in `Order`, so that a stand-in for this service needs only what it is asked for.
+    fn refine(_r: Refine) {}
+    fn trim(_t: Trim) {}
+    /// Download one of `SPEAKER_MODELS`.
+    fn prepare_speaker_model(_model: str) {}
 }
 
 pub struct Desk { priv status: Status = Status {}, priv hold: bool = false, priv cancelled: bool = false }
@@ -85,6 +115,9 @@ pub fn new_desk() -> std.sync.Shared<std.sync.Mutex<Desk>> { std.sync.Shared.new
 pub layer Live(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<Job>): Files {
     fn order(o: Order) { take_order(desk, jobs, o) }
     fn news() -> Status { desk.with_mutex { mut d => take_news(mut d.status) } }
+    fn refine(r: Refine) { begin(desk, jobs, Work { meeting: r.meeting.clone(), stage: .Speakers }, .Refine(r.clone())) }
+    fn trim(t: Trim) { begin(desk, jobs, Work { meeting: t.meeting.clone(), stage: .Trimming }, .Trim(t.clone())) }
+    fn prepare_speaker_model(model: str) { begin(desk, jobs, Work { title: model_name(model) }, .PrepareSpeakerModel(model.clone())) }
 }
 
 pub fn take_news(mut s: Status) -> Status {
@@ -95,6 +128,9 @@ pub fn take_news(mut s: Status) -> Status {
         imported: std.mem.replace(mut s.imported, [])
         rewritten: std.mem.replace(mut s.rewritten, [])
         heard: std.mem.replace(mut s.heard, [])
+        refined: std.mem.replace(mut s.refined, [])
+        trimmed: std.mem.replace(mut s.trimmed, [])
+        prepared: std.mem.replace(mut s.prepared, "")
     }
 }
 
@@ -155,13 +191,26 @@ priv fn work(l: meetily.local.Library, voices: meetily.local.Library, recordings
         }
         .Again(a) => {
             let .Some(sound) = meetily.record.audio_in(a.folder) else { fail meetily.local.Problem { why: "The recording's sound is gone from ${a.folder}." } }
-            let (_, lines) = write_down(l, voices, sound, length(sound)?, a.ear, desk)?
+            let lines = write_again(l, voices, a.folder, sound, a.ear, desk)?
             if lines.is_empty() { fail meetily.local.Problem { why: "Found no speech in the recording. The transcript stays as it was." } }
             desk.with_mutex { mut d => d.status.rewritten.push(Rewritten { meeting: a.meeting.clone(), folder: a.folder.clone(), lines: lines.clone(), model: a.ear.model.clone(), divided: lines.any({ l => !l.by.id.is_empty() }) }) }
         }
         .Listen(a) => {
             let heard = listen(voices, a, desk)?
             desk.with_mutex { mut d => d.status.heard.push(heard.clone()) }
+        }
+        .Refine(r) => {
+            let speakers = refine(voices, speaker_program(), r, desk)?
+            desk.with_mutex { mut d => d.status.refined.push(Refined { meeting: r.meeting.clone(), speakers: speakers.clone() }) }
+        }
+        .Trim(t) => {
+            cut_down(t, desk)?
+            let done = after_trim(l, voices, t, desk)
+            desk.with_mutex { mut d => d.status.trimmed.push(done.clone()) }
+        }
+        .PrepareSpeakerModel(model) => {
+            prepare_speaker_model(speaker_program(), speaker_models_root(voices), model) { => wanted(desk) }?
+            desk.with_mutex { mut d => d.status.prepared = model.clone() }
         }
     }
 }
@@ -190,69 +239,92 @@ priv fn fill(l: meetily.local.Library, voices: meetily.local.Library, audio: str
 /// where the speaker changes. If it doesn't, CAM++ names the speaker of each piece, unless the meeting
 /// keeps the speakers that it has.
 priv fn write_down(l: meetily.local.Library, voices: meetily.local.Library, path: str, seconds: f64, ear: Ear, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> (f64, Vec<meetily.speech.Line>) needs { std.sys.Env, http.Client, meetily.speech.Silero, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { meetily.local.Problem, meetily.local.Cancelled } {
-    let program = if ear.speakers { speaker_program() } else { "" }
-    if !program.is_empty() {
-        wait_for_recording(desk)?
-        tell(desk, .Speakers, 0.0)
-    }
-    let turns = turns_in(program, std.path.join(voices.root, "fluid"), path) { => wanted(desk) }?
+    let sources: Vec<Source> = [Source { kind: MIXED, path: path.clone() }]
+    let turns = who_speaks(voices, sources, ear, desk)?
     tell(desk, .Loading, 0.0)
     let found = std.sync.Channel.new<Found>(AHEAD)
     defer found.release()
-    let engine: Option<meetily.transcribe.Engine> = .None
-    let words: Vec<meetily.transcribe.Word> = []
+    let notes = Notes.new(sources, turns)
     let (read, lines) = scope {
         let reader = fork { find(path, found)? }
-        let lines = follow(l, voices, found, mut engine, seconds, ear, !turns.is_empty(), mut words, desk)
+        let lines = follow(l, voices, found, seconds, ear, !turns.is_empty(), mut notes, desk)
         // If that gave up, the reader needn't go on either.
         found.close()
         (reader.join(), move lines)
     }
-    drop(move engine)
-    match move lines {
-        .Err(.Failed(why)) => fail meetily.local.Problem { why }
-        .Err(.GivenUp) => fail meetily.local.Cancelled {}
-        .Ok(lines) => {
-            let length = read?
-            if turns.is_empty() { return (length, move lines) }
-            (length, divided(voices, path, ear, words, turns, desk)?)
-        }
-    }
+    let lines = kept(move lines)?
+    let length = read?
+    if turns.is_empty() { return (length, move lines) }
+    (length, notes.lines(voices, Turns { sources, turns }, ear, desk)?)
 }
 
-/// The lines of the words, cut where the speaker changes, with the speakers named.
-priv fn divided(voices: meetily.local.Library, path: str, ear: Ear, words: Vec<meetily.transcribe.Word>, turns: Vec<Window>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Vec<meetily.speech.Line> needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
-    let rows = rows(words, turns, if meetily.transcribe.family(ear.model) is .Nemotron { NEMOTRON_LIMITS } else { LIMITS })
-    let keys = speakers_in(rows)
-    tell(desk, .Voices, 1.0)
-    let said = alone(path, turns, keys) { => wanted(desk) }?
-    let listener: Option<meetily.voices.Listener> = try { .Some(meetily.voices.Listener.load(voices.model_path(meetily.transcribe.VOICES))?) } catch { _ => .None }
-    let people = meetily.voices.People.new(ear.known)
-    let names: Vec<meetily.speech.Speaker> = []
-    for i in 0..keys.len() {
-        let print = if listener is .Some(hears) && said[i].len() >= meetily.voices.ENOUGH { hears.print(said[i]) } else { [] }
-        names.push(people.name(print))
+/// What is said in a finished recording, whose whole sound is `path`. The microphone and the system are
+/// heard on their own if that is better, and in pieces with more context than those of `write_down`.
+priv fn write_again(l: meetily.local.Library, voices: meetily.local.Library, folder: str, path: str, ear: Ear, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Vec<meetily.speech.Line> needs { std.sys.Env, http.Client, meetily.speech.Silero, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    // Says early when there is no sound to read.
+    let seconds = length(path)?
+    let sources = sources_of(folder, path)
+    let turns = who_speaks(voices, sources, ear, desk)?
+    tell(desk, .Loading, 0.0)
+    let plan = plan(sources, path, ear.model, desk)?
+    if plan.cuts.is_empty() { return [] }
+    let found = std.sync.Channel.new<Found>(AHEAD)
+    defer found.release()
+    let notes = Notes.new(plan.sources, turns)
+    let (read, lines) = scope {
+        let reader = fork { read_cuts(plan, found)? }
+        let lines = follow(l, voices, found, seconds, ear, true, mut notes, desk)
+        found.close()
+        (reader.join(), move lines)
     }
-    let lines: Vec<meetily.speech.Line> = []
-    for r in rows {
-        let by = if r.key.starts_with("overlap:") { meetily.speech.several() } else if keys.find_index({ k => k == r.key }) is .Some(i) { names[i].clone() } else { meetily.speech.unknown() }
-        lines.push(meetily.speech.Line { text: r.text.clone(), start: r.start, end: r.end, by })
+    let _ = kept(move lines)?
+    read?
+    notes.lines(voices, Turns { sources, turns }, ear, desk)?
+}
+
+/// Who speaks when, as the speaker program finds it. Nothing when nobody wants to know, or without it.
+priv fn who_speaks(voices: meetily.local.Library, sources: Vec<Source>, ear: Ear, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Vec<TurnInterval> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { meetily.local.Cancelled } {
+    let program = if ear.speakers { speaker_program() } else { "" }
+    if program.is_empty() { return [] }
+    wait_for_recording(desk)?
+    tell(desk, .Speakers, 0.0)
+    intervals_in(program, speaker_models_root(voices), sources, ear.speaker_model) { => wanted(desk) }?
+}
+
+priv fn kept<T>(move result: std.Result<T, Stopped>) -> T fails { meetily.local.Problem, meetily.local.Cancelled } {
+    match move result {
+        .Err(.Failed(why)) => fail meetily.local.Problem { why }
+        .Err(.GivenUp) => fail meetily.local.Cancelled {}
+        .Ok(whole) => whole
     }
-    lines
 }
 
 /// Why nothing more is written down. This is a value and not a failure, because the scopes here have to
 /// end first.
 enum Stopped { Failed(str), GivenUp }
 
+/// Something to write down: which of the sources it is from, and where someone speaks in it.
+struct Piece { track: u64, speech: meetily.speech.Speech, parts: Vec<Stretch> }
+
+/// The parts with their sound.
+priv fn Piece.spoken(p: Piece) -> Vec<meetily.speech.Speech> {
+    let out: Vec<meetily.speech.Speech> = []
+    let length = p.speech.samples.len()
+    for s in p.parts {
+        let from = std.num.min(s.start - p.speech.start, length)
+        out.push(meetily.speech.Speech { start: s.start, samples: p.speech.samples[from..std.num.clamp(s.end - p.speech.start, from, length)].to_vec(), from: p.speech.from })
+    }
+    out
+}
+
 /// What the reader has come across: something that is said, or how far it is, in seconds.
-enum Found { Piece(meetily.speech.Speech), Upto(f64) }
+enum Found { Piece(Piece), Upto(f64) }
 
 /// How many of them may wait. There is one `Upto` for every 4 s.
 priv const AHEAD: u64 = 16
 
 /// Reads a file to its end, or until nobody wants to know anymore. Returns how long it is.
-priv fn find(path: str, found: std.sync.Channel<Found>) -> f64 needs { meetily.speech.Silero, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { meetily.local.Problem } {
+priv fn find(path: str, found: std.sync.Channel<Found>) -> f64 needs { meetily.speech.Silero, std.sys.Fs, std.sys.Process } fails { meetily.local.Problem } {
     defer found.close()
     let sound = Sound.open(path)?
     let listener = meetily.speech.FileListener.new()
@@ -262,7 +334,10 @@ priv fn find(path: str, found: std.sync.Channel<Found>) -> f64 needs { meetily.s
         let last = samples.is_empty()
         heard = heard + samples.len()
         let at = heard.to_f64() / meetily.speech.RATE.to_f64()
-        for piece in if last { listener.finish() } else { listener.push(move samples) } { let _ = found.send(.Piece(piece.clone())) }
+        for piece in if last { listener.finish() } else { listener.push(move samples) } {
+            let whole = Stretch { start: piece.start, end: piece.start + piece.samples.len() }
+            let _ = found.send(.Piece(Piece { track: 0, speech: piece.clone(), parts: [whole] }))
+        }
         if last {
             // A file with a damaged end still has everything before it.
             if !sound.close() && heard == 0 { fail meetily.local.Problem { why: "Couldn't read the file. It may be damaged." } }
@@ -280,10 +355,17 @@ priv fn stop(mut engine: Option<meetily.transcribe.Engine>) needs { std.sys.Proc
     drop(engine.take())
 }
 
-/// Writes down the pieces as they are found. With `timed`, the words of each piece go into `words`
-/// with their times in the file, and the turns say who speaks instead of the pieces.
-priv fn follow(l: meetily.local.Library, voices: meetily.local.Library, found: std.sync.Channel<Found>, mut engine: Option<meetily.transcribe.Engine>, seconds: f64, ear: Ear, timed: bool, mut words: Vec<meetily.transcribe.Word>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> std.Result<Vec<meetily.speech.Line>, Stopped> needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
-    let who: Option<meetily.transcribe.Ear> = if ear.speakers && !ear.keep && !timed { meetily.transcribe.Ear.open(voices, ear.known) } else { .None }
+/// Writes down the pieces as they are found, and returns a line for each. With `timed`, the words and
+/// who says them go into `notes`, to make better lines of.
+priv fn follow(l: meetily.local.Library, voices: meetily.local.Library, found: std.sync.Channel<Found>, seconds: f64, ear: Ear, timed: bool, mut notes: Notes, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> std.Result<Vec<meetily.speech.Line>, Stopped> needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let engine: Option<meetily.transcribe.Engine> = .None
+    let lines = follow_with(l, voices, found, mut engine, seconds, ear, timed, mut notes, desk)
+    drop(move engine)
+    lines
+}
+
+priv fn follow_with(l: meetily.local.Library, voices: meetily.local.Library, found: std.sync.Channel<Found>, mut engine: Option<meetily.transcribe.Engine>, seconds: f64, ear: Ear, timed: bool, mut notes: Notes, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> std.Result<Vec<meetily.speech.Line>, Stopped> needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let who: Option<meetily.transcribe.Ear> = if ear.speakers && !ear.keep && !notes.told { meetily.transcribe.Ear.open(voices, ear.known) } else { .None }
     let lines: Vec<meetily.speech.Line> = []
     loop {
         let next = try { found.recv()? } catch { _ => return .Ok(lines) }
@@ -293,24 +375,26 @@ priv fn follow(l: meetily.local.Library, voices: meetily.local.Library, found: s
                 tell(desk, .Listening, if seconds > 0.0 { std.f64.clamp(at / seconds, 0.0, 1.0).to_f32() } else { 0.0 })
             }
             .Piece(piece) => {
-                let by = meetily.speech.Speaker {}
+                let by: Vec<meetily.speech.Speaker> = []
+                let near = turns_within(notes.tracks[piece.track].turns, piece.speech.start_seconds(), piece.speech.end_seconds())
                 let text: std.Result<(str, Vec<meetily.transcribe.Word>), Stopped> = .Ok(("", []))
                 if move who.take() is .Some(e) {
-                    // The engine is another program, so this has time for the voice meanwhile.
-                    let (print, answer) = scope {
-                        let print = fork { e.print(piece) }
-                        let answer = write(l, mut engine, piece, ear, false, desk)
-                        (print.join_ok(), move answer)
+                    let parts = piece.spoken()
+                    // The engine is another program, so this has time for the voices meanwhile.
+                    let (prints, answer) = scope {
+                        let prints = fork { prints_of(e, parts) }
+                        let answer = write(l, mut engine, piece.speech, ear, timed, near, desk)
+                        (prints.join_ok(), move answer)
                     }
-                    if answer is .Ok(said) && !said.0.is_empty() { by = e.who(piece, print) }
+                    if answer is .Ok(said) && !said.0.is_empty() { for i in 0..parts.len() { by.push(e.who(parts[i], prints[i])) } }
                     text = move answer
                     who = .Some(move e)
-                } else { text = write(l, mut engine, piece, ear, timed, desk) }
+                } else { text = write(l, mut engine, piece.speech, ear, timed, near, desk) }
                 match move text {
                     .Ok(said) => {
                         if said.0.is_empty() { continue }
-                        let line = meetily.speech.Line { text: said.0.clone(), start: piece.start_seconds(), end: piece.end_seconds(), by }
-                        if timed { words.append_move(on_timeline(line, said.1)) }
+                        let line = meetily.speech.Line { text: said.0.clone(), start: piece.speech.start_seconds(), end: piece.speech.end_seconds(), by: if by.is_empty() { meetily.speech.Speaker {} } else { by[0].clone() } }
+                        if timed { notes.take(piece, line, said.1, by) }
                         lines.push(line)
                     }
                     .Err(why) => return .Err(move why)
@@ -319,6 +403,8 @@ priv fn follow(l: meetily.local.Library, voices: meetily.local.Library, found: s
         }
     }
 }
+
+priv fn prints_of(e: meetily.transcribe.Ear, parts: Vec<meetily.speech.Speech>) -> Vec<Vec<f32>> { parts.map({ p => e.print(p) }) }
 
 /// The words of a line, timed from the start of the file. A line without times is one word.
 priv fn on_timeline(line: meetily.speech.Line, words: Vec<meetily.transcribe.Word>) -> Vec<meetily.transcribe.Word> {
@@ -334,9 +420,9 @@ priv fn on_timeline(line: meetily.speech.Line, words: Vec<meetily.transcribe.Wor
 }
 
 /// The text of a piece, with its words and their times when it is `timed`, or nothing if there is no
-/// word in it. A second engine gets the piece that the first one died on. An unreadable piece ends
+/// word in it. `near` is when someone speaks in it, as far as that is known. A second engine gets the piece that the first one died on. An unreadable piece ends
 /// the work, so that no words go missing unnoticed.
-priv fn write(l: meetily.local.Library, mut engine: Option<meetily.transcribe.Engine>, piece: meetily.speech.Speech, ear: Ear, timed: bool, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> std.Result<(str, Vec<meetily.transcribe.Word>), Stopped> needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn write(l: meetily.local.Library, mut engine: Option<meetily.transcribe.Engine>, piece: meetily.speech.Speech, ear: Ear, timed: bool, near: Vec<(f64, f64)>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> std.Result<(str, Vec<meetily.transcribe.Word>), Stopped> needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     if piece.samples.len() < meetily.transcribe.SHORTEST { return .Ok(("", [])) }
     if !((try wait_for_recording(desk)) is .Ok(_)) { return .Err(.GivenUp) }
     let problem = ""
@@ -353,7 +439,7 @@ priv fn write(l: meetily.local.Library, mut engine: Option<meetily.transcribe.En
         let answered = std.sync.Channel.new<()>(1)
         let answer = scope {
             let guard = fork { give_up(breaker, desk, answered) }
-            let answer = ask(e, piece, ear.language, timed)
+            let answer = ask_engine(e, piece, ear.language, timed, near)
             answered.close()
             guard.join_ok()
             move answer
@@ -369,9 +455,9 @@ priv fn write(l: meetily.local.Library, mut engine: Option<meetily.transcribe.En
     .Err(.Failed("The file couldn't be transcribed: $problem"))
 }
 
-priv fn ask(e: meetily.transcribe.Engine, piece: meetily.speech.Speech, language: str, timed: bool) -> std.Result<(str, Vec<meetily.transcribe.Word>), meetily.transcribe.Failure> needs { http.Client } {
+priv fn ask_engine(e: meetily.transcribe.Engine, piece: meetily.speech.Speech, language: str, timed: bool, near: Vec<(f64, f64)>) -> std.Result<(str, Vec<meetily.transcribe.Word>), meetily.transcribe.Failure> needs { http.Client } {
     let none: Vec<meetily.transcribe.Word> = []
-    try { if timed { e.transcribe_words(piece.samples, language)? } else { (e.transcribe(piece.samples, language)?, none) } }
+    try { if timed { e.transcribe_words(piece.samples, language, near)? } else { (e.transcribe(piece.samples, language)?, none) } }
 }
 
 /// Interrupts the engine if the user cancels before it has answered, which can take minutes.

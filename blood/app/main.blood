@@ -26,7 +26,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
             meetily.store.prepare()?
             let bound = provide { meetily.desktop.Host } { desktop.bind(path) }
             if !bound { 0u8 } else {
-                for done in meetily.record.recover(recordings) { keep_or_say(done) }
+                for place in places(recordings, meetily.store.preference(RECORDINGS)?) { for done in meetily.record.recover(place) { keep_or_say(done) } }
                 let writer = meetily.store.preference(model_name(.Local))?
                 let commands = std.sync.Channel.unbounded<meetily.record.Command>()
                 let status = std.sync.Shared.new_mutex<meetily.record.Status>(meetily.record.Status {})
@@ -41,10 +41,12 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
                 let (report_shelf, report_desk) = meetily.summarize.open(writers, writer)
                 let file_jobs = std.sync.Channel.unbounded<meetily.files.Job>()
                 let file_desk = meetily.files.new_desk()
+                let questions = std.sync.Channel.unbounded<Question>()
+                let answers = std.sync.Shared.new_mutex<Answers>(Answers {})
                 let code: u8 = 0
                 // The engines are servers on this computer, and the only ones the app talks to itself.
                 provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-                    provide { meetily.record.Capture, meetily.speech.Silero, std.tasks.PoolTasks, meetily.transcribe.Live(shelf, desk, jobs, installs, voice_shelf, voice_installs), meetily.summarize.Live(report_shelf, report_desk, reports, queries, report_installs), meetily.files.Live(file_desk, file_jobs), meetily.files.Dialog, std.sys.Env.Fixed(std.sys.Env.snapshot()), meetily.desktop.Host, meetily.desktop.Live(desktop.handle()) } {
+                    provide { meetily.record.Capture, meetily.speech.Silero, std.tasks.PoolTasks, meetily.transcribe.Live(shelf, desk, jobs, installs, voice_shelf, voice_installs), meetily.summarize.Live(report_shelf, report_desk, reports, queries, report_installs), meetily.files.Live(file_desk, file_jobs), meetily.files.Dialog, std.sys.Env.Fixed(std.sys.Env.snapshot()), meetily.desktop.Host, meetily.desktop.Picker, meetily.desktop.Live(desktop.handle()), System.Live(questions, answers) } {
                         scope {
                             let recorder = fork { meetily.record.run(recordings, commands, status) }
                             let writer = fork { meetily.transcribe.run(library, voices, jobs, shelf, voice_shelf, desk) }
@@ -55,10 +57,19 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
                             let puller = fork { meetily.summarize.run_queries(queries, report_desk) }
                             let report_installer = fork { meetily.local.fill(writers, report_installs, report_shelf) { () } }
                             let reader = fork { meetily.files.run(library, voices, recordings, file_jobs, file_desk) }
+                            let asker_of_users = fork { wait_for_answers(questions, answers) }
                             let window = std.sync.Shared.new_mutex<u64>(0)
                             provide { ui.WindowHost, Host(window), meetily.record.Recording.Live(commands, status) } {
-                                code = show(start(std.path.join(folder, "templates"), recordings.clone(), old_folder(path), !meetily.files.speaker_program().is_empty()), window)
+                                let program = meetily.files.speaker_program()
+                                let s = start(std.path.join(folder, "templates"), recordings.clone(), old_folder(path), !program.is_empty())
+                                s.data = folder.clone()
+                                s.cast.program = program
+                                s.cast.finders = meetily.files.speaker_models_root(voices)
+                                meetily.desktop.log_line(folder, "INFO", "Meetily $VERSION started")
+                                code = show(move s, window)
+                                meetily.desktop.log_line(folder, "INFO", "Window closed")
                             }
+                            questions.close()
                             window.release_mutex()
                             // Closing the window ends a recording at once, whatever else takes long to end.
                             // It is saved with its whole transcript.
@@ -67,9 +78,13 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
                             meetily.files.Files.order(.Cancel)
                             file_jobs.close()
                             meetily.files.dismiss()
+                            meetily.desktop.dismiss_folder()
                             reader.join_ok()
                             // Unless it was complete before the window took it.
-                            for done in meetily.files.Files.news().imported { keep_or_say(done) }
+                            let left = meetily.files.Files.news()
+                            for done in left.imported { keep_or_say(done, true) }
+                            // The sound of a trimmed recording can be replaced already.
+                            for done in left.trimmed { if done.audio_replaced { let _ = try keep_trimmed(done) } }
                             recorder.join_ok()
                             // A download goes on the next time, and an unfinished report is given up.
                             meetily.transcribe.Models.order(.Cancel)
@@ -89,12 +104,15 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
                             installer.join_ok()
                             jobs.close()
                             writer.join_ok()
+                            asker_of_users.join_ok()
                         }
                     }
                 }
                 let left = status.with_mutex { mut now => std.mem.replace(mut now.saved, []) }
                 let model = shelf.with_mutex { mut s => s.model.clone() }
                 for done in left { keep_or_say(meetily.record.Saved { model: model.clone(), ..done.clone() }) }
+                questions.release()
+                answers.release_mutex()
                 file_desk.release_mutex()
                 file_jobs.release()
                 status.release_mutex()
@@ -135,8 +153,8 @@ priv fn open_error(path: str, e: sql.Error) -> str needs { std.sys.Fs } {
     }
 }
 
-priv fn keep_or_say(done: meetily.record.Saved) needs { sql.Db, std.sys.Random, std.sys.Stdio } {
-    let _ = keep(done) catch { _ => { std.sys.Stdio.eprintln(not_listed(done)); "" } }
+priv fn keep_or_say(done: meetily.record.Saved, settled: bool = false) needs { sql.Db, std.sys.Random, std.sys.Stdio } {
+    let _ = keep(done, settled) catch { _ => { std.sys.Stdio.eprintln(not_listed(done)); "" } }
 }
 
 priv const USAGE: str = "Usage: meetily [DATABASE]\n\nOpens Meetily with the meetings in DATABASE, a SQLite file. Without it, Meetily uses a\ndatabase of its own in the data folder of this computer.\n\n  -h, --help    Show this help."

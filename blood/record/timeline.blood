@@ -6,6 +6,12 @@ pub struct Timeline {
     priv buffer: meetily.audio.AlignedBuffer
     priv rumble: meetily.audio.HighPassFilter
     priv loudness: meetily.audio.LoudnessNormalizer
+    priv suppressor: meetily.audio.NoiseSuppressor
+    /// Whether to take noise out of the microphone. The user decides.
+    priv suppresses: bool = false
+    /// Where the microphone's next sample belongs, and the next one that the suppressor hands out.
+    priv microphone_in: u64 = 0
+    priv microphone_out: u64 = 0
     /// Monotonic time the recording began.
     pub start_ns: u64
     /// Time spent paused so far. The recording skips it.
@@ -17,12 +23,18 @@ pub fn Timeline.new(start_ns: u64) -> Timeline {
         buffer: meetily.audio.AlignedBuffer.new(SAMPLE_RATE)
         rumble: meetily.audio.HighPassFilter.new(SAMPLE_RATE, 80.0)
         loudness: meetily.audio.LoudnessNormalizer.new(SAMPLE_RATE)
+        suppressor: meetily.audio.NoiseSuppressor.new()
         start_ns
     }
 }
 
-/// Forgets the last microphone's loudness. Call when another one takes over.
+/// Takes background noise out of the microphone. Call before any sound is added.
+pub fn Timeline.suppress_noise(mut t: Timeline) { t.suppresses = true }
+
+/// Forgets the last microphone's loudness and noise. Call when another one takes over.
 pub fn Timeline.new_microphone(mut t: Timeline) {
+    t.end_stretch()
+    t.suppressor = meetily.audio.NoiseSuppressor.new()
     t.rumble.reset()
     t.loudness = meetily.audio.LoudnessNormalizer.new(SAMPLE_RATE)
 }
@@ -35,13 +47,37 @@ pub fn Timeline.add(mut t: Timeline, source: meetily.audio.Source, channels: u64
     if source is .Microphone {
         // Rumble goes first so loudness doesn't count it. System sound stays as it is.
         mono = t.rumble.process(mono)
+        if t.suppresses {
+            // The suppressor needs sound without holes. A pause or lost sound ends the stretch.
+            if at != t.microphone_in {
+                t.end_stretch()
+                t.microphone_out = at
+            }
+            t.microphone_in = at + mono.len()
+            t.place(t.suppressor.process(mono))
+            return
+        }
         mono = t.loudness.process(mono)
     }
     t.buffer.add(source, mono, at)
 }
 
+/// Puts what the noise suppressor still holds onto the timeline. Call when the microphone goes away.
+pub fn Timeline.end_stretch(mut t: Timeline) { t.place(t.suppressor.finish()) }
+
+/// Adds sound from the suppressor where it belongs. Noise is gone before loudness could raise it.
+priv fn Timeline.place(mut t: Timeline, quiet: [f32]) {
+    let at = t.microphone_out
+    t.microphone_out = at + quiet.len()
+    let even = t.loudness.process(quiet)
+    t.buffer.add(.Microphone, even, at)
+}
+
 /// The next stretch of the recording, once both sources have reached it. `flush` doesn't wait.
-pub fn Timeline.next(mut t: Timeline, flush: bool) -> Option<meetily.audio.SourcePair> { t.buffer.next_window(flush) }
+pub fn Timeline.next(mut t: Timeline, flush: bool) -> Option<meetily.audio.SourcePair> {
+    if flush { t.end_stretch() }
+    t.buffer.next_window(flush)
+}
 
 priv fn samples_in(ns: u64) -> u64 { ns * 48 / 1_000_000 }
 

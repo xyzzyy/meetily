@@ -15,7 +15,7 @@ layer Scripted: meetily.record.Recording, Script {
     let tape: std.sync.Shared<std.sync.Mutex<Tape>> = new_tape()
     fn order(command: meetily.record.Command) {
         let word = match command {
-            .Start(p) => { tape.with_mutex { mut t => t.status.phase = .Starting }; "start ${p.title}${if p.save_audio { "" } else { " silent" }}${if p.microphone.is_empty() { "" } else { " ${p.microphone}" }};" }
+            .Start(p) => { tape.with_mutex { mut t => t.status.phase = .Starting }; "start ${p.title}${if p.save_audio { "" } else { " silent" }}${if p.microphone.is_empty() { "" } else { " ${p.microphone}" }}${if p.folder.is_empty() { "" } else { " in ${p.folder}" }}${if p.noise_suppression { " quiet" } else { "" }};" }
             .Devices => ""
             .Pause => "pause;"
             .Resume => "resume;"
@@ -60,7 +60,7 @@ fn finished() -> meetily.record.Status {
 }
 
 test "one press starts one recording, and the window watches it until it ends" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         assert !s.recording()
         on(mut s, .Record)
@@ -80,7 +80,7 @@ test "one press starts one recording, and the window watches it until it ends" {
 }
 
 test "a finished recording doesn't change what an open dialog is about" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         on(mut s, .Open("a"))
         on(mut s, .Ask(.Delete))
@@ -91,7 +91,7 @@ test "a finished recording doesn't change what an open dialog is about" {
 }
 
 test "news keeps the message about the last problem, and a new problem replaces it" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         s.problem = "Before"
         on(mut s, .Tick)
@@ -103,7 +103,7 @@ test "news keeps the message about the last problem, and a new problem replaces 
 }
 
 test "a recording that can't be listed says where it is, and a missing folder says so" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         Script.report(finished())
         on(mut s, .Tick)

@@ -1,0 +1,104 @@
+/// How the window is divided: whether the sidebar is folded away, and where the line between the
+/// transcript and the summary is. The database remembers both.
+namespace meetily.app
+
+pub struct Panes {
+    /// Whether only a strip is left of the sidebar.
+    pub folded: bool = false
+    /// The transcript's part of the room that it shares with the summary.
+    pub share: f32 = EVEN
+    /// Where on the line the mouse holds it, in points from its left edge, while it moves it.
+    pub held: Option<f32> = .None
+}
+
+pub enum PaneAct {
+    /// Fold the sidebar away, or bring it back.
+    Fold
+    Hold(f32)
+    /// Move the line while it is held.
+    Drag(f32)
+    Drop
+    /// Put the line somewhere at once.
+    Put(f32)
+}
+
+/// Both sides are as wide as each other, which is also what a double click goes back to.
+pub const EVEN: f32 = 0.5
+
+pub const LEAST_SHARE: f32 = 0.3
+pub const MOST_SHARE: f32 = 0.7
+
+/// How far the arrow keys move the line.
+pub const NUDGE: f32 = 0.02
+
+pub const SIDEBAR: f32 = 256.0
+/// What is left of the sidebar when it is folded away.
+pub const STRIP: f32 = 44.0
+/// The line between the transcript and the summary, with the room around it that takes the mouse.
+pub const HANDLE: f32 = 9.0
+
+/// What the buttons over the transcript and over the summary need, also in the wider letters of Linux.
+priv const LEAST_PANE: f32 = 314.0
+
+/// The names of the choices in the database.
+priv const FOLDED: str = "sidebar folded"
+priv const SHARE: str = "transcript share"
+
+/// How much of the window the sidebar takes, with the line beside it.
+pub fn State.side(s: State) -> f32 { (if s.panes.folded { STRIP } else { SIDEBAR }) + 1.0 }
+
+/// How wide the transcript and the summary are in a window that is `window` wide.
+pub fn State.sides(s: State, window: f32) -> (f32, f32) {
+    let room = (window - s.side() - HANDLE).max(0.0)
+    let left = std.f32.floor(room * fit(s.panes.share, room) + 0.5)
+    (left, room - left)
+}
+
+/// A share that leaves enough of both sides when they have `room` together.
+pub fn fit(share: f32, room: f32) -> f32 {
+    let least = LEAST_SHARE.max(LEAST_PANE / room.max(1.0)).min(EVEN)
+    within(share).max(least).min(1.0 - least)
+}
+
+/// The share that puts the line's left edge at `x` in a window that is `window` wide.
+pub fn State.share_at(s: State, x: f32, window: f32) -> f32 {
+    let room = (window - s.side() - HANDLE).max(1.0)
+    fit((x - s.side()) / room, room)
+}
+
+priv fn within(share: f32) -> f32 { if share >= LEAST_SHARE { share.min(MOST_SHARE) } else if share < LEAST_SHARE { LEAST_SHARE } else { EVEN } }
+
+/// Where the user has left everything. What makes no sense is as if it weren't there.
+priv fn recall_panes() -> Panes needs { sql.Db } fails { sql.Error } {
+    let share = meetily.store.preference(SHARE)?
+    Panes {
+        folded: meetily.store.preference(FOLDED)? == "yes"
+        share: within((std.num.parse_u64(share) ?? 500).to_f32() / 1000.0)
+    }
+}
+
+/// Moves things at once, and keeps where they are when that is settled.
+priv fn arrange_panes(mut s: State, act: PaneAct) needs { sql.Db } {
+    try {
+        match act {
+            .Fold => {
+                s.panes.folded = !s.panes.folded
+                s.panes.held = .None
+                meetily.store.prefer(FOLDED, if s.panes.folded { "yes" } else { "no" })?
+            }
+            .Hold(at) => s.panes.held = .Some(at)
+            .Drag(share) => if s.panes.held.is_some() { s.panes.share = within(share) }
+            .Drop => if s.panes.held.is_some() {
+                s.panes.held = .None
+                keep_share(s)?
+            }
+            .Put(share) => {
+                s.panes.held = .None
+                s.panes.share = within(share)
+                keep_share(s)?
+            }
+        }
+    } catch { _ => s.problem = "Couldn't save your settings." }
+}
+
+priv fn keep_share(s: State) needs { sql.Db } fails { sql.Error } { meetily.store.prefer(SHARE, "${(s.panes.share * 1000.0 + 0.5).to_u64()}")? }

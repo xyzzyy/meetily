@@ -27,14 +27,24 @@ pub struct Request {
     /// The report that the meeting has now, as it was saved.
     pub earlier: str = ""
     pub access: Access
+    /// Who writes it instead when `access` can't, in this order.
+    pub fallbacks: Vec<Access> = []
 }
+
+priv const NO_TRANSCRIPT: str = "This meeting has no transcript to summarize."
 
 /// `saved` goes into the database.
 @derive(Eq)
 pub struct Report { pub title: Option<str>, pub saved: str }
 
 @derive(std.Json)
-priv struct Saved { markdown: str = "", english: Option<English> = .None }
+priv struct Saved {
+    markdown: str = ""
+    english: Option<English> = .None
+    /// Who wrote it, as in `PROVIDERS`. Reports from before don't say.
+    provider: Option<str> = .None
+    model: Option<str> = .None
+}
 
 /// The report before it was translated, so that another language takes only another translation.
 @derive(std.Json)
@@ -49,7 +59,7 @@ priv struct English {
 /// `context` is how many tokens the model can handle at once.
 pub fn write_report(r: Request, context: u64) -> Report needs { Model } fails { meetily.local.Problem, meetily.local.Cancelled } {
     let text = transcript(r.lines)
-    if text.is_empty() { fail meetily.local.Problem { why: "This meeting has no transcript to summarize." } }
+    if text.is_empty() { fail meetily.local.Problem { why: NO_TRANSCRIPT } }
     let spoken = meetily.summary.spoken_language(text)
     let wanted = if r.language.is_some() { r.language.clone() } else { spoken.clone() }
     let source = fingerprint(r, text)
@@ -79,13 +89,13 @@ pub fn write_report(r: Request, context: u64) -> Report needs { Model } fails { 
     if body.is_empty() { fail meetily.local.Problem { why: "The model only wrote a title. Try again or use another model." } }
     Report {
         title: if title.is_empty() { .None } else { .Some(title) }
-        saved: std.json.encode(Saved { markdown: body, english: .Some(english) })
+        saved: std.json.encode(Saved { markdown: body, english: .Some(english), provider: .Some(r.access.provider.id()), model: .Some(r.access.model.clone()) })
     }
 }
 
 priv fn write_english(r: Request, text: str, context: u64) -> str needs { Model } fails { meetily.local.Problem, meetily.local.Cancelled } {
-    let system = meetily.summary.report_prompt(r.template.instructions(), r.template.outline())
-    let extra = if r.context.trim().is_empty() { "" } else { "\n\nUser Provided Context:\n\n<user_context>\n${r.context.trim()}\n</user_context>" }
+    let system = instructions(r)
+    let extra = extra(r)
     let taken = reply_limit(context) + tokens(system) + tokens(extra) + SPARE
     if taken + SPARE > context { fail meetily.local.Problem { why: "The template and the context are too long for this model." } }
     let source = text.clone()
@@ -96,6 +106,13 @@ priv fn write_english(r: Request, text: str, context: u64) -> str needs { Model 
         source = move shorter
     }
     reply(.Writing, "The report", system, "<transcript_chunks>\n$source\n</transcript_chunks>\n$extra")?
+}
+
+priv fn instructions(r: Request) -> str { meetily.summary.report_prompt(r.template.instructions(), r.template.outline()) }
+
+/// What the user wants the model to know, as it goes behind the transcript.
+priv fn extra(r: Request) -> str {
+    if r.context.trim().is_empty() { "" } else { "\n\nUser Provided Context:\n\n<user_context>\n${r.context.trim()}\n</user_context>" }
 }
 
 /// Room for the words around a question, and for estimates that are a bit off.

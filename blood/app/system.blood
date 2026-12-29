@@ -1,0 +1,78 @@
+/// What only the system can answer, and only once the user has: which folder to use, and whether the
+/// app may record. A thread of its own waits for that, so that the window never does.
+namespace meetily.app
+
+@derive(Copy, Eq)
+pub enum Question { Folder, Microphone }
+
+/// What has been answered. `folder` is handed over once, and empty when the user changed their mind.
+pub struct Answers {
+    /// The question that nobody has answered yet.
+    pub open: Option<Question> = .None
+    pub folder: str = ""
+}
+
+/// What macOS lets the app record. `microphone` is 1, 0 when nobody has been asked yet, or -1.
+@derive(Copy, Eq)
+pub struct Allowed { pub microphone: i32 = 1, pub system: bool = true }
+
+pub service System {
+    /// Asks the user, unless another question is open.
+    fn ask(q: Question)
+    fn answers() -> Answers
+    fn allowed() -> Allowed
+    /// Opens a page of the privacy settings of macOS. Returns whether it did.
+    fn privacy(pane: str) -> bool
+}
+
+pub layer System.Live(questions: std.sync.Channel<Question>, answers: std.sync.Shared<std.sync.Mutex<Answers>>): System needs { meetily.desktop.Host, meetily.record.Capture } {
+    fn ask(q: Question) {
+        let free = answers.with_mutex { mut a =>
+            let free = a.open.is_none()
+            if free { a.open = .Some(q) }
+            free
+        }
+        if free { let _ = questions.send(q) }
+    }
+    fn answers() -> Answers { answers.with_mutex { mut a => Answers { open: a.open, folder: std.mem.replace(mut a.folder, "") } } }
+    fn allowed() -> Allowed { Allowed { microphone: meetily.record.mic_permission(), system: meetily.record.system_audio_permission() } }
+    fn privacy(pane: str) -> bool { meetily.desktop.open_privacy_settings(pane) }
+}
+
+/// Waits for the user until `questions` closes.
+pub fn wait_for_answers(questions: std.sync.Channel<Question>, answers: std.sync.Shared<std.sync.Mutex<Answers>>) needs { meetily.desktop.Picker, meetily.record.Capture } {
+    loop {
+        let q = try { questions.recv()? } catch { _ => return }
+        let folder = match q {
+            .Folder => meetily.desktop.choose_folder("Where to keep recordings") ?? ""
+            .Microphone => { let _ = meetily.record.request_mic_permission(); "" }
+        }
+        answers.with_mutex { mut a =>
+            a.open = .None
+            a.folder = folder.clone()
+        }
+    }
+}
+
+priv fn ask_system(mut s: State, q: Question) needs { System } {
+    System.ask(q)
+    s.asked = .Some(q)
+}
+
+/// Takes what the user has answered.
+priv fn take_answers(mut s: State) needs { System, sql.Db } {
+    if s.asked.is_none() { return }
+    let news = System.answers()
+    if s.asked == .Some(.Microphone) && news.open.is_none() { s.allowed = System.allowed() }
+    s.asked = news.open
+    if news.folder.is_empty() { return }
+    try { use_folder(mut s, news.folder)? } catch { _ => s.problem = "Couldn't save your settings." }
+}
+
+/// Looks again what macOS allows. The user may have been in its settings meanwhile.
+priv fn look_allowed(mut s: State) needs { System } { if s.mac { s.allowed = System.allowed() } }
+
+/// Notes something in the log of this computer. `what` never has names, words of a meeting or keys.
+fn State.log(s: State, level: str, what: str) needs { std.sys.Clock, std.sys.Fs } {
+    if !s.data.is_empty() { meetily.desktop.log_line(s.data, level, what) }
+}

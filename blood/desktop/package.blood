@@ -2,6 +2,7 @@
 Package {
     name: "meetily.desktop"
     version: "0.1.0"
+    test_caps: [.Clock, .Env, .Fs]
     ffi: Ffi {
         symbols: ["meetily_desktop_*"]
         linux: Link {

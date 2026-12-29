@@ -64,10 +64,17 @@ fn temp_folder() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoErro
     std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-record")?)
 }
 
-/// Three seconds of tone, encoded into `folder` in 600 ms windows.
+/// Three seconds of tone from the microphone, encoded into `folder` in 600 ms windows.
 fn encode_tone(folder: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
     let out = Encoder.start(folder)?
-    let written = try { for i in 0..5u64 { out.write(tone(i * 28800, 28800))? } }
+    let microphone = Stem.start(folder, .Microphone, true)
+    let system = Stem.start(folder, .System, true)
+    let written = try { for i in 0..5u64 {
+        out.write(tone(i * 28800, 28800))?
+        microphone.write(tone(i * 28800, 28800))
+        system.write(Vec.filled<f32>(28800, 0.0))
+    } }
+    let _ = (microphone.finish(), system.finish())
     out.finish()?
     written?
 }
@@ -93,18 +100,23 @@ test "a recording is saved with its details" {
         defer { let _ = try std.sys.Fs.remove_tree(base) }
         let saved = unfinished(base, "Costs: Q3")?.complete(.Some(3.0), said())?
         assert saved.title == "Costs: Q3" && saved.folder.contains("Costs_ Q3_")
-        for gone in [PARTIAL, LOCK] { assert !std.sys.Fs.exists(std.path.join(saved.folder, gone))? }
+        for gone in [PARTIAL, LOCK, "source_mic.part.mp4", "source_system.part.mp4", "source_system.mp4"] { assert !std.sys.Fs.exists(std.path.join(saved.folder, gone))? }
         let .Some(m) = read_metadata(saved.folder) else { assert false; return }
         assert m.status == "completed" && m.duration_seconds == .Some(3.0)
         assert m.devices == Devices { microphone: .Some("Desk mic") }
         assert saved.lines == said() && read_transcript(saved.folder) == said()
         let json = std.sys.Fs.read_text(std.path.join(saved.folder, "transcripts.json"))?
         for part in ["\"version\": \"1.0\"", "\"total_segments\": 2", "\"display_time\": \"[01:01]\"", "\"duration\": 0.75", "\"sequence_id\": 2"] { assert json.contains(part) }
+        // The system audio was silent, so only the microphone has a file of its own.
+        let (microphone, system) = source_stems(saved.folder)
+        assert microphone == .Some(std.path.join(saved.folder, "source_mic.mp4")) && system.is_none()
         // FFmpeg reads back three seconds, to within a frame at each end.
-        let probe = std.sys.command("ffprobe")
-        for a in ["-loglevel", "error", "-show_entries", "format=duration", "-of", "csv=p=0", std.path.join(saved.folder, AUDIO)] { std.sys.arg(mut probe, a) }
-        let seconds = std.num.parse_f64(std.text.trim(std.sys.Process.run(probe)?.stdout))?
-        assert (seconds - 3.0).abs() < 0.05
+        for file in [AUDIO, "source_mic.mp4"] {
+            let probe = std.sys.command("ffprobe")
+            for a in ["-loglevel", "error", "-show_entries", "format=duration", "-of", "csv=p=0", std.path.join(saved.folder, file)] { std.sys.arg(mut probe, a) }
+            let seconds = std.num.parse_f64(std.text.trim(std.sys.Process.run(probe)?.stdout))?
+            assert (seconds - 3.0).abs() < 0.05
+        }
     }
 }
 
@@ -154,7 +166,8 @@ test "an interrupted recording is finished later, but not while it is growing" {
         std.sys.Fs.close_quiet(let_go(move folder))
         let saved = recover(base)
         assert saved.len() == 1 && saved[0].title == "Crash" && saved[0].lines == said()
-        assert std.sys.Fs.exists(std.path.join(saved[0].folder, AUDIO))?
+        assert std.sys.Fs.exists(std.path.join(saved[0].folder, AUDIO))? && source_stems(saved[0].folder).0.is_some()
+        assert !std.sys.Fs.exists(std.path.join(saved[0].folder, "source_mic.part.mp4"))?
         assert recover(base).is_empty()
     }
 }
@@ -191,5 +204,184 @@ test "damaged audio is reported and kept" {
         let .Some(m) = read_metadata(path) else { assert false; return }
         assert m.status == "error" && std.sys.Fs.exists(std.path.join(path, PARTIAL))?
         assert recover(base).is_empty()
+    }
+}
+
+test "a damaged source doesn't cost the recording" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let base = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let folder = unfinished(base, "Half")?
+        let _ = try std.sys.write_text(std.path.join(folder.path, "source_mic.part.mp4"), "not audio")
+        let saved = folder.complete(.Some(3.0), [])?
+        assert audio_in(saved.folder).is_some() && source_stems(saved.folder).0.is_none()
+        assert std.sys.Fs.exists(std.path.join(saved.folder, "source_mic.part.mp4"))?
+    }
+}
+
+test "the sources of the old app's recordings are found" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/old/.diarization")?
+        assert source_stems("/old").0.is_none()
+        std.sys.write_text("/old/.diarization/microphone.flac", "sound")?
+        std.sys.write_text("/old/.diarization/system.flac", "sound")?
+        assert source_stems("/old") == (.Some("/old/.diarization/microphone.flac"), .Some("/old/.diarization/system.flac"))
+        std.sys.write_text("/old/source_system.mp4", "sound")?
+        assert source_stems("/old").1 == .Some("/old/source_system.mp4")
+    }
+}
+
+/// Beeps of 200 ms, two in a second.
+fn beeps(from: u64, count: u64) -> Vec<f32> {
+    let out = tone(from, count)
+    for i in 0..count { if (from + i) % 24000 >= 9600 { out[i] = 0.0 } }
+    out
+}
+
+/// What becomes of beeps from the microphone, in deliveries of 20 ms: a second, a pause of a second, and
+/// two seconds more.
+fn paused_beeps(suppress: bool) -> Vec<f32> {
+    let t = Timeline.new(0)
+    if suppress { t.suppress_noise() }
+    let out: Vec<f32> = []
+    for i in 0..200u64 {
+        if i >= 50 && i < 100 { continue }
+        if i == 100 { t.paused_ns = 1_000_000_000 }
+        t.add(.Microphone, 1, Chunk { samples: beeps(i * 960, 960), start_ns: 0, first_frame: i * 960 })
+        drain(mut t, false, mut out)
+    }
+    drain(mut t, true, mut out)
+    out
+}
+
+test "noise suppression keeps the microphone in time" {
+    let plain = paused_beeps(false)
+    let quiet = paused_beeps(true)
+    assert plain.len() == 144000 && quiet.len() == 144000
+    let (both, one, other): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..plain.len() {
+        both = both + plain[i].to_f64() * quiet[i].to_f64()
+        one = one + plain[i].to_f64() * plain[i].to_f64()
+        other = other + quiet[i].to_f64() * quiet[i].to_f64()
+    }
+    // Half a frame of delay makes this 0.85.
+    assert both / std.f64.sqrt(one * other) > 0.97
+}
+
+test "names give Bluetooth away" {
+    for name in ["Sam's AirPods Pro", "WH-1000XM5", "Speakers (Bluetooth Audio)"] { assert named_bluetooth(name, BLUETOOTH_WORDS) }
+    for name in ["Speakers (Realtek(R) Audio)", "MacBook Pro Speakers", "Built-in Audio Analog Stereo"] {
+        assert !named_bluetooth(name, BLUETOOTH_WORDS) && !named_bluetooth(name, own_words())
+    }
+    assert named_bluetooth("Jabra Elite", MAC_WORDS) && !named_bluetooth("Jabra Elite", WINDOWS_WORDS)
+}
+
+/// How loud a file is in each of its seconds.
+fn seconds_of(path: str) -> Vec<f32> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(ffmpeg_path())
+    let raw = "$path.f32"
+    for a in ["-loglevel", "error", "-i", path.clone(), "-f", "f32le", "-ar", "48000", "-ac", "1", raw.clone()] { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.Process.run_status(cmd)?
+    let bytes = std.sys.Fs.read(raw)?
+    let samples: Vec<f32> = []
+    for i in 0..bytes.len() / 4 { samples.push(std.f32.from_bits(bytes[4 * i].to_u32() + bytes[4 * i + 1].to_u32() * 256 + bytes[4 * i + 2].to_u32() * 65536 + bytes[4 * i + 3].to_u32() * 16777216)) }
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at + 24000 < samples.len() {
+        // Leaves out the edges, where AAC smears a little.
+        out.push(level(samples.view_of()[at + 4800..std.num.min(at + 43200, samples.len())]))
+        at = at + 48000
+    }
+    out
+}
+
+/// Four seconds in which the microphone beeps in the second one and the speakers, unless they are `silent`,
+/// in the third. The speakers' stream begins half a second later.
+fn conversation(folder: str, silent: bool) -> (bool, bool) needs { std.sys.Fs, std.sys.Process, meetily.speech.Silero, meetily.speech.Transcriber } fails { Problem } {
+    let out = Sink { file: .Some(Encoder.start(folder)?), microphone: Stem.start(folder, .Microphone, true), system: Stem.start(folder, .System, true), listener: meetily.speech.Listener.new() }
+    let t = Timeline.new(0)
+    let written = try {
+        for i in 0..200u64 {
+            let sound = tone(i * 960, 960)
+            let still = Vec.filled<f32>(960, 0.0)
+            t.add(.Microphone, 1, Chunk { samples: if i / 50 == 1 { sound.clone() } else { still.clone() }, start_ns: 0, first_frame: i * 960 })
+            if i >= 25 { t.add(.System, 1, Chunk { samples: if i / 50 == 2 && !silent { sound.clone() } else { still.clone() }, start_ns: 500_000_000, first_frame: (i - 25) * 960 }) }
+            write_ready(mut t, mut out, false)?
+        }
+        write_ready(mut t, mut out, true)?
+    }
+    let Sink { file, microphone, system, samples, .. } = move out
+    let sounded = (microphone.finish(), system.finish())
+    if move file is .Some(f) { f.finish()? }
+    written?
+    assert samples == 192000
+    sounded
+}
+
+test "a recording has the mix and each source, all in time" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, meetily.speech.Silero, meetily.speech.Transcriber.Silent } {
+        let base = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        for silent in [false, true] {
+            let folder = Folder.create(base, "Both", Devices {}, true)?
+            let sounded = try conversation(folder.path, silent)
+            let saved = folder.complete(.Some(4.0), [])?
+            assert sounded? == (true, !silent)
+            let (microphone, system) = source_stems(saved.folder)
+            assert system.is_some() == !silent
+            for file in [(std.path.join(saved.folder, AUDIO), true, !silent), (microphone ?? "", true, false), (system ?? "", false, true)] {
+                if file.0.is_empty() { continue }
+                let loud = seconds_of(file.0)?
+                assert loud.len() == 4
+                for second in 0..4u64 { assert (loud[second] > 0.5) == (file.1 && second == 1 || file.2 && second == 2) }
+            }
+        }
+    }
+}
+
+test "a source that nobody wants leaves no file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let stem = Stem.start(base, .System, false)
+        stem.write(tone(0, 48000))
+        assert stem.finish() && std.sys.Fs.list(base)?.is_empty()
+    }
+}
+
+test "a recording goes into the usual folder unless another one is asked for" {
+    assert place("/usual", "") == "/usual" && place("/usual", "/other") == "/other"
+    if std.os.windows() { assert place("C:/usual", "D:\\Meetings\\2026") == "D:/Meetings/2026" }
+    let plain = Plan { title: "A" }
+    assert plain.folder == "" && !plain.noise_suppression
+}
+
+/// An engine that finishes a piece every `pace` nanoseconds until `left` are left, and those never.
+layer Slow(pace: u64, left: u64): meetily.speech.Transcriber needs { std.sys.Clock } {
+    fn begin() {}
+    fn send(_piece: meetily.speech.Speech) {}
+    fn collect() -> meetily.speech.Written {
+        let done = std.sys.Clock.now() / pace
+        meetily.speech.Written { lines: [], waiting: if done + left < 5 { 5 - done } else { left } }
+    }
+    fn end() {}
+}
+
+test "saving waits for a slow engine but not for a broken one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let base = temp_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let folder = Folder.create(base, "Slow", Devices {}, false)?
+        let status = std.sync.Shared.new_mutex<Status>(Status {})
+        let lines: Vec<meetily.speech.Line> = []
+        // Twelve minutes in all, but never three without a piece.
+        assert provide { Slow(150_000_000_000, 0) } { finish_lines(folder, mut lines, status) }
+        assert std.sys.Clock.now() >= 750_000_000_000
+        let before = std.sys.Clock.now()
+        assert !(provide { Slow(150_000_000_000, 2) } { finish_lines(folder, mut lines, status) })
+        assert std.sys.Clock.now() - before < STUCK_NS + 1_000_000_000
+        assert status.with_mutex { mut s => s.waiting } == 0
+        status.release_mutex()
+        folder.discard()
     }
 }

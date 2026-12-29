@@ -19,6 +19,15 @@ pub struct Writer {
     /// The models of the provider, once it was asked.
     pub found: Vec<str> = []
     pub searching: bool = false
+    /// Whether the app looks by itself. Then nobody needs to hear about a provider that doesn't answer.
+    unasked: bool = false
+    /// The model that Ollama is deleting, and one that it has deleted.
+    deleting: str = ""
+    deleted: str = ""
+    /// Who writes when the one in use can't: a provider and its model, or nothing.
+    pub fallback: str = ""
+    pub fallback_model: str = ""
+    pub spare: ui.TextField = ui.TextField {}
     /// Whether it answered when it was tried.
     pub works: bool = false
     /// The text fields. The key is only shown while it is typed.
@@ -33,10 +42,10 @@ pub struct Writer {
 
 /// The parts of the dialog.
 @derive(Copy, Eq)
-pub enum Page { Overview, Provider, Template, Language, OwnLanguage }
+pub enum Page { Overview, Provider, Fallback, Template, Language, OwnLanguage }
 
 @derive(Copy, Eq)
-pub enum Entry { Key, Address, Model, Longest, Temperature, TopP, Context }
+pub enum Entry { Key, Address, Model, Longest, Temperature, TopP, Context, Fallback }
 
 pub enum Summarize {
     /// Write a report about the open meeting.
@@ -55,6 +64,13 @@ pub enum Summarize {
     /// Use this model of the provider.
     Pick(str)
     ForgetKey
+    /// Fill in where LM Studio is.
+    LmStudio
+    /// Have Ollama delete a model.
+    DeleteOllama(str)
+    /// Who writes when the one in use can't.
+    Fallback(Option<meetily.summarize.Provider>)
+    FallbackModel(str)
     Template(str)
     /// For all meetings, or for the open one on its page.
     Language(str)
@@ -72,9 +88,53 @@ pub fn Writer.model_id(w: Writer) -> str { if w.provider() is .Local { w.now.she
 /// The model in use, in words for the user.
 pub fn Writer.model_title(w: Writer) -> str {
     let id = w.model_id()
-    if id.is_empty() { return "No model yet" }
-    if w.provider() is .Local { for m in meetily.summarize.library("").models { if m.id == id { return m.name.clone() } } }
-    "${w.provider().name()}, $id"
+    if id.is_empty() { "No model yet" } else { titled(w.provider(), id) }
+}
+
+/// A model with its provider, in words for the user.
+priv fn titled(p: meetily.summarize.Provider, id: str) -> str { if p is .Local { writer_name(id) } else { "${p.name()}, $id" } }
+
+/// The name of a model that writes summaries on this computer.
+priv fn writer_name(id: str) -> str {
+    for m in meetily.summarize.library("").models { if m.id == id { return m.name.clone() } }
+    id.clone()
+}
+
+/// Who wrote the summary of a meeting, or nothing when nobody knows.
+priv fn written_by(meeting: str) -> str needs { sql.Db } fails { sql.Error } {
+    let (id, model) = meetily.store.summary_writer(meeting)?
+    if model.is_empty() { return "" }
+    for known in meetily.summarize.PROVIDERS { if known.1 == id { return titled(known.0, model) } }
+    model
+}
+
+/// Who writes when the one in use can't, in words for the user.
+pub fn Writer.fallback_title(w: Writer) -> str {
+    if w.fallback.is_empty() { return "Nobody" }
+    let p = meetily.summarize.provider(w.fallback)
+    if w.fallback_model.is_empty() { "${p.name()}, no model yet" } else { titled(p, w.fallback_model) }
+}
+
+/// Whether a provider has what it takes to be asked something.
+pub fn Writer.reachable(w: Writer, p: meetily.summarize.Provider) -> bool {
+    match p {
+        .Local | .Ollama => true
+        .Custom => !w.access_to(p, "").address.trim().is_empty()
+        _ => !w.access_to(p, "").key.is_empty()
+    }
+}
+
+/// Whether the models of the provider in use can be listed without the user's help. OpenRouter tells
+/// everyone which ones it has.
+fn Writer.can_list(w: Writer) -> bool { !(w.provider() is .Local) && (w.provider() is .OpenRouter || w.reachable(w.provider())) }
+
+/// The one that writes when `access` can't, if it is ready and somebody else.
+fn Writer.spares(w: Writer) -> Vec<meetily.summarize.Access> {
+    if w.fallback.is_empty() || w.fallback_model.is_empty() { return [] }
+    let p = meetily.summarize.provider(w.fallback)
+    if !w.reachable(p) || p == w.provider() && w.fallback_model == w.model_id() { return [] }
+    if p is .Local && !w.now.shelf.installed.contains(w.fallback_model) { return [] }
+    [w.access_to(p, w.fallback_model.clone())]
 }
 
 pub fn Writer.template_name(w: Writer) -> str {
@@ -88,7 +148,7 @@ pub fn Writer.ready(w: Writer) -> bool { !w.model_id().is_empty() }
 pub fn Writer.has_key(w: Writer) -> bool { !w.access().key.is_empty() }
 
 /// Whether the window must keep asking for news.
-fn Writer.busy(w: Writer) -> bool { w.searching || w.now.pull.is_some() || !w.now.writing.is_empty() || w.now.shelf.download.is_some() }
+fn Writer.busy(w: Writer) -> bool { w.searching || !w.deleting.is_empty() || !w.now.done.is_empty() || w.now.pull.is_some() || !w.now.writing.is_empty() || w.now.shelf.download.is_some() }
 
 /// How far the report of this meeting is, if it is getting one.
 pub fn Writer.progress(w: Writer, meeting: str) -> Option<meetily.summarize.Progress> {
@@ -99,9 +159,10 @@ pub fn Writer.progress(w: Writer, meeting: str) -> Option<meetily.summarize.Prog
 /// The name under which the last model of a provider is remembered.
 pub fn model_name(p: meetily.summarize.Provider) -> str { "summary model ${p.id()}" }
 
-pub fn Writer.access(w: Writer) -> meetily.summarize.Access {
-    let p = w.provider()
-    let model = w.model_id()
+pub fn Writer.access(w: Writer) -> meetily.summarize.Access { w.access_to(w.provider(), w.model_id()) }
+
+/// What it takes to use a model of any provider, with what the user has entered for that.
+fn Writer.access_to(w: Writer, p: meetily.summarize.Provider, move model: str) -> meetily.summarize.Access {
     let s = w.settings
     match p {
         .Local => meetily.summarize.Access { provider: p, model }
@@ -118,15 +179,30 @@ pub fn Writer.access(w: Writer) -> meetily.summarize.Access {
 }
 
 fn Writer.take(mut w: Writer, move news: meetily.summarize.Status) {
-    if news.listed is .Some(l) && (w.searching || w.now.pull.is_some()) {
+    if news.listed is .Some(l) && l.provider is .Ollama && l.problem.is_empty() && !w.deleting.is_empty() && !l.models.contains(w.deleting) { w.deleted = w.deleting.clone() }
+    // An answer about another provider is for a page that the user has left.
+    if news.listed is .Some(l) && (w.searching || w.now.pull.is_some() || !w.deleting.is_empty()) && l.provider == w.provider() {
+        let quiet = w.unasked && w.now.pull.is_none()
         w.searching = false
-        if l.provider == w.provider() {
-            w.found = l.models.clone()
-            w.works = l.works
-            news.problem = if l.problem.is_empty() && l.models.is_empty() && !l.works { "${l.provider.name()} has no models." } else { l.problem.clone() }
-        }
+        w.unasked = false
+        if l.problem.is_empty() || w.deleting.is_empty() { w.found = l.models.clone() }
+        w.works = l.works
+        if !quiet { news.problem = if l.problem.is_empty() && l.models.is_empty() && !l.works && w.deleting.is_empty() { "${l.provider.name()} has no models." } else { l.problem.clone() } }
     }
+    if news.listed is .Some(l) && l.provider is .Ollama { w.deleting = "" }
+    // Reports are handed over once, and wait here until somebody saves them.
+    let done = std.mem.replace(mut w.now.done, [])
+    done.append_cloned(news.done)
+    news.done = move done
     w.now = move news
+}
+
+/// Asks the provider for its models without being told to, so that there is something to pick from.
+priv fn fetch_models(mut w: Writer) needs { meetily.summarize.Reports } {
+    if !w.can_list() || !w.deleting.is_empty() { return }
+    w.searching = true
+    w.unasked = true
+    meetily.summarize.Reports.order(.List(w.access()))
 }
 
 /// Loads what was chosen the last time.
@@ -136,6 +212,10 @@ priv fn remember(mut s: State) needs { sql.Db } fails { sql.Error } {
     for t in s.writer.templates { if t.0 == template { s.writer.template = template.clone() } }
     s.writer.language = meetily.store.preference("summary language")?
     s.writer.automatic = meetily.store.preference("summary automatic")? == "yes"
+    let spare = meetily.store.preference(FALLBACK)?.split("\n")
+    s.writer.fallback = if spare.is_empty() { "" } else { spare[0].clone() }
+    s.writer.fallback_model = if spare.len() > 1 { spare[1].clone() } else { "" }
+    s.writer.spare.set(s.writer.fallback_model)
 }
 
 priv fn order_writer(mut s: State, move o: ModelAct) needs { meetily.summarize.Reports, sql.Db } fails { sql.Error } {
@@ -146,7 +226,7 @@ priv fn order_writer(mut s: State, move o: ModelAct) needs { meetily.summarize.R
         }
         .Get(id) => meetily.summarize.Reports.order(.Install(id))
         .Cancel => meetily.summarize.Reports.order(.CancelInstall)
-        .Remove(id) => meetily.summarize.Reports.order(.Remove(id))
+        .Remove(_) => {}
     }
 }
 
@@ -169,12 +249,15 @@ priv fn summarize(mut s: State, move o: Summarize) needs { meetily.summarize.Rep
             let .Some(id) = s.open_id() else { return }
             if s.writer.ready() {
                 s.ask = .Nothing
+                // This is the summary that it waited for.
+                s.desk.to_summarize = s.desk.to_summarize.filter({ m => m != id })
                 write(s, id)?
                 s.writer.take(meetily.summarize.Reports.news())
             } else {
                 s.ask = .Summary
                 s.writer.page = .Provider
                 show_provider(mut s.writer)
+                fetch_models(mut s.writer)
             }
         }
         .Stop => if s.open_id() is .Some(id) {
@@ -184,8 +267,10 @@ priv fn summarize(mut s: State, move o: Summarize) needs { meetily.summarize.Rep
         .Page(page) => {
             // What was typed counts without another button.
             if s.writer.page is .Provider && !keep_fields(mut s)? { return }
+            if s.writer.page is .Fallback { keep_fallback(mut s)? }
             s.writer.page = page
             show_provider(mut s.writer)
+            if page is .Provider { fetch_models(mut s.writer) }
         }
         .Provider(p) => {
             if !keep_fields(mut s)? { return }
@@ -193,6 +278,7 @@ priv fn summarize(mut s: State, move o: Summarize) needs { meetily.summarize.Rep
             s.writer.settings.model = meetily.store.preference(model_name(p))?
             meetily.store.save_summary_settings(s.writer.settings)?
             show_provider(mut s.writer)
+            fetch_models(mut s.writer)
         }
         .Type(entry, change) => {
             match entry {
@@ -203,17 +289,20 @@ priv fn summarize(mut s: State, move o: Summarize) needs { meetily.summarize.Rep
                 .Temperature => { let _ = s.writer.temperature.apply_change(change) }
                 .TopP => { let _ = s.writer.top_p.apply_change(change) }
                 .Context => { let _ = s.writer.context.apply_change(change) }
+                .Fallback => { let _ = s.writer.spare.apply_change(change) }
             }
         }
         .Find => {
             if !keep_fields(mut s)? { return }
             s.writer.searching = true
+            s.writer.unasked = false
             meetily.summarize.Reports.order(.List(s.writer.access()))
         }
         .Try => {
-            if !keep_fields(mut s)? { return }
+            if !keep_fields(mut s, true)? { return }
             s.writer.works = false
             s.writer.searching = true
+            s.writer.unasked = false
             meetily.summarize.Reports.order(.Try(s.writer.access()))
         }
         .Pull => {
@@ -229,10 +318,25 @@ priv fn summarize(mut s: State, move o: Summarize) needs { meetily.summarize.Rep
             s.writer.model.set(id)
             let _ = keep_fields(mut s)?
         }
-        .ForgetKey => {
-            s.writer.key.set("")
-            set_key(mut s.writer.settings, s.writer.provider(), "")
-            meetily.store.save_summary_settings(s.writer.settings)?
+        .ForgetKey => confirm(mut s, .Key)
+        .LmStudio => {
+            s.writer.address.set(meetily.summarize.LM_STUDIO_ADDRESS)
+            if !keep_fields(mut s)? { return }
+            fetch_models(mut s.writer)
+        }
+        .DeleteOllama(name) => confirm(mut s, .OllamaModel(name))
+        .Fallback(p) => {
+            let id = if p is .Some(p) { p.id() } else { "" }
+            if id == s.writer.fallback { return }
+            // What was used last with that provider is the best guess.
+            s.writer.fallback_model = if p is .Some(p) { if p is .Local { s.writer.now.shelf.model.clone() } else { meetily.store.preference(model_name(p))? } } else { "" }
+            s.writer.fallback = id
+            s.writer.spare.set(s.writer.fallback_model)
+            keep_fallback(mut s)?
+        }
+        .FallbackModel(id) => {
+            s.writer.spare.set(id)
+            keep_fallback(mut s)?
         }
         .Template(id) => {
             s.writer.template = id.clone()
@@ -256,6 +360,15 @@ priv fn summarize(mut s: State, move o: Summarize) needs { meetily.summarize.Rep
     }
 }
 
+/// The name under which the fallback is remembered: the provider, and its model on a line of its own.
+priv const FALLBACK: str = "summary fallback"
+
+/// Saves what is in the field about the fallback.
+priv fn keep_fallback(mut s: State) needs { sql.Db } fails { sql.Error } {
+    s.writer.fallback_model = s.writer.spare.value.trim()
+    if s.writer.fallback.is_empty() { meetily.store.forget(FALLBACK)? } else { meetily.store.prefer(FALLBACK, "${s.writer.fallback}\n${s.writer.fallback_model}")? }
+}
+
 /// The name under which the language for one meeting is remembered.
 pub fn own_language(meeting: str) -> str { "summary language $meeting" }
 
@@ -264,6 +377,8 @@ priv fn show_provider(mut w: Writer) {
     w.key.set("")
     w.found = []
     w.searching = false
+    w.unasked = false
+    w.spare.set(w.fallback_model)
     w.address.set(w.access().address)
     w.model.set(w.settings.model)
     w.works = false
@@ -281,7 +396,8 @@ fn number(text: str, least: f64, most: f64) -> (Option<f64>, bool) {
 }
 
 /// Saves what is in the fields about the provider. Returns false when something in them can't be.
-priv fn keep_fields(mut s: State) -> bool needs { sql.Db } fails { sql.Error } {
+/// Without a name of a model the one from before stays, but not when the user wants to `use` it.
+priv fn keep_fields(mut s: State, use: bool = false) -> bool needs { sql.Db } fails { sql.Error } {
     let p = s.writer.provider()
     if p is .Local { return true }
     let (longest, whole) = number(s.writer.longest.value, 1.0, 1_000_000.0)
@@ -289,6 +405,11 @@ priv fn keep_fields(mut s: State) -> bool needs { sql.Db } fails { sql.Error } {
     let (top_p, likely) = number(s.writer.top_p.value, 0.0, 1.0)
     if p is .Custom && !(whole && warm && likely) {
         s.problem = if !whole { "The most tokens must be a number from 1 on." } else if !warm { "The temperature must be from 0 to 2." } else { "Top P must be from 0 to 1." }
+        return false
+    }
+    let model = s.writer.model.value.trim()
+    if use && model.is_empty() {
+        s.problem = "Enter the name of a model first."
         return false
     }
     let key = s.writer.key.value.trim()
@@ -306,7 +427,8 @@ priv fn keep_fields(mut s: State) -> bool needs { sql.Db } fails { sql.Error } {
         c.top_p = top_p
         s.writer.settings.custom = std.json.encode(c)
     }
-    use_model(mut s, s.writer.model.value.trim())?
+    // What was typed about the service counts either way.
+    if model.is_empty() { meetily.store.save_summary_settings(s.writer.settings)? } else { use_model(mut s, model)? }
     true
 }
 
@@ -333,13 +455,14 @@ priv fn write(s: State, id: str) needs { meetily.summarize.Reports, sql.Db } fai
     let people = meetily.store.people(id)?
     for l in meetily.store.transcript(id)? {
         // A guess about who it was would end up as a fact in the summary.
-        let name = if l.checked { name_in(people, l.speaker).0 } else { "" }
+        // One that comes from the whole recording is as good as it gets.
+        let name = if l.checked || l.finalized { name_in(people, l.speaker).0 } else { "" }
         lines.push(meetily.summarize.Line { text: if name.is_empty() { l.transcript.clone() } else { "$name: ${l.transcript}" }, start: l.audio_start_time, end: l.audio_end_time })
     }
     for t in s.writer.templates {
         if t.0 != s.writer.template { continue }
         meetily.summarize.Reports.order(.Write(meetily.summarize.Request {
-            meeting: id.clone(), lines, template: t.1.clone(), earlier: meetily.store.summary_json(id)?, access: s.writer.access()
+            meeting: id.clone(), lines, template: t.1.clone(), earlier: meetily.store.summary_json(id)?, access: s.writer.access(), fallbacks: s.writer.spares()
             language: if language.is_empty() { .None } else { .Some(language.clone()) }
             context: if s.open_id() == .Some(id.clone()) { s.writer.context.value.clone() } else { "" }
         }))
@@ -347,16 +470,35 @@ priv fn write(s: State, id: str) needs { meetily.summarize.Reports, sql.Db } fai
     }
 }
 
+/// Stops using a model that Ollama has deleted.
+priv fn without_deleted(mut s: State) needs { sql.Db } fails { sql.Error } {
+    let gone = std.mem.replace(mut s.writer.deleted, "")
+    if gone.is_empty() { return }
+    if meetily.store.preference(model_name(.Ollama))? == gone { meetily.store.forget(model_name(.Ollama))? }
+    if s.writer.provider() is .Ollama && s.writer.settings.model == gone {
+        s.writer.settings.model = ""
+        s.writer.model.set("")
+        meetily.store.save_summary_settings(s.writer.settings)?
+    }
+    if meetily.summarize.provider(s.writer.fallback) is .Ollama && s.writer.fallback_model == gone {
+        s.writer.spare.set("")
+        keep_fallback(mut s)?
+    }
+}
+
 /// Saves the reports that are finished, and shows the one about the open meeting.
-priv fn collect(mut s: State) needs { sql.Db, std.sys.Clock } {
+priv fn collect(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    try { without_deleted(mut s)? } catch { _ => s.problem = "Couldn't save your settings." }
     for done in std.mem.replace(mut s.writer.now.done, []) {
         let title = meetily.store.title(done.meeting) ?? ""
         let .Some(report) = done.report else {
+            s.log("ERROR", "Summary with ${done.provider.id()} failed")
             s.problem = "Couldn't summarize $title. ${done.problem}"
             continue
         }
         try {
             if !meetily.store.save_summary(done.meeting, report.saved, done.text, (done.provider.id(), done.model.clone()))? { continue }
+            s.log("INFO", "Summary with ${done.provider.id()} done")
             // A name that the user chose is better than any other.
             if report.title is .Some(better) && is_default_title(title) {
                 let _ = meetily.store.rename(done.meeting, better)?
@@ -364,12 +506,25 @@ priv fn collect(mut s: State) needs { sql.Db, std.sys.Clock } {
                 refresh(mut s)?
             }
             if s.open_id() == .Some(done.meeting.clone()) {
-                if move s.open.take() is .Some(o) { s.open = .Some(Open { meeting: meetily.store.Meeting { title: title.clone(), ..o.meeting }, ..o }) }
+                if move s.open.take() is .Some(o) { s.open = .Some(Open { meeting: meetily.store.Meeting { title: title.clone(), ..o.meeting }, by: titled(done.provider, done.model), ..o }) }
                 show_report(mut s, done.meeting, meetily.store.summary(done.meeting)? ?? "")
             }
         } catch { e => s.problem = "The summary of $title is written, but it couldn't be saved: $e" }
     }
 }
 
-/// Whether the name is the one that a recording gets, as in `Meeting 23 Dec 2026, 14:05`.
-fn is_default_title(title: str) -> bool { title.len() == 26 && title.starts_with("Meeting ") && title[19..21] == ", " && title[23..24] == ":" }
+/// Whether the name is one that a recording gets by itself, here or from the Rust app.
+pub fn is_default_title(title: str) -> bool { DEFAULT_TITLES.any({ p => like(title, p) }) }
+
+/// What those names look like. A `0` stands for any digit, and an `a` for any letter.
+priv const DEFAULT_TITLES: [str; 3] = ["Meeting 00 aaa 0000, 00:00", "Meeting 0000-00-00_00-00-00", "Meeting 00_00_00_00_00_00"]
+
+priv fn like(title: str, pattern: str) -> bool {
+    if title.len() != pattern.len() || !title.starts_with("Meeting ") { return false }
+    for i in 8..title.len() {
+        let (c, p) = (title.byte(i), pattern.byte(i))
+        let fits = if p == '0' { c >= '0' && c <= '9' } else if p == 'a' { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' } else { c == p }
+        if !fits { return false }
+    }
+    true
+}

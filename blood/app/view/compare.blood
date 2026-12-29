@@ -15,11 +15,14 @@ priv fn changes(s: meetily.app.State, c: meetily.app.Changes, mut v: ui.View<mee
     v.row("orders", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
         v.text_box("about", if c.before.changed.is_empty() && c.now.changed.is_empty() { "Both transcripts have the same words." } else { "Words that only one of them has are marked." }, .Fill, .Hug, faint)
         ui.kit.button(mut v, "swap", "Bring the old one back", ui.kit.ButtonStyle {}, look, meetily.app.Msg.File(.Swap))
-        if s.open is .Some(o) && o.meeting.folder_path.is_some() { ui.kit.button(mut v, "again", "Transcribe again", ui.kit.ButtonStyle { disabled: s.desk.now.work.is_some() }, look, meetily.app.Msg.Ask(.Again)) }
+        if s.open is .Some(o) && o.meeting.folder_path.is_some() {
+            ui.kit.button(mut v, "again", "Transcribe again", ui.kit.ButtonStyle { disabled: s.desk.now.work.is_some() }, look, meetily.app.Msg.Ask(.Again))
+            trim_button(s, .Md, mut v)
+        }
         ui.kit.button(mut v, "done", "Done", ui.kit.ButtonStyle { kind: .Primary }, look, meetily.app.Msg.File(.Compare))
     }
     ui.kit.divider_h(mut v, "under", look)
-    let width = (v.vw - 257.0) / 2.0
+    let width = (v.vw - s.side()) / 2.0
     let light = look is .Light
     v.scroll("both", ui.Box { h: .Fill }) { mut v =>
         v.row("sides", ui.Box { pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>

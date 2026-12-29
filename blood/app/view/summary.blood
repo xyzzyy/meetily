@@ -1,22 +1,24 @@
 /// Draws the summary of a meeting, and the choice of who writes it.
 namespace meetily.view
 
-priv fn summary(s: meetily.app.State, o: meetily.app.Open, mut v: ui.View<meetily.app.Msg>) {
+/// The summary, which is `width` wide.
+priv fn summary(s: meetily.app.State, o: meetily.app.Open, width: f32, mut v: ui.View<meetily.app.Msg>) {
     let look = s.look()
     let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(colors(look).muted) })
     let progress = s.writer.progress(o.meeting.id)
-    v.col("report", ui.Box { h: .Fill }) { mut v =>
+    v.col("report", ui.Box { w: .Fixed(width), h: .Fill }) { mut v =>
         if s.editing is .Some(e) {
-            v.row("orders", toolbar_box(v.vw)) { mut v =>
+            v.row("orders", toolbar_box(width, false)) { mut v =>
                 v.text_box("by", "Written in Markdown", .Fill, .Fixed(18.0), faint)
                 ui.kit.button(mut v, "discard", "Cancel", ui.kit.ButtonStyle { size: .Sm }, look, meetily.app.Msg.Report(.Discard))
                 ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: !e.changed() }, look, meetily.app.Msg.Report(.Save))
             }
             ui.kit.divider_h(mut v, "under", look)
-            editor(look, e.editor, (v.vw - 258.0) / 2.0, mut v)
+            format(s, e.editor, width, mut v)
+            editor(look, e.editor, width, mut v)
             return
         }
-        v.row("orders", toolbar_box(v.vw)) { mut v =>
+        v.row("orders", toolbar_box(width, false)) { mut v =>
             if progress is .Some(p) {
                 v.text_box("step", meetily.view.step(p), .Fill, .Fixed(18.0), faint)
                 ui.kit.button(mut v, "stop", "Stop", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, look, meetily.app.Msg.Summary(.Stop))
@@ -31,9 +33,14 @@ priv fn summary(s: meetily.app.State, o: meetily.app.Open, mut v: ui.View<meetil
             }
         }
         ui.kit.divider_h(mut v, "under", look)
-        v.scroll("summary", ui.Box { h: .Fill, pad: ui.Insets.all(20.0) }) { mut v =>
-            if progress is .Some(p) && !p.text.is_empty() { markdown(look, mut v, read_markdown(p.text)) }
-            else if !o.report.is_empty() { markdown(look, mut v, o.report) }
+        let pad = beside_line(ui.Insets.all(20.0), false)
+        v.scroll("summary", ui.Box { h: .Fill, pad }) { mut v =>
+            let page = Page { look, italic: s.italic }
+            if progress is .Some(p) && !p.text.is_empty() { markdown(page, width - pad.left - pad.right, mut v, read_markdown(p.text)) }
+            else if !o.report.is_empty() {
+                if !o.by.is_empty() { v.text_box("by", "Written by ${o.by}", .Fill, .Hug, faint) }
+                markdown(page, width - pad.left - pad.right, mut v, o.report)
+            }
             else if progress.is_none() { v.text("none", "No summary", faint) }
         }
     }
@@ -70,6 +77,7 @@ priv fn summary_dialog(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
         done(look, mut v)
     }
     ui.kit.dialog(mut v, "writer", shown && s.writer.page is .Provider, "Written by", look, meetily.app.Msg.Summary(.Page(.Overview))) { mut v => provider(s, body, mut v) }
+    ui.kit.dialog(mut v, "fallback", shown && s.writer.page is .Fallback, "If that fails", look, meetily.app.Msg.Summary(.Page(.Overview))) { mut v => fallback(s, body, mut v) }
     ui.kit.dialog(mut v, "templates", shown && s.writer.page is .Template, "Template", look, meetily.app.Msg.Summary(.Page(.Overview))) { mut v =>
         report_templates(look, s.writer, body, mut v)
         back(look, mut v)
@@ -87,6 +95,7 @@ priv fn summary_dialog(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
 priv fn summary_page(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
     let look = s.look()
     choice(look, mut v, "model", "Written by", s.writer.model_title(), .Provider, words)
+    choice(look, mut v, "fallback", "If that fails", s.writer.fallback_title(), .Fallback, words)
     choice(look, mut v, "template", "Template", s.writer.template_name(), .Template, words)
     choice(look, mut v, "language", "Language", language_label(MEETING_LANGUAGE, s.writer.language), .Language, words)
     switch(mut v, "automatic", "Summarize every recording", s.writer.automatic, meetily.app.Msg.Summary(.Automatic), look)
@@ -141,20 +150,53 @@ priv fn back(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>) {
 priv fn provider(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
     let look = s.look()
     let p = s.writer.provider()
-    v.scroll("page", ui.Box { h: .Fixed(460.0), gap: 12.0 }) { mut v =>
+    v.scroll("page", ui.Box { h: .Fixed((v.vh - 160.0).min(460.0)), gap: 12.0 }) { mut v =>
         if !s.problem.is_empty() { ui.kit.callout(mut v, "problem", .Danger, "", s.problem, look) }
         v.col("providers", ui.Box { gap: 4.0 }) { mut v =>
-            for known in meetily.summarize.PROVIDERS { ui.kit.radio_row(mut v, known.1, known.2, known.0 == p, meetily.app.Msg.Summary(.Provider(known.0)), look) }
+            for known in meetily.summarize.PROVIDERS { ui.kit.radio_row(mut v, known.1, provider_label(known.0), known.0 == p, meetily.app.Msg.Summary(.Provider(known.0)), look) }
         }
         v.text_box("where", match p {
             .Local => "The model runs on this computer. What was said stays here."
             .Ollama => "Ollama gets the transcript. It runs on this computer, unless you enter another address."
-            _ => "The transcript of each meeting you summarize is sent to ${if p is .Custom { "this service" } else { p.name() }}."
+            .Custom => "For LM Studio and anything else that answers like OpenAI. It gets the transcript of each meeting you summarize."
+            _ => "The transcript of each meeting you summarize is sent to ${p.name()}."
         }, .Fill, .Hug, words)
-        if p is .Local { for m in meetily.summarize.library("").models { model(look, s.writer.now.shelf, .Summary, !s.writer.now.writing.is_empty(), m, mut v) } }
+        if p is .Local { for m in meetily.summarize.library("").models { model(look, s.writer.now.shelf, .Summary, !s.writer.now.writing.is_empty(), m, meetily.app.writer_tags(m.id, s.memory_kb), mut v) } }
         else { service(look, s.writer, p, words, mut v) }
     }
     back(look, mut v)
+}
+
+priv fn provider_label(p: meetily.summarize.Provider) -> str { if p is .Custom { "LM Studio or another service" } else { p.name() } }
+
+/// Who writes a summary when the one in use can't.
+priv fn fallback(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let w = s.writer
+    v.scroll("page", ui.Box { h: .Fixed((v.vh - 160.0).min(460.0)), gap: 12.0 }) { mut v =>
+        if !s.problem.is_empty() { ui.kit.callout(mut v, "problem", .Danger, "", s.problem, look) }
+        v.text_box("about", if w.ready() { "Who writes a summary when ${w.model_title()} can't?" } else { "Who writes a summary when your first choice can't?" }, .Fill, .Hug, words)
+        v.col("providers", ui.Box { gap: 4.0 }) { mut v =>
+            ui.kit.radio_row(mut v, "nobody", "Nobody", w.fallback.is_empty(), meetily.app.Msg.Summary(.Fallback(.None)), look)
+            for known in meetily.summarize.PROVIDERS { ui.kit.radio_row(mut v, known.1, provider_label(known.0), known.1 == w.fallback, meetily.app.Msg.Summary(.Fallback(.Some(known.0))), look) }
+        }
+        if !w.fallback.is_empty() { fallback_model(s, meetily.summarize.provider(w.fallback), words, mut v) }
+    }
+    back(look, mut v)
+}
+
+priv fn fallback_model(s: meetily.app.State, p: meetily.summarize.Provider, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let w = s.writer
+    v.text("model_label", "Model", words)
+    if p is .Local {
+        if w.now.shelf.installed.is_empty() { v.text_box("none", "There is no model on this computer yet. Download one under “Written by”.", .Fill, .Hug, words) }
+        for m in meetily.summarize.library("").models { if w.now.shelf.installed.contains(m.id) { ui.kit.radio_row(mut v, m.id, m.name, m.id == w.fallback_model, meetily.app.Msg.Summary(.FallbackModel(m.id.clone())), look) } }
+        return
+    }
+    field(mut v, "name", "Its name", w.spare, look) { move c => meetily.app.Msg.Summary(.Type(.Fallback, move c)) }
+    if !w.reachable(p) { v.text_box("missing", "Its key or address is missing. Enter that under “Written by”.", .Fill, .Hug, words) }
+    if p.is_remote() { v.text_box("where", "The transcript is sent to ${if p is .Custom { "that service" } else { p.name() }} then.", .Fill, .Hug, words) }
 }
 
 /// How to reach a provider that isn't part of the app.
@@ -163,6 +205,7 @@ priv fn service(look: ui.tokens.Theme, w: meetily.app.Writer, p: meetily.summari
         v.text("address_label", "Address", words)
         field(mut v, "address", if p is .Ollama { "http://localhost:11434" } else { "https://example.com/v1" }, w.address, look) { move c => meetily.app.Msg.Summary(.Type(.Address, move c)) }
     }
+    if p is .Custom { v.row("studio", ui.Box {}) { mut v => ui.kit.button(mut v, "use", "Use LM Studio", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Summary(.LmStudio)) } }
     if !(p is .Ollama) {
         v.text("key_label", "API key", words)
         v.row("keys", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -191,7 +234,13 @@ priv fn service(look: ui.tokens.Theme, w: meetily.app.Writer, p: meetily.summari
         }
     }
     if p is .Ollama { small_model(look, w, words, mut v) }
-    for name in w.found { ui.kit.radio_row(mut v, name, name, name == w.settings.model, meetily.app.Msg.Summary(.Pick(name.clone())), look) }
+    for name in w.found {
+        if !(p is .Ollama) { ui.kit.radio_row(mut v, name, name, name == w.settings.model, meetily.app.Msg.Summary(.Pick(name.clone())), look); continue }
+        v.row(name, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("pick", ui.Box {}) { mut v => ui.kit.radio_row(mut v, "use", name, name == w.settings.model, meetily.app.Msg.Summary(.Pick(name.clone())), look) }
+            ui.kit.button(mut v, "delete", "Delete", ui.kit.ButtonStyle { size: .Sm, disabled: w.searching || !w.now.writing.is_empty() }, look, meetily.app.Msg.Summary(.DeleteOllama(name.clone())))
+        }
+    }
 }
 
 /// A field that may stay empty, for a number that the service uses.

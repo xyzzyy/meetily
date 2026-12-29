@@ -1,0 +1,307 @@
+/// Words that don't all look alike: bold, italic, code and links in one paragraph. Blood's text has
+/// one style each, so the lines are broken here, and every stretch of a line is a text of its own.
+namespace meetily.view
+
+/// Words, how some of them look, and the times in the meeting that they mention. The times aren't
+/// in `text` anymore.
+@derive(Eq)
+pub struct Said { pub text: str, pub times: Vec<Time> = [], pub marks: Vec<Mark> = [] }
+
+@derive(Eq)
+pub struct Time { pub label: str, pub at: u64 }
+
+@derive(Copy, Eq)
+pub enum Look { Bold, Italic, Code, Link }
+
+/// How the bytes from `from` to before `to` look. `address` is where a link leads.
+@derive(Eq)
+pub struct Mark { pub from: u64, pub to: u64, pub look: Look, pub address: str = "" }
+
+/// A stretch of a text that looks the same all over.
+@derive(Eq)
+pub struct Run { pub from: u64, pub to: u64, pub bold: bool = false, pub italic: bool = false, pub code: bool = false, pub address: str = "" }
+
+/// The part of a run that is on one line, and the room after it.
+@derive(Eq)
+pub struct Stretch { pub from: u64, pub to: u64, pub run: u64, pub gap: f32 = 0.0 }
+
+/// Takes the times out of a text, like `[12:05]` and `[12:05-13:10]`. Port of
+/// `lib/transcript-reference-plugin.ts`, which makes links of them.
+pub fn said(text: str, marks: Vec<Mark> = []) -> Said {
+    let out = ""
+    let times: Vec<Time> = []
+    // Where each byte of `text` is in `out`.
+    let places = std.Vec.filled<u64>(text.len() + 1, 0)
+    let i: u64 = 0
+    while i < text.len() {
+        places[i] = out.len()
+        if text.byte(i) == '[' && time_range(text, i + 1) is .Some((at, end)) {
+            times.push(Time { label: text[i + 1..end - 1].clone(), at })
+            // The space before it goes too, or a list of times would leave its commas and spaces.
+            while out.ends_with(" ") || (times.len() > 1 && out.ends_with(",")) { out = "${out[0..out.len() - 1]}" }
+            for n in 0..i { if places[n] > out.len() { places[n] = out.len() } }
+            for n in i..end { places[n] = out.len() }
+            i = end
+            continue
+        }
+        let next = i + std.text.decode_char(text, i).len
+        for n in i..next { places[n] = out.len() }
+        out.push(text[i..next])
+        i = next
+    }
+    places[text.len()] = out.len()
+    let words = out.trim()
+    let left = out.len() - std.text.trim_start(out).len()
+    let kept: Vec<Mark> = []
+    for m in marks {
+        // What was before a time may have lost its end.
+        let from = std.num.min(std.num.max(places[m.from], left) - left, words.len())
+        let to = std.num.min(std.num.max(places[m.to], left) - left, words.len())
+        if from < to { kept.push(Mark { from, to, ..m.clone() }) }
+    }
+    Said { text: words, times: move times, marks: move kept }
+}
+
+/// The first of the times at `from`, in seconds, and the byte after the closing bracket.
+pub fn time_range(text: str, from: u64) -> Option<(u64, u64)> {
+    let (start, i) = time(text, from)?
+    let at = blanks(text, i)
+    for dash in ["-", "–", "—"] {
+        if text[at..text.len()].starts_with(dash) {
+            let (_, end) = time(text, blanks(text, at + dash.len()))?
+            return if end < text.len() && text.byte(end) == ']' { .Some((start, end + 1)) } else { .None }
+        }
+    }
+    if i < text.len() && text.byte(i) == ']' { .Some((start, i + 1)) } else { .None }
+}
+
+priv fn blanks(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text.byte(i) == ' ' { i += 1 }
+    i
+}
+
+/// Reads `MM:SS`, with up to 4 digits for the minutes.
+priv fn time(text: str, from: u64) -> Option<(u64, u64)> {
+    let i = from
+    let minutes: u64 = 0
+    while i < text.len() && digit(text.byte(i)) is .Some(d) { minutes = minutes * 10 + d; i += 1; if i - from > 4 { return .None } }
+    if i == from || i + 3 > text.len() || text.byte(i) != ':' { return .None }
+    let (a, b) = (digit(text.byte(i + 1))?, digit(text.byte(i + 2))?)
+    .Some((minutes * 60 + a * 10 + b, i + 3))
+}
+
+priv fn digit(b: u8) -> Option<u64> { if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) } else { .None } }
+
+/// The address of a page that a summary may lead to, or nothing. A model writes these, so only pages on
+/// the web are let through, and nothing that the program which opens them could take for more than that.
+pub fn web_address(link: str) -> Option<str> {
+    let start = std.text.lower(link)
+    let host: u64 = if start.starts_with("https://") { 8 } else if start.starts_with("http://") { 7 } else { return .None }
+    if link.len() == host || link.len() > LONGEST_ADDRESS { return .None }
+    if link.byte(host) == '/' || link.byte(host) == '?' || link.byte(host) == '#' { return .None }
+    for i in 0..link.len() {
+        let b = link.byte(i)
+        if b <= 32 || b == 127 || b == '"' || b == '<' || b == '>' || b == '\\' || b == '`' { return .None }
+    }
+    .Some(link.clone())
+}
+
+priv const LONGEST_ADDRESS: u64 = 2000
+
+/// Divides a text where its look changes.
+pub fn runs(s: Said) -> Vec<Run> {
+    let cuts: Vec<u64> = [0, s.text.len()]
+    for m in s.marks { cuts.push(m.from); cuts.push(m.to) }
+    cuts.sort()
+    let out: Vec<Run> = []
+    for i in 1..cuts.len() {
+        if cuts[i - 1] == cuts[i] { continue }
+        let run = Run { from: cuts[i - 1], to: cuts[i] }
+        for m in s.marks {
+            if m.from > run.from || m.to < run.to { continue }
+            match m.look { .Bold => run.bold = true, .Italic => run.italic = true, .Code => run.code = true, .Link => run.address = m.address.clone() }
+        }
+        out.push(move run)
+    }
+    out
+}
+
+/// Breaks a text into lines that fit a width. `measure` gives the width of some words in a run, and
+/// `edge` is the room that code needs on both sides together.
+pub fn flow(text: str, runs: Vec<Run>, width: f32, edge: f32, measure: |str, u64| -> f32) -> Vec<Vec<Stretch>> {
+    let lines: Vec<Vec<Stretch>> = []
+    let line: Vec<Stretch> = []
+    let (at, left): (u64, f32) = (0, 0.0)
+    while at < text.len() {
+        if text.byte(at) == '\n' {
+            lines.push(std.mem.replace(mut line, []))
+            left = 0.0
+            at += 1
+            continue
+        }
+        let end = word_end(text, at)
+        let parts = parts_of(runs, at, end)
+        let widths: Vec<f32> = []
+        let all: f32 = 0.0
+        for p in parts {
+            let w = measure(text[p.from..p.to].clone(), p.run) + if runs[p.run].code && !goes_on(line, p.run) { edge } else { 0.0 }
+            widths.push(w)
+            all += w
+        }
+        if left + all > width && !line.is_empty() {
+            lines.push(std.mem.replace(mut line, []))
+            left = 0.0
+        }
+        if all <= width {
+            for i in 0..parts.len() { put(mut line, parts[i]) }
+            left += all
+        } else {
+            // Not even a line of its own is enough.
+            for p in parts {
+                let c = p.from
+                while c < p.to {
+                    let next = std.num.min(ui.next_utf8_cluster(text, c, text.len()), p.to)
+                    let w = measure(text[c..next].clone(), p.run)
+                    let more = if runs[p.run].code && !goes_on(line, p.run) { edge } else { 0.0 }
+                    if left + w + more > width && !line.is_empty() {
+                        lines.push(std.mem.replace(mut line, []))
+                        left = if runs[p.run].code { edge } else { 0.0 }
+                    } else { left += more }
+                    put(mut line, Stretch { from: c, to: next, run: p.run })
+                    left += w
+                    c = next
+                }
+            }
+        }
+        at = end
+        while at < text.len() && text.byte(at) == ' ' { at += 1 }
+        if at > end && !line.is_empty() {
+            let last = line.len() - 1
+            line[last].gap = measure(text[end..at].clone(), parts_of(runs, end, end + 1)[0].run)
+            left += line[last].gap
+        }
+    }
+    if !line.is_empty() { lines.push(move line) }
+    lines
+}
+
+priv fn goes_on(line: Vec<Stretch>, run: u64) -> bool { !line.is_empty() && line[line.len() - 1].run == run }
+
+/// Adds to a line. What looks like the last stretch becomes a part of it.
+priv fn put(mut line: Vec<Stretch>, s: Stretch) {
+    if goes_on(line, s.run) {
+        let last = line.len() - 1
+        line[last].to = s.to
+        line[last].gap = 0.0
+    } else if s.from < s.to { line.push(s.clone()) }
+}
+
+priv fn parts_of(runs: Vec<Run>, from: u64, to: u64) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    for i in 0..runs.len() { if runs[i].from < to && runs[i].to > from { out.push(Stretch { from: std.num.max(from, runs[i].from), to: std.num.min(to, runs[i].to), run: i }) } }
+    out
+}
+
+/// Where the next line may start: at a space, or after a character of a language that has none.
+priv fn word_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text.byte(i) != ' ' && text.byte(i) != '\n' {
+        let wide = is_wide(std.text.decode_char(text, i).c)
+        i = ui.next_utf8_cluster(text, i, text.len())
+        if wide && (i >= text.len() || !ENDS.contains(text[i..ui.next_utf8_cluster(text, i, text.len())])) { break }
+    }
+    i
+}
+
+priv fn is_wide(c: u32) -> bool { c >= 0x2e80 && c < 0xa000 || c >= 0xac00 && c < 0xd7b0 || c >= 0xf900 && c < 0xfb00 || c >= 0xff00 && c < 0xffa0 }
+
+/// These don't start a line.
+priv const ENDS: str = "、。，．！？：；）」』】》〉・ー"
+
+/// Whether a text has words that are read from right to left. Only the system can put those in order.
+priv fn goes_left(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = std.text.decode_char(text, i)
+        if c.c >= 0x590 && c.c < 0x900 || c.c >= 0xfb1d && c.c < 0xff00 { return true }
+        i += c.len
+    }
+    false
+}
+
+/// How to draw the words of a report: the theme, and whether there is a face for italics.
+@derive(Copy)
+pub struct Page { pub look: ui.tokens.Theme, pub italic: bool = false }
+
+/// The face for italics, once the window has one.
+pub const ITALIC: u8 = ui.FACE_USER
+
+/// The room on each side of code.
+priv const CHIP: f32 = 4.0
+
+priv const WORDS: f32 = 14.0
+
+priv fn run_font(page: Page, r: Run, strong: bool) -> ui.Font {
+    if r.code { return ui.Font.sized(12.5, ui.FACE_MONO) }
+    let bold = strong || r.bold
+    ui.Font.sized(WORDS, if r.italic && !bold { if page.italic { ITALIC } else { ui.FACE_REGULAR } } else if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+}
+
+/// Links are blue, because red is for what can go wrong.
+priv fn link_ink(look: ui.tokens.Theme) -> ui.Color { ui.Color.from_rgb(if look is .Light { 0x215da5u32 } else { 0x93baedu32 }, 1.0) }
+
+/// Draws words in as many lines as they need. `strong` ones are bold anyway.
+priv fn words_drawn(page: Page, s: Said, width: f32, strong: bool, mut v: ui.View<meetily.app.Msg>) {
+    let t = colors(page.look)
+    if s.marks.is_empty() || goes_left(s.text) {
+        v.text_box("t", s.text, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(WORDS, if strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(t.text) }))
+        return
+    }
+    let all = runs(s)
+    // A stretch can be a little wider than its words one by one.
+    let lines = flow(s.text, all, width - 4.0, 2.0 * CHIP) { words, run => v.measure_text(words, run_font(page, all[run], strong)) }
+    v.col("t", ui.Box {}) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { align: .Baseline }) { mut v =>
+                for n in 0..lines[i].len() {
+                    let part = lines[i][n]
+                    stretch(page, "s$n", all[part.run], s.text[part.from..part.to].clone(), strong, mut v)
+                    if part.gap > 0.0 { v.spacer("g$n", .Fixed(part.gap), .Fixed(1.0)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn stretch(page: Page, key: str, r: Run, words: str, strong: bool, mut v: ui.View<meetily.app.Msg>) {
+    let t = colors(page.look)
+    let font = run_font(page, r, strong)
+    let link = !r.address.is_empty()
+    // Without a face for them, italics are paler instead.
+    let ink = if link { link_ink(page.look) } else if r.italic && !r.bold && !strong && !page.italic { t.muted } else { t.text }
+    if !link && !r.code { return v.text(key, words, v.style(ui.Style { font, color: .Some(ink) })) }
+    let box = v.style(ui.Style { pad: ui.Insets.xy(if r.code { CHIP } else { 0.0 }, 0.0), radius: 4.0, bg: if r.code { .Some(t.border) } else { .None } })
+    v.col(key, ui.Box { w: .Hug, style: box }) { mut v =>
+        if !link { return v.text("t", words, v.style(ui.Style { font, color: .Some(ink) })) }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(if r.code { CHIP } else { 0.0 }, -2.0, v.measure_text(words, font), 1.0), fill: ink.with_alpha(0.6), pin_y: .End })
+        let id = v.scope_id().child("t")
+        v.button_styled("t", words, v.style(ui.Style { font, color: .Some(ink), hover_color: .Some(t.text), pad: ui.Insets.zero(), radius: 3.0, bg: .Some(ui.Color.clear()), focus_for: id }), meetily.app.Msg.Browse(r.address.clone()))
+    }
+}
+
+/// The times are buttons that show what was said then.
+priv fn words_and_times(page: Page, s: Said, width: f32, strong: bool, mut v: ui.View<meetily.app.Msg>) {
+    if !s.text.is_empty() || s.times.is_empty() { words_drawn(page, s, width, strong, mut v) }
+    let i: u64 = 0
+    while i < s.times.len() {
+        v.row_ix(i, ui.Box { gap: 4.0 }) { mut v =>
+            for n in i..std.num.min(i + TIMES_IN_ROW, s.times.len()) {
+                ui.kit.button(mut v, "time$n", s.times[n].label, ui.kit.ButtonStyle { size: .Sm }, page.look, meetily.app.Msg.Jump(s.times[n].at))
+            }
+        }
+        i += TIMES_IN_ROW
+    }
+}
+
+priv const TIMES_IN_ROW: u64 = 3

@@ -286,29 +286,89 @@ static void put(struct connection *c, const AudioBufferList *in, uint32_t frames
     uint32_t ch = c->channels;
     for (uint32_t f = 0; f < frames; f++) {
         float *to = c->ring + ((w + f) % c->ring_frames) * ch;
-        /* Each buffer is a stream with its channels side by side. */
-        float sum = 0, first = 0, second = 0;
+        if (!in) {
+            for (uint32_t k = 0; k < ch; k++) to[k] = 0;
+            continue;
+        }
+        /* Each buffer is a stream with its channels side by side. Only the first two count, as in
+         * `to_mono`: the others of a microphone array can be in anti-phase and cancel the speech. */
+        float first = 0, second = 0;
         uint32_t seen = 0;
-        for (UInt32 b = 0; b < in->mNumberBuffers; b++) {
+        for (UInt32 b = 0; b < in->mNumberBuffers && seen < 2; b++) {
             const AudioBuffer *buffer = &in->mBuffers[b];
             const float *data = buffer->mData;
             uint32_t n = buffer->mNumberChannels;
             if (!data || buffer->mDataByteSize < (f + 1) * n * sizeof(float)) continue;
-            for (uint32_t k = 0; k < n; k++) {
+            for (uint32_t k = 0; k < n && seen < 2; k++) {
                 float v = data[f * n + k];
                 if (seen == 0) first = v;
-                if (seen == 1) second = v;
-                sum += v;
+                else second = v;
                 seen++;
             }
         }
-        if (ch == 1) to[0] = seen ? sum / (float)seen : 0;
+        if (ch == 1) to[0] = seen > 1 ? (first + second) / 2 : first;
         else {
             to[0] = first;
             to[1] = seen > 1 ? second : first;
         }
     }
     atomic_store_explicit(&c->written, w + frames, memory_order_release);
+}
+
+/* Whether a device is connected over Bluetooth, or -1 when Core Audio doesn't say. */
+int32_t meetily_sound_bluetooth(uint64_t handle, const uint8_t *source, size_t source_size) {
+    (void)handle;
+    char uid[512];
+    if (source_size == 0 || source_size >= sizeof uid) return -1;
+    memcpy(uid, source, source_size);
+    uid[source_size] = 0;
+    AudioObjectID device = find(uid);
+    UInt32 transport = kAudioDeviceTransportTypeUnknown;
+    if (device == kAudioObjectUnknown || get(device, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, sizeof transport, &transport)) return -1;
+    if (transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE) return 1;
+    return transport == kAudioDeviceTransportTypeUSB || transport == kAudioDeviceTransportTypeBuiltIn ? 0 : -1;
+}
+
+/* Whether this app may record microphones: 1, or 0 when nobody has been asked yet, or -1. */
+int32_t meetily_sound_mic_permission(void) {
+    switch ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]) {
+    case AVAuthorizationStatusAuthorized: return 1;
+    case AVAuthorizationStatusNotDetermined: return 0;
+    default: return -1;
+    }
+}
+
+/* Asks for the microphone, unless that was decided before, and waits for the answer. macOS answers on a
+ * thread of its own. */
+int32_t meetily_sound_request_mic_permission(void) {
+    @autoreleasepool {
+        dispatch_semaphore_t answered = dispatch_semaphore_create(0);
+        __block int32_t allowed = 0;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL yes) {
+            allowed = yes ? 1 : 0;
+            dispatch_semaphore_signal(answered);
+        }];
+        dispatch_semaphore_wait(answered, DISPATCH_TIME_FOREVER);
+        return allowed;
+    }
+}
+
+/* Whether macOS lets this app make a tap. It has them from 14.2 on. A refusal by the user doesn't show
+ * here: the tap is made all the same, and is silent. Nothing is recorded, so nobody is asked. */
+int32_t meetily_sound_system_audio_permission(void) {
+    if (@available(macOS 14.2, *)) {
+        @autoreleasepool {
+            CATapDescription *about = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
+            about.name = @"Meetily system audio";
+            about.privateTap = YES;
+            about.muteBehavior = CATapUnmuted;
+            AudioObjectID tap = kAudioObjectUnknown;
+            if (AudioHardwareCreateProcessTap(about, &tap) || tap == kAudioObjectUnknown) return 0;
+            AudioHardwareDestroyProcessTap(tap);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static OSStatus arrive(AudioObjectID device, const AudioTimeStamp *now, const AudioBufferList *in, const AudioTimeStamp *in_time, AudioBufferList *out, const AudioTimeStamp *out_time, void *data) {

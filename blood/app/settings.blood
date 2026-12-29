@@ -21,6 +21,10 @@ pub struct Choices {
     pub again: str = ""
     /// Whether that happens after every recording.
     pub again_always: bool = false
+    /// Where recordings go, or empty for the usual folder.
+    pub folder: str = ""
+    /// Take steady background noise out of the microphone.
+    pub quiet: bool = false
 }
 
 pub enum Choice {
@@ -36,7 +40,45 @@ pub enum Choice {
     Devices
     /// Show where the recordings are.
     Folder
+    /// Pick another folder for them, or go back to the usual one.
+    ChangeFolder
+    UsualFolder
+    Quiet
+    /// Stop warning about the Bluetooth speakers that are in use.
+    Bluetooth
+    /// Look what macOS allows, and have it ask for the microphone if it hasn't.
+    Allow
+    /// Refresh macOS permission status without prompting for the microphone.
+    CheckPermissions
+    /// Open a page of the privacy settings of macOS.
+    Privacy(str)
 }
+
+/// The folder that recordings go to.
+pub fn State.place(s: State) -> str { if s.choices.folder.is_empty() { s.recordings.clone() } else { s.choices.folder.clone() } }
+
+/// The folders that may have recordings: the usual one, and `chosen` if it is another one.
+pub fn places(usual: str, chosen: str) -> Vec<str> { if chosen.is_empty() || same_place(usual, chosen) { [usual.clone()] } else { [usual.clone(), chosen.clone()] } }
+
+/// Whether two paths are the same, however they are written.
+priv fn same_place(a: str, b: str) -> bool { plain_path(a) == plain_path(b) }
+
+priv fn plain_path(path: str) -> str {
+    let out = if std.os.windows() { path.replace("\\", "/") } else { path.clone() }
+    while out.len() > 1 && out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    // Both have file systems that don't care about case.
+    if std.os.windows() || std.os.macos() { std.text.lower(out) } else { out }
+}
+
+/// Keeps where recordings go from now on.
+priv fn use_folder(mut s: State, path: str) needs { sql.Db } fails { sql.Error } {
+    let chosen = if same_place(path, s.recordings) { "" } else { path.clone() }
+    meetily.store.prefer(RECORDINGS, chosen)?
+    s.choices.folder = chosen
+}
+
+/// The name of that choice in the database.
+pub const RECORDINGS: str = "recordings folder"
 
 /// How the window looks now.
 pub fn State.look(s: State) -> ui.tokens.Theme {
@@ -57,13 +99,15 @@ priv fn recall() -> Choices needs { sql.Db } fails { sql.Error } {
         speakers: device(meetily.store.preference("speakers")?)
         again: meetily.store.preference("second model")?
         again_always: meetily.store.preference("second model always")? == "yes"
+        folder: meetily.store.preference(RECORDINGS)?
+        quiet: meetily.store.preference("noise suppression")? == "yes"
     }
     let theme = meetily.store.preference("theme")?
     for t in THEMES { if t.1 == theme { c.theme = t.0 } }
     c
 }
 
-priv fn choose(mut s: State, move c: Choice) needs { meetily.record.Recording, sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+priv fn choose(mut s: State, move c: Choice) needs { System, meetily.record.Recording, sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
     match move c {
         .Theme(theme) => {
             for t in THEMES { if t.0 == theme { meetily.store.prefer("theme", t.1)? } }
@@ -86,7 +130,17 @@ priv fn choose(mut s: State, move c: Choice) needs { meetily.record.Recording, s
         }
         .AgainAlways => s.choices.again_always = turn_over("second model always", s.choices.again_always)?
         .Devices => meetily.record.Recording.order(.Devices)
-        .Folder => s.problem = show_folder(s.recordings)
+        .Folder => s.problem = show_folder(s.place())
+        .ChangeFolder => ask_system(mut s, .Folder)
+        .UsualFolder => use_folder(mut s, s.recordings)?
+        .Quiet => s.choices.quiet = turn_over("noise suppression", s.choices.quiet)?
+        .Bluetooth => s.warned = s.live.bluetooth_output.clone()
+        .Allow => {
+            s.allowed = System.allowed()
+            if s.allowed.microphone == 0 { ask_system(mut s, .Microphone) }
+        }
+        .CheckPermissions => s.allowed = System.allowed()
+        .Privacy(pane) => if !System.privacy(pane) { s.problem = "Couldn't open the System Settings. The switch is in Privacy & Security." }
     }
 }
 

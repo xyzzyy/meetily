@@ -1,0 +1,284 @@
+/// Chooses what the engine hears when a recording gets a new transcript: the microphone and the
+/// system on their own or the whole recording, in pieces that are long enough to have context.
+/// Port of the inputs in `audio/enhancement.rs` and of `EnhancementInputPolicy` in `audio/common.rs`.
+namespace meetily.files
+
+/// Samples from `start` to before `end`.
+@derive(Copy, Eq)
+pub struct Stretch { pub start: u64, pub end: u64 }
+
+priv fn Stretch.length(s: Stretch) -> u64 { s.end - s.start }
+
+/// What the engine hears at once: a stretch of one source, with where someone speaks in it.
+@derive(Eq)
+pub struct Cut { pub track: u64, pub whole: Stretch, pub parts: Vec<Stretch> }
+
+/// Loudness is kept for every 10 ms, as the mean square, so that a long recording fits in memory.
+priv const TICK: u64 = 160
+priv const TICKS: u64 = 100
+
+/// How loud the sound is, tick by tick.
+pub struct Loudness { priv squares: Vec<f32> = [], priv sum: f32 = 0.0, priv count: u64 = 0 }
+
+pub fn Loudness.push(mut l: Loudness, samples: [f32]) {
+    for x in samples {
+        l.sum = l.sum + x * x
+        l.count = l.count + 1
+        if l.count == TICK {
+            l.squares.push(l.sum / TICK.to_f32())
+            l.sum = 0.0
+            l.count = 0
+        }
+    }
+}
+
+/// The level from one tick to before another, as a root mean square. 0 where there is no sound.
+priv fn Loudness.level(l: Loudness, from: u64, to: u64) -> f64 {
+    let end = std.num.min(to, l.squares.len())
+    if from >= end { return 0.0 }
+    let sum = 0.0
+    for i in from..end { sum = sum + l.squares[i].to_f64() }
+    std.f64.sqrt(sum / (end - from).to_f64())
+}
+
+/// How far sound may lag behind on its way from the loudspeakers into the file, either way: 500 ms.
+priv const LAG: u64 = TICKS / 2
+
+/// Whether the loudness of both goes up and down together, as when one is an echo of the other.
+/// Port of `correlated_envelopes`.
+priv fn follows(a: Loudness, b: Loudness, from: u64, to: u64, likeness: f64) -> bool {
+    let end = std.num.min(to, std.num.min(a.squares.len(), b.squares.len()))
+    if from >= end { return false }
+    let mine: Vec<f64> = []
+    let other: Vec<f64> = []
+    for i in from..end {
+        mine.push(std.f64.sqrt(a.squares[i].to_f64()))
+        other.push(std.f64.sqrt(b.squares[i].to_f64()))
+    }
+    for lag in 0..2 * LAG + 1 {
+        let skip_mine = if lag > LAG { lag - LAG } else { 0 }
+        let skip_other = if lag < LAG { LAG - lag } else { 0 }
+        let skipped = std.num.max(skip_mine, skip_other)
+        if mine.len() < skipped + TICKS { continue }
+        let count = mine.len() - skipped
+        let (x, y, xx, yy, xy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        for i in 0..count {
+            let u = mine[skip_mine + i]
+            let v = other[skip_other + i]
+            x = x + u
+            y = y + v
+            xx = xx + u * u
+            yy = yy + v * v
+            xy = xy + u * v
+        }
+        let n = count.to_f64()
+        let spread = (xx - x * x / n) * (yy - y * y / n)
+        if spread > 1.0e-20 && (xy - x * y / n) / std.f64.sqrt(spread) >= likeness { return true }
+    }
+    false
+}
+
+/// Below this the system plays nothing: -60 dB.
+priv const PLAYING: f64 = 0.001
+/// What is ten times quieter than the other source can be a faint echo.
+priv const FAINT: f64 = 0.1
+
+/// Whether the microphone picks up the loudspeakers so well that it has their speech too. It looks at
+/// six seconds at a time while the system plays something. The microphone may hold answers as well, so
+/// the whole recording is then written down once, instead of each source. Port of `use_mixed_capture`.
+pub fn loud_pickup(microphone: Loudness, system: Loudness) -> bool {
+    let from: u64 = 0
+    while from < microphone.squares.len() {
+        let to = std.num.min(from + 6 * TICKS, microphone.squares.len())
+        let played = system.level(from, to)
+        if to <= system.squares.len() && to - from >= TICKS && played >= PLAYING && microphone.level(from, to) > played * FAINT && follows(microphone, system, from, to, 0.9) { return true }
+        from = to
+    }
+    false
+}
+
+/// Whether what one source has here is only a weak echo of the other: ten times quieter, and either
+/// far below how loud this source usually is, or very quiet and in step with the other one. Quiet
+/// speech on its own is neither. Port of `weak_cross_track_pickup`.
+priv fn weak_pickup(at: Stretch, own: Loudness, other: Loudness, usual: f64) -> bool {
+    let (from, to) = (at.start / TICK, (at.end + TICK - 1) / TICK)
+    let level = own.level(from, to)
+    if level <= 0.0 || other.level(from, to) < level * 10.0 { return false }
+    if level < usual * 0.15 { return true }
+    level < 0.01 && to - from >= TICKS && follows(own, other, from, to, 0.65)
+}
+
+/// The middle one of the levels of a source's speech.
+priv fn usual_level(speech: Vec<Cut>, l: Loudness) -> f64 {
+    let levels = speech.map({ c => l.level(c.whole.start / TICK, (c.whole.end + TICK - 1) / TICK) })
+    levels.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    if levels.is_empty() { 0.0 } else { levels[levels.len() / 2] }
+}
+
+/// A piece shorter than this gets what is said next as context: 8 s. Joining more made models skip
+/// whole clauses in the tests of the Rust app.
+priv const CONTEXT: u64 = 8 * meetily.speech.RATE
+/// The longest pause that a piece may have in it: 4 s.
+priv const LONG_PAUSE: u64 = 4 * meetily.speech.RATE
+
+/// The most that a model hears at once. Whisper listens to 30 s at a time. Parakeet and Nemotron give
+/// good times for a whole minute.
+pub fn longest_for(model: str) -> u64 {
+    match meetily.transcribe.family(model) { .Parakeet | .Nemotron => 60 * meetily.speech.RATE, _ => 30 * meetily.speech.RATE }
+}
+
+/// The speech in pieces of up to `longest` samples. A short piece goes on with the next one, unless
+/// there is a long pause between them. Speech that touches is one utterance, however long.
+/// Port of `speech_context`.
+pub fn joined(speech: Vec<Stretch>, longest: u64, track: u64 = 0) -> Vec<Cut> {
+    let out: Vec<Cut> = []
+    for s in speech {
+        let last = out.len()
+        if last > 0 {
+            let before = out[last - 1].whole
+            let near = s.start <= before.end || before.length() < CONTEXT && s.start - before.end <= LONG_PAUSE
+            if near && s.end - before.start <= longest {
+                out[last - 1].whole.end = std.num.max(before.end, s.end)
+                out[last - 1].parts.push(s)
+                continue
+            }
+        }
+        out.push(Cut { track, whole: s, parts: [s] })
+    }
+    out
+}
+
+/// The speech with nothing longer than `longest`, cut at the quietest tick of the back half.
+priv fn bounded(speech: Vec<Stretch>, l: Loudness, longest: u64) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    for s in speech {
+        let start = s.start
+        while s.end - start > longest {
+            let (from, to) = ((start + longest / 2) / TICK + 1, (start + longest) / TICK)
+            let best = to
+            for i in from..std.num.min(to, l.squares.len()) { if best == to || l.squares[i] < l.squares[best] { best = i } }
+            out.push(Stretch { start, end: best * TICK })
+            start = best * TICK
+        }
+        out.push(Stretch { start, end: s.end })
+    }
+    out
+}
+
+/// Where someone speaks in a file, and how loud it is.
+pub struct Scan { pub speech: Vec<Stretch>, pub loudness: Loudness }
+
+/// Reads a whole file.
+priv fn scan(path: str, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Scan needs { meetily.speech.Silero, std.sys.Fs, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let sound = Sound.open(path)?
+    let listener = meetily.speech.FileListener.new()
+    let speech: Vec<Stretch> = []
+    let loudness = Loudness {}
+    loop {
+        if !wanted(desk) { sound.abort(); fail meetily.local.Cancelled {} }
+        let samples = try { sound.read()? } catch { meetily.local.Problem { why } => { sound.abort(); fail meetily.local.Problem { why } } }
+        let last = samples.is_empty()
+        loudness.push(samples)
+        for piece in if last { listener.finish() } else { listener.push(move samples) } { speech.push(Stretch { start: piece.start, end: piece.start + piece.samples.len() }) }
+        if last { break }
+    }
+    // A file with a damaged end still has everything before it.
+    if !sound.close() && loudness.squares.is_empty() { fail meetily.local.Problem { why: "Couldn't read the file. It may be damaged." } }
+    Scan { speech, loudness }
+}
+
+/// The same with a value for a failure.
+priv fn scanned(path: str, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> std.Result<Scan, Stopped> needs { meetily.speech.Silero, std.sys.Fs, std.sys.Process } {
+    try { .Ok(scan(path, desk)?) } catch {
+        meetily.local.Problem { why } => .Err(.Failed(why))
+        meetily.local.Cancelled {} => .Err(.GivenUp)
+    }
+}
+
+/// The pieces of two sources of one recording, in order, without the weak echo of one in the other.
+pub fn separate(microphone: Scan, system: Scan, longest: u64) -> Vec<Cut> {
+    let out = without_echo(microphone, system, longest, 0)
+    out.append_move(without_echo(system, microphone, longest, 1))
+    out.sort_by { a, b => if a.whole.start != b.whole.start { a.whole.start.cmp(b.whole.start) } else { a.track.cmp(b.track) } }
+    out
+}
+
+priv fn without_echo(own: Scan, other: Scan, longest: u64, track: u64) -> Vec<Cut> {
+    let all = joined(bounded(own.speech, own.loudness, longest), longest, track)
+    let usual = usual_level(all, own.loudness)
+    let kept: Vec<Stretch> = []
+    for c in all { if !weak_pickup(c.whole, own.loudness, other.loudness, usual) { kept.append_cloned(c.parts) } }
+    joined(kept, longest, track)
+}
+
+/// What the engine gets to hear of a recording.
+pub struct Plan { pub sources: Vec<Source>, pub cuts: Vec<Cut> }
+
+/// Listens to the sources of a recording, or to all of it at `audio` when they aren't there or the
+/// microphone has the speech of both.
+priv fn plan(sources: Vec<Source>, audio: str, model: str, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Plan needs { meetily.speech.Silero, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    let longest = longest_for(model)
+    if sources.len() == 2 {
+        let (microphone, system) = scope {
+            let other = fork { scanned(sources[1].path, desk) }
+            let one = scanned(sources[0].path, desk)
+            (move one, other.join_ok())
+        }
+        let (microphone, system) = (kept(move microphone)?, kept(move system)?)
+        if !loud_pickup(microphone.loudness, system.loudness) { return Plan { sources: sources.clone(), cuts: separate(microphone, system, longest) } }
+    }
+    let whole = scan(audio, desk)?
+    Plan { sources: [Source { kind: MIXED, path: audio.clone() }], cuts: joined(bounded(whole.speech, whole.loudness, longest), longest) }
+}
+
+/// A file that is read from its start to its end, a stretch at a time.
+linear struct Reel { priv sound: Sound, priv waiting: Vec<f32> = [], priv at: u64 = 0 }
+
+priv fn Reel.open(path: str) -> Reel needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Problem } { Reel { sound: Sound.open(path)? } }
+
+/// The samples of a stretch that doesn't begin before the last one.
+priv fn Reel.take(mut r: Reel, s: Stretch) -> Vec<f32> fails { meetily.local.Problem } {
+    while r.at + r.waiting.len() < s.end {
+        if s.start > r.at { r.forget(s.start) }
+        let more = r.sound.read()?
+        if more.is_empty() { break }
+        r.waiting.append_move(move more)
+    }
+    r.forget(s.start)
+    let from = std.num.max(s.start, r.at) - r.at
+    if from >= r.waiting.len() { return [] }
+    r.waiting[from..std.num.min(s.end - r.at, r.waiting.len())].to_vec()
+}
+
+priv fn Reel.forget(mut r: Reel, until: u64) {
+    if until <= r.at { return }
+    let gone = std.num.min(until - r.at, r.waiting.len())
+    r.waiting.drop_front(gone)
+    r.at = r.at + gone
+}
+
+priv fn Reel.close(move r: Reel) needs { std.sys.Process } {
+    let Reel { sound, .. } = move r
+    sound.abort()
+}
+
+/// Reads the pieces of a plan until nobody wants more.
+priv fn read_cuts(plan: Plan, found: std.sync.Channel<Found>) needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Problem } {
+    defer found.close()
+    let reels = Vec.new_linear<Reel>()
+    let result = try send_cuts(plan, mut reels, found)
+    reels.drain_with { move r => r.close() }
+    result?
+}
+
+priv fn send_cuts(plan: Plan, mut reels: Vec<Reel>, found: std.sync.Channel<Found>) needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Problem } {
+    for s in plan.sources { reels.push_linear(Reel.open(s.path)?) }
+    for c in plan.cuts {
+        if !(found.send(.Upto(seconds_at(c.whole.start))) is .Ok(_)) { return }
+        let samples = reels[c.track].take(c.whole)?
+        let kind = plan.sources[c.track].kind
+        let from: meetily.speech.From = if kind == MICROPHONE { .Microphone } else if kind == SYSTEM { .System } else { .Anywhere }
+        let piece = Piece { track: c.track, speech: meetily.speech.Speech { start: c.whole.start, samples: move samples, from }, parts: c.parts.clone() }
+        if !(found.send(.Piece(move piece)) is .Ok(_)) { return }
+    }
+}

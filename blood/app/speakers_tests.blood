@@ -12,7 +12,7 @@ fn spoken_line(text: str, from: f64, to: f64, speaker: str) -> meetily.store.Lin
 }
 
 /// A recording in `folder` of two people whom nobody has named, with the model for telling them apart.
-fn with_speakers(folder: str) -> State needs { sql.sqlite.Sqlite, std.sys.Fs, meetily.desktop.Desktop, Clipboard, meetily.record.Recording, meetily.files.Files, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Process, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+fn with_speakers(folder: str) -> State needs { sql.sqlite.Sqlite, std.sys.Fs, meetily.desktop.Desktop, System, Clipboard, meetily.record.Recording, meetily.files.Files, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Process, std.sys.Random } fails { sql.Error, std.sys.IoError } {
     std.sys.Fs.write(std.path.join(folder, "audio.mp4"), std.bytes.of_str("sound"))?
     let s = sample()?
     meetily.store.save(meetily.store.NewMeeting {
@@ -31,10 +31,17 @@ fn heard_from(person: str, prints: Vec<Vec<f32>>, seconds: f64) -> meetily.files
     meetily.files.Status { heard: [meetily.files.Heard { meeting: "c", person: person.clone(), prints: prints.clone(), seconds }] }
 }
 
+/// Who says each line, by id. A remembered voice is called Ann.
+fn refined(meeting: str, who: [str]) -> meetily.files.Status {
+    let speakers: Vec<meetily.speech.Speaker> = []
+    for id in who { speakers.push(meetily.speech.Speaker { id: id.clone(), name: if id.is_empty() { "" } else if id.starts_with("speaker-") { "Speaker ${id[8..id.len()]}" } else { "Ann" }, sure: 0.9 }) }
+    meetily.files.Status { refined: [meetily.files.Refined { meeting: meeting.clone(), speakers }] }
+}
+
 fn names(s: State) -> Vec<str> { if s.open is .Some(o) { o.lines.map({ l => l.name.clone() }) } else { [] } }
 
 test "naming a speaker teaches their voice, and later meetings know them" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-voices")?)
         defer { let _ = try std.sys.Fs.remove_tree(folder) }
         let s = with_speakers(folder)?
@@ -60,10 +67,13 @@ test "naming a speaker teaches their voice, and later meetings know them" {
         assert s.cast.voices.len() == 1 && s.notice.contains("Bo") && names(s)[1] == "Bo"
         // Listening again finds Ann by her voice.
         on(mut s, .Person(.Identify))
-        assert ReadScript.file_orders().ends_with("listen c  4;")
-        ReadScript.finish(heard_from("", [sounds(5), sounds(3), sounds(5), []], 0.0))
+        assert s.ask is .Sure
+        on(mut s, .Sure)
+        assert ReadScript.file_orders().ends_with("refine c 4 wespeaker;") && s.ask is .Nothing && s.desk.doing is .Refine
+        ReadScript.finish(refined("c", ["speaker-1", s.cast.voices[0].id.clone(), "speaker-1", ""]))
         on(mut s, .Tick)
-        assert s.problem == "" && names(s) == ["Speaker 1", "Ann", "Speaker 1", "Speaker 1"]
+        assert s.problem == "" && names(s) == ["Speaker 1", "Ann", "Speaker 1", ""]
+        assert meetily.store.transcript("c")?.all({ l => l.speaker.is_empty() || l.finalized && !l.checked })
         // A voice can get another name and be forgotten.
         let voice = s.cast.voices[0].id.clone()
         on(mut s, .Person(.Voice(voice.clone())))
@@ -78,7 +88,7 @@ test "naming a speaker teaches their voice, and later meetings know them" {
 }
 
 test "lines are corrected and people joined" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-voices")?)
         defer { let _ = try std.sys.Fs.remove_tree(folder) }
         let s = with_speakers(folder)?
@@ -117,7 +127,7 @@ test "lines are corrected and people joined" {
 }
 
 test "listening again divides the lines, and keeps the names that the user gave" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-voices")?)
         defer { let _ = try std.sys.Fs.remove_tree(folder) }
         let s = with_speakers(folder)?
@@ -143,16 +153,19 @@ test "listening again divides the lines, and keeps the names that the user gave"
         on(mut s, .Open("c"))
         on(mut s, .File(.Again))
         assert ReadScript.file_orders().ends_with("hold;again c $folder divide;")
-        // Without a model for transcription only the names can change.
+        // Without a model for transcription only the names can change, after asking about confirmed ones.
         ReadScript.finish(meetily.files.Status {})
+        s.desk.now = meetily.files.Files.news()
         s.speech.shelf.model = ""
         on(mut s, .Person(.Identify))
-        assert ReadScript.file_orders().ends_with("listen c  4;")
+        assert s.ask is .Sure
+        on(mut s, .Sure)
+        assert ReadScript.file_orders().ends_with("hold;refine c 4 wespeaker;")
     }
 }
 
 test "a recording shows who speaks" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         on(mut s, .Record)
         Script.report(meetily.record.Status { phase: .Recording, lines: talkers() })
@@ -173,4 +186,138 @@ fn talkers() -> Vec<meetily.speech.Line> {
         meetily.speech.Line { text: "Right, yes.", start: 744.6, end: 745.8, by: meetily.speech.several() }
         meetily.speech.Line { text: "And next month?", start: 746.0, end: 747.2, by: one }
     ]
+}
+
+test "what the user said about speakers is only replaced after a question" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-app")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let s = with_speakers(folder)?
+        meetily.store.assign("c", [1], "speaker-1", "")?
+        on(mut s, .Open("c"))
+        on(mut s, .Ask(.People))
+        on(mut s, .Person(.Identify))
+        assert s.ask is .Sure && s.question().0 == "Replace manual speaker edits?" && ReadScript.file_orders() == ""
+        on(mut s, .Ask(.Nothing))
+        assert s.ask is .People && s.sure.is_none() && ReadScript.file_orders() == ""
+        on(mut s, .Person(.Identify))
+        on(mut s, .Sure)
+        assert s.ask is .Nothing && ReadScript.file_orders() == "refine c 4 wespeaker;"
+        ReadScript.finish(refined("c", ["speaker-1", "speaker-2", "speaker-2", "speaker-2"]))
+        on(mut s, .Tick)
+        assert names(s) == ["Speaker 1", "Speaker 2", "Speaker 2", "Speaker 2"] && !meetily.store.has_manual_speaker_edits("c")?
+        // What somebody says while the app listens counts for more than what it finds.
+        on(mut s, .Person(.Identify))
+        meetily.store.assign("c", [0], "speaker-2", "")?
+        s.desk.overwrite = ""
+        ReadScript.finish(refined("c", ["speaker-1", "speaker-1", "speaker-1", "speaker-1"]))
+        on(mut s, .Tick)
+        assert s.notice.contains("stays as it is") && meetily.store.transcript("c")?[0].speaker == "speaker-2"
+        // An answer about another transcript is no use.
+        on(mut s, .Person(.Identify))
+        on(mut s, .Sure)
+        ReadScript.finish(refined("c", ["speaker-1"]))
+        on(mut s, .Tick)
+        assert s.problem.contains("has changed meanwhile") && meetily.store.transcript("c")?[0].speaker == "speaker-2"
+    }
+}
+
+test "a voice of an earlier version has a name but isn't recognized" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let s = sample()?
+        meetily.store.learn("voice-old", "Ann", "a", "speaker-1", sounds(1), 20.0)?
+        meetily.store.learn("voice-new", "Bo", "a", "speaker-2", sounds(2), 20.0)?
+        let _ = sql.exec("UPDATE voices SET version = ? WHERE id = 'voice-old'", [sql.text(meetily.store.LEGACY_VOICE_VERSION)])?
+        s = start("", "/recordings")
+        assert s.cast.voices.len() == 2 && s.known().map({ k => k.name.clone() }) == ["Bo"]
+        // It can still be renamed and forgotten.
+        on(mut s, .Person(.Voice("voice-old")))
+        assert s.voice() is .Some(v) && !v.compatible
+        s.cast.name.set("Anna")
+        on(mut s, .Person(.RenameVoice))
+        assert s.problem == "" && s.cast.voices[0].name == "Anna" && s.known().len() == 1
+        on(mut s, .Person(.Voice("voice-old")))
+        on(mut s, .Person(.ForgetVoice))
+        assert s.cast.voices.len() == 1
+    }
+}
+
+test "after a recording its speakers are found before it is summarized" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-app")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        std.sys.Fs.write(std.path.join(folder, "audio.mp4"), std.bytes.of_str("sound"))?
+        PenScript.tell(with_model())
+        let s = sample()?
+        s.cast.program = "/app/speakers"
+        on(mut s, .Person(.Get))
+        on(mut s, .Tick)
+        on(mut s, .Summary(.Automatic))
+        assert s.refines()
+        Script.report(heard(folder))
+        on(mut s, .Tick)
+        let id = s.open_id() ?? ""
+        assert ReadScript.file_orders() == "refine $id 1 wespeaker;" && PenScript.requests().is_empty()
+        ReadScript.finish(refined(id, ["speaker-1"]))
+        on(mut s, .Tick)
+        // The analysis settles who it was, so the summary may say so.
+        assert PenScript.requests().len() == 1 && PenScript.requests()[0].lines[0].text == "Speaker 1: Hello" && !s.desk.busy()
+        // With a new transcript, the speakers come with that.
+        on(mut s, .Choose(.AgainAlways))
+        Script.report(heard(folder))
+        on(mut s, .Tick)
+        let id = s.open_id() ?? ""
+        assert ReadScript.file_orders().ends_with("again $id $folder anew;")
+        let ann = meetily.speech.Speaker { id: "speaker-1", name: "Speaker 1", sure: 0.9 }
+        ReadScript.finish(meetily.files.Status { rewritten: [meetily.files.Rewritten { meeting: id.clone(), folder: folder.clone(), lines: [meetily.speech.Line { text: "Hello all", start: 0.0, end: 1.0, by: ann }] }] })
+        on(mut s, .Tick)
+        assert !ReadScript.file_orders().contains("refine $id") && PenScript.requests().len() == 2 && PenScript.requests()[1].lines[0].text == "Speaker 1: Hello all"
+        // When that fails, the speakers of the old one are found after all.
+        Script.report(heard(folder))
+        on(mut s, .Tick)
+        let id = s.open_id() ?? ""
+        ReadScript.finish(meetily.files.Status { problem: "No sound." })
+        on(mut s, .Tick)
+        assert s.problem == "No sound." && ReadScript.file_orders().ends_with("refine $id 1 wespeaker;") && PenScript.requests().len() == 2
+        // Whoever can't wait writes it now, and gets it once.
+        on(mut s, .Summary(.Write))
+        ReadScript.finish(refined(id, ["speaker-1"]))
+        on(mut s, .Tick)
+        assert PenScript.requests().len() == 3
+        // Not without the program, or when the user doesn't want it.
+        on(mut s, .Person(.Refine))
+        assert !s.refines() && start("", "/recordings").cast.refine == false
+        on(mut s, .Person(.Refine))
+        s.cast.program = ""
+        assert !s.refines()
+    }
+}
+
+test "a guess about a speaker stays out of the summary" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-app")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        PenScript.tell(with_model())
+        let s = with_speakers(folder)?
+        meetily.store.assign("c", [2], "speaker-2", "")?
+        on(mut s, .Open("c"))
+        on(mut s, .Summary(.Write))
+        assert PenScript.requests()[0].lines.map({ l => l.text.clone() }) == ["Good morning", "Hi", "Speaker 2: Shall we", "Yes"]
+    }
+}
+
+test "a speaker model is used once it is ready" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let s = sample()?
+        assert s.cast.model == "wespeaker" && finder("nonsense") == "wespeaker"
+        s.cast.ready = ["wespeaker"]
+        on(mut s, .Person(.Model("nemotronInt8")))
+        assert ReadScript.file_orders() == "prepare nemotronInt8;" && s.cast.model == "wespeaker" && s.desk.doing is .Prepare && s.waits()
+        ReadScript.finish(meetily.files.Status { prepared: "nemotronInt8" })
+        on(mut s, .Tick)
+        assert s.cast.model == "nemotronInt8" && s.cast.ready.contains("nemotronInt8") && start("", "/recordings").cast.model == "nemotronInt8"
+        on(mut s, .Person(.Model("wespeaker")))
+        assert s.cast.model == "wespeaker" && ReadScript.file_orders() == "prepare nemotronInt8;"
+        assert s.ear("").speaker_model == "wespeaker"
+    }
 }

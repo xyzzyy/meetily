@@ -44,6 +44,9 @@ pub struct Access {
     pub top_p: Option<f64> = .None
 }
 
+/// Where LM Studio listens unless it is told otherwise. It answers like OpenAI does, so it is used as `.Custom`.
+pub const LM_STUDIO_ADDRESS: str = "http://localhost:1234/v1"
+
 /// The most that Claude may write, which it needs to be told.
 priv const CLAUDE_MAX_TOKENS: u64 = 16000
 
@@ -102,17 +105,48 @@ priv fn Access.question(a: Access, system: str, user: str, context: u64) -> (str
 pub const REPLY: u64 = 4096
 
 /// The model's reply. `heard` gets it as far as it is, over and over, and returns false to stop.
+/// Trouble that usually passes gets two more tries. Then `heard` starts again with nothing.
 pub fn ask(a: Access, system: str, user: str, context: u64, heard: |str| -> bool) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    ask_patiently(a, system, user, context, WAITS, heard)?
+}
+
+/// How long to wait before each new try, in ns.
+priv const WAITS: [u64; 2] = [2_000_000_000, 5_000_000_000]
+
+/// A question that has taken this long gets no new try, because one can take half an hour.
+priv const PATIENCE: u64 = 300_000_000_000
+
+priv fn ask_patiently(a: Access, system: str, user: str, context: u64, waits: [u64], heard: |str| -> bool) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
     let (url, body) = a.question(system, user, context)
-    let reply = Reply { provider: a.provider }
-    fetch(a, url, body) { piece =>
-        reply.take(piece)
-        heard(reply.text)
-    }?
-    reply.finish()
-    if !reply.problem.is_empty() { fail meetily.local.Problem { why: "${a.provider.name()} stopped: ${reply.problem}" } }
-    if reply.cut { fail meetily.local.Problem { why: "The reply was too long for the model. Try another model or a shorter template." } }
-    reply.text
+    let began = std.sys.Clock.now()
+    let tries: u64 = 0
+    loop {
+        let reply = Reply { provider: a.provider }
+        let trouble: Option<Trouble> = try {
+            send(a, "", url, body) { piece =>
+                reply.take(piece)
+                heard(reply.text)
+            }?
+            .None
+        } catch {
+            Refused { trouble } => .Some(trouble)
+            meetily.local.Cancelled {} => fail meetily.local.Cancelled {}
+        }
+        if trouble is .Some(t) {
+            if !t.passes() || tries >= waits.len() || std.sys.Clock.now() - began > PATIENCE { fail meetily.local.Problem { why: t.says(a.provider.name()) } }
+            let from = std.sys.Clock.now()
+            while std.sys.Clock.now() - from < waits[tries] {
+                if !heard("") { fail meetily.local.Cancelled {} }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            tries = tries + 1
+            continue
+        }
+        reply.finish()
+        if !reply.problem.is_empty() { fail meetily.local.Problem { why: "${a.provider.name()} stopped: ${a.harmless(reply.problem)}" } }
+        if reply.cut { fail meetily.local.Problem { why: "The reply was too long for the model. Try another model or a shorter template." } }
+        return reply.text
+    }
 }
 
 /// Whether the service answers in a way that we understand. Port of `api_test_custom_openai_connection`.
@@ -122,7 +156,7 @@ pub fn check(a: Access) needs { std.sys.Env, std.sys.Clock, std.sys.Process } fa
     let reply = Reply { provider: a.provider }
     fetch(small, url, body) { piece => reply.take(piece); true }?
     reply.finish()
-    if !reply.problem.is_empty() { fail meetily.local.Problem { why: "The service says: ${reply.problem}" } }
+    if !reply.problem.is_empty() { fail meetily.local.Problem { why: "The service says: ${a.harmless(reply.problem)}" } }
     if !reply.known { fail meetily.local.Problem { why: "There is something at this address, but it doesn't answer like OpenAI does." } }
 }
 
@@ -152,7 +186,15 @@ pub fn pull(a: Access, watch: |u64, u64| -> bool) needs { std.sys.Env, std.sys.C
         }
         watch(done, total)
     }?
-    if !problem.is_empty() { fail meetily.local.Problem { why: "Ollama couldn't download ${a.model}: $problem" } }
+    if !problem.is_empty() { fail meetily.local.Problem { why: "Ollama couldn't download ${a.model}: ${a.harmless(problem)}" } }
+}
+
+/// Has Ollama delete a model.
+pub fn delete_ollama_model(a: Access) needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    try { send(a, "DELETE", "${a.base()}/api/delete", "{\"name\":${std.json.encode(a.model)}}") { _ => true }? } catch {
+        Refused { trouble } => fail meetily.local.Problem { why: trouble.says(a.provider.name()) }
+        meetily.local.Cancelled {} => fail meetily.local.Cancelled {}
+    }
 }
 
 @derive(std.Json)
@@ -240,7 +282,11 @@ fn Reply.finish(mut r: Reply) {
     let line = std.sys.decode_utf8_lossy(bytes)
     let json: view str = if line.starts_with("data:") { line[5..line.len()].trim() } else { line.trim() }
     if !json.starts_with("{") { return }
-    let .Ok(p) = try std.json.decode<Part>(json) else { return }
+    let .Ok(p) = try std.json.decode<Part>(json) else {
+        // Ollama only says what went wrong, without anything around it.
+        if (try std.json.decode<Pulled>(json)) is .Ok(p) && p.error is .Some(why) { r.problem = why.clone() }
+        return
+    }
     if p.error is .Some(e) { r.problem = e.message.clone() }
     if p.content is .Some(text) { r.text.push(text) }
     if p.message is .Some(m) && m.content is .Some(text) { r.text.push(text) }
@@ -286,20 +332,29 @@ exec 3<&0
 printf 'header = "%s"\n' "$pass" | curl "$@"
 "#
 
-/// Sends `body`, or only asks when it is empty. `take` gets the answer piece by piece and returns
-/// false to stop.
+/// Like `send`, for whoever only needs to know what to tell the user.
+priv fn fetch(a: Access, url: str, body: str, take: |[u8]| -> bool) needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    try { send(a, "", url, body) { piece => take(piece) }? } catch {
+        Refused { trouble } => fail meetily.local.Problem { why: trouble.says(a.provider.name()) }
+        meetily.local.Cancelled {} => fail meetily.local.Cancelled {}
+    }
+}
+
+/// Sends `body`, or only asks when it is empty. `method` is for when that isn't enough. `take` gets
+/// the answer piece by piece and returns false to stop.
 ///
 /// This runs `curl`, because Blood's own TLS isn't audited yet.
-priv fn fetch(a: Access, url: str, body: str, take: |[u8]| -> bool) needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
-    if a.base().is_empty() { fail meetily.local.Problem { why: "Enter the address of the service first." } }
+priv fn send(a: Access, method: str, url: str, body: str, take: |[u8]| -> bool) needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { Refused, meetily.local.Cancelled } {
+    if a.base().is_empty() { fail Refused { trouble: .NoAddress } }
     let words: Vec<str> = if std.os.windows() { [meetily.local.system_tool("curl")] } else { ["sh", "-c", CURL, "sh"] }
     words.append_move([
         "--url", url.clone(), "--config", "-", "--silent", "--show-error", "--no-buffer", "--fail", "--connect-timeout", "20", "--max-time", "1800"
         "--header", "Content-Type: application/json", "--header", "anthropic-version: 2023-06-01"
     ])
+    if !method.is_empty() { words.append_move(["--request", method.clone()]) }
     if !body.is_empty() && !std.os.windows() { words.append_move(["--data-binary", "@/dev/fd/3"]) }
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
-    let curl = try { std.sys.spawn_io(std.sys.argv_command(words), options)? } catch { e => fail meetily.local.Problem { why: "Couldn't start curl, which talks to ${a.provider.name()}. Is it installed? $e" } }
+    let curl = try { std.sys.spawn_io(std.sys.argv_command(words), options)? } catch { _ => fail Refused { trouble: .NoCurl } }
     // A line break or a quote would let a key add its own settings.
     let pass = a.pass().replace("\\", "").replace("\"", "").replace("\n", "").replace("\r", "")
     let _ = try curl.write_all(if std.os.windows() { "header = \"$pass\"\n${in_config(body)}" } else { "$pass\n$body" })
@@ -314,8 +369,9 @@ priv fn fetch(a: Access, url: str, body: str, take: |[u8]| -> bool) needs { std.
         }
         if !more { break }
     }
-    let done = try { curl.close()? } catch { e => fail meetily.local.Problem { why: "${a.provider.name()} didn't answer: $e" } }
-    if !(done.status is .Code { code: 0 }) { fail meetily.local.Problem { why: refusal(a.provider.name(), done.stderr.trim()) } }
+    let done = try { curl.close()? } catch { _ => fail Refused { trouble: .Other } }
+    let code: i32 = if done.status is .Code { code } { code.to_i32() } else { -1 }
+    if code != 0 { fail Refused { trouble: refusal(code, done.stderr) } }
 }
 
 /// The question as lines of a settings file for curl, which glues them together again. A line may be
@@ -335,20 +391,104 @@ fn in_config(body: str) -> str {
 
 priv const LINE: u64 = 1 << 16
 
-/// What an error of curl means to the user.
-fn refusal(who: str, said: str) -> str {
-    let meaning = [
-        ("error: 400", "$who can't use this request. Check the model in the settings.")
-        ("error: 401", "$who refused the API key. Check it in the settings.")
-        ("error: 403", "$who refused the API key. Check it in the settings.")
-        ("error: 404", "$who doesn't know this model or address.")
-        ("error: 413", "This meeting is too long for $who.")
-        ("error: 429", "$who says you've reached a limit. Try again later, or check your plan.")
-        ("error: 5", "$who has trouble right now. Try again later.")
-        ("timed out", "$who took too long to answer. Try again.")
-        ("Failed to connect", "Couldn't reach $who. Is it running?")
-        ("Could not resolve", "Couldn't reach $who. Are you online?")
-    ]
-    for m in meaning { if said.contains(m.0) { return m.1.clone() } }
-    "$who didn't answer: $said"
+/// Why there is no answer. What curl and the service said isn't in it, because that can repeat the
+/// key, and an address with a password.
+@derive(Copy, Eq)
+enum Trouble { NoAddress, NoCurl, Request, Key, Missing, TooLong, Limit, Server, Slow, Unreachable, Offline, Insecure, Broken, Other }
+
+@derive(Copy)
+struct Refused { trouble: Trouble }
+
+/// Whether it may be gone in a moment.
+fn Trouble.passes(t: Trouble) -> bool { t is .Limit || t is .Server || t is .Slow || t is .Broken }
+
+/// What it means to the user of the service `who`.
+fn Trouble.says(t: Trouble, who: str) -> str {
+    match t {
+        .NoAddress => "Enter the address of the service first."
+        .NoCurl => "Couldn't start curl, which talks to $who. Is it installed?"
+        .Request => "$who can't use this request. Check the model in the settings."
+        .Key => "$who refused the API key. Check it in the settings."
+        .Missing => "$who doesn't know this model or address."
+        .TooLong => "This meeting is too long for $who."
+        .Limit => "$who says you've reached a limit. Try again later, or check your plan."
+        .Server => "$who has trouble right now. Try again later."
+        .Slow => "$who took too long to answer. Try again."
+        .Unreachable => "Couldn't reach $who. Is it running?"
+        .Offline => "Couldn't reach $who. Are you online?"
+        .Insecure => "Couldn't connect to $who securely. Check the address in the settings."
+        .Broken => "The connection to $who broke off. Try again."
+        .Other => "$who didn't answer. Check your connection and settings."
+    }
+}
+
+/// What curl's exit code means. `said` is only read for the status that a service refused with.
+fn refusal(code: i32, said: str) -> Trouble {
+    match code {
+        5 | 6 => .Offline
+        7 => .Unreachable
+        28 => .Slow
+        35 | 51 | 53 | 54 | 58 | 59 | 60 | 66 | 77 | 80 | 82 | 83 | 90 | 91 => .Insecure
+        // An answer that is empty, incomplete or reset.
+        16 | 18 | 52 | 55 | 56 | 92 => .Broken
+        22 => {
+            let status = after(said, "returned error: ")
+            if status.starts_with("5") { return .Server }
+            for known in [("400", Trouble.Request), ("401", Trouble.Key), ("403", Trouble.Key), ("404", Trouble.Missing), ("408", Trouble.Slow), ("413", Trouble.TooLong), ("422", Trouble.Request), ("429", Trouble.Limit)] {
+                if status.starts_with(known.0) { return known.1 }
+            }
+            .Other
+        }
+        _ => .Other
+    }
+}
+
+/// What follows the first `mark` in `text`, or nothing.
+fn after(text: str, mark: str) -> str {
+    let at = try { text.find(mark)? + mark.len() } catch { std.NotFound { .. } => return "" }
+    text[at..text.len()].clone()
+}
+
+/// What a service said about a problem, short and without what could be secret: the key, what is in
+/// the address, and anything else that looks like either.
+fn Access.harmless(a: Access, said: str) -> str {
+    let text = said.clone()
+    for secret in a.secrets() { text = text.replace(secret, "…") }
+    let words: Vec<str> = []
+    let length: u64 = 0
+    for word in text.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
+        if word.is_empty() { continue }
+        let kept = if looks_secret(word) && (a.model.is_empty() || !word.contains(a.model)) { "…" } else { word.clone() }
+        if length + kept.len() > MOST_SAID {
+            words.push("…")
+            break
+        }
+        length = length + kept.len() + 1
+        words.push(kept)
+    }
+    std.text.join(words, " ")
+}
+
+/// The longest text of a service that is worth showing, in bytes.
+priv const MOST_SAID: u64 = 200
+
+/// The key, and the name, password and parameters in the address. Shorter ones would match anywhere.
+priv fn Access.secrets(a: Access) -> Vec<str> {
+    let place = after(a.address, "://")
+    let user = place[0..place.rfind("@") ?? 0].clone()
+    let found: Vec<str> = []
+    for part in [a.key.trim().clone(), user, after(place, "?").replace("&", ":").replace("=", ":")] {
+        if part.len() >= 4 { found.push(part.clone()) }
+        for piece in part.split(":") { if piece.len() >= 4 { found.push(piece.clone()) } }
+    }
+    found
+}
+
+/// Whether it could be an address, a key or a parameter. Keys are long and have digits in them.
+priv fn looks_secret(word: str) -> bool {
+    for mark in ["://", "@", "=", "sk-", "gsk_"] { if word.contains(mark) { return true } }
+    if word.len() < 20 { return false }
+    let bytes: [u8] = word
+    for b in bytes { if b >= '0' && b <= '9' { return true } }
+    false
 }

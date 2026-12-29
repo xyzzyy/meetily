@@ -87,3 +87,46 @@ test "every turn is its own speaker, unless it is a remembered voice" {
     let none = p.name([])
     assert none.name == "Speaker 3" && none.sure == 0.0
 }
+
+/// Noise that is loud for a third of a second, then a thousand times quieter, then a million times.
+fn fading() -> Vec<f32> {
+    let out: Vec<f32> = []
+    let state: u64 = 1
+    for i in 0..RATE {
+        state = (state * 1664525 + 1013904223) % 4294967296
+        let high = (state >> 16).to_f32()
+        let sample = if high >= 32768.0 { high - 65536.0 } else { high }
+        out.push(sample / 32768.0 * if i < 5333 { 1.0f32 } else if i < 10666 { 0.001f32 } else { 0.000001f32 })
+    }
+    out
+}
+
+test "quiet sound is heard as the network was trained to, on the scale of 16-bit samples" {
+    // From kaldi-native-fbank 1.22.4 with 80 bands, no dither and samples on the scale of 16 bits, less
+    // the average of each band. The same reference as in the Rust app's `diarization/fbank.rs`.
+    let steps: [u64; 5] = [0, 20, 50, 80, 97]
+    let pitches: [u64; 6] = [0, 7, 20, 40, 60, 79]
+    let expected: [[f32; 6]; 5] = [
+        [12.62087, 12.43986, 13.12594, 13.83922, 13.67427, 14.03211]
+        [13.50927, 12.74745, 10.87887, 14.22611, 13.93155, 12.98238]
+        [0.67554, -0.74461, -0.40820, -0.24904, -0.09458, -0.88456]
+        [-12.92466, -15.09246, -12.98428, -14.41079, -13.00979, -14.10608]
+        [-14.78739, -14.43381, -13.21029, -13.21656, -13.48486, -14.63280]
+    ]
+    let sound = Ear.new().hear(fading())
+    assert sound.len() == 98 * PITCHES
+    for t in 0..5 { for p in 0..6 { assert (sound[steps[t] * PITCHES + pitches[p]] - expected[t][p]).abs() < 0.002 } }
+}
+
+test "how loud a voice is recorded doesn't change what is heard" {
+    let loud: Vec<f32> = []
+    let quiet: Vec<f32> = []
+    for x in fading()[0..5000] {
+        loud.push(x)
+        quiet.push(x / 4096.0)
+    }
+    let ear = Ear.new()
+    let a = ear.hear(loud)
+    let b = ear.hear(quiet)
+    for i in 0..a.len() { assert (a[i] - b[i]).abs() < 0.001 }
+}

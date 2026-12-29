@@ -39,7 +39,7 @@ Everything that the build, the tests, the benchmarks and the packages need is in
 
 ## Running
 
-Without a name, the database is `meetily-blood/meetings.sqlite` in `%APPDATA%`, `~/Library/Application Support`, `$XDG_DATA_HOME` or `~/.local/share`. Recordings, models and your own templates are beside it. The first start offers to copy everything from the Rust app, which keeps its own.
+Without a name, the database is `meetily-blood/meetings.sqlite` in `%APPDATA%`, `~/Library/Application Support`, `$XDG_DATA_HOME` or `~/.local/share`. Recordings, models and your own templates are beside it, and so is `logs/meetily.log`, which says what the app did but never what was said. New recordings can go to another folder, which the settings ask for. The first start offers to copy everything from the Rust app, which keeps its own.
 
 The app runs `ffmpeg` to save and read sound, and `curl` and `tar` to download. Windows and macOS come with the last two, and the Mac app has its own FFmpeg. Linux needs PulseAudio or PipeWire, and `zenity` or `kdialog` for choosing files.
 
@@ -47,18 +47,19 @@ On macOS the app asks for the microphone, and for the sound of other apps, which
 
 - **Transcription** runs in [CrispASR](https://github.com/CrispStrobe/CrispASR), the engine that the Rust app has for Cohere. On Windows with a graphics card of 3 GB or more it runs on the card. On macOS it runs on the graphics through Metal. On Linux it uses the processor.
 - **Nemotron 3.5 Transcribe**, on macOS only as in the Rust app, runs in NVIDIA's [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) 0.3.0 through Metal. It downloads the same files as the Rust app: the engine, the shared encoder and one of the two decoders, 15 or 21 GB in all, and needs 24 or 32 GB of memory. It hears at most a minute at a time, cut where it is quiet, as in the Rust app.
-- **Speakers**: with "tell speakers apart" on, an import or a new transcript on macOS first runs the speaker program, which finds who speaks when with FluidAudio's offline diarizer and downloads its models (21 MB) the first time. Every word then goes to the turn that it overlaps most, and lines end where the speaker changes, at pauses and at the ends of sentences. CAM++ gives each speaker a voice print, to find remembered voices. Without the program, as on Windows and Linux, each piece of speech gets its speaker from CAM++ alone. During a recording it is always CAM++.
+- **Speakers**: with "tell speakers apart" on, an import or a new transcript on macOS first runs the speaker program, which finds who speaks when with FluidAudio's offline diarizer and downloads its models (21 MB) the first time. The settings have two Nemotron models and Pyannote's own preset for that as well. A finished recording is refined in the same way, before it is summarized, unless that is turned off. Every word then goes to the turn that it overlaps most, and lines end where the speaker changes, at pauses and at the ends of sentences. CAM++ gives each speaker a voice print, to find remembered voices. Without the program, as on Windows and Linux, each piece of speech gets its speaker from CAM++ alone. During a recording it is always CAM++.
   - A meeting that has speakers already, such as one that was just recorded, is divided again too: by "transcribe again", by the automatic new transcript after a recording, and by "tell speakers apart", which on macOS writes a new transcript when there is a model for transcription. The speakers that CAM++ gave it are replaced. Someone whom you named keeps the name, as the new speaker whose voice is recognized or who talks at the same times, and lines that you corrected stay with whom you gave them to.
   - When the program isn't there or fails, a new transcript keeps the speakers from before by the times at which they spoke. "Tell speakers apart" then goes by CAM++.
-  - FFmpeg first turns the file into a temporary WAV file for the program, so every kind of file that can be imported works.
+  - FFmpeg first turns the file into temporary WAV files for the program, so every kind of file that can be imported works.
 - **Reports** on this computer run in [llama.cpp](https://github.com/ggml-org/llama.cpp), on a graphics card if there is one, and through Metal on macOS. API keys are in the database, unencrypted, as in the Rust app.
 - The Parakeet models are CC-BY-4.0, CAM++ is Apache-2.0, and FUN-ASR has its own model license.
 
+In the window, the button beside the search folds the sidebar away, and the line between the transcript and the summary moves with the mouse or, when it has the keys, with the left and right arrows. A double click puts it back in the middle. The database remembers both. Tab reaches the meetings, the speaker names and the settings too, Escape closes a dialog or ends the picking of lines, and Alt+Enter in the summary's editor shows the line of the transcript for the time that the caret is in or beside, like `[12:05]`. Links in a summary open in the browser, and only `http` and `https` addresses are links.
+
 ## Different from the Rust app
 
-- With Nemotron, speakers come from the speaker program too, not from Nemotron's own turns, and Nemotron's word times aren't checked against a second request.
+- With Nemotron, speakers come from the speaker program too, not from Nemotron's own turns.
 - A word between two turns goes to the nearer one when it is less than a second away, instead of staying without a speaker.
-- The speaker program always uses the WeSpeaker model of FluidAudio. The other models of the Rust app's settings for it aren't there.
 - The recording is encoded in one go, so its sound doesn't fall behind the transcript ([#193](https://github.com/xyzzyy/meetily/issues/193)).
 
 ## Tests with real models

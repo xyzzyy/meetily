@@ -6,8 +6,8 @@ CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT
 CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, transcript TEXT NOT NULL, timestamp TEXT NOT NULL, summary TEXT, action_items TEXT, key_points TEXT, audio_start_time REAL, audio_end_time REAL, duration REAL, speaker TEXT);
 CREATE TABLE summary_processes (meeting_id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT, result TEXT);
 CREATE TABLE settings (id TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, whisperModel TEXT NOT NULL, groqApiKey TEXT, openaiApiKey TEXT, anthropicApiKey TEXT, ollamaApiKey TEXT, openRouterApiKey TEXT, ollamaEndpoint TEXT, customOpenAIConfig TEXT, geminiApiKey TEXT);
-INSERT INTO meetings VALUES ('m1', 'Old one', '2026-01-01T09:00:00Z', '2026-01-01T09:00:00Z', '/old/m1'), ('m2', 'Old two', '2026-01-02T09:00:00Z', '2026-01-02T09:00:00Z', NULL);
-INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time) VALUES ('t2', 'm1', 'Second', 'x', 5.0, 6.0), ('t1', 'm1', 'First', 'x', 1.0, 2.0), ('t3', 'm1', 'Both', 'x', 7.0, 8.0), ('t4', 'm2', 'No times', 'x', NULL, NULL);
+INSERT INTO meetings VALUES ('m1', 'Old one', '2026-01-01T09:00:00Z', '2026-01-01T09:00:00Z', '/old/m1'), ('m2', 'Old two', '2026-01-02T09:00:00Z', '2026-01-02T09:00:00Z', NULL), ('m3', 'Old three', '2026-01-03T09:00:00Z', '2026-01-03T09:00:00Z', NULL);
+INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time) VALUES ('t2', 'm1', 'Second', 'x', 5.0, 6.0), ('t1', 'm1', 'First', 'x', 1.0, 2.0), ('t3', 'm1', 'Both', 'x', 7.0, 8.0), ('t4', 'm2', 'No times', 'x', NULL, NULL), ('t5', 'm3', 'Guessed', 'x', 0.0, 1.0), ('t6', 'm3', 'Said so', 'x', 1.0, 2.0), ('t7', 'm3', 'Unsure', 'x', 2.0, 3.0);
 INSERT INTO summary_processes VALUES ('m1', 'completed', 'x', 'x', NULL, '{"markdown":"Hi"}'), ('m2', 'failed', 'x', 'x', 'no', NULL);
 INSERT INTO settings (id, provider, model, whisperModel, anthropicApiKey) VALUES ('1', 'claude', 'some-model', 'large-v3', 'not-a-key');
 "#
@@ -17,9 +17,9 @@ CREATE TABLE transcript_speakers (transcript_id TEXT PRIMARY KEY NOT NULL, meeti
 CREATE TABLE meeting_speaker_colors (meeting_id TEXT NOT NULL, speaker_id TEXT NOT NULL, color TEXT NOT NULL, PRIMARY KEY (meeting_id, speaker_id));
 CREATE TABLE speaker_profiles (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, embedding BLOB NOT NULL, model_version TEXT NOT NULL, speech_seconds REAL NOT NULL DEFAULT 0, created_at DATETIME NOT NULL DEFAULT 'x');
 CREATE TABLE speaker_profile_samples (profile_id TEXT NOT NULL, meeting_id TEXT NOT NULL, speaker_id TEXT NOT NULL, embedding BLOB, speech_seconds REAL NOT NULL, created_at DATETIME NOT NULL DEFAULT 'x', PRIMARY KEY (profile_id, meeting_id, speaker_id));
-INSERT INTO transcript_speakers VALUES ('t1', 'm1', 's1', 'Ann', 'p1', 0, 'final', 'manual', 0.9, 1), ('t2', 'm1', 's2', 'Speaker 2', NULL, 0, 'final', 'wespeaker', 0.7, 1), ('t3', 'm1', NULL, 'Multiple speakers', NULL, 1, 'final', 'wespeaker', NULL, 1), ('t4', 'm2', 's1', 'Hidden', NULL, 0, 'final', 'wespeaker', 0.7, 0);
+INSERT INTO transcript_speakers VALUES ('t1', 'm1', 's1', 'Ann', 'p1', 0, 'final', 'manual', 0.9, 1), ('t2', 'm1', 's2', 'Speaker 2', NULL, 0, 'final', 'wespeaker', 0.7, 1), ('t3', 'm1', NULL, 'Multiple speakers', NULL, 1, 'final', 'wespeaker', NULL, 1), ('t4', 'm2', 's1', 'Hidden', NULL, 0, 'final', 'wespeaker', 0.7, 0), ('t5', 'm3', 's1', 'Guess', NULL, 0, 'provisional', 'live_source_wespeaker', 0.7, 1), ('t6', 'm3', 's2', 'Di', NULL, 0, 'provisional', 'manual', 0.7, 1), ('t7', 'm3', 's3', 'Unsure', NULL, 0, 'needs_review', 'wespeaker', 0.7, 1);
 INSERT INTO meeting_speaker_colors VALUES ('m1', 's2', '#2563eb');
-INSERT INTO speaker_profiles VALUES ('p1', 'Ann', zeroblob(2048), 'wespeaker-campp-voxceleb-2023', 30.0, 'x'), ('p2', 'Bo', zeroblob(2048), 'wespeaker-campp-voxceleb-2023', 12.0, 'x'), ('p3', 'Cy', zeroblob(2048), 'something else', 12.0, 'x');
+INSERT INTO speaker_profiles VALUES ('p1', 'Ann', zeroblob(2048), 'wespeaker-campp-voxceleb-2023', 30.0, 'x'), ('p2', 'Bo', zeroblob(2048), 'wespeaker-campp-voxceleb-2023', 12.0, 'x'), ('p3', 'Cy', zeroblob(2048), 'something else', 12.0, 'x'), ('p4', 'Di', zeroblob(2048), 'wespeaker-campp-voxceleb-2023-pcm16-v2', 12.0, 'x');
 INSERT INTO speaker_profile_samples VALUES ('p1', 'm1', 's1', zeroblob(2048), 30.0, 'x'), ('p2', 'm9', 's1', NULL, 12.0, 'x');
 "#
 
@@ -35,7 +35,7 @@ test "the Rust app's meetings, speakers and voices are brought over once" {
             prepare()?
             // Without speakers, and into an app that has one of the meetings and its own choices.
             save(NewMeeting { id: "m2", title: "Mine", created_at: "2026-01-02T09:00:00Z", lines: [] })?
-            assert bring(folder, room)?.meetings == 1
+            assert bring(folder, room)?.meetings == 2
             assert people("m1")?.is_empty() && title("m2")? == "Mine" && transcript("m2")?.is_empty()
         }
         provide { sql.sqlite.Open(speakers, .{}) } { sql.exec_script(OLD_VOICES)? }
@@ -43,22 +43,62 @@ test "the Rust app's meetings, speakers and voices are brought over once" {
         provide { sql.sqlite.Memory } {
             prepare()?
             let b = bring(folder, room)?
-            assert b.meetings == 2 && b.voices == 2
+            assert b.meetings == 3 && b.voices == 3
             assert !std.sys.Fs.exists(room)? && std.sys.Fs.read(core)? == before
-            assert meetings()?[1].folder_path == .Some("/old/m1") && summary("m1")? == .Some("Hi") && summary("m2")?.is_none()
+            assert meetings()?[2].folder_path == .Some("/old/m1") && summary("m1")? == .Some("Hi") && summary("m2")?.is_none()
             let lines = transcript("m1")?
             assert lines.map({ l => l.transcript.clone() }) == ["First", "Second", "Both"]
             assert lines[0].checked && lines[0].speaker == "s1" && !lines[1].checked && lines[2].speaker == "several"
+            // Only a final analysis or the user settles who speaks.
+            assert lines.all({ l => l.finalized })
+            assert transcript("m3")?.map({ l => l.finalized }) == [false, true, false] && transcript("m3")?.map({ l => l.checked }) == [false, true, false]
             let who = people("m1")?
             assert who.len() == 2 && who[0].name == "Ann" && who[0].voice == "voice-p1" && who[1].color == "#2563eb" && who[0].color != who[1].color
             assert transcript("m2")?[0].speaker == ""
             let known = voices()?
-            assert known.len() == 2 && known[0].samples[0].title == "Old one" && known[1].name == "Bo" && known[1].seconds() == 12.0
+            assert known.len() == 3 && known.map({ v => v.compatible }) == [false, false, true] && known[2].name == "Di" && known[0].samples[0].title == "Old one" && known[1].name == "Bo" && known[1].seconds() == 12.0
             assert summary_settings()?.claude_key == "not-a-key"
             // Again brings nothing, and changes nothing.
             assert rename("m1", "New name")?
             let b = bring(folder, room)?
-            assert b.meetings == 0 && b.voices == 0 && title("m1")? == "New name" && voices()?.len() == 2
+            assert b.meetings == 0 && b.voices == 0 && title("m1")? == "New name" && voices()?.len() == 3
+        }
+    }
+}
+
+/// Voices of both versions, some of which are here already.
+const TWO_VERSIONS: str = r#"
+DELETE FROM speaker_profiles;
+DELETE FROM speaker_profile_samples;
+INSERT INTO speaker_profiles VALUES ('n1', 'Ann', zeroblob(2048), 'wespeaker-campp-voxceleb-2023-pcm16-v2', 5.0, 'x'), ('o1', 'ann', zeroblob(2048), 'wespeaker-campp-voxceleb-2023', 6.0, 'x'), ('o2', 'Bo', zeroblob(2048), 'wespeaker-campp-voxceleb-2023', 7.0, 'x'), ('o3', 'Cy', zeroblob(2048), 'wespeaker-campp-voxceleb-2023', 8.0, 'x');
+UPDATE transcript_speakers SET speaker_profile_id = 'o2' WHERE transcript_id = 't2';
+"#
+
+test "voice prints of two versions are never mixed when they are brought over" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.SystemFs } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-old")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let room = std.path.join(folder, "room")
+        provide { sql.sqlite.Open(std.path.join(folder, OLD_MEETINGS), .{}) } { sql.exec_script(OLD_CORE)? }
+        provide { sql.sqlite.Open(std.path.join(folder, OLD_SPEAKERS), .{}) } {
+            sql.exec_script(OLD_VOICES)?
+            sql.exec_script(TWO_VERSIONS)?
+        }
+        provide { sql.sqlite.Memory } {
+            prepare()?
+            let print = Vec.filled<f32>(PRINT, 0.5)
+            learn("voice-a", "Ann", "x", "s", print, 1.0)?
+            learn("voice-b", "Bo", "x", "s", print, 1.0)?
+            learn("voice-c", "Cy", "x", "s", print, 1.0)?
+            let _ = sql.exec("UPDATE voices SET version = '' WHERE id IN ('voice-a', 'voice-c')", [])?
+            assert bring(folder, room)?.voices == 0
+            let known = voices()?
+            assert known.map({ v => v.compatible }) == [true, true, false]
+            // Ann's old print made way for the newer one, and the oldest wasn't added to that.
+            assert known[0].samples.len() == 1 && known[0].seconds() == 5.0
+            // Bo's is newer already. The people in the meetings are still theirs.
+            assert known[1].samples.len() == 1 && known[1].seconds() == 1.0 && people("m1")?[1].voice == "voice-b"
+            assert known[2].samples.len() == 2 && known[2].seconds() == 9.0
         }
     }
 }

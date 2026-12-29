@@ -18,6 +18,7 @@ priv fn welcome(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
         }
         let voices = meetily.transcribe.voice_library("").models[0].clone()
         first_model(look, "voices", "Tell speakers apart", "Recognizes people whom you have named.", s.speech.voices, voices.id, voices.file.bytes, .Person(.Get), .Person(.Cancel), mut v)
+        if s.mac { permissions(s, faint, mut v) }
         if !s.old.is_empty() && !s.brought {
             first_step(look, "old", "Bring over your meetings", "Copies meetings, summaries, speakers and settings from the earlier Meetily, which keeps its own.", mut v) { mut v =>
                 ui.kit.button(mut v, "go", "Bring over", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Welcome(.Bring))

@@ -6,7 +6,9 @@
 #define WINVER 0x0A00
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
+#include <objbase.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <dxgi.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -348,3 +350,63 @@ uint64_t meetily_desktop_bind(uint64_t handle, const uint8_t *name, size_t size)
 }
 
 void meetily_desktop_stay(uint64_t handle) { (void)handle; }
+
+/* Only macOS has these settings. */
+int32_t meetily_desktop_privacy(const uint8_t *pane, size_t size) {
+    (void)pane, (void)size;
+    return 0;
+}
+
+static volatile LONG folder_thread;
+static volatile LONG folder_closing;
+
+static BOOL CALLBACK close_thread_window(HWND window, LPARAM param) {
+    (void)param;
+    if (IsWindowVisible(window)) PostMessageW(window, WM_CLOSE, 0, 0);
+    return TRUE;
+}
+
+/* Lets the user pick a folder, over the app's window. Writes its path into `out` and returns how long
+ * it is, 0 when they change their mind, or -1 when it doesn't work. */
+int64_t meetily_desktop_folder(const uint8_t *title, size_t title_size, uint8_t *out, size_t room) {
+    if (InterlockedCompareExchange(&folder_closing, 0, 0)) return 0;
+    wchar_t caption[128];
+    widen(caption, ARRAYSIZE(caption), title, title_size);
+    HWND front = GetForegroundWindow();
+    DWORD process = 0;
+    if (front) GetWindowThreadProcessId(front, &process);
+    if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return -1;
+    int64_t length = -1;
+    IFileOpenDialog *dialog = NULL;
+    IShellItem *item = NULL;
+    PWSTR path = NULL;
+    FILEOPENDIALOGOPTIONS options = 0;
+    if (FAILED(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&dialog))) goto done;
+    IFileOpenDialog_GetOptions(dialog, &options);
+    if (FAILED(IFileOpenDialog_SetOptions(dialog, options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR))) goto done;
+    IFileOpenDialog_SetTitle(dialog, caption);
+    InterlockedExchange(&folder_thread, (LONG)GetCurrentThreadId());
+    if (InterlockedCompareExchange(&folder_closing, 0, 0)) {
+        length = 0;
+        goto clear_thread;
+    }
+    HRESULT shown = IFileOpenDialog_Show(dialog, process == GetCurrentProcessId() ? front : NULL);
+    if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED) || InterlockedCompareExchange(&folder_closing, 0, 0)) length = 0;
+    if (FAILED(shown) || InterlockedCompareExchange(&folder_closing, 0, 0) || FAILED(IFileOpenDialog_GetResult(dialog, &item)) || FAILED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path))) goto clear_thread;
+    int written = WideCharToMultiByte(CP_UTF8, 0, path, (int)wcslen(path), (char *)out, (int)room, NULL, NULL);
+    if (written > 0) length = written;
+clear_thread:
+    InterlockedExchange(&folder_thread, 0);
+done:
+    if (path) CoTaskMemFree(path);
+    if (item) IShellItem_Release(item);
+    if (dialog) IFileOpenDialog_Release(dialog);
+    CoUninitialize();
+    return length;
+}
+
+void meetily_desktop_dismiss_folder(void) {
+    InterlockedExchange(&folder_closing, 1);
+    DWORD tid = (DWORD)InterlockedCompareExchange(&folder_thread, 0, 0);
+    if (tid) EnumThreadWindows(tid, close_thread_window, 0);
+}

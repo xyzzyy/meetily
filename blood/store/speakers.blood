@@ -76,7 +76,8 @@ priv fn free_color(colors: Vec<str>) -> str {
 
 priv fn put_speaker(mut tx: sql.Tx, meeting_id: str, line_id: str, line: Line) needs { sql.Db } fails { sql.Error } {
     if line.speaker.is_empty() { return }
-    let _ = tx.exec(sql"INSERT INTO line_speakers (transcript_id, meeting_id, speaker, sure, checked) VALUES (${line_id}, ${meeting_id}, ${line.speaker}, ${line.sure}, ${line.checked}) ON CONFLICT(transcript_id) DO UPDATE SET speaker = excluded.speaker, sure = excluded.sure, checked = excluded.checked")?
+    let finalized = line.finalized || line.checked
+    let _ = tx.exec(sql"INSERT INTO line_speakers (transcript_id, meeting_id, speaker, sure, checked, finalized) VALUES (${line_id}, ${meeting_id}, ${line.speaker}, ${line.sure}, ${line.checked}, ${finalized}) ON CONFLICT(transcript_id) DO UPDATE SET speaker = excluded.speaker, sure = excluded.sure, checked = excluded.checked, finalized = excluded.finalized")?
 }
 
 /// `lines` with the ids that `add_people` gave.
@@ -88,7 +89,9 @@ priv fn renamed(lines: Vec<Line>, ids: Vec<(str, str)>) -> Vec<Line> {
     })
 }
 
-/// Says anew who says each line. `lines` are all of the meeting's, as `transcript` gives them.
+/// Says anew who says each line, after an analysis of the whole recording, so all of them are
+/// `finalized`. `lines` are all of the meeting's, as `transcript` gives them. This replaces what the
+/// user has said, see `has_manual_speaker_edits`.
 /// Returns false when the transcript isn't the same any more.
 pub fn save_speakers(meeting_id: str, lines: Vec<Line>, named: Vec<Named>) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx =>
@@ -96,10 +99,15 @@ pub fn save_speakers(meeting_id: str, lines: Vec<Line>, named: Vec<Named>) -> bo
         if ids.len() != lines.len() { false } else {
             let lines = renamed(lines, add_people(mut tx, meeting_id, named, .Some(lines.clone()))?)
             let _ = tx.exec(sql"DELETE FROM line_speakers WHERE meeting_id = ${meeting_id}")?
-            for i in 0..lines.len() { put_speaker(mut tx, meeting_id, ids[i], lines[i])? }
+            for i in 0..lines.len() { put_speaker(mut tx, meeting_id, ids[i], Line { finalized: true, ..lines[i].clone() })? }
             true
         }
     }?
+}
+
+/// Whether the user has said who speaks in any line of a meeting.
+pub fn has_manual_speaker_edits(meeting_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM line_speakers WHERE meeting_id = ? AND checked = 1", [sql.text(meeting_id)])? > 0
 }
 
 priv fn line_ids(mut tx: sql.Tx, meeting_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
@@ -118,7 +126,7 @@ pub fn assign(meeting_id: str, lines: Vec<u64>, speaker: str, new: str) needs { 
         let ids = line_ids(mut tx, meeting_id)?
         let speaker = speaker.clone()
         if !new.is_empty() { speaker = add_people(mut tx, meeting_id, [Named { id: "person", name: new.clone() }], .None)?[0].1.clone() }
-        for i in lines { if i < ids.len() { put_speaker(mut tx, meeting_id, ids[i], Line { transcript: "", audio_start_time: .None, audio_end_time: .None, speaker: speaker.clone(), sure: 1.0, checked: true })? } }
+        for i in lines { if i < ids.len() { put_speaker(mut tx, meeting_id, ids[i], Line { transcript: "", audio_start_time: .None, audio_end_time: .None, speaker: speaker.clone(), sure: 1.0, checked: true, finalized: true })? } }
     }?
 }
 
@@ -126,7 +134,7 @@ pub fn assign(meeting_id: str, lines: Vec<u64>, speaker: str, new: str) needs { 
 pub fn name_person(meeting_id: str, id: str, name: str, voice: str) needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx =>
         let _ = tx.exec(sql"UPDATE meeting_speakers SET name = ${name}, voice = ${voice} WHERE meeting_id = ${meeting_id} AND id = ${id}")?
-        let _ = tx.exec(sql"UPDATE line_speakers SET checked = 1 WHERE meeting_id = ${meeting_id} AND speaker = ${id}")?
+        let _ = tx.exec(sql"UPDATE line_speakers SET checked = 1, finalized = 1 WHERE meeting_id = ${meeting_id} AND speaker = ${id}")?
     }?
 }
 
@@ -141,7 +149,7 @@ pub fn color_person(meeting_id: str, id: str, color: str) -> bool needs { sql.Db
 pub fn merge_people(meeting_id: str, from: str, into: str) needs { sql.Db } fails { sql.Error } {
     if from == into { return }
     sql.tx_write { mut tx =>
-        let _ = tx.exec(sql"UPDATE line_speakers SET speaker = ${into}, checked = 1 WHERE meeting_id = ${meeting_id} AND speaker = ${from}")?
+        let _ = tx.exec(sql"UPDATE line_speakers SET speaker = ${into}, checked = 1, finalized = 1 WHERE meeting_id = ${meeting_id} AND speaker = ${from}")?
         for s in tx.query_as<StoredSample>(sql"SELECT voice, print, seconds FROM voice_samples WHERE meeting_id = ${meeting_id} AND speaker = ${from}")? {
             let other = tx.query_opt<StoredSample>(sql"SELECT voice, print, seconds FROM voice_samples WHERE voice = ${s.voice} AND meeting_id = ${meeting_id} AND speaker = ${into}")?
             if other is .Some(o) {
@@ -156,9 +164,16 @@ pub fn merge_people(meeting_id: str, from: str, into: str) needs { sql.Db } fail
     }?
 }
 
-/// A remembered voice, and what it was learned from.
+/// How voice prints are made now: the network, and the scale of the sound that it hears. Prints of
+/// different versions can't be compared. The Rust app has the same names for them.
+pub const CURRENT_VOICE_VERSION: str = "wespeaker-campp-voxceleb-2023-pcm16-v2"
+/// The same network, which heard the sound too quietly.
+pub const LEGACY_VOICE_VERSION: str = "wespeaker-campp-voxceleb-2023"
+
+/// A remembered voice, and what it was learned from. One that isn't `compatible` has a print of an
+/// earlier version: it can't be recognized until it is learned again, but its name can still be given.
 @derive(Eq)
-pub struct Voice { pub id: str, pub name: str, pub print: Vec<f32>, pub samples: Vec<Sample> }
+pub struct Voice { pub id: str, pub name: str, pub print: Vec<f32>, pub samples: Vec<Sample>, pub compatible: bool = true }
 
 /// What someone said in one meeting. `title` is empty when that meeting is gone.
 @derive(sql.Row, Eq)
@@ -171,7 +186,7 @@ pub fn Voice.seconds(v: Voice) -> f64 {
 }
 
 @derive(sql.Row)
-priv struct StoredVoice { pub id: str, pub name: str }
+priv struct StoredVoice { pub id: str, pub name: str, pub version: str }
 
 @derive(sql.Row)
 priv struct StoredSample { pub voice: str, pub print: Vec<u8>, pub seconds: f64 }
@@ -179,14 +194,14 @@ priv struct StoredSample { pub voice: str, pub print: Vec<u8>, pub seconds: f64 
 /// Every remembered voice, by name.
 pub fn voices() -> Vec<Voice> needs { sql.Db } fails { sql.Error } {
     let out: Vec<Voice> = []
-    for v in sql.query_as<StoredVoice>("SELECT id, name FROM voices ORDER BY name COLLATE NOCASE, id", [])? {
+    for v in sql.query_as<StoredVoice>("SELECT id, name, version FROM voices ORDER BY name COLLATE NOCASE, id", [])? {
         let prints: Vec<(Vec<f32>, f64)> = []
         for s in sql.query_as<StoredSample>("SELECT voice, print, seconds FROM voice_samples WHERE voice = ?", [sql.text(v.id)])? { prints.push(sample_of(s)) }
         let samples = sql.query_as<Sample>(
             "SELECT s.meeting_id, s.speaker, ifnull(m.title, '') AS title, s.seconds FROM voice_samples s LEFT JOIN meetings m ON m.id = s.meeting_id WHERE s.voice = ? ORDER BY s.created_at DESC, s.rowid DESC",
             [sql.text(v.id)],
         )?
-        out.push(Voice { id: v.id.clone(), name: v.name.clone(), print: blend(prints), samples })
+        out.push(Voice { id: v.id.clone(), name: v.name.clone(), print: blend(prints), samples, compatible: v.version == CURRENT_VOICE_VERSION })
     }
     out
 }
@@ -199,14 +214,23 @@ pub fn voice_named(name: str) -> Option<Voice> needs { sql.Db } fails { sql.Erro
 }
 
 /// Learns how someone sounds from what they said in a meeting. A new `voice` gets the name. Learning
-/// from the same person in the same meeting twice changes nothing.
+/// from the same person in the same meeting twice changes nothing. What was learned of a voice that
+/// isn't `compatible` makes way for this.
 pub fn learn(voice: str, name: str, meeting_id: str, speaker: str, print: Vec<f32>, seconds: f64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let bytes = bytes_of(print)
     let now = now()
     sql.tx_write { mut tx =>
-        let _ = tx.exec(sql"INSERT INTO voices (id, name) VALUES (${voice}, ${name}) ON CONFLICT(id) DO NOTHING")?
+        let _ = tx.exec(sql"INSERT INTO voices (id, name, version) VALUES (${voice}, ${name}, ${CURRENT_VOICE_VERSION}) ON CONFLICT(id) DO NOTHING")?
+        renew(mut tx, voice)?
         let _ = tx.exec(sql"INSERT INTO voice_samples (voice, meeting_id, speaker, print, seconds, created_at) VALUES (${voice}, ${meeting_id}, ${speaker}, ${bytes}, ${seconds}, ${now}) ON CONFLICT DO NOTHING")?
     }?
+}
+
+/// Makes a voice of an earlier version ready for samples of the current one, without the old ones.
+priv fn renew(mut tx: sql.Tx, voice: str) needs { sql.Db } fails { sql.Error } {
+    if tx.exec(sql"UPDATE voices SET version = ${CURRENT_VOICE_VERSION} WHERE id = ${voice} AND version <> ${CURRENT_VOICE_VERSION}")? > 0 {
+        let _ = tx.exec(sql"DELETE FROM voice_samples WHERE voice = ${voice}")?
+    }
 }
 
 /// Forgets what was learned in one meeting. A voice of which nothing is left goes too.
@@ -278,7 +302,7 @@ pub fn carry_over(old: Vec<Line>, new: Vec<Line>) -> Vec<Line> {
         }
         let most = shares.filter({ s => 2.0 * s.0 > end - start })
         if most.len() != 1 { return line.clone() }
-        Line { speaker: most[0].1.speaker.clone(), sure: most[0].1.sure, checked: most[0].1.checked, ..line.clone() }
+        Line { speaker: most[0].1.speaker.clone(), sure: most[0].1.sure, checked: most[0].1.checked, finalized: most[0].1.finalized, ..line.clone() }
     })
 }
 
@@ -294,7 +318,7 @@ priv const OF_THEIRS: f64 = 0.25
 pub fn keep_confirmed(old: Vec<Line>, people: Vec<Person>, new: Vec<Line>, named: Vec<Named>) -> (Vec<Line>, Vec<Named>) {
     let confirmed = old.filter({ l => l.checked && !l.speaker.is_empty() })
     let pairs = same_people(confirmed, people, new, named)
-    let bare = new.map({ l => Line { speaker: "", sure: 0.0, checked: false, ..l.clone() } })
+    let bare = new.map({ l => Line { speaker: "", sure: 0.0, checked: false, finalized: false, ..l.clone() } })
     // `assign` is sure of what it is told. Naming someone leaves it at how sure the analysis was.
     let corrected = carry_over(confirmed.filter({ l => l.sure == 1.0 }), bare)
     // People whom the new analysis doesn't know as a speaker of their own.
@@ -304,7 +328,7 @@ pub fn keep_confirmed(old: Vec<Line>, people: Vec<Person>, new: Vec<Line>, named
     for i in 0..new.len() {
         let pair = pairs.find_index({ p => p.0 == new[i].speaker })
         let line = if !corrected[i].speaker.is_empty() { corrected[i].clone() }
-            else if pair is .Some(k) { Line { speaker: pairs[k].1.clone(), checked: true, ..new[i].clone() } }
+            else if pair is .Some(k) { Line { speaker: pairs[k].1.clone(), checked: true, finalized: true, ..new[i].clone() } }
             else if !missed[i].speaker.is_empty() { missed[i].clone() }
             else { new[i].clone() }
         fresh.push(corrected[i].speaker.is_empty() && pair.is_none() && missed[i].speaker.is_empty())

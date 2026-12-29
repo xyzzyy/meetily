@@ -32,7 +32,7 @@ priv fn change_report(mut s: State, act: ReportAct) needs { sql.Db, std.sys.Cloc
             }
             put_away(mut s)?
         }
-        .Discard => s.editing = .None
+        .Discard => if s.editing is .Some(e) && e.changed() { confirm(mut s, .Edits) } else { s.editing = .None }
     }
 }
 

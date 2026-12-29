@@ -37,7 +37,7 @@ pub struct Outcome {
     pub meeting: str
     pub report: Option<Report> = .None
     pub problem: str = ""
-    /// What the report was made from, and by whom.
+    /// What the report was made from, and by whom. That is one of the `fallbacks` if the others failed.
     pub text: str = ""
     pub provider: Provider = .Local
     pub model: str = ""
@@ -63,6 +63,8 @@ pub struct Status {
 /// The window's line to the writer of the reports.
 pub shareable service Reports {
     fn order(o: Order)
+    /// Has Ollama delete the model. `Status.listed` gets the ones that are left.
+    fn delete_ollama(_a: Access) {}
     fn news() -> Status
 }
 
@@ -83,10 +85,11 @@ pub fn open(l: meetily.local.Library, model: str) -> (std.sync.Shared<std.sync.M
 pub enum Job { Write(u64, Request), Remove(str) }
 
 /// Something short to ask a provider.
-pub enum Query { List(Access), Try(Access), Pull(Access) }
+pub enum Query { List(Access), Try(Access), Pull(Access), DeleteOllama(Access) }
 
 pub layer Live(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<Job>, queries: std.sync.Channel<Query>, installs: std.sync.Channel<str>): Reports {
     fn order(o: Order) { take_order(shelf, desk, jobs, queries, installs, o) }
+    fn delete_ollama(a: Access) { let _ = queries.send(.DeleteOllama(a.clone())) }
     fn news() -> Status { news_of(shelf, desk) }
 }
 
@@ -186,7 +189,12 @@ pub fn run(l: meetily.local.Library, jobs: std.sync.Channel<Job>, shelf: std.syn
             .Write(number, request) => {
                 if !tell(desk, number, .None, "") { continue }
                 let done = Outcome { meeting: request.meeting.clone(), text: transcript(request.lines), provider: request.access.provider, model: request.access.model.clone() }
-                try { done.report = .Some(write(l, desk, number, request)?) } catch {
+                try {
+                    let (report, by) = write_any(l, desk, number, request)?
+                    done.report = .Some(move report)
+                    done.provider = by.provider
+                    done.model = by.model
+                } catch {
                     meetily.local.Problem { why } => done.problem = why.clone()
                     meetily.local.Cancelled {} => continue
                 }
@@ -222,6 +230,10 @@ pub fn run_queries(queries: std.sync.Channel<Query>, desk: std.sync.Shared<std.s
                     pull(a) { done, total => pulling(desk, done, total) }?
                     found.models = list_models(a)?
                 }
+                .DeleteOllama(a) => {
+                    delete_ollama_model(a)?
+                    found.models = list_models(a)?
+                }
             }
         } catch {
             meetily.local.Problem { why } => found.problem = why.clone()
@@ -231,19 +243,54 @@ pub fn run_queries(queries: std.sync.Channel<Query>, desk: std.sync.Shared<std.s
     }
 }
 
+/// The report by the first of the request's models that can write it, and which one that was. When none
+/// can, the problem says why for each.
+priv fn write_any(l: meetily.local.Library, desk: std.sync.Shared<std.sync.Mutex<Desk>>, number: u64, r: Request) -> (Report, Access) needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    // No other model could help here.
+    if transcript(r.lines).is_empty() { fail meetily.local.Problem { why: NO_TRANSCRIPT } }
+    let problems: Vec<str> = []
+    let writers: Vec<Access> = [r.access.clone()]
+    writers.append_cloned(r.fallbacks)
+    for access in writers {
+        if !tell(desk, number, .None, "") { fail meetily.local.Cancelled {} }
+        try { return (write(l, desk, number, Request { access: access.clone(), ..r.clone() })?, access.clone()) } catch {
+            meetily.local.Problem { why } => if !problems.contains(why) { problems.push(why.clone()) }
+            meetily.local.Cancelled {} => fail meetily.local.Cancelled {}
+        }
+    }
+    fail meetily.local.Problem { why: std.text.join(problems, " ") }
+}
+
+/// How many tokens a model on this computer has to handle at once for this report. A short meeting
+/// takes less memory that way, and starts sooner.
+priv fn context_for(r: Request) -> u64 {
+    let text = transcript(r.lines)
+    let needed = tokens(text) + tokens(instructions(r)) + tokens(extra(r)) + REPLY + ROOM
+    // A report that isn't in English is written first and translated then, and can be as long as a
+    // reply. So the translation takes two of those.
+    let spoken = meetily.summary.spoken_language(text)
+    if !(meetily.summary.language_step(if r.language.is_some() { r.language.clone() } else { spoken.clone() }, spoken) is .KeepEnglish) { needed = std.num.max(needed, 2 * REPLY + ROOM) }
+    std.num.clamp((needed + STEP - 1) / STEP * STEP, 4096, CONTEXT)
+}
+
+/// For the marks around a question, and for estimates that are a bit off.
+priv const ROOM: u64 = 1024
+priv const STEP: u64 = 2048
+
 priv fn write(l: meetily.local.Library, desk: std.sync.Shared<std.sync.Mutex<Desk>>, number: u64, r: Request) -> Report needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { meetily.local.Problem, meetily.local.Cancelled } {
     if !(r.access.provider is .Local) {
         let context = context_of(r.access)
         return provide { Asked(r.access.clone(), context, desk, number) } { write_report(r, context)? }
     }
     if l.model(r.access.model).is_none() { fail meetily.local.Problem { why: "Choose a model for summaries first." } }
+    let context = context_for(r)
     let engine = meetily.local.Server.start(meetily.local.Launch {
         program: l.engine_path(), key_name: "LLAMA_API_KEY", log: l.log_path()
-        args: ["-m", l.model_path(r.access.model), "-c", "$CONTEXT", "--parallel", "1", "--no-ui", "--cache-ram", "0"]
+        args: ["-m", l.model_path(r.access.model), "-c", "$context", "--parallel", "1", "--no-ui", "--cache-ram", "0"]
     }) { => tell(desk, number, .None, "") }?
     defer engine.stop()
     let access = Access { provider: .Local, model: r.access.model.clone(), key: engine.key.clone(), address: "http://127.0.0.1:${engine.port}" }
-    provide { Asked(access, CONTEXT, desk, number) } { write_report(r, CONTEXT)? }
+    provide { Asked(access, context, desk, number) } { write_report(r, context)? }
 }
 
 /// Asks the provider, and keeps the window up to date.

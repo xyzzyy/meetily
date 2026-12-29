@@ -1,0 +1,143 @@
+/// The window without a mouse.
+namespace meetily.app
+
+/// Presses Tab until something has the keys.
+fn tab_to(mut s: State, mut h: Hidden, id: ui.Id) -> bool needs { sql.sqlite.Sqlite, Clipboard, System, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.transcribe.Models, meetily.summarize.Reports, ui.WindowHost, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    for _ in 0..60 {
+        act_on(mut s, mut h, .Key { key: .Tab })
+        if h.scene.focused() == id { return h.scene.focus_visible() && h.scene.slab.shown.focus_anchor != ui.NO_NODE }
+    }
+    false
+}
+
+/// `sample` with a speaker in the first meeting.
+fn with_speaker() -> State needs { meetily.desktop.Desktop, std.sys.Fs, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db } fails { sql.Error } {
+    let s = sample()?
+    let by: Vec<meetily.store.Line> = []
+    for line in meetily.store.transcript("a")? { by.push(meetily.store.Line { speaker: "speaker-1", ..line.clone() }) }
+    assert meetily.store.save_speakers("a", by, [meetily.store.Named { id: "speaker-1", name: "Ann" }])?
+    s
+}
+
+test "meetings and speakers are reached and opened with the keys" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        if ui.host_capabilities().is_empty() { return }
+        let s = with_speaker()?
+        let h = hidden_sized(900.0, 560.0)
+        defer h.window.close()
+        for _ in 0..2 { frame(s, mut h) }
+        let list = panes_place().child("side").child("list")
+        assert tab_to(mut s, mut h, list.child("b").child("open"))
+        act_on(mut s, mut h, .Key { key: .Enter })
+        assert s.open_id() == .Some("b")
+        assert tab_to(mut s, mut h, list.child("a").child("open"))
+        act_on(mut s, mut h, .Key { key: .Space })
+        assert s.open_id() == .Some("a")
+        // The mouse does the same.
+        press(mut s, mut h, list.child("b").child("open"))
+        assert s.open_id() == .Some("b")
+        press(mut s, mut h, list.child("a").child("open"))
+        let place = meetily.view.line_place("a", 0).row.child("words").child("name")
+        assert tab_to(mut s, mut h, place)
+        act_on(mut s, mut h, .Key { key: .Enter })
+        assert s.ask is .Person && s.cast.person == "speaker-1"
+    }
+}
+
+test "Escape closes what is in front" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        if ui.host_capabilities().is_empty() { return }
+        let s = with_speaker()?
+        on(mut s, .Open("a"))
+        let h = hidden()
+        defer h.window.close()
+        for _ in 0..2 { frame(s, mut h) }
+        act_on(mut s, mut h, .Key { key: .Escape })
+        assert s.open.is_some() && s.cast.picked.is_none()
+        on(mut s, .Person(.Correct))
+        on(mut s, .Person(.Pick(0)))
+        on(mut s, .Ask(.Lines))
+        for _ in 0..2 { frame(s, mut h) }
+        // First the dialog, and the picked lines stay. Then the picking.
+        act_on(mut s, mut h, .Key { key: .Escape })
+        assert s.ask is .Nothing && s.cast.picked == .Some([0])
+        act_on(mut s, mut h, .Key { key: .Escape })
+        assert s.cast.picked.is_none() && s.open.is_some()
+        for ask in [Ask.Rename, .Delete, .General, .Recordings, .Speech, .Summary, .Speakers, .People, .Import, .Again] {
+            on(mut s, .Ask(ask))
+            for _ in 0..2 { frame(s, mut h) }
+            act_on(mut s, mut h, .Key { key: .Escape })
+            assert s.ask is .Nothing
+        }
+        // A page of the settings goes back to them first.
+        on(mut s, .Ask(.Summary))
+        on(mut s, .Summary(.Page(.Provider)))
+        for _ in 0..2 { frame(s, mut h) }
+        act_on(mut s, mut h, .Key { key: .Escape })
+        assert s.ask is .Summary && s.writer.page is .Overview
+        act_on(mut s, mut h, .Key { key: .Escape })
+        assert s.ask is .Nothing
+    }
+}
+
+test "the tabs of the settings are reached with the keys" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        if ui.host_capabilities().is_empty() { return }
+        let s = sample()?
+        let h = hidden_sized(900.0, 560.0)
+        defer h.window.close()
+        on(mut s, .Ask(.General))
+        for _ in 0..2 { frame(s, mut h) }
+        // The first one is open, so the next one is what the keys open.
+        for _ in 0..4 {
+            act_on(mut s, mut h, .Key { key: .Tab })
+            // Nothing behind the dialog gets the keys.
+            assert h.scene.focused() != panes_place().child("side").child("list").child("a").child("open")
+            // The first stop is what is around the dialog, which closes it, and which shows no ring.
+            if h.scene.slab.shown.focus_anchor == ui.NO_NODE { continue }
+            act_on(mut s, mut h, .Key { key: .Enter })
+            if !(s.ask is .General) { break }
+        }
+        assert s.ask is .Recordings
+    }
+}
+
+test "Alt and Enter jump to the time beside the caret, and buttons give the keys back" {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        if ui.host_capabilities().is_empty() { return }
+        let s = sample()?
+        meetily.store.change_summary("a", "Costs [01:16] rose")?
+        for size in [(1100.0f32, 720.0f32), (900.0, 560.0)] {
+            on(mut s, .Open("a"))
+            on(mut s, .Report(.Edit))
+            let h = hidden_sized(size.0, size.1)
+            defer h.window.close()
+            for _ in 0..2 { frame(s, mut h) }
+            let report = split_place().child("report")
+            // Every button is there and fits.
+            let .Some(room) = h.scene.rect_of(report) else { assert false; return }
+            for key in ["bold", "italic", "code", "heading", "bullets", "checks", "undo", "redo"] {
+                let .Some(at) = h.scene.rect_of(report.child("format").child(key)) else { assert false; return }
+                assert at.w >= 26.0 && at.h == 26.0 && at.x >= room.x && at.x + at.w <= room.x + room.w
+            }
+            press(mut s, mut h, meetily.view.typing_place())
+            assert h.scene.focused() == meetily.view.typing_place()
+            on(mut s, .Edit(.Select { at: caret(2) }))
+            for _ in 0..2 { frame(s, mut h) }
+            act_on(mut s, mut h, .Key { key: .Enter, mods: ui.Mods { opt: true } })
+            assert s.open is .Some(o) && o.pointed.is_none() && s.editing is .Some(e) && !e.changed()
+            on(mut s, .Edit(.Select { at: caret(9) }))
+            for _ in 0..2 { frame(s, mut h) }
+            act_on(mut s, mut h, .Key { key: .Enter, mods: ui.Mods { opt: true } })
+            assert s.open is .Some(o) && o.pointed == .Some(0) && s.reveal == .Some(meetily.view.line_place("a", 0))
+            assert s.editing is .Some(e) && !e.changed() && e.editor.at.caret == 9
+            s.focus = .None
+            press(mut s, mut h, report.child("format").child("bullets").child("action"))
+            assert s.editing is .Some(e) && e.editor.text == "- Costs [01:16] rose" && s.focus == .Some(meetily.view.typing_place())
+            press(mut s, mut h, report.child("format").child("undo"))
+            assert s.editing is .Some(e) && !e.changed()
+            on(mut s, .Report(.Discard))
+            s.open = .None
+        }
+    }
+}

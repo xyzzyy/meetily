@@ -24,6 +24,27 @@ pub fn line_place(meeting: str, i: u64) -> meetily.app.Reveal {
     meetily.app.Reveal { list, row: list.index(i) }
 }
 
+/// What can be done with the text, for those who don't know Markdown.
+priv fn format(s: meetily.app.State, e: meetily.app.Editor, width: f32, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    v.row("format", ui.Box { h: .Fixed(FORMAT_H), gap: 2.0, align: .Center, pad: toolbar_box(width, false).pad }) { mut v =>
+        format_button(look, "bold", "Bold", .Letters("B", ui.FACE_BOLD), .Around("**"), mut v)
+        format_button(look, "italic", "Italic", .Letters("I", if s.italic { ITALIC } else { ui.FACE_REGULAR }), .Around("*"), mut v)
+        format_button(look, "code", "Code", .Letters("<>", ui.FACE_MONO), .Around("`"), mut v)
+        format_button(look, "heading", "Heading", .Letters("H", ui.FACE_SEMIBOLD), .Before(meetily.app.HEADING), mut v)
+        format_button(look, "bullets", "Bulleted list", .Bullets, .Before(meetily.app.BULLET), mut v)
+        format_button(look, "checks", "Checklist", .Checks, .Before(meetily.app.CHECK), mut v)
+        v.space()
+        ui.kit.button(mut v, "undo", "Undo", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: !e.undoes() }, look, meetily.app.Msg.Format(.Undo))
+        ui.kit.button(mut v, "redo", "Redo", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: !e.redoes() }, look, meetily.app.Msg.Format(.Redo))
+    }
+    ui.kit.divider_h(mut v, "below", look)
+}
+
+priv const FORMAT_H: f32 = 36.0
+
+priv fn format_button(look: ui.tokens.Theme, key: str, label: str, sign: Sign, move act: meetily.app.EditAct, mut v: ui.View<meetily.app.Msg>) { tool(look, mut v, key, label, sign, 26.0, false, .Format(move act)) }
+
 /// `width` is how wide the page is. The lines are laid out here, because the keys need to know
 /// where each one breaks.
 priv fn editor(look: ui.tokens.Theme, e: meetily.app.Editor, width: f32, mut v: ui.View<meetily.app.Msg>) {
@@ -52,16 +73,19 @@ priv fn editor(look: ui.tokens.Theme, e: meetily.app.Editor, width: f32, mut v: 
                             if right > left { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, 0.0, right - left, LINE), fill: t.accent.with_alpha(0.35), radius: 2.0 }) }
                         }
                         if e.focused && i == row { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(l.x(caret), 2.0, 1.5, LINE - 4.0), fill: t.text }) }
-                        v.text("t", text[from..to], words)
+                        // The space where a line is broken has no room, and would cut off the words before it.
+                        v.text("t", std.text.trim_end(text[from..to]), words)
                     }
                 }
                 // The rest of the page takes clicks too.
                 let used = l.rows.len().to_f32() * LINE + 2.0 * EDGE
-                v.col("rest", ui.Box { h: .Fixed((v.vh - 220.0 - used).max(0.0)) }) { mut _ => () }
+                v.col("rest", ui.Box { h: .Fixed((v.vh - 240.0 - used).max(0.0)) }) { mut _ => () }
             }
             v.col("over", ui.Box { pad: ui.Insets { top: row.to_f32() * LINE } }) { mut v => v.col("caret", ui.Box { w: .Fixed(1.0), h: .Fixed(LINE) }) { mut _ => () } }
         }
         v.on_input { move ev =>
+            // Alt and Enter show what was said at the time that the caret is in.
+            if ev.kind is .Key { key: .Enter, .. } && ev.mods.opt && !ev.mods.cmd && !ev.mods.ctrl && e.time() is .Some(time) { return .Send(meetily.app.Msg.Jump(time)) }
             match respond(e, l, move ev) {
                 .Send(act) => .Send(meetily.app.Msg.Edit(move act))
                 .Take => .Take

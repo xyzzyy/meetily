@@ -48,17 +48,260 @@ test "a model only hears languages that it knows" {
     assert heard_as("whisper-base", "xx") == ANY
 }
 
-test "what Whisper makes up is left out" {
-    assert clean("Applause, applause! Applause.") == ""
-    assert clean("Thanks for watching. Like and subscribe.") == ""
-    assert clean("Uh, um...") == ""
-    assert clean("Thank you for watching the build.") == "Thank you for watching the build."
-    assert clean("...........") == ""
-    assert clean("we ship we ship we ship we ship") == "we ship we ship"
-    assert clean("we should we should ship it") == "we should ship it"
-    assert clean("  Two   spaces\nand a line ") == "Two spaces and a line"
-    assert clean("Ja.") == "Ja."
-    assert clean("") == ""
+/// The text of one segment, cleaned.
+fn one(text: str, seconds: f64) -> str { clean([text.clone()], seconds) }
+
+test "what is said stays, also when it is said twice or sounds made up" {
+    for text in [
+        "We had had enough.", "very very important", "I think that that works.", "one two one two three", "I met John. John was late."
+        "Thanks for watching.", "Thank you for watching.", "Like and subscribe.", "Thanks for watching. Thanks for watching. Thanks for watching."
+        "Um.", "Ah!", "Applause", "Thank - thank you for watching", "Let's give a round of applause to the team."
+        "好好学习", "はいはい", "نعم نعم", "Merci d’avoir regardé.", "..........."
+        "[The room burst into laughter]", "[Music] We voted.", "(laughter continues)", "We need [music] here.", "[Music", "[laughter)", "(inaudible)", "[]", "[好好]"
+    ] { assert one(text, 5.0) == text }
+    assert clean([], 5.0) == "" && clean(["", "  "], 5.0) == ""
+}
+
+test "a segment that is only noise labels is left out" {
+    for label in ["[Applause]", "(music)", "[BLANK_AUDIO]", "[Silence]", "(laughter)", " [ Music ] ", "[Music playing]. (laughter)", "[Laughter and applause]", "(background noise)!"] { assert one(label, 2.0) == "" }
+    assert clean([" We agreed. ", "[Applause]", "(MUSIC)", " Next slide. "], 3.0) == "We agreed. Next slide."
+    assert clean(["We had", "had enough."], 2.0) == "We had had enough."
+}
+
+test "only a loop that is too fast to be said is cut to one copy" {
+    let repeated = "Merci  beaucoup. Merci  beaucoup. Merci  beaucoup. Merci  beaucoup. Merci  beaucoup. Merci  beaucoup."
+    assert one(repeated, 1.0) == "Merci  beaucoup."
+    // Twelve words in 1.2 s are ten a second, which is not too fast.
+    assert one(repeated, 1.2) == repeated
+    assert clean([repeated.clone(), "Done."], 1.0) == "$repeated Done."
+    assert clean(["go go go go", "go go go go", "go go go go"], 1.0) == "go"
+    assert clean(["we ship it to you we ship it to you we ship it to you we ship it to you"], 1.0) == "we ship it to you"
+    // Three times, or six words, aren't enough.
+    assert clean(["no no no"], 0.1) == "no no no"
+    let six = "a b c d e f a b c d e f a b c d e f a b c d e f"
+    assert one(six, 0.1) == six
+}
+
+test "Whisper's segments are checked one by one, with their words" {
+    let body = "{\"text\":\" We agreed. [Applause] Next.\",\"segments\":[{\"text\":\" We agreed.\",\"words\":[{\"word\":\" We\",\"start\":0.1,\"end\":0.3},{\"word\":\" agreed.\",\"start\":0.3,\"end\":0.8}]},{\"text\":\" [Applause]\",\"words\":[{\"word\":\" [Applause]\",\"start\":1.0,\"end\":2.0}]},{\"text\":\" Next.\",\"words\":[{\"word\":\" Next.\",\"start\":2.1,\"end\":2.5}]}]}"
+    let (text, words) = whisper_reply(body, 3.0)?
+    assert text == "We agreed. Next."
+    assert words.len() == 3 && words[0].text == "We " && words[1].text == "agreed. " && words[2].text == "Next." && words[2].start == 2.1
+    // An answer with only the whole text.
+    assert whisper_reply("{\"text\":\" We had had enough. \"}", 2.0)?.0 == "We had had enough."
+    assert whisper_reply("{\"text\":\"(music)\"}", 2.0)?.0 == "" && whisper_reply("{\"text\":\"\",\"segments\":[]}", 2.0)?.0 == ""
+    // The words of a loop would say it again.
+    let (once, none) = whisper_reply("{\"text\":\"go go go go\",\"segments\":[{\"text\":\"go go go go\",\"words\":[{\"word\":\"go\",\"start\":0.0,\"end\":0.1}]}]}", 0.2)?
+    assert once == "go" && none.is_empty()
+    assert (try whisper_reply("oops", 1.0)) is .Err(.Refused(_))
+}
+
+test "FUN-ASR's mark for silence isn't text" {
+    assert without_silence("/sil") == "" && without_silence(" /sil ") == "" && without_silence("/sil/sil") == ""
+    assert without_silence("okay /sil thanks") == "okay thanks" && without_silence("hello/sil") == "hello"
+    assert without_silence("你好/sil世界") == "你好世界"
+    assert without_silence("Sure, thanks.") == "Sure, thanks." && without_silence("嗯。") == "嗯。"
+    let (text, words) = funasr_reply("{\"text\":\"okay /sil thanks\",\"segments\":[{\"words\":[{\"word\":\"okay\",\"start\":0.0,\"end\":0.4},{\"word\":\"/sil\",\"start\":0.4,\"end\":1.0},{\"word\":\"thanks\",\"start\":1.0,\"end\":1.5}]}]}")?
+    assert text == "okay thanks" && words.len() == 2 && words[0].text == "okay " && words[1].text == "thanks" && words[1].start == 1.0
+    let (nothing, none) = funasr_reply("{\"text\":\"/sil\",\"segments\":[{\"words\":[{\"word\":\"/sil\",\"start\":0.0,\"end\":1.0}]}]}")?
+    assert nothing == "" && none.is_empty()
+}
+
+test "only all zeros is silent" {
+    assert silent([0.0, -0.0, 0.0]) && silent([])
+    assert !silent([0.0, 0.0, 0.00001]) && !silent([-0.00001])
+}
+
+/// What an engine makes of a sound, without and with times. Its program only waits, and
+/// `http.Client.Stub` gives its answers. Only the requests for this are left in the stub's list.
+fn heard(model: str, samples: [f32], language: str) -> (str, (str, Vec<Word>)) needs { std.sys.Env, http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { meetily.local.Problem, meetily.local.Cancelled, Failure } {
+    let log = std.path.join(std.sys.Env.var("TEMP") ?? "/tmp", "meetily-pretend-engine.log")
+    let launch = if std.os.windows() { meetily.local.Launch { program: "cmd.exe", args: ["/c", "ping -n 60 127.0.0.1 >nul & rem"], key_name: "KEY", log } }
+        else { meetily.local.Launch { program: "/bin/sh", args: ["-c", "sleep 60"], key_name: "KEY", log } }
+    http.ClientStubCtrl.on_get("/health", 200, "{}")
+    let e = Engine { model: model.clone(), server: meetily.local.Server.start(launch) { => true }? }
+    http.ClientStubCtrl.clear_requests()
+    let plain = try e.transcribe(samples, language)
+    let timed = try e.transcribe_words(samples, language)
+    e.stop()
+    (plain?, timed?)
+}
+
+/// What a request says.
+fn asked(r: http.ClientRequest) -> str {
+    match r.body { .Json { data } => data.clone(), .Text { data } => data.clone(), .Bytes { data } => std.text.from_utf8_lossy(data), .Empty => "" }
+}
+
+test "the engine isn't asked about silence, but it is about quiet sound" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/audio/transcriptions", 200, "{\"text\":\" (music) Yes /sil\",\"segments\":[{\"text\":\" (music)\"},{\"text\":\" Yes\"}]}")
+        let quiet: Vec<f32> = std.Vec.filled(16000, 0.0)
+        for model in ["whisper-base", "funasr-nano-2512-q4_k", "parakeet-tdt-0.6b-v3-q8_0", "nemotron-3.5-transcribe-q2_0_m"] {
+            let (text, timed) = heard(model, quiet, ANY)?
+            assert text == "" && timed.0 == "" && timed.1.is_empty()
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+        quiet[8000] = 0.0001
+        let (text, timed) = heard("whisper-base", quiet, ANY)?
+        assert text == "Yes" && timed.0 == "Yes"
+        assert http.ClientStubCtrl.request_count() == 2 && asked(http.ClientStubCtrl.requests()[0]).contains("verbose_json")
+        let (other, other_timed) = heard("funasr-nano-2512-q4_k", quiet, ANY)?
+        assert other == "(music) Yes" && other_timed.0 == "(music) Yes"
+    }
+}
+
+test "Nemotron is asked again for times, with speaker tags" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        // The last word has no end.
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":\" So, yes. \"}}],\"transcription\":{\"words\":[{\"word\":\"So\",\"start\":0.2,\"end\":0.4},{\"word\":\"yes\",\"start\":0.5,\"end\":null}]}}")
+        let (text, timed) = heard("nemotron-3.5-transcribe-q2_0_m", std.Vec.filled(16000, 0.1f32), "tl")?
+        assert text == "So, yes." && timed.0 == "So, yes."
+        // No word gets lost for want of a time.
+        assert timed.1 == [Word { text: "So, yes.", start: 0.0, end: 1.0 }]
+        // One without times, and two for the times.
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3
+        assert asked(requests[0]).contains("\"word_timestamps\":false") && asked(requests[1]).contains("\"word_timestamps\":true")
+        assert !asked(requests[1]).contains("<spk:0>") && asked(requests[1]).contains("\"language\":\"tl\"")
+        assert asked(requests[2]).contains("{\"type\":\"text\",\"text\":\"Transcribe this audio") && asked(requests[2]).contains("<spk:3> on the transcription. The speech is in Filipino.\"}")
+    }
+    assert speaker_instruction(ANY).ends_with("on the transcription.") && speaker_instruction("de").ends_with(" The speech is in German.")
+}
+
+/// Words from texts with their times in milliseconds.
+fn said(words: Vec<(str, f64, f64)>) -> Vec<Word> {
+    let out: Vec<Word> = []
+    for w in words { out.push(Word { text: w.0.clone(), start: w.1 / 1000.0, end: w.2 / 1000.0 }) }
+    out
+}
+
+fn tagged(words: Vec<(str, f64, f64)>) -> Vec<TimedWord> {
+    let out: Vec<TimedWord> = []
+    for w in words { out.push(TimedWord { word: w.0.clone(), start: w.1 / 1000.0, end: w.2 / 1000.0 }) }
+    out
+}
+
+/// Whether a word is at these milliseconds.
+fn at(w: Word, start: f64, end: f64) -> bool { std.f64.abs(w.start - start / 1000.0) < 0.000001 && std.f64.abs(w.end - end / 1000.0) < 0.000001 }
+
+/// Whether the texts are the same, the starts are in order and every word has a length.
+fn in_order(words: Vec<Word>, plain: Vec<Word>) -> bool {
+    if words.len() != plain.len() { return false }
+    for i in 0..words.len() {
+        if words[i].text != plain[i].text || words[i].end <= words[i].start { return false }
+        if i > 0 && words[i].start < words[i - 1].start { return false }
+    }
+    true
+}
+
+/// From a real meeting, as in the Rust app: a plain request put "As of right now ... Sounds good." at
+/// 539.7 to 541.2 s, and it was said at 542 to 547 s.
+test "packed words go where the tagged request heard them" {
+    let plain = said([
+        ("discussion.", 539493.0, 539640.0), ("As", 539653.0, 539933.0), ("of", 539933.0, 539973.0), ("right", 539973.0, 540053.0), ("now", 540053.0, 540070.0), ("it", 540070.0, 540133.0)
+        ("seems", 540133.0, 540213.0), ("like", 540213.0, 540292.0), ("uh", 540292.0, 540372.0), ("pretty", 540372.0, 540452.0), ("pretty", 540452.0, 540532.0), ("good", 540532.0, 540612.0)
+        ("bandwidth", 540612.0, 540932.0), ("so.", 540932.0, 541011.0), ("Sounds", 541011.0, 541171.0), ("good.", 541171.0, 541190.0), ("Okay.", 547403.0, 548362.0)
+    ])
+    let heard = tagged([
+        ("Yeah,", 540290.0, 540510.0), ("a", 540532.0, 540772.0), ("discussion.", 540772.0, 541190.0), ("as", 542050.0, 542090.0), ("for", 542090.0, 542529.0), ("now,", 542529.0, 542769.0)
+        ("it", 542769.0, 542929.0), ("seems", 542929.0, 543249.0), ("like", 543249.0, 543488.0), ("a", 543488.0, 543808.0), ("pretty", 543808.0, 544287.0), ("pretty", 544287.0, 544607.0)
+        ("good", 544607.0, 544767.0), ("bandwidth,", 544767.0, 545406.0), ("so", 545406.0, 545680.0), ("sounds", 546844.0, 546880.0), ("good.", 546880.0, 547380.0), ("Okay,", 547403.0, 548362.0)
+    ])
+    let words = retimed(plain, heard)
+    assert in_order(words, plain)
+    assert at(words[1], 542050.0, 542090.0) && at(words[6], 542929.0, 543249.0) && at(words[12], 544767.0, 545406.0) && at(words[14], 546844.0, 546880.0)
+    // "of right" and "uh" weren't tagged, and go between the words around them.
+    assert words[2].start >= 542.09 && words[3].start < 542.529
+    assert words[8].start >= 543.488 && words[8].start < 543.808
+}
+
+test "words without a match stay out of pauses" {
+    let greeting = said([("Hi ", 164695.0, 164710.0), ("Matthew, ", 164710.0, 165350.0), ("how ", 165860.0, 166091.0), ("are ", 166091.0, 166131.0), ("you? ", 166131.0, 166240.0), ("Okay, ", 166930.0, 167888.0)])
+    let words = retimed(greeting, tagged([("Hi,", 164692.0, 164720.0), ("Manu.", 164720.0, 165370.0), ("Hi.", 165811.0, 166530.0), ("Right.", 167050.0, 167300.0), ("Okay,", 180754.0, 180780.0)]))
+    assert in_order(words, greeting) && at(words[0], 164692.0, 164720.0) && at(words[5], 180754.0, 180780.0)
+    for i in 1..5 { assert words[i].start >= 164.72 && words[i].end <= 167.3000001 }
+
+    let two = said([("one. ", 406977.0, 407340.0), ("Still ", 408710.0, 409132.0), ("breathe. ", 409132.0, 409610.0), ("Doesn't ", 415279.0, 415360.0), ("have ", 415360.0, 415917.0)])
+    let apart = retimed(two, tagged([("one.", 406977.0, 407340.0), ("Let's", 408653.0, 408710.0), ("do", 408710.0, 409012.0), ("a", 409012.0, 409132.0), ("breed.", 409132.0, 409610.0), ("I", 415358.0, 415360.0), ("don't", 415360.0, 415598.0), ("have", 415598.0, 415917.0)]))
+    assert in_order(apart, two) && at(apart[1], 408653.0, (408653.0 + 409610.0) / 2.0) && at(apart[2], (408653.0 + 409610.0) / 2.0, 409610.0)
+    assert at(apart[3], 415358.0, 415598.0)
+}
+
+test "words without a match go where someone speaks, when the tags say nothing" {
+    let plain = said([("done. ", 160500.0, 160910.0), ("Okay. ", 156580.0, 156700.0), ("Right.", 169780.0, 170100.0)])
+    let heard = tagged([("done.", 160500.0, 160910.0), ("Right.", 169780.0, 170100.0)])
+    assert at(retimed(plain, heard, [(155.0, 160.91), (168.8, 169.4)])[1], 168800.0, 169400.0)
+    // Without turns there, they fill the gap.
+    assert at(retimed(plain, heard, [(155.0, 160.91)])[1], 160910.0, 169780.0)
+
+    // Tagged words count for more than turns.
+    let okay = said([("before. ", 800.0, 1000.0), ("okay. ", 900.0, 950.0), ("after.", 8000.0, 8200.0)])
+    assert at(retimed(okay, tagged([("before.", 800.0, 1000.0), ("yeah.", 2000.0, 2600.0), ("after.", 8000.0, 8200.0)]), [(6.0, 7.0)])[1], 2000.0, 2600.0)
+
+    // Turns out of order, overlapping, touching, invalid and longer than the gap.
+    let four = said([("before. ", 800.0, 1000.0), ("one ", 850.0, 880.0), ("two ", 880.0, 910.0), ("three ", 910.0, 940.0), ("four. ", 940.0, 970.0), ("after.", 9000.0, 9200.0)])
+    let words = retimed(four, tagged([("before.", 800.0, 1000.0), ("after.", 9000.0, 9200.0)]), [(0.0 / 0.0, 3.0), (3.0, 1.0 / 0.0), (5.0, 4.0), (5.0, 5.0), (0.0, 1.0), (7.0, 7.5), (8.5, 10.0), (6.5, 7.0), (6.0, 6.6)])
+    assert in_order(words, four)
+    assert at(words[1], 6000.0, 6500.0) && at(words[2], 6500.0, 7000.0) && at(words[3], 7000.0, 7500.0) && at(words[4], 8500.0, 9000.0)
+}
+
+test "of a word that is said again, the nearest one counts" {
+    let plain = said([("yes", 20000.0, 20500.0), ("yes", 25000.0, 25500.0), ("okay", 26000.0, 26500.0)])
+    let heard = tagged([("yes", 25000.0, 25500.0), ("okay", 26000.0, 26500.0)])
+    assert retimed(plain, heard) == plain
+    let once = said([("yes", 25000.0, 25500.0), ("okay", 26000.0, 26500.0)])
+    assert retimed(once, tagged([("yes", 20000.0, 20500.0), ("yes", 22000.0, 22500.0), ("yes", 25000.0, 25500.0), ("okay", 26000.0, 26500.0)])) == once
+    // The last word too.
+    let last = said([("hello", 0.0, 500.0), ("yes", 60000.0, 60500.0)])
+    assert retimed(last, tagged([("hello", 0.0, 500.0), ("yes", 40000.0, 40500.0), ("yes", 60000.0, 60500.0)])) == last
+    // But not when that loses another match.
+    let moved = retimed(said([("yes", 20000.0, 20500.0), ("okay", 24000.0, 24500.0), ("yes", 25000.0, 25500.0)]), tagged([("yes", 25000.0, 25500.0), ("okay", 26000.0, 26500.0), ("yes", 27000.0, 27500.0)]))
+    assert at(moved[0], 25000.0, 25500.0) && at(moved[1], 26000.0, 26500.0) && at(moved[2], 27000.0, 27500.0)
+}
+
+test "times stay in order, with a length, at the edges too" {
+    let plain = said([("um", 78000.0, 78500.0), ("hello", 79000.0, 79500.0)])
+    let hello = tagged([("hello", 50000.0, 50500.0)])
+    let before = retimed(plain, hello)
+    assert in_order(before, plain) && at(before[1], 50000.0, 50500.0) && before[0].end <= 50.0
+    let after = retimed(said([("hello", 49000.0, 49500.0), ("um", 49500.0, 49800.0)]), hello)
+    assert at(after[0], 50000.0, 50500.0) && after[1].start >= 50.5 && after[1].end >= after[1].start + 0.001
+
+    // Tagged words without a length don't count, and neither do those without a usable time.
+    let three = said([("before", 0.0, 80.0), ("word", 100.0, 120.0), ("after", 200.0, 400.0)])
+    assert at(retimed(three, tagged([("before", 0.0, 100.0), ("word", 150.0, 150.0), ("after", 300.0, 400.0)]))[1], 100.0, 300.0)
+    assert at(retimed(three, tagged([("before", 0.0, 100.0), ("word", 100.0, 100.0), ("after", 100.0, 400.0)]))[1], 100.0, 101.0)
+    assert retimed(three, []) == three && retimed(three, tagged([("before", 0.0 / 0.0, 1.0)])) == three
+    assert retimed([], hello).is_empty()
+}
+
+test "a Whisper model is suggested for the memory of the computer" {
+    let gb: u64 = 1024 * 1024
+    assert recommended_whisper(64 * gb) == "whisper-large-v3-turbo" && recommended_whisper(16 * gb) == "whisper-large-v3-turbo"
+    // It isn't rounded up.
+    assert recommended_whisper(16 * gb - 1) == "whisper-large-v3-turbo-q5_0" && recommended_whisper(12 * gb) == "whisper-large-v3-turbo-q5_0"
+    assert recommended_whisper(12 * gb - 1) == "whisper-medium-q5_0" && recommended_whisper(8 * gb) == "whisper-medium-q5_0"
+    assert recommended_whisper(8 * gb - 1) == "whisper-small" && recommended_whisper(1) == "whisper-small"
+    // Unknown memory counts as 8 GB.
+    assert recommended_whisper(0) == recommended_whisper(8 * gb)
+    assert recommended_whisper(18446744073709551615) == "whisper-large-v3-turbo"
+    for size in [0u64, 8 * gb, 12 * gb, 16 * gb, 1] { assert library("", false).model(recommended_whisper(size)).is_some() }
+}
+
+test "every model has tags that tell it from the others" {
+    for m in models() {
+        assert ["Fast", "Balanced", "Accurate"].any({ t => t == model_tier(m.id) })
+        assert model_tags(m.id).len() >= 2 && model_tags(m.id)[0] == model_tier(m.id)
+    }
+    for t in TIERS { assert family(t.0) is .Nemotron || library("", false).model(t.0).is_some() }
+    assert model_tags("parakeet-tdt-0.6b-v3-q8_0") == ["Fast", "25 languages", "Recommended"]
+    assert model_tags("parakeet-tdt-0.6b-v2-q8_0") == ["Fast", "English only"]
+    assert model_tags("cohere-transcribe-2-q8_0") == ["Accurate", "14 languages"]
+    assert model_tags("nemotron-3.5-transcribe-q2_0_m") == ["Accurate", "40 languages", "24 GB+ RAM", "Recommended"]
+    assert model_tags("nemotron-3.5-transcribe-iq4_nl") == ["Accurate", "40 languages", "32 GB+ RAM"]
+    assert model_tags("whisper-large-v3-turbo", 32 * 1024 * 1024) == ["Balanced", "99+ languages", "Recommended"]
+    assert model_tags("whisper-large-v3-turbo", 8 * 1024 * 1024) == ["Balanced", "99+ languages"]
+    assert model_tier("whisper") == "" && model_tags("whisper").is_empty()
 }
 
 test "sound becomes a WAV file" {
@@ -258,5 +501,70 @@ test "live: install a model" {
         }
         assert done.is_some() && l.has(m)
         std.sys.Stdio.eprintln("installed in ${(std.sys.Clock.now() - began) / 1000000} ms")
+    }
+}
+
+/// A tenth of a second to transcribe.
+priv fn moment(start: u64) -> meetily.speech.Speech { meetily.speech.Speech { start, samples: Vec.filled<f32>(1600, 0.1) } }
+
+test "what is left of one recording never gets into the next" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        let shelf = std.sync.Shared.new_mutex<meetily.local.Shelf>(meetily.local.Shelf { model: "whisper-base" })
+        let desk = std.sync.Shared.new_mutex<Desk>(Desk { language: "auto" })
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let installs = std.sync.Channel.unbounded<str>()
+        let voice_shelf = std.sync.Shared.new_mutex<meetily.local.Shelf>(meetily.local.Shelf {})
+        let voice_installs = std.sync.Channel.unbounded<str>()
+        provide { Live(shelf, desk, jobs, installs, voice_shelf, voice_installs) } {
+            meetily.speech.Transcriber.begin()
+            meetily.speech.Transcriber.send(moment(0))
+            meetily.speech.Transcriber.send(moment(16000))
+            assert meetily.speech.Transcriber.collect().waiting == 2
+            assert jobs.try_recv() is .Ok(.Begin)
+            assert jobs.try_recv() is .Ok(.Piece(first, _)) && current(desk, first)
+            // The engine got stuck on the first piece, so the recording ended without the rest.
+            meetily.speech.Transcriber.end()
+            assert !current(desk, 1)
+            meetily.speech.Transcriber.begin()
+            meetily.speech.Transcriber.send(moment(0))
+            wrote(desk, 1, meetily.speech.Line { text: "Old words", start: 0.0, end: 1.0 })
+            let now = meetily.speech.Transcriber.collect()
+            assert now.lines.is_empty() && now.waiting == 1
+            assert jobs.try_recv() is .Ok(.Piece(second, p)) && second == 1 && p.start == 16000 && !current(desk, second)
+            assert jobs.try_recv() is .Ok(.End) && jobs.try_recv() is .Ok(.Begin)
+            assert jobs.try_recv() is .Ok(.Piece(third, _)) && third == 3 && current(desk, third)
+            wrote(desk, 3, meetily.speech.Line { text: "New words", start: 0.0, end: 1.0 })
+            let then = meetily.speech.Transcriber.collect()
+            assert then.lines.len() == 1 && then.lines[0].text == "New words" && then.waiting == 0
+        }
+        jobs.release()
+        installs.release()
+        voice_installs.release()
+        voice_shelf.release_mutex()
+        desk.release_mutex()
+        shelf.release_mutex()
+    }
+}
+
+test "the thread drops stale pieces without asking the engine for them" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-stale")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let l = library(folder, false)
+        // Without a model a piece has no text, but one that counts is no longer waited for.
+        let shelf = std.sync.Shared.new_mutex<meetily.local.Shelf>(meetily.local.Shelf {})
+        let voice_shelf = std.sync.Shared.new_mutex<meetily.local.Shelf>(meetily.local.Shelf {})
+        let desk = std.sync.Shared.new_mutex<Desk>(Desk { language: "auto", generation: 7, waiting: 3 })
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let _ = jobs.send(.Piece(5, moment(0)))
+        let _ = jobs.send(.Piece(6, moment(0)))
+        let _ = jobs.send(.Piece(7, moment(0)))
+        jobs.close()
+        provide { std.sys.Env.Fixed(std.sys.Env.snapshot()), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { run(l, voice_library(folder), jobs, shelf, voice_shelf, desk) }
+        assert desk.with_mutex { mut d => d.waiting == 2 && d.lines.is_empty() && d.problem.is_empty() }
+        jobs.release()
+        voice_shelf.release_mutex()
+        desk.release_mutex()
+        shelf.release_mutex()
     }
 }

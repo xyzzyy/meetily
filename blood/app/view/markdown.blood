@@ -1,5 +1,6 @@
 /// Reports: Markdown read once into pieces, then drawn from them on every frame.
-/// Bold, italic and link markup is dropped, and its words stay.
+/// Bold, italic, code and links stay with the words of a paragraph, an item or a cell. Other markup is
+/// dropped, and its words stay.
 namespace meetily.view
 
 @derive(Eq)
@@ -11,65 +12,6 @@ pub enum Piece {
     Row { cells: Vec<Said>, head: bool }
     Rule
 }
-
-/// Words, and the times in the meeting that they mention. The times aren't in `text` anymore.
-@derive(Eq)
-pub struct Said { pub text: str, pub times: Vec<Time> = [] }
-
-@derive(Eq)
-pub struct Time { pub label: str, pub at: u64 }
-
-/// Takes the times out of a text, like `[12:05]` and `[12:05-13:10]`. Port of
-/// `lib/transcript-reference-plugin.ts`, which makes links of them.
-pub fn said(text: str) -> Said {
-    let out = ""
-    let times: Vec<Time> = []
-    let i: u64 = 0
-    while i < text.len() {
-        if text.byte(i) == '[' && time_range(text, i + 1) is .Some((at, end)) {
-            times.push(Time { label: text[i + 1..end - 1].clone(), at })
-            // The space before it goes too, or a list of times would leave its commas and spaces.
-            while out.ends_with(" ") || (times.len() > 1 && out.ends_with(",")) { out = "${out[0..out.len() - 1]}" }
-            i = end
-            continue
-        }
-        let next = i + std.text.decode_char(text, i).len
-        out.push(text[i..next])
-        i = next
-    }
-    Said { text: if times.is_empty() { out } else { out.trim() }, times: move times }
-}
-
-/// The first of the times at `from`, in seconds, and the byte after the closing bracket.
-priv fn time_range(text: str, from: u64) -> Option<(u64, u64)> {
-    let (start, i) = time(text, from)?
-    let at = blanks(text, i)
-    for dash in ["-", "–", "—"] {
-        if text[at..text.len()].starts_with(dash) {
-            let (_, end) = time(text, blanks(text, at + dash.len()))?
-            return if end < text.len() && text.byte(end) == ']' { .Some((start, end + 1)) } else { .None }
-        }
-    }
-    if i < text.len() && text.byte(i) == ']' { .Some((start, i + 1)) } else { .None }
-}
-
-priv fn blanks(text: str, from: u64) -> u64 {
-    let i = from
-    while i < text.len() && text.byte(i) == ' ' { i += 1 }
-    i
-}
-
-/// Reads `MM:SS`, with up to 4 digits for the minutes.
-priv fn time(text: str, from: u64) -> Option<(u64, u64)> {
-    let i = from
-    let minutes: u64 = 0
-    while i < text.len() && digit(text.byte(i)) is .Some(d) { minutes = minutes * 10 + d; i += 1; if i - from > 4 { return .None } }
-    if i == from || i + 3 > text.len() || text.byte(i) != ':' { return .None }
-    let (a, b) = (digit(text.byte(i + 1))?, digit(text.byte(i + 2))?)
-    .Some((minutes * 60 + a * 10 + b, i + 3))
-}
-
-priv fn digit(b: u8) -> Option<u64> { if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) } else { .None } }
 
 pub fn read_markdown(markdown: str) -> Vec<Piece> {
     let out: Vec<Piece> = []
@@ -85,9 +27,9 @@ pub fn read_markdown(markdown: str) -> Vec<Piece> {
                     // How the templates write the names of their sections.
                     let name = if lists.is_empty() { bold_line(text) } else { 0 }
                     if name > 0 { out.push(.Heading { level: 3, text: words(mut inlines, text[0..name]) }) }
-                    let rest = words(mut inlines, text[name..text.len])
-                    if lists.is_empty() { if !rest.trim().is_empty() { out.push(.Para { text: said(rest.trim()) }) } }
-                    else { out.push(.Item { depth: lists.len() - 1, mark: mark.clone(), text: said(rest) }) }
+                    let rest = marked(mut inlines, text[name..text.len])
+                    if !lists.is_empty() { out.push(.Item { depth: lists.len() - 1, mark: mark.clone(), text: move rest }) }
+                    else if !rest.text.is_empty() || !rest.times.is_empty() { out.push(.Para { text: move rest }) }
                     mark = ""
                 }
                 .Item { kind, position, task } => {
@@ -107,7 +49,7 @@ pub fn read_markdown(markdown: str) -> Vec<Piece> {
                 .Table { text, layout } => {
                     let table = text.slice(batch.text)
                     let head: Vec<Said> = []
-                    for column in batch.columns[layout.start..layout.end] { head.push(said(cell(mut inlines, column.cell.slice(table)))) }
+                    for column in batch.columns[layout.start..layout.end] { head.push(cell(mut inlines, column.cell.slice(table))) }
                     let width = head.len()
                     out.push(.Row { cells: move head, head: true })
                     let spans: Vec<md.Span> = []
@@ -115,7 +57,7 @@ pub fn read_markdown(markdown: str) -> Vec<Piece> {
                         md.split_table_row(row, mut spans)
                         let cells: Vec<Said> = []
                         for i in 0..width {
-                            cells.push(if i < spans.len() { said(cell(mut inlines, spans[i].slice(row))) } else { Said { text: "" } })
+                            cells.push(if i < spans.len() { cell(mut inlines, spans[i].slice(row)) } else { Said { text: "" } })
                         }
                         out.push(.Row { cells: move cells, head: false })
                     }
@@ -138,34 +80,73 @@ priv fn bold_line(text: [u8]) -> u64 {
 
 priv fn plain(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
 
+/// Words as they are read, with the markup that is still open.
+priv struct Reader { text: str = "", marks: Vec<Mark> = [], open: Vec<Mark> = [] }
+
+/// The plain words.
 priv fn words(mut inlines: md.Inlines, text: [u8]) -> str {
-    let out = ""
-    inlines.parse(text) { part => add(mut out, part) }
-    out
+    let r = Reader {}
+    inlines.parse(text) { part => add(mut r, part) }
+    r.text
 }
 
-priv fn cell(mut inlines: md.Inlines, text: [u8]) -> str {
-    let out = ""
-    inlines.parse_cell(text) { part => add(mut out, part) }
-    out
+priv fn marked(mut inlines: md.Inlines, text: [u8]) -> Said {
+    let r = Reader {}
+    inlines.parse(text) { part => add(mut r, part) }
+    said(r.text.clone(), r.marks)
 }
 
-priv fn add(mut out: str, part: md.Inline) {
+priv fn cell(mut inlines: md.Inlines, text: [u8]) -> Said {
+    let r = Reader {}
+    inlines.parse_cell(text) { part => add(mut r, part) }
+    said(r.text.clone(), r.marks)
+}
+
+priv fn add(mut r: Reader, part: md.Inline) {
     match part {
-        .Text { text } => out.push(plain(text))
-        .Code { text } => out.push(plain(text))
-        .Autolink { text, .. } => out.push(plain(text))
-        .Break { kind } => out.push(if kind is .Hard { "\n" } else { " " })
+        .Text { text } => r.text.push(plain(text))
+        .Code { text } => {
+            open_mark(mut r, .Code, "")
+            r.text.push(plain(text))
+            close_mark(mut r, .Code)
+        }
+        .Autolink { kind, text, .. } => {
+            let words = plain(text)
+            open_mark(mut r, .Link, web_address(if kind is .Www { "http://$words" } else { words.clone() }) ?? "")
+            r.text.push(words)
+            close_mark(mut r, .Link)
+        }
+        .Break { kind } => r.text.push(if kind is .Hard { "\n" } else { " " })
+        .Open { tag } => if look_of(tag) is .Some(look) { open_mark(mut r, look, "") }
+        .Close { tag } => if look_of(tag) is .Some(look) { close_mark(mut r, look) }
+        .Link { dest, .. } => open_mark(mut r, .Link, web_address(plain(dest)) ?? "")
+        .EndLink => close_mark(mut r, .Link)
         _ => {}
     }
 }
 
-pub fn markdown(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>, pieces: [Piece]) {
-    let t = colors(look)
-    let body = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(t.text) })
-    let strong = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+priv fn look_of(tag: md.Tag) -> Option<Look> { match tag { .Strong => .Some(.Bold), .Em => .Some(.Italic), .Del => .None } }
+
+priv fn open_mark(mut r: Reader, look: Look, address: str) { r.open.push(Mark { from: r.text.len(), to: 0, look, address: address.clone() }) }
+
+/// Ends the last mark of this kind. A link that leads nowhere on the web is only words.
+priv fn close_mark(mut r: Reader, look: Look) {
+    let i = r.open.len()
+    while i > 0 {
+        i -= 1
+        if r.open[i].look != look { continue }
+        let .Ok(m) = try r.open.remove(i) else { return }
+        if m.from < r.text.len() && !(look is .Link && m.address.is_empty()) { r.marks.push(Mark { to: r.text.len(), ..m }) }
+        return
+    }
+}
+
+/// Draws a report in a column that is `width` wide.
+pub fn markdown(page: Page, width: f32, mut v: ui.View<meetily.app.Msg>, pieces: [Piece]) {
+    let t = colors(page.look)
     let faint = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-    let code = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MONO), color: .Some(t.text), bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(10.0) })
+    let code = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MONO), color: .Some(t.text) })
+    let block = v.style(ui.Style { bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(10.0), border_w: 1.0, border: .Some(t.border) })
     v.col("report", ui.Box { gap: 8.0 }) { mut v =>
         for i in 0..pieces.len {
             match pieces[i] {
@@ -174,35 +155,32 @@ pub fn markdown(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>, pieces: 
                     let style = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(t.text) })
                     v.col_ix(i, ui.Box { pad: ui.Insets { top: if i == 0 { 0.0 } else { 10.0 } } }) { mut v => v.text_box("t", text, .Fill, .Hug, style) }
                 }
-                .Para { text } => v.col_ix(i, ui.Box { gap: 4.0 }) { mut v => words_and_times(look, mut v, text, body) }
-                .Item { depth, mark, text } => v.row_ix(i, ui.Box { pad: ui.Insets { left: 18.0 * depth.to_f32() } }) { mut v =>
-                    v.text_box("mark", mark, .Fixed(22.0), .Hug, faint)
-                    v.col("words", ui.Box { gap: 4.0 }) { mut v => words_and_times(look, mut v, text, body) }
-                }
-                .Code { text } => v.col_ix(i, ui.Box {}) { mut v => v.text_box("t", text, .Fill, .Hug, code) }
-                .Row { cells, head } => v.row_ix(i, ui.Box { gap: 12.0 }) { mut v =>
-                    for c in 0..cells.len() {
-                        v.col_ix(c, ui.Box { gap: 4.0 }) { mut v => words_and_times(look, mut v, cells[c], if head { strong } else { body }) }
+                .Para { text } => v.col_ix(i, ui.Box { gap: 4.0 }) { mut v => words_and_times(page, text, width, false, mut v) }
+                .Item { depth, mark, text } => {
+                    let inset = DEEPER * depth.to_f32()
+                    v.row_ix(i, ui.Box { pad: ui.Insets { left: inset } }) { mut v =>
+                        v.text_box("mark", mark, .Fixed(BESIDE), .Hug, faint)
+                        v.col("words", ui.Box { gap: 4.0 }) { mut v => words_and_times(page, text, width - inset - BESIDE, false, mut v) }
                     }
                 }
-                .Rule => v.col_ix(i, ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v => ui.kit.divider_h(mut v, "r", look) }
+                .Code { text } => v.col_ix(i, ui.Box { style: block }) { mut v => v.text_box("t", text, .Fill, .Hug, code) }
+                .Row { cells, head } => {
+                    let each = (width - BETWEEN * (cells.len().to_f32() - 1.0)) / cells.len().to_f32()
+                    v.row_ix(i, ui.Box { gap: BETWEEN }) { mut v =>
+                        for c in 0..cells.len() { v.col_ix(c, ui.Box { gap: 4.0 }) { mut v => words_and_times(page, cells[c], each, head, mut v) } }
+                    }
+                }
+                .Rule => v.col_ix(i, ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v => ui.kit.divider_h(mut v, "r", page.look) }
             }
         }
     }
 }
 
-/// The times are buttons that show what was said then.
-priv fn words_and_times(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>, s: Said, style: ui.StyleId) {
-    if !s.text.is_empty() || s.times.is_empty() { v.text_box("t", s.text, .Fill, .Hug, style) }
-    let i: u64 = 0
-    while i < s.times.len() {
-        v.row_ix(i, ui.Box { gap: 4.0 }) { mut v =>
-            for n in i..std.num.min(i + TIMES_IN_ROW, s.times.len()) {
-                ui.kit.button(mut v, "time$n", s.times[n].label, ui.kit.ButtonStyle { size: .Sm }, look, meetily.app.Msg.Jump(s.times[n].at))
-            }
-        }
-        i += TIMES_IN_ROW
-    }
-}
+/// How much further in a list is that is in another one.
+priv const DEEPER: f32 = 18.0
 
-priv const TIMES_IN_ROW: u64 = 3
+/// The room for the mark beside an item.
+priv const BESIDE: f32 = 22.0
+
+/// The room between the cells of a table.
+priv const BETWEEN: f32 = 12.0

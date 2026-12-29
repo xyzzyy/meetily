@@ -17,6 +17,14 @@ pub extern service Host {
     priv fn opened() = "meetily_desktop_opened";
     priv fn drag() -> i32 = "meetily_desktop_drag";
     priv fn dropped(mut out: [u8]) -> u64 = "meetily_desktop_dropped";
+    priv fn privacy(pane: [u8]) -> i32 = "meetily_desktop_privacy";
+}
+
+/// Asks for a folder. It needs nothing of the others, so another thread than the window's can wait for
+/// the user: each call has a dialog of its own, and on macOS AppKit shows it on the main thread.
+pub shareable extern service Picker {
+    priv fn folder(title: [u8], mut out: [u8]) -> i64 = "meetily_desktop_folder";
+    priv fn dismiss() = "meetily_desktop_dismiss_folder";
 }
 
 /// A line of the tray's menu. `id` comes back when it is chosen. An empty label draws a line.
@@ -50,6 +58,7 @@ pub service Desktop {
     fn dark() -> Option<bool>
     /// Whether there is a tray that shows the icon.
     fn tray() -> bool
+    /// Replaces the tray menu and whether the icon shows that a recording runs.
     fn menu(items: Vec<Item>, recording: bool)
     fn notify(title: str, body: str)
     /// How much memory the computer has in KB, or 0 when it doesn't say.
@@ -81,6 +90,30 @@ priv const UNGUARDED: u64 = 2
 
 /// Whether there is a graphics card that runs the models faster than the processor does.
 pub fn has_graphics() -> bool needs { Host } { Host.graphics() >= 3000 }
+
+/// Opens a page of the privacy settings of macOS, such as `Privacy_Microphone` or
+/// `Privacy_ScreenCapture`. Returns whether it did, which it never does on other systems.
+pub fn open_privacy_settings(pane: str) -> bool needs { Host } {
+    // It becomes part of an address.
+    let bytes: [u8] = pane
+    for b in bytes { if !(std.text.is_ascii_alpha(b) || b == '_') { return false } }
+    !pane.is_empty() && Host.privacy(std.bytes.of_str(pane)) == 1
+}
+
+/// Lets the user pick a folder, with the dialog of their desktop, and waits for it. Nothing when they
+/// change their mind, or when there is no dialog: Linux needs `kdialog` or `zenity`. The thread of the
+/// window must not call this.
+pub fn choose_folder(title: str) -> Option<str> needs { Picker } {
+    let out = std.Vec.filled(1 << 15, 0u8)
+    let length = Picker.folder(std.bytes.of_str(title), mut out)
+    if length <= 0 { return .None }
+    out.truncate(length.to_u64())
+    let path = std.sys.decode_utf8_lossy(out)
+    .Some(if std.os.windows() { path.replace("\\", "/") } else { path })
+}
+
+/// Dismisses any open folder dialog on macOS so shutdown doesn't wait for the main thread to run it.
+pub fn dismiss_folder() needs { Picker } { Picker.dismiss() }
 
 pub fn Connection.handle(c: Connection) -> u64 { c.handle }
 

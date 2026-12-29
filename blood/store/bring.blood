@@ -29,19 +29,16 @@ priv struct OldLine { pub id: str, pub meeting_id: str, pub transcript: str, pub
 priv struct OldSummary { pub meeting_id: str, pub status: str, pub created_at: str, pub updated_at: str, pub result: Option<str> }
 
 @derive(sql.Row)
-priv struct OldBy { pub line: str, pub meeting_id: str, pub speaker: str, pub name: str, pub voice: str, pub several: bool, pub sure: f64, pub checked: bool }
+priv struct OldBy { pub line: str, pub meeting_id: str, pub speaker: str, pub name: str, pub voice: str, pub several: bool, pub sure: f64, pub checked: bool, pub finalized: bool }
 
 @derive(sql.Row)
 priv struct OldColor { pub meeting_id: str, pub speaker: str, pub color: str }
 
 @derive(sql.Row)
-priv struct OldVoice { pub id: str, pub name: str, pub print: Vec<u8>, pub seconds: f64, pub created_at: str }
+priv struct OldVoice { pub id: str, pub name: str, pub print: Vec<u8>, pub version: str, pub seconds: f64, pub created_at: str }
 
 @derive(sql.Row)
 priv struct OldSample { pub voice: str, pub meeting_id: str, pub speaker: str, pub print: Vec<u8>, pub seconds: f64, pub created_at: str }
-
-/// Voice prints from this network can be compared with ours.
-priv const OUR_VOICES: str = "wespeaker-campp-voxceleb-2023"
 
 /// Brings over everything from the Rust app in `folder` that isn't here yet. `room` is a folder that
 /// doesn't exist, for the copies.
@@ -77,9 +74,9 @@ priv fn read_old() -> Old needs { sql.Db } fails { sql.Error } {
 
 priv fn read_speakers() -> OldSpeakers needs { sql.Db } fails { sql.Error } {
     OldSpeakers {
-        by: sql.query_as<OldBy>("SELECT transcript_id AS line, meeting_id, ifnull(speaker_id, '') AS speaker, ifnull(speaker_label, '') AS name, ifnull(speaker_profile_id, '') AS voice, is_overlap AS several, ifnull(diarization_confidence, 0.0) AS sure, ifnull(diarization_method, '') = 'manual' AS checked FROM transcript_speakers WHERE published = 1 AND diarization_status <> 'none'", [])?
+        by: sql.query_as<OldBy>("SELECT transcript_id AS line, meeting_id, ifnull(speaker_id, '') AS speaker, ifnull(speaker_label, '') AS name, ifnull(speaker_profile_id, '') AS voice, is_overlap AS several, ifnull(diarization_confidence, 0.0) AS sure, ifnull(diarization_method, '') = 'manual' AS checked, diarization_status = 'final' OR ifnull(diarization_method, '') = 'manual' AS finalized FROM transcript_speakers WHERE published = 1 AND diarization_status <> 'none'", [])?
         colors: sql.query_as<OldColor>("SELECT meeting_id, speaker_id AS speaker, color FROM meeting_speaker_colors", [])?
-        voices: sql.query_as<OldVoice>("SELECT id, name, embedding AS print, speech_seconds AS seconds, created_at FROM speaker_profiles WHERE model_version = ?", [sql.text(OUR_VOICES)])?
+        voices: sql.query_as<OldVoice>("SELECT id, name, embedding AS print, model_version AS version, speech_seconds AS seconds, created_at FROM speaker_profiles WHERE model_version IN (?, ?)", [sql.text(CURRENT_VOICE_VERSION), sql.text(LEGACY_VOICE_VERSION)])?
         samples: sql.query_as<OldSample>("SELECT profile_id AS voice, meeting_id, speaker_id AS speaker, embedding AS print, speech_seconds AS seconds, created_at FROM speaker_profile_samples WHERE embedding IS NOT NULL AND speech_seconds > 0", [])?
     }
 }
@@ -107,8 +104,11 @@ priv fn keep_old(old: Old) -> Brought needs { sql.Db } fails { sql.Error } {
             let id = "$VOICE${v.id}"
             let there = false
             for k in known { if k.id == id || std.text.ascii_lower_str(k.name.trim()) == std.text.ascii_lower_str(v.name.trim()) { id = k.id.clone(); there = true } }
+            ids.insert(v.id.clone(), id.clone())
+            // Prints of two versions don't mix, and the newer ones are worth more.
+            if v.version == CURRENT_VOICE_VERSION { renew(mut tx, id)? } else if tx.scalar<i64>(sql"SELECT count(*) FROM voices WHERE id = ${id} AND version = ${CURRENT_VOICE_VERSION}")? > 0 { continue }
             if !there {
-                let _ = tx.exec(sql"INSERT INTO voices (id, name) VALUES (${id}, ${v.name}) ON CONFLICT(id) DO NOTHING")?
+                let _ = tx.exec(sql"INSERT INTO voices (id, name, version) VALUES (${id}, ${v.name}, ${v.version}) ON CONFLICT(id) DO NOTHING")?
                 brought.voices = brought.voices + 1
             }
             let samples: u64 = 0
@@ -119,14 +119,13 @@ priv fn keep_old(old: Old) -> Brought needs { sql.Db } fails { sql.Error } {
             }
             // The oldest voices don't know what they were learned from.
             if samples == 0 { let _ = tx.exec(sql"INSERT INTO voice_samples (voice, meeting_id, speaker, print, seconds, created_at) VALUES (${id}, '', '', ${v.print}, ${v.seconds.max(1.0)}, ${v.created_at}) ON CONFLICT DO NOTHING")? }
-            ids.insert(v.id.clone(), id)
         }
         let met = std.Set.new<str>()
         let colors = std.Map.new<str, Vec<str>>()
         for by in old.speakers.by {
             if !new.contains(by.meeting_id) { continue }
             let speaker = if by.several { "several" } else if by.speaker.is_empty() { "unknown" } else { by.speaker.clone() }
-            let _ = tx.exec(sql"INSERT INTO line_speakers (transcript_id, meeting_id, speaker, sure, checked) VALUES (${by.line}, ${by.meeting_id}, ${speaker}, ${by.sure}, ${by.checked}) ON CONFLICT DO NOTHING")?
+            let _ = tx.exec(sql"INSERT INTO line_speakers (transcript_id, meeting_id, speaker, sure, checked, finalized) VALUES (${by.line}, ${by.meeting_id}, ${speaker}, ${by.sure}, ${by.checked}, ${by.finalized}) ON CONFLICT DO NOTHING")?
             if by.several || by.speaker.is_empty() || met.contains("${by.meeting_id} $speaker") { continue }
             met.insert("${by.meeting_id} $speaker")
             let taken = colors.get(by.meeting_id) ?? []

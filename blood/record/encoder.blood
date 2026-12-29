@@ -1,4 +1,4 @@
-/// Writes one AAC file for a whole recording through FFmpeg.
+/// Writes one AAC file for a whole recording through FFmpeg, and one for each source beside it.
 ///
 /// The Rust app encodes every 30 seconds on its own and joins the pieces. AAC pads each piece, so
 /// its sound falls 75 ms further behind every minute. One encoder for the whole recording doesn't
@@ -8,6 +8,13 @@ namespace meetily.record
 /// The growing file. It becomes `AUDIO` once the recording is complete.
 pub const PARTIAL: str = "audio.part.mp4"
 pub const AUDIO: str = "audio.mp4"
+
+/// The microphone and the system audio on their own, as long as the mix and in time with it. They are
+/// for telling speakers apart and for better transcripts, like `.diarization` of the Rust app.
+priv const MICROPHONE_STEM: str = "source_mic"
+priv const SYSTEM_STEM: str = "source_system"
+
+priv fn stem_name(source: meetily.audio.Source) -> str { if source is .System { SYSTEM_STEM.clone() } else { MICROPHONE_STEM.clone() } }
 
 /// Why something failed, in words for the user.
 @derive(Eq)
@@ -41,14 +48,16 @@ priv fn ffmpeg(args: [str]) -> std.sys.Command needs { std.sys.Fs, std.sys.Proce
 }
 
 /// Starts writing `folder`'s recording: 48 kHz mono.
-pub fn Encoder.start(folder: str) -> Encoder needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+pub fn Encoder.start(folder: str) -> Encoder needs { std.sys.Fs, std.sys.Process } fails { Problem } { encode(std.path.join(folder, PARTIAL), "192k")? }
+
+priv fn encode(path: str, rate: str) -> Encoder needs { std.sys.Fs, std.sys.Process } fails { Problem } {
     // A write after FFmpeg has quit should fail, not end the app.
     std.sys.Process.ignore_sigpipe()
     let cmd = ffmpeg([
         "-f", "f32le", "-ar", "48000", "-ac", "1", "-i", "pipe:0",
-        "-c:a", "aac", "-b:a", "192k", "-profile:a", "aac_low",
+        "-c:a", "aac", "-b:a", rate.clone(), "-profile:a", "aac_low",
         "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000", "-flush_packets", "1",
-        "-f", "mp4", std.path.join(folder, PARTIAL),
+        "-f", "mp4", path.clone(),
     ])
     let child = try { std.sys.spawn_stdin(cmd)? } catch { e => fail Problem { why: "Couldn't start FFmpeg, which saves the recording: $e" } }
     Encoder { ffmpeg: move child, bytes: std.bytes.Bytes.new() }
@@ -68,11 +77,59 @@ pub fn Encoder.finish(move e: Encoder) needs { std.sys.Process } fails { Problem
     check(done)?
 }
 
+/// The file that one source goes into. Trouble with it never stops the recording.
+pub struct Stem {
+    priv partial: str
+    /// `.None` when nobody wants the file, or once FFmpeg has failed.
+    priv encoder: Option<Encoder>
+    /// Whether there was anything but silence.
+    priv heard: bool = false
+}
+
+pub fn Stem.start(folder: str, source: meetily.audio.Source, wanted: bool) -> Stem needs { std.sys.Fs, std.sys.Process } {
+    let partial = std.path.join(folder, "${stem_name(source)}.part.mp4")
+    if !wanted { return Stem { partial, encoder: .None } }
+    let started = try encode(partial, "96k")
+    Stem { partial, encoder: (move started).ok() }
+}
+
+pub fn Stem.write(mut s: Stem, samples: [f32]) needs { std.sys.Process } {
+    if !s.heard { for x in samples { if x != 0.0 { s.heard = true; break } } }
+    if move s.encoder.take() is .Some(e) {
+        let written = try e.write(samples)
+        if written is .Err(_) {
+            let _ = try e.finish()
+            return
+        }
+        if move std.mem.replace(mut s.encoder, .Some(move e)) is .Some(none) { let _ = try none.finish() }
+    }
+}
+
+/// Writes out what is left. The file goes away when its source was silent throughout, or when part of it
+/// is missing. Returns whether its source made any sound.
+pub fn Stem.finish(move s: Stem) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let Stem { partial, encoder, heard } = move s
+    let whole = if move encoder is .Some(e) { (try e.finish()) is .Ok(_) } else { false }
+    if !heard || !whole { let _ = try std.sys.Fs.remove(partial) }
+    heard
+}
+
+/// Finishes what there is of the sources. One that can't be finished stays as it is.
+pub fn complete_stems(folder: str) needs { std.sys.Fs, std.sys.Process } {
+    for name in [MICROPHONE_STEM, SYSTEM_STEM] {
+        let partial = std.path.join(folder, "$name.part.mp4")
+        if !((try std.sys.Fs.exists(partial)) is .Ok(true)) { continue }
+        let done = std.path.join(folder, "$name.mp4")
+        if (try finish_file(partial, done)) is .Err(_) { let _ = try std.sys.Fs.remove(done) }
+    }
+}
+
 /// Turns the growing file into the finished one without encoding it again.
-pub fn complete_audio(folder: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
-    let partial = std.path.join(folder, PARTIAL)
+pub fn complete_audio(folder: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } { finish_file(std.path.join(folder, PARTIAL), std.path.join(folder, AUDIO))? }
+
+priv fn finish_file(partial: str, finished: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
     // With its usual queue of 8 packets, FFmpeg takes five times as long to read them.
-    let cmd = ffmpeg(["-thread_queue_size", "1024", "-i", partial.clone(), "-c", "copy", "-movflags", "+faststart", std.path.join(folder, AUDIO)])
+    let cmd = ffmpeg(["-thread_queue_size", "1024", "-i", partial.clone(), "-c", "copy", "-movflags", "+faststart", finished.clone()])
     let done = try { std.sys.Process.run_status(cmd)? } catch { e => fail Problem { why: "Couldn't start FFmpeg: $e" } }
     check(done)?
     // The finished file has everything, so a leftover does no harm.

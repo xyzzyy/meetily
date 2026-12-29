@@ -1,0 +1,137 @@
+/// What the window does with answers of the system, which only it and the user can give.
+namespace meetily.app
+
+/// Answers like the system and the user would, and keeps what was asked.
+service AideScript {
+    fn answer(folder: str, allowed: Allowed)
+    fn asked_for() -> str
+}
+
+struct Counter { open: Option<Question> = .None, folder: str = "", allowed: Allowed = Allowed {}, asked: str = "" }
+
+fn new_aide() -> std.sync.Shared<std.sync.Mutex<Counter>> { std.sync.Shared.new_mutex<Counter>(Counter {}) }
+
+layer Aide: System, AideScript {
+    let desk: std.sync.Shared<std.sync.Mutex<Counter>> = new_aide()
+    fn ask(q: Question) { desk.with_mutex { mut d => { d.open = .Some(q); d.asked.push(if q is .Folder { "folder;" } else { "microphone;" }) } } }
+    fn answers() -> Answers { desk.with_mutex { mut d => Answers { open: d.open, folder: std.mem.replace(mut d.folder, "") } } }
+    fn allowed() -> Allowed { desk.with_mutex { mut d => d.allowed } }
+    fn privacy(pane: str) -> bool { let word = "$pane;"; desk.with_mutex { mut d => d.asked.push(word) }; true }
+    fn answer(folder: str, allowed: Allowed) { let f = folder.clone(); desk.with_mutex { mut d => { d.open = .None; d.folder = f.clone(); d.allowed = allowed } } }
+    fn asked_for() -> str { desk.with_mutex { mut d => std.mem.replace(mut d.asked, "") } }
+}
+
+test "recordings go to the folder that the user picks" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let s = sample()?
+        on(mut s, .Ask(.General))
+        on(mut s, .Choose(.ChangeFolder))
+        assert AideScript.asked_for() == "folder;" && s.asked == .Some(.Folder) && s.waits() && s.place() == "/recordings"
+        on(mut s, .Tick)
+        assert s.waits()
+        AideScript.answer("/big/disk", Allowed {})
+        on(mut s, .Tick)
+        assert s.place() == "/big/disk" && !s.desk.busy() && s.asked.is_none() && start("", "/recordings").place() == "/big/disk"
+        on(mut s, .Record)
+        assert Script.orders().ends_with(" in /big/disk;")
+        on(mut s, .Stop)
+        // Whoever closes the dialog keeps what there was.
+        on(mut s, .Choose(.ChangeFolder))
+        AideScript.answer("", Allowed {})
+        on(mut s, .Tick)
+        assert s.place() == "/big/disk"
+        on(mut s, .Choose(.UsualFolder))
+        assert s.place() == "/recordings" && start("", "/recordings").choices.folder == ""
+        assert places("/a", "") == ["/a"] && places("/a", "/a/") == ["/a"] && places("/a", "/b") == ["/a", "/b"]
+    }
+}
+
+test "background noise is taken out when the user wants that" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let s = sample()?
+        on(mut s, .Choose(.Quiet))
+        on(mut s, .Record)
+        assert Script.orders().ends_with(" quiet;") && start("", "/recordings").choices.quiet
+    }
+}
+
+test "a warning about Bluetooth speakers goes away until there are others" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let s = sample()?
+        Script.report(meetily.record.Status { bluetooth_output: "Buds" })
+        on(mut s, .Open("a"))
+        assert s.peek > 0
+        on(mut s, .Tick)
+        assert s.bluetooth() == "Buds"
+        on(mut s, .Choose(.Bluetooth))
+        on(mut s, .Tick)
+        assert s.bluetooth() == ""
+        Script.report(meetily.record.Status { bluetooth_output: "Car" })
+        on(mut s, .Tick)
+        assert s.bluetooth() == "Car"
+        Script.report(meetily.record.Status {})
+        for _ in 0..12 { on(mut s, .Tick) }
+        assert s.bluetooth() == "" && s.peek == 0
+    }
+}
+
+test "on a Mac the user is asked for the microphone once" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let s = sample()?
+        s.mac = true
+        AideScript.answer("", Allowed { microphone: 0, system: false })
+        on(mut s, .Focused(true))
+        assert s.allowed.microphone == 0 && !s.allowed.system
+        on(mut s, .Choose(.Allow))
+        assert AideScript.asked_for() == "microphone;" && s.waits()
+        AideScript.answer("", Allowed { microphone: -1, system: true })
+        on(mut s, .Tick)
+        assert s.allowed.microphone == -1 && s.allowed.system && s.asked.is_none()
+        // macOS asks only once. After that it takes its settings.
+        on(mut s, .Choose(.Allow))
+        assert AideScript.asked_for() == ""
+        on(mut s, .Choose(.Privacy("Privacy_Microphone")))
+        assert AideScript.asked_for() == "Privacy_Microphone;" && s.problem == ""
+    }
+}
+
+test "the language can be changed during a recording" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let s = sample()?
+        on(mut s, .Record)
+        assert s.picks_language()
+        on(mut s, .LiveLanguage)
+        assert s.ask is .Speech && s.languages
+        on(mut s, .Languages)
+        assert s.ask is .Nothing && !s.languages
+        on(mut s, .LiveLanguage)
+        on(mut s, .Spoken("de"))
+        assert s.ask is .Nothing && !s.languages && s.speech.language == "de"
+        // From the settings it goes back to them.
+        on(mut s, .Ask(.Speech))
+        on(mut s, .Languages)
+        on(mut s, .Spoken("en"))
+        assert s.ask is .Speech && !s.languages
+        s.speech.shelf.model = "parakeet-tdt-0.6b-v3-q8_0"
+        assert !s.picks_language()
+    }
+}
+
+test "the log says what happened, and nothing of what was said" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-app")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let s = sample()?
+        s.data = folder.clone()
+        Script.report(meetily.record.Status { phase: .Recording })
+        on(mut s, .Tick)
+        Script.report(meetily.record.Status { saved: [meetily.record.Saved { folder: "/recordings/x", title: "Secret plan", created_at: "2026-12-03T09:00:00Z", lines: [meetily.speech.Line { text: "Hush", start: 0.0, end: 1.0 }] }] })
+        on(mut s, .Tick)
+        ReadScript.finish(meetily.files.Status { problem: "Couldn't read /home/me/Hush.wav" })
+        PenScript.tell(meetily.summarize.Status { done: [report_for("a", "Hush"), meetily.summarize.Outcome { meeting: "a", problem: "Hush", provider: .Ollama }] })
+        on(mut s, .Tick)
+        let log = std.sys.Fs.read_text(std.path.join(folder, "logs/meetily.log"))?
+        for line in ["INFO Recording started", "INFO Recording stopped", "INFO Recording saved with 1 lines", "ERROR Import failed", "INFO Summary with builtin-ai done", "ERROR Summary with ollama failed"] { assert log.contains(line) }
+        for word in ["Hush", "Secret", "/recordings", "/home"] { assert !log.contains(word) }
+    }
+}

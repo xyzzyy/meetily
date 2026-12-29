@@ -14,6 +14,14 @@ pub fn State.greets(s: State) -> bool { s.welcome && s.open.is_none() && !s.reco
 /// The model for summaries that goes with this computer. Port of `recommend_summary_model`.
 pub fn best_writer(memory_kb: u64) -> str { if memory_kb >= 14 * 1024 * 1024 { "qwen3.5:4b" } else { "qwen3.5:2b" } }
 
+/// What sets a model for summaries apart from the others, like `meetily.transcribe.model_tags`. The first
+/// word is from the names in `summary_engine/models.rs`.
+pub fn writer_tags(id: str, memory_kb: u64) -> Vec<str> {
+    let tags = match id { "gemma3:1b" => ["Fast"], "qwen3.5:2b" | "gemma3:4b" => ["Balanced"], "qwen3.5:4b" => ["High quality"], _ => return [] }
+    if id == best_writer(memory_kb) { tags.push("Recommended") }
+    tags
+}
+
 /// Gets ready for someone who has nothing yet.
 priv fn greet(mut s: State, old: str) needs { meetily.desktop.Desktop, sql.Db, std.sys.Fs } fails { sql.Error } {
     if !old.is_empty() && (try std.sys.Fs.exists(std.path.join(old, meetily.store.OLD_MEETINGS))) is .Ok(true) { s.old = old.clone() }

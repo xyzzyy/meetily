@@ -14,16 +14,25 @@ priv fn file_work(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
     let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(t.text) })
     let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
     v.col("file", ui.Box { gap: 8.0, style: card }) { mut v =>
-        v.text_box("what", if w.meeting.is_empty() { "Importing ${w.title}" } else if w.stage is .Voices { "Listening to the speakers: ${s.title_of(w.meeting)}" } else { "Transcribing again: ${s.title_of(w.meeting)}" }, .Fill, .Hug, name)
+        v.text_box("what", match s.desk.doing {
+            .Import => "Importing ${w.title}"
+            .Again => "Transcribing again: ${s.title_of(w.meeting)}"
+            .Listen => "Listening to the speakers: ${s.title_of(w.meeting)}"
+            .Refine => "Telling the speakers apart: ${s.title_of(w.meeting)}"
+            .Trim => "Trimming: ${s.title_of(w.meeting)}"
+            .Prepare => "Downloading ${w.title}"
+        }, .Fill, .Hug, name)
         v.text_box("stage", match w.stage {
             .Copying => "Copying the file…"
             .Waiting => "Waiting for the recording to end…"
             .Voices => "${(w.done * 100.0).to_u64()}% heard"
             .Speakers => "Finding out who speaks when…"
             .Listening => "${(w.done * 100.0).to_u64()}% transcribed"
-            _ => "Getting the model ready…"
+            .Trimming => "Cutting the sound…"
+            _ => if s.desk.doing is .Prepare { "This can take a few minutes." } else { "Getting the model ready…" }
         }, .Fill, .Hug, faint)
-        ui.kit.progress_bar(mut v, "done", w.done, 0.0, look)
+        // Nobody says how far these are.
+        if !(s.desk.doing is .Prepare || w.stage is .Speakers) { ui.kit.progress_bar(mut v, "done", w.done, 0.0, look) }
         ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle { fill: true }, look, meetily.app.Msg.File(.Cancel))
     }
 }
@@ -42,6 +51,28 @@ priv fn import_dialog(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<me
         v.text_box("about", "Listens to the recording once more and replaces the transcript. You can go back to the old one afterwards. The summary stays as it is.", .Fill, .Hug, words)
         ear(s, words, mut v)
         choices(look, mut v, "Transcribe again", .Primary, choosing, .File(.Again))
+    }
+    ui.kit.dialog(mut v, "trim", s.ask is .Trim, "Trim recording", look, meetily.app.Msg.Ask(.Nothing)) { mut v => trim_fields(s, choosing, words, mut v) }
+}
+
+priv fn trim_fields(s: meetily.app.State, choosing: bool, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    if !s.problem.is_empty() { ui.kit.callout(mut v, "problem", .Danger, "", s.problem, look) }
+    v.text_box("about", if s.desk.length > 0.0 { "Only what is between these times is kept. The recording is ${meetily.app.elapsed(s.desk.length)} long." } else { "Only what is between these times is kept." }, .Fill, .Hug, words)
+    v.row("range", ui.Box { gap: 8.0 }) { mut v =>
+        trim_time(look, "Start", s.desk.from, true, words, mut v)
+        trim_time(look, "End", s.desk.to, false, words, mut v)
+    }
+    ear(s, words, mut v)
+    ui.kit.callout(mut v, "warning", .Warn, "This can't be undone", "The original recording is replaced. Its transcript and summary are deleted, and what is left is transcribed again.", look)
+    choices(look, mut v, "Trim", .Danger, choosing, .File(.Trim))
+}
+
+/// A field for a time in the recording.
+priv fn trim_time(look: ui.tokens.Theme, label: str, item: ui.TextField, first: bool, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    v.col(label, ui.Box { gap: 4.0 }) { mut v =>
+        v.text("label", label, words)
+        field(mut v, "time", "MM:SS or HH:MM:SS", item, look) { move c => meetily.app.Msg.File(if first { .From(move c) } else { .To(move c) }) }
     }
 }
 
@@ -81,17 +112,22 @@ priv fn ear(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.
     }
 }
 
-/// What can be done with the transcript of the open meeting.
-priv fn transcript_orders(s: meetily.app.State, o: meetily.app.Open, mut v: ui.View<meetily.app.Msg>) {
+/// What can be done with the transcript of the open meeting, which is `width` wide.
+priv fn transcript_orders(s: meetily.app.State, o: meetily.app.Open, width: f32, mut v: ui.View<meetily.app.Msg>) {
     let look = s.look()
     let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(colors(look).muted) })
-    v.row("orders", toolbar_box(v.vw)) { mut v =>
-        v.text_box("count", if o.lines.len() == 1 { "1 line" } else { "${o.lines.len()} lines" }, .Fill, .Fixed(18.0), faint)
+    // A narrow transcript only has room for the buttons.
+    let narrow = width < 397.0
+    v.row("orders", toolbar_box(width, true)) { mut v =>
+        if narrow { v.space() } else { v.text_box("count", if o.lines.len() == 1 { "1 line" } else { "${o.lines.len()} lines" }, .Fill, .Fixed(18.0), faint) }
         ui.kit.button(mut v, "copy", if s.copied == .Some(.Transcript) { "Copied" } else { "Copy" }, ui.kit.ButtonStyle { size: .Sm, disabled: o.lines.is_empty() }, look, meetily.app.Msg.Copy(.Transcript))
         ui.kit.button(mut v, "people", "Speakers", ui.kit.ButtonStyle { size: .Sm, disabled: o.lines.is_empty() }, look, meetily.app.Msg.Ask(.People))
         // There is no room for both, and the comparison has the other one too.
         if o.earlier { ui.kit.button(mut v, "compare", "Compare", ui.kit.ButtonStyle { size: .Sm }, look, meetily.app.Msg.File(.Compare)) }
         else if o.meeting.folder_path.is_some() { ui.kit.button(mut v, "again", "Transcribe again", ui.kit.ButtonStyle { size: .Sm, disabled: s.desk.now.work.is_some() }, look, meetily.app.Msg.Ask(.Again)) }
+        if o.meeting.folder_path.is_some() { trim_button(s, .Sm, mut v) }
     }
     ui.kit.divider_h(mut v, "under", look)
 }
+
+priv fn trim_button(s: meetily.app.State, size: ui.kit.ButtonSize, mut v: ui.View<meetily.app.Msg>) { ui.kit.button(mut v, "trim", "Trim", ui.kit.ButtonStyle { size, disabled: s.desk.now.work.is_some() }, s.look(), meetily.app.Msg.Ask(.Trim)) }

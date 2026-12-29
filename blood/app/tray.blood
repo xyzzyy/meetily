@@ -32,7 +32,7 @@ pub fn tray_menu(phase: meetily.record.Phase) -> Vec<meetily.desktop.Item> {
 }
 
 /// Does what the desktop asks for. Returns whether it asked for something.
-priv fn hear(mut s: State) -> bool needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn hear(mut s: State) -> bool needs { sql.sqlite.Sqlite, Clipboard, System, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let heard = catch_files(mut s)
     while meetily.desktop.Desktop.next() is .Some(event) {
         heard = true
@@ -67,7 +67,7 @@ priv fn hear(mut s: State) -> bool needs { sql.sqlite.Sqlite, Clipboard, meetily
 }
 
 /// Files that the user drags over the window. Returns whether something has happened.
-priv fn catch_files(mut s: State) -> bool needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn catch_files(mut s: State) -> bool needs { sql.sqlite.Sqlite, Clipboard, System, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let caught = false
     while move meetily.desktop.Desktop.drag() is .Some(what) {
         caught = true

@@ -33,7 +33,7 @@ layer Panel: meetily.desktop.Desktop, PanelScript {
 }
 
 test "with a tray the window closes and comes back" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         PanelScript.shows(true, false)
         let _ = hear(mut s)
@@ -63,7 +63,7 @@ test "with a tray the window closes and comes back" {
 }
 
 test "the tray records, and the desktop hears about it" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         PanelScript.shows(true, true)
         let _ = hear(mut s)
@@ -95,7 +95,7 @@ test "the tray records, and the desktop hears about it" {
 }
 
 test "quitting ends the app, and asks first while a recording runs" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         PanelScript.shows(true, true)
         let _ = hear(mut s)
@@ -120,7 +120,7 @@ test "quitting ends the app, and asks first while a recording runs" {
 }
 
 test "a file that is dropped on the window can be imported" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         PanelScript.drags(.Over)
         assert hear(mut s) && s.dragging

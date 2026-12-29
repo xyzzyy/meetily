@@ -19,7 +19,7 @@ pub layer Host(window: std.sync.Shared<std.sync.Mutex<u64>>): Clipboard needs { 
 pub struct Reveal { pub list: ui.Id, pub row: ui.Id }
 
 /// Shows the window until it is closed. Returns 2 when it can't be opened.
-pub fn show(move start: State, window: std.sync.Shared<std.sync.Mutex<u64>>) -> u8 needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, ui.WindowHost } {
+pub fn show(move start: State, window: std.sync.Shared<std.sync.Mutex<u64>>) -> u8 needs { sql.sqlite.Sqlite, Clipboard, System, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, ui.WindowHost } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     // The tray keeps the app alive without a window.
@@ -29,6 +29,7 @@ pub fn show(move start: State, window: std.sync.Shared<std.sync.Mutex<u64>>) -> 
     r.set_idle_wait_ms(if std.os.macos() { MAC_DESKTOP_MS } else { DESKTOP_MS })
     let s = move start
     let _ = hear(mut s)
+    look_allowed(mut s)
     announce(mut s)
     let opened: u64 = 0
     // A row can only be found once it has been drawn, which takes one more turn.
@@ -57,6 +58,24 @@ pub fn show(move start: State, window: std.sync.Shared<std.sync.Mutex<u64>>) -> 
             opened = handle
             window.with_mutex { mut w => w = handle }
             meetily.desktop.Desktop.opened()
+            // Later windows get the same face from the runner.
+            if !s.italic {
+                let found: Option<str> = .None
+                if r.find_slot(ui.app.MAIN) is .Some(ix) && move r.take_slot(ix) is .Some(slot) {
+                    for name in slanted() { if slot.sh.font(meetily.view.ITALIC, name, 0) { found = .Some(name.clone()); break } }
+                    r.restore_slot(ix, move slot)
+                }
+                if found is .Some(name) {
+                    r.font(meetily.view.ITALIC, name)
+                    s.italic = true
+                }
+            }
+        }
+        if s.open.is_none() || s.changes.is_some() { s.panes.held = .None }
+        if r.find_slot(ui.app.MAIN) is .Some(ix) && move r.take_slot(ix) is .Some(slot) {
+            let over = s.panes.held.is_some() || slot.session.scene.hovered() == meetily.view.line_between()
+            let _ = slot.sh.set_cursor(if over { .ResizeEW } else { .Default })
+            r.restore_slot(ix, move slot)
         }
         let .Some(goal) = s.reveal else { continue }
         if !drawn {
@@ -73,7 +92,15 @@ pub fn show(move start: State, window: std.sync.Shared<std.sync.Mutex<u64>>) -> 
         r.invalidate(ui.app.MAIN)
         r.wake_now()
     }
+    for done in std.mem.replace(mut s.desk.now.trimmed, []) { if done.audio_replaced { let _ = try keep_trimmed(done) } }
     0
+}
+
+/// Where the slanted letters of the system's own typeface may be, the best first. Blood has no name for them.
+priv fn slanted() -> Vec<str> needs { std.sys.Env } {
+    if std.os.windows() { return [std.path.join(std.sys.Env.var("WINDIR") ?? "C:/Windows", "Fonts/segoeuii.ttf")] }
+    if std.os.macos() { return ["/System/Library/Fonts/SFNSItalic.ttf", "HelveticaNeue-Italic"] }
+    ["Inter-Italic", "Cantarell-Oblique", "Ubuntu-Italic", "NotoSans-Italic", "DejaVuSans-Oblique", "LiberationSans-Italic"]
 }
 
 /// How long the desktop may wait for an answer.
@@ -82,14 +109,14 @@ priv const DESKTOP_MS: u64 = 50
 priv const MAC_DESKTOP_MS: u64 = 1000
 
 priv fn windows(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    if s.waits() { sh.every("news", std.time.millis(TICK_MS), .Tick) }
+    if s.waits() || s.peek > 0 { sh.every("news", std.time.millis(TICK_MS), .Tick) }
     if s.hidden || s.reopen { return }
     sh.window_with(ui.app.MAIN, "Meetily", ui.app.WindowSpec { theme: s.look(), kind: .Standard { initial_size: ui.app.Size { w: 1100.0, h: 720.0 }, min: .Some(ui.app.Size { w: 900.0, h: 560.0 }) } })
     sh.on_close(.Close)
     sh.on_change { now => .Focused(now.focused) }
 }
 
-priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.sqlite.Sqlite, Clipboard, System, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
     on(mut s, move msg)
     if s.focus is .Some(id) { cmds.focus(id) }
     s.focus = .None

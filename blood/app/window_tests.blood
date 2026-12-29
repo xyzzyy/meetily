@@ -29,16 +29,18 @@ fn shot(s: State, mut h: Hidden, folder: str, name: str) needs { ui.WindowHost }
 fn with_times(move open: Option<Open>) -> Option<Open> {
     let .Some(o) = move open else { return .None }
     let markdown = "# Costs\n\nThe costs went up a little, mostly because of the new servers. [00:12] Everybody expected that. [01:05-01:30]\n\n## Next steps\n\n- Ask for a better price [02:10], [03:15], [10:00], [12:40]\n- Look at it again in January\n"
-    .Some(Open { report: meetily.view.read_markdown(markdown), markdown, ..o })
+    .Some(Open { by: "Another service (OpenAI-compatible), qwen3:8b", report: meetily.view.read_markdown(markdown), markdown, ..o })
 }
 
 /// The people in the open meeting, and the voice of one of them.
-fn speaker_screens(mut s: State, id: str, folder: str, mut h: Hidden) needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.transcribe.Models, meetily.summarize.Reports, ui.WindowHost, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { sql.Error } {
+fn speaker_screens(mut s: State, id: str, folder: str, mut h: Hidden) needs { sql.sqlite.Sqlite, Clipboard, System, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.transcribe.Models, meetily.summarize.Reports, ui.WindowHost, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { sql.Error } {
     let open = s.open.take()
     s.welcome = true
     s.old = "/home/me/.local/share/com.meetily.ai"
+    s.mac = true
     shot(s, mut h, folder, "welcome")
     s.welcome = false
+    s.mac = false
     s.open = move open
     on(mut s, .Ask(.Speakers))
     shot(s, mut h, folder, "speakers_get")
@@ -58,6 +60,12 @@ fn speaker_screens(mut s: State, id: str, folder: str, mut h: Hidden) needs { sq
     on(mut s, .Person(.Enable))
     on(mut s, .Person(.Enable))
     shot(s, mut h, folder, "speakers")
+    // As on a Mac, where there is a program for this.
+    s.cast.program = "/app/speakers"
+    s.cast.ready = ["wespeaker", "pyannote"]
+    for v in 0..s.cast.voices.len() { if s.cast.voices[v].id == "voice-2" { s.cast.voices[v].compatible = false } }
+    shot(s, mut h, folder, "speaker_models")
+    s.cast.program = ""
     on(mut s, .Person(.Voice("voice-1")))
     shot(s, mut h, folder, "voice")
     on(mut s, .Person(.Voice("")))
@@ -84,7 +92,7 @@ fn speaker_screens(mut s: State, id: str, folder: str, mut h: Hidden) needs { sq
     assert s.problem == ""
 }
 
-fn screens(mut s: State, id: str, words: str, folder: str, mut h: Hidden) needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.transcribe.Models, Script, PenScript, ReadScript, meetily.summarize.Reports, ui.WindowHost, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { sql.Error } {
+fn screens(mut s: State, id: str, words: str, folder: str, mut h: Hidden) needs { sql.sqlite.Sqlite, Clipboard, System, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.transcribe.Models, Script, PenScript, ReadScript, meetily.summarize.Reports, ui.WindowHost, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { sql.Error } {
     shot(s, mut h, folder, "home")
     on(mut s, .Open(id.clone()))
     shot(s, mut h, folder, "meeting")
@@ -104,6 +112,10 @@ fn screens(mut s: State, id: str, words: str, folder: str, mut h: Hidden) needs 
     shot(s, mut h, folder, "delete")
     on(mut s, .Ask(.Again))
     shot(s, mut h, folder, "again")
+    on(mut s, .Ask(.Trim))
+    s.desk.length = 754.0
+    s.desk.to.set("12:34")
+    shot(s, mut h, folder, "trim")
     on(mut s, .Ask(.Import))
     s.desk.path.set("/home/me/Music/Call with Ann.m4a")
     s.desk.name.set("Call with Ann")
@@ -116,13 +128,28 @@ fn screens(mut s: State, id: str, words: str, folder: str, mut h: Hidden) needs 
     ReadScript.finish(meetily.files.Status {})
     on(mut s, .Tick)
     s.notice = ""
+    s.desk.doing = .Refine
+    s.live.bluetooth_output = "Ann's Buds"
+    s.notice = "Meetily has found out who speaks in Standup."
+    s.good = true
+    s.notice_meeting = .Some("b")
+    ReadScript.finish(meetily.files.Status { work: .Some(meetily.files.Work { meeting: id.clone(), stage: .Speakers }) })
+    s.desk.now = meetily.files.Files.news()
+    shot(s, mut h, folder, "notices")
+    ReadScript.finish(meetily.files.Status {})
+    on(mut s, .Tick)
+    s.live.bluetooth_output = ""
+    s.notice = ""
+    s.notice_meeting = .None
     let changes = compare("The costs went up a little. We should ask for a better price, and look at it again in January.", "The costs went up by a third. We should ask them for a better price, and look at it again in January.")
     changes.now.model = "cohere-transcribe-2-nano-q8_0"
     s.changes = .Some(move changes)
     shot(s, mut h, folder, "comparing")
     s.changes = .None
     on(mut s, .Ask(.General))
+    s.choices.folder = "/mnt/big disk/Meetily"
     shot(s, mut h, folder, "general")
+    s.choices.folder = ""
     let mic = meetily.record.Device { name: "usb", label: "USB Microphone" }
     let speakers = meetily.record.Device { name: "hdmi", label: "HDMI Audio" }
     Script.report(meetily.record.Status { microphones: [meetily.record.Device { name: "desk", label: "Built-in Audio Analog Stereo" }, mic.clone()], speakers: [meetily.record.Device { name: "out", label: "Built-in Audio Analog Stereo" }] })
@@ -131,7 +158,13 @@ fn screens(mut s: State, id: str, words: str, folder: str, mut h: Hidden) needs 
     on(mut s, .Choose(.Microphone(.Some(move mic))))
     on(mut s, .Choose(.Speakers(.Some(move speakers))))
     on(mut s, .Tick)
+    s.mac = true
+    s.allowed = Allowed { microphone: 0, system: false }
     shot(s, mut h, folder, "devices")
+    s.mac = false
+    on(mut s, .Model(.Speech, .Remove("cohere-transcribe-2-nano-q8_0")))
+    shot(s, mut h, folder, "confirm")
+    on(mut s, .Ask(.Nothing))
     on(mut s, .Ask(.Nothing))
     shot(s, mut h, folder, "light")
     on(mut s, .Choose(.Theme(.System)))
@@ -141,7 +174,13 @@ fn screens(mut s: State, id: str, words: str, folder: str, mut h: Hidden) needs 
     on(mut s, .Model(.Summary, .Get("qwen3.5:2b")))
     shot(s, mut h, folder, "summary_models")
     on(mut s, .Summary(.Provider(.Ollama)))
+    s.writer.found = ["gemma3:1b", "qwen3:8b"]
     shot(s, mut h, folder, "summary_ollama")
+    on(mut s, .Summary(.Fallback(.Some(.Claude))))
+    on(mut s, .Summary(.Page(.Fallback)))
+    shot(s, mut h, folder, "summary_fallback")
+    on(mut s, .Summary(.Fallback(.None)))
+    on(mut s, .Summary(.Page(.Provider)))
     on(mut s, .Summary(.Provider(.Claude)))
     shot(s, mut h, folder, "summary_claude")
     on(mut s, .Summary(.Provider(.Custom)))
@@ -214,7 +253,7 @@ fn screens(mut s: State, id: str, words: str, folder: str, mut h: Hidden) needs 
 }
 
 test "every screen draws" {
-    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         if ui.host_capabilities().is_empty() { return }
         let s = sample()?
         let h = hidden()
@@ -236,7 +275,7 @@ priv fn node_at(ids: Vec<ui.Id>, wanted: ui.Id) -> u64 {
 }
 
 test "toolbars align and fit at minimum width with a long provider name" {
-    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { ui.WindowHost, std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let light_knob = meetily.view.switch_thumb_ink(.Light)
         assert light_knob.r > 0.9 && light_knob.g > 0.9 && light_knob.b > 0.9
         assert meetily.view.placeholder_ink(.Light) != ui.Theme.light().text
@@ -282,7 +321,7 @@ fn median(times: Vec<u64>) -> str {
 }
 
 test "measure a database" {
-    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { ui.WindowHost, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let path = std.sys.Env.var("MEETILY_DB") ?? ""
         if path.is_empty() { return }
         let folder = std.sys.Env.var("MEETILY_PICTURES") ?? ""

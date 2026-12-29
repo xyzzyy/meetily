@@ -13,7 +13,7 @@ priv fn tabs(s: meetily.app.State, tab: meetily.app.Ask, mut v: ui.View<meetily.
             for i in 0..TABS.len() {
                 let chosen = TABS[i].0 == tab
                 v.col_ix(i, ui.Box { w: .Hug }) { mut v =>
-                    let style = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(7.0, 8.0), bg: .Some(ui.Color.clear()), color: .Some(if chosen { t.text } else { t.muted }), hover_bg: .Some(t.border) })
+                    let style = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(7.0, 8.0), bg: .Some(ui.Color.clear()), color: .Some(if chosen { t.text } else { t.muted }), hover_bg: .Some(t.border), focus_for: v.scope_id().child("tab") })
                     v.button_styled("tab", TABS[i].1, style, meetily.app.Msg.Ask(TABS[i].0))
                     v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
                     v.rect("line", ui.Box { h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(if chosen { t.accent } else { ui.Color.clear() }) }) })
@@ -66,11 +66,14 @@ priv fn general(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.
     for i in 0..meetily.app.THEMES.len() { if meetily.app.THEMES[i].0 == s.choices.theme { at = i } }
     ui.kit.segments(mut v, "theme", ["System", "Light", "Dark"], at, 380.0, look) { i => meetily.app.Msg.Choose(.Theme(meetily.app.THEMES[i].0)) }
     switch(mut v, "notify", "Notify me about recordings", s.choices.notify, meetily.app.Msg.Choose(.Notify), look)
-    v.text("place_label", "Your recordings are in", words)
+    v.text("place_label", if s.choices.folder.is_empty() { "Your recordings are in" } else { "New recordings go to" }, words)
+    v.text_box("path", s.place(), .Fill, .Hug, words)
     v.row("place", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        v.text_box("path", s.recordings, .Fill, .Hug, words)
         ui.kit.button(mut v, "show", "Show", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Choose(.Folder))
+        ui.kit.button(mut v, "move", "Change folder", ui.kit.ButtonStyle { disabled: s.asked.is_some() }, look, meetily.app.Msg.Choose(.ChangeFolder))
+        if !s.choices.folder.is_empty() { ui.kit.button(mut v, "reset", "Reset", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Choose(.UsualFolder)) }
     }
+    if !s.choices.folder.is_empty() { v.text_box("moved", "New recordings go there. Older ones stay where they are.", .Fill, .Hug, words) }
     if !s.old.is_empty() && !s.brought {
         v.row("old", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.text_box("about", "The earlier Meetily has meetings on this computer.", .Fill, .Hug, words)
@@ -90,6 +93,8 @@ priv fn recordings(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meeti
     switch(mut v, "save", "Save the sound of recordings", s.choices.save_audio, meetily.app.Msg.Choose(.SaveAudio), look)
     if !s.choices.save_audio { v.text_box("lost", "Only the transcript is kept. It can't be written again later.", .Fill, .Hug, words) }
     switch(mut v, "remind", "Remind me to tell the others", s.choices.remind, meetily.app.Msg.Choose(.Remind), look)
+    switch(mut v, "quiet", "Reduce microphone background noise", s.choices.quiet, meetily.app.Msg.Choose(.Quiet), look)
+    if s.mac { permissions(s, words, mut v) }
     if s.recording() {
         v.text_box("locked", "What is recorded can't be changed during a recording.", .Fill, .Hug, words)
         return
@@ -97,6 +102,22 @@ priv fn recordings(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meeti
     devices(look, "microphone", "Microphone", s.live.microphones, s.choices.microphone, words, mut v) { move d => meetily.app.Choice.Microphone(move d) }
     devices(look, "speakers", "System audio", s.live.speakers, s.choices.speakers, words, mut v) { move d => meetily.app.Choice.Speakers(move d) }
     v.row("again", ui.Box {}) { mut v => ui.kit.button(mut v, "look", "Look for devices again", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Choose(.Devices)) }
+}
+
+/// What macOS lets the app record, and where to change that.
+priv fn permissions(s: meetily.app.State, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let microphone = s.allowed.microphone
+    permission(s, "allow_microphone", "Microphone", if microphone > 0 { "Allowed" } else if microphone == 0 { "Not asked yet" } else { "Not allowed" }, if microphone == 0 { "Allow" } else { "Check" }, .Allow, "Privacy_Microphone", words, mut v)
+    permission(s, "allow_system", "System audio", if s.allowed.system { "Available" } else { "Not available" }, "Check", .CheckPermissions, "Privacy_ScreenCapture", words, mut v)
+}
+
+priv fn permission(s: meetily.app.State, key: str, name: str, now: str, check: str, action: meetily.app.Choice, pane: str, words: ui.StyleId, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("now", "$name: $now", .Fill, .Hug, words)
+        ui.kit.button(mut v, "check", check, ui.kit.ButtonStyle { disabled: s.asked.is_some() }, look, meetily.app.Msg.Choose(action.clone()))
+        ui.kit.button(mut v, "open", "Open System Settings", ui.kit.ButtonStyle {}, look, meetily.app.Msg.Choose(.Privacy(pane.clone())))
+    }
 }
 
 /// The devices of one kind. A chosen one that isn't there now stays in the list.

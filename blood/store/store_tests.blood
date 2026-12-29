@@ -120,3 +120,67 @@ test "a new transcript can be undone, and the undo too" {
         assert delete("m")? && earlier_transcript("m")?.is_none()
     }
 }
+
+/// The tables about speakers as they were before voices had versions and lines could be settled.
+const EARLIER: str = r#"
+CREATE TABLE line_speakers (
+    transcript_id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT NOT NULL,
+    sure REAL NOT NULL, checked INTEGER NOT NULL
+);
+CREATE TABLE voices (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE voice_samples (
+    voice TEXT NOT NULL, meeting_id TEXT NOT NULL, speaker TEXT NOT NULL, print BLOB NOT NULL,
+    seconds REAL NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (voice, meeting_id, speaker)
+);
+CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, folder_path TEXT);
+CREATE TABLE transcripts (
+    id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, transcript TEXT NOT NULL, timestamp TEXT NOT NULL,
+    summary TEXT, action_items TEXT, key_points TEXT,
+    audio_start_time REAL, audio_end_time REAL, duration REAL, speaker TEXT
+);
+INSERT INTO meetings VALUES ('m', 'Old', 'x', 'x', NULL);
+INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time) VALUES ('t1', 'm', 'One', 'x', 0.0, 1.0), ('t2', 'm', 'Two', 'x', 1.0, 2.0);
+INSERT INTO line_speakers VALUES ('t1', 'm', 'speaker-1', 0.7, 0), ('t2', 'm', 'speaker-1', 1.0, 1);
+INSERT INTO voices VALUES ('voice-1', 'Ann');
+INSERT INTO voice_samples VALUES ('voice-1', 'm', 'speaker-1', x'0000803f00000000', 9.0, 'x');
+"#
+
+test "a database from before voice versions and settled lines opens with everything in it" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.SystemFs } {
+        let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-earlier")?)
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let file = std.path.join(folder, "m.sqlite")
+        provide { sql.sqlite.Open(file, .{}) } { sql.exec_script(EARLIER)? }
+        // The second time there is nothing to add, and what was learned since stays.
+        for round in 0..2 {
+            provide { sql.sqlite.Open(file, .{}) } {
+                prepare()?
+                let lines = transcript("m")?
+                assert lines.map({ l => l.checked }) == [false, true] && lines.map({ l => l.finalized }) == [false, true]
+                assert has_manual_speaker_edits("m")?
+                let ann = voices()?[0].clone()
+                assert ann.name == "Ann" && ann.samples.len() == 1 && ann.compatible == (round == 1)
+                assert ann.print == if round == 0 { [1.0f32, 0.0] } else { [0.0f32, 1.0] }
+                learn("voice-1", "Ann", "m", "speaker-1", [0.0, 1.0], 9.0)?
+            }
+        }
+    }
+}
+
+test "a report says who wrote it, and goes with its sound" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        prepare()?
+        save(NewMeeting { id: "a", title: "One", created_at: "2026-12-01T09:00:00Z", lines: [Line { transcript: "Old", audio_start_time: .Some(0.0), audio_end_time: .Some(1.0) }] })?
+        assert summary_writer("a")? == ("", "")
+        assert save_summary("a", "{\"markdown\":\"x\",\"provider\":\"ollama\",\"model\":\"m1\"}", "Old", ("claude", "m2"))?
+        assert summary_writer("a")? == ("ollama", "m1")
+        // What the user changes was still written by the same model.
+        assert change_summary("a", "y")?
+        assert summary_writer("a")? == ("claude", "m2")
+        assert replace_transcript("a", [], [])? && earlier_transcript("a")?.is_some()
+        clear_summary("a")?
+        assert summary("a")?.is_none() && summary_writer("a")? == ("", "") && earlier_transcript("a")?.is_some()
+        forget_earlier("a")?
+        assert earlier_transcript("a")?.is_none() && !swap_transcript("a")? && meetings()?.len() == 1
+    }
+}

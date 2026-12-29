@@ -4,16 +4,24 @@ namespace meetily.view
 /// Height shared by the transcript and summary toolbars so their hairlines align.
 pub const TOOLBAR_H: f32 = 46.0
 
-/// Toolbar row layout: tighter padding and gaps near the 900 pt minimum window width so buttons
-/// stay untruncated while leaving room for the status label.
-priv fn toolbar_box(width: f32) -> ui.Box {
-    let narrow = width < 1000.0
+/// Toolbar row layout for a pane that is `width` wide: tighter padding and gaps in a narrow one, as in
+/// a window of the minimum 900 pt, so buttons stay untruncated while leaving room for the status label.
+/// `first` is the pane on the left of the line that can be moved.
+priv fn toolbar_box(width: f32, first: bool) -> ui.Box {
+    let narrow = width < 367.0
+    let side: f32 = if narrow { 12.0 } else { 20.0 }
     ui.Box {
         h: .Fixed(TOOLBAR_H)
         gap: if narrow { 4.0 } else { 6.0 }
         align: .Center
-        pad: ui.Insets.xy(if narrow { 12.0 } else { 20.0 }, 0.0)
+        pad: beside_line(ui.Insets.xy(side, 0.0), first)
     }
+}
+
+/// The room around what is in a pane, less what the line that can be moved leaves on that side.
+priv fn beside_line(pad: ui.Insets, first: bool) -> ui.Insets {
+    let by = (meetily.app.HANDLE - 1.0) / 2.0
+    if first { ui.Insets { right: pad.right - by, ..pad } } else { ui.Insets { left: pad.left - by, ..pad } }
 }
 
 /// Muted ink for empty text-field placeholders, distinct from entered text in both themes.

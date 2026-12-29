@@ -2,7 +2,7 @@
 namespace meetily.app
 
 test "a summary is changed, saved and copied" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         on(mut s, .Open("a"))
         on(mut s, .Report(.Edit))
@@ -22,12 +22,21 @@ test "a summary is changed, saved and copied" {
         on(mut s, .Report(.Edit))
         on(mut s, .Edit(.Type("x")))
         on(mut s, .Report(.Discard))
-        assert s.editing.is_none() && s.open is .Some(o) && o.markdown.starts_with("# B")
+        assert s.ask is .Sure && s.question().0 == "Discard your changes?" && s.editing.is_some()
+        on(mut s, .Ask(.Nothing))
+        assert s.ask is .Nothing && s.editing is .Some(e) && e.changed()
+        on(mut s, .Report(.Discard))
+        on(mut s, .Sure)
+        assert s.ask is .Nothing && s.editing.is_none() && s.open is .Some(o) && o.markdown.starts_with("# B")
         on(mut s, .Report(.Edit))
         on(mut s, .Edit(.Type("New\n")))
         on(mut s, .Open("b"))
         assert s.editing.is_none() && meetily.store.summary("a")? is .Some(m) && m.starts_with("New\n# Budget")
         on(mut s, .Open("a"))
+        // Nothing is lost without a change, so nobody is asked.
+        on(mut s, .Report(.Edit))
+        on(mut s, .Report(.Discard))
+        assert s.ask is .Nothing && s.editing.is_none()
         on(mut s, .Report(.Edit))
         on(mut s, .Edit(.Select { at: ui.doc.Selection { anchor: 0, caret: 48 } }))
         on(mut s, .Edit(.Type(" ")))
@@ -56,7 +65,7 @@ test "a list scrolls only as far as it must" {
 }
 
 test "closing asks first while a recording runs" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         on(mut s, .Leave)
         assert s.leaving
@@ -70,5 +79,40 @@ test "closing asks first while a recording runs" {
         on(mut s, .Leave)
         on(mut s, .Leave)
         assert s.leaving
+    }
+}
+
+test "a line says how long it took" {
+    assert (Spoken { time: "", text: "", from: .Some(5.0), to: .Some(16.6) }).took() == "12 s"
+    for (from, to) in [(Option<f64>.Some(5.0), Option<f64>.None), (.None, .Some(5.0)), (.Some(5.0), .Some(5.0)), (.Some(5.0), .Some(4.0))] { assert (Spoken { time: "", text: "", from, to }).took() == "" }
+}
+
+/// Keeps what would have been started.
+service Started { fn all() -> str }
+
+fn new_list() -> std.sync.Shared<std.sync.Mutex<str>> { std.sync.Shared.new_mutex<str>("") }
+
+layer Kept: std.sys.Process, Started {
+    let list: std.sync.Shared<std.sync.Mutex<str>> = new_list()
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let words = "${std.text.join(cmd.args, " ")} ${cmd.raw_win_args ?? ""};"
+        list.with_mutex { mut l => l.push(words) }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+    fn all() -> str { list.with_mutex { mut l => l.clone() } }
+}
+
+test "a link opens in the browser, and nothing else does" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Kept, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let s = sample()?
+        for link in ["file:///etc/passwd", "calc.exe", "https://a.b/\" /select,x", "javascript:x"] { on(mut s, .Browse(link.clone())) }
+        assert Started.all() == ""
+        on(mut s, .Browse("https://example.com/a?b=c"))
+        assert Started.all().contains("https://example.com/a?b=c") && s.problem == ""
     }
 }

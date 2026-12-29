@@ -1,0 +1,148 @@
+/// Draws what divides the window: the strip that is left of a folded sidebar, and the line between
+/// the transcript and the summary, which can be moved.
+namespace meetily.view
+
+/// The toolbars have their hairline at this height, and it goes on across the line that moves.
+priv const SEAM: f32 = TOOLBAR_H
+
+/// What a small square button shows.
+priv enum Sign {
+    /// A window with a sidebar.
+    Sidebar
+    Record
+    Pause
+    Stop
+    Bullets
+    Checks
+    /// One of the symbols of the system.
+    Symbol(str)
+    /// Letters in this face.
+    Letters(str, u8)
+}
+
+/// A square button with a sign instead of words. `label` is for screen readers.
+priv fn tool(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>, key: str, label: str, sign: Sign, size: f32, disabled: bool, move msg: meetily.app.Msg) {
+    let t = colors(look)
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        if !disabled {
+            let id = v.scope_id().child("action")
+            let under = v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.border), pressed_bg: .Some(t.border), radius: 6.0, pad: ui.Insets.zero(), focus_for: id })
+            v.button_box("action", label, .Fill, .Fill, under, move msg)
+        }
+        v.stack("sign", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: if disabled { 0.45 } else { 1.0 } }) }) { mut v =>
+            v.decorative()
+            draw_sign(look, sign, size, mut v)
+        }
+    }
+}
+
+priv fn draw_sign(look: ui.tokens.Theme, sign: Sign, size: f32, mut v: ui.View<meetily.app.Msg>) {
+    let t = colors(look)
+    let mid = size / 2.0
+    match sign {
+        .Sidebar => {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mid - 8.0, mid - 6.5, 16.0, 13.0), fill: ui.Color.clear(), radius: 3.0, border_w: 1.5, border_color: t.muted })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mid - 3.0, mid - 6.0, 1.5, 12.0), fill: t.muted })
+        }
+        .Record => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mid - 7.0, mid - 7.0, 14.0, 14.0), fill: t.accent, radius: 7.0 }) }
+        .Pause => {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mid - 5.0, mid - 6.0, 3.5, 12.0), fill: t.text, radius: 1.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mid + 1.5, mid - 6.0, 3.5, 12.0), fill: t.text, radius: 1.0 })
+        }
+        .Stop => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mid - 6.0, mid - 6.0, 12.0, 12.0), fill: t.accent, radius: 2.0 }) }
+        .Bullets | .Checks => {
+            for row in 0..2 {
+                let y = mid - 4.0 + row.to_f32() * 8.0
+                if sign is .Bullets { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mid - 7.5, y - 1.5, 3.0, 3.0), fill: t.text, radius: 1.5 }) }
+                else { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mid - 8.5, y - 2.5, 5.0, 5.0), fill: if row == 0 { t.text } else { ui.Color.clear() }, radius: 1.0, border_w: 1.0, border_color: t.text }) }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mid - 1.5, y - 0.75, 9.0, 1.5), fill: t.text })
+            }
+        }
+        .Symbol(name) => v.col("symbol", ui.Box { h: .Fill, pad: ui.Insets.all((size - 16.0) / 2.0) }) { mut v => v.system_symbol("icon", name, 16.0, 14.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: t.text }) }
+        .Letters(words, face) => v.row("words", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.text_box("t", words, .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(12.5, face, .Center), color: .Some(t.text) }))
+        }
+    }
+}
+
+/// Folds the sidebar away, or brings it back. It has the same place in both, so that it keeps the keys.
+priv fn fold_button(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
+    tool(s.look(), mut v, "fold", if s.panes.folded { "Show the sidebar" } else { "Hide the sidebar" }, .Sidebar, 32.0, false, .Pane(.Fold))
+}
+
+/// What is left of the sidebar: the way back, and what a recording or background job needs.
+priv fn strip(s: meetily.app.State, side: ui.StyleId, pad: ui.Insets, mut v: ui.View<meetily.app.Msg>) {
+    let look = s.look()
+    let t = colors(look)
+    let faint = v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_MONO, .Center), color: .Some(t.muted) })
+    let warn = v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center), color: .Some(t.accent) })
+    v.col("side", ui.Box { w: .Fixed(meetily.app.STRIP), h: .Fill, gap: 6.0, style: side, pad: ui.Insets { left: 6.0, right: 6.0, ..pad } }) { mut v =>
+        v.row("top", ui.Box {}) { mut v => fold_button(s, mut v) }
+        v.space()
+        if s.live.phase is .Idle { tool(look, mut v, "record", "Record", .Record, 32.0, false, .Record) }
+        else {
+            let running = s.live.phase is .Recording || s.live.phase is .Paused
+            let paused = s.live.phase is .Paused
+            if !s.live.notice.is_empty() && s.live.warning { v.text_box("warn", "!", .Fill, .Hug, warn) }
+            v.text_box("time", meetily.app.elapsed(s.live.seconds), .Fill, .Hug, faint)
+            if paused { v.text_box("phase", "Paused", .Fill, .Hug, faint) }
+            else if s.live.phase is .Saving { v.text_box("phase", if s.live.waiting > 0 { "${s.live.waiting} left" } else { "Saving" }, .Fill, .Hug, faint) }
+            tool(look, mut v, "pause", if paused { "Resume" } else { "Pause" }, if paused { .Letters("▶", ui.FACE_MEDIUM) } else { .Pause }, 32.0, !running, if paused { .Resume } else { .Pause })
+            tool(look, mut v, "stop", "Stop", .Stop, 32.0, !running, .Stop)
+            if s.open.is_some() { tool(look, mut v, "live", "Show live transcript", .Letters("Live", ui.FACE_MEDIUM), 32.0, false, .ShowLive) }
+        }
+        if s.desk.now.work is .Some(w) && !(w.stage is .Choosing) {
+            let pct = if s.desk.doing is .Prepare || w.stage is .Speakers || w.stage is .Copying || w.stage is .Waiting { "…" } else { "${(w.done * 100.0).to_u64()}%" }
+            v.text_box("work", pct, .Fill, .Hug, faint)
+            tool(look, mut v, "cancel_work", "Cancel", .Letters("×", ui.FACE_MEDIUM), 32.0, false, .File(.Cancel))
+        }
+        let (doing, ask) = s.downloading() ?? ("", .General)
+        if doing.contains(": ") { v.text_box("done", doing.split(": ")[1], .Fill, .Hug, faint) }
+        tool(look, mut v, "settings", if doing.is_empty() { "Settings" } else { doing }, .Symbol("gear"), 32.0, false, .Ask(ask))
+    }
+}
+
+/// The line that can be moved, over which the mouse pointer shows that.
+pub fn line_between() -> ui.Id { meeting_place().child("middle") }
+
+/// The line between the transcript and the summary. The mouse and the arrow keys move it, and a double
+/// click puts it back in the middle.
+priv fn handle(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
+    let t = colors(s.look())
+    let id = v.scope_id().child("middle")
+    let lit = s.panes.held.is_some() || v.is_hovered(id)
+    let window = v.vw
+    let line = if lit { 3.0f32 } else { 1.0f32 }
+    // The ink of `ui.kit.divider_h`.
+    let ink = t.subtle.with_alpha(0.22)
+    let part = s.sides(window).0 / (window - s.side() - meetily.app.HANDLE).max(1.0)
+    v.row("middle", ui.Box { w: .Fixed(meetily.app.HANDLE), h: .Fill, style: v.style(ui.Style { focus_for: id, pad: ui.Insets.xy((meetily.app.HANDLE - line) / 2.0, 0.0) }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, SEAM, meetily.app.HANDLE, 1.0), fill: ink })
+        // The buttons of the editor have a hairline too.
+        if s.editing.is_some() { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(meetily.app.HANDLE / 2.0, SEAM + 1.0 + FORMAT_H, meetily.app.HANDLE / 2.0, 1.0), fill: ink }) }
+        v.rect("line", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(if lit { t.accent } else { ink }) }) })
+    }
+    v.describe(0, "Transcript ${(part * 100.0 + 0.5).to_u64()}% of the width")
+    v.on_input { move ev =>
+        match pull(s, window, part, move ev) {
+            .Send(act) => .Send(meetily.app.Msg.Pane(move act))
+            .Take => .Take
+            .Pass => .Pass
+        }
+    }
+}
+
+/// What the mouse and the keys do to the line, which leaves the transcript `part` of the room now.
+priv fn pull(s: meetily.app.State, window: f32, part: f32, move ev: ui.InputEvent) -> ui.Reply<meetily.app.PaneAct> {
+    match move ev.kind {
+        .Down { button, clicks } => if !(button is .Left) { .Pass } else if clicks == 2 { .Send(.Put(meetily.app.EVEN)) } else { .Send(.Hold(ev.x)) }
+        .Move => if s.panes.held is .Some(at) { .Send(.Drag(s.share_at(ev.rect.x + ev.x - at, window))) } else { .Pass }
+        .Up { .. } | .Cancel => if s.panes.held.is_some() { .Send(.Drop) } else { .Pass }
+        .Key { key, .. } => match key {
+            .Left => .Send(.Put(part - meetily.app.NUDGE))
+            .Right => .Send(.Put(part + meetily.app.NUDGE))
+            _ => .Pass
+        }
+        _ => .Pass
+    }
+}

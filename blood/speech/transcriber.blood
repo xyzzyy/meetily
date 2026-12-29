@@ -22,8 +22,8 @@ pub const UNKNOWN: str = "unknown"
 pub fn several() -> Speaker { Speaker { id: SEVERAL, name: "Multiple speakers" } }
 pub fn unknown() -> Speaker { Speaker { id: UNKNOWN, name: "Unknown speaker" } }
 
-/// The lines written since the last look, and how many pieces are still to come.
-pub struct Written { pub lines: Vec<Line>, pub waiting: u64 }
+/// The lines written since the last look, how many pieces are still to come, and whether the engine is loading.
+pub struct Written { pub lines: Vec<Line>, pub waiting: u64, pub loading: bool = false }
 
 /// Speech goes in and lines come out later, in the same order. Without a model nothing comes out.
 pub shareable service Transcriber {

@@ -1,0 +1,241 @@
+/// Takes steady background noise, such as a fan or hiss, out of the microphone.
+///
+/// Stands in for RNNoise in `audio/audio_processing.rs`. A Wiener filter lowers every frequency by how
+/// little it rises above its noise floor. The floor comes from minima-controlled recursive averaging
+/// (Cohen and Berdugo, 2002), so it follows a room that changes and holds still while someone speaks.
+namespace meetily.audio
+
+/// 21 ms at 48 kHz, half of it new each time.
+priv const FRAME: u64 = 1024
+priv const HOP: u64 = FRAME / 2
+priv const BINS: u64 = HOP + 1
+/// Noise never drops by more than 15 dB. What is left of it hides the filter's own artifacts.
+priv const LEAST_GAIN: f32 = 0.178
+/// How long the quietest moment of a frequency counts: one to two times this many frames, 1 to 2 s.
+priv const MEMORY: u64 = 94
+/// The first frames, 0.3 s, pass as they are. A recording can begin in the middle of a word, which
+/// would be taken for noise.
+priv const LISTENING: u64 = 30
+/// A frequency this far above its quietest moment has speech in it.
+priv const SPEECH_RISE: f32 = 5.0
+/// The floor is never put further above the quietest moment than this, so that sound taken for noise
+/// comes back at the first pause.
+priv const FLOOR_RISE: f32 = 4.0
+/// 60 dB above the noise. More makes no difference, and a floor of almost nothing would overflow.
+priv const MOST_RATIO: f32 = 1000000.0
+
+/// Works at 48 kHz. Sound comes out `HOP` to `FRAME` samples after it went in.
+pub struct NoiseSuppressor {
+    priv fourier: Fourier
+    /// Applied before and after the filter. Its squares add up to 1 where two frames overlap.
+    priv window: Vec<f32>
+    /// The frame that is filling up. The first half has been in the frame before.
+    priv frame: Vec<f32>
+    priv filled: u64 = 0
+    /// The second half of the last filtered frame, which the next one is added to.
+    priv tail: Vec<f32>
+    /// Samples taken in and handed out since the last `finish`.
+    priv taken: u64 = 0
+    priv given: u64 = 0
+    /// Whether the last half frame came from before the sound began.
+    priv begun: bool = false
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv floor: Floor
+}
+
+/// What is known about the noise at every frequency.
+priv struct Floor {
+    noise: Vec<f32>
+    /// The power, smoothed, and the least of it lately and since `age` was 0.
+    smooth: Vec<f32>
+    least: Vec<f32>
+    recent: Vec<f32>
+    /// How certain it is that someone speaks, from 0 to 1.
+    speech: Vec<f32>
+    /// Signal to noise after the filter, in the frame before.
+    clean: Vec<f32>
+    frames: u64 = 0
+    age: u64 = 0
+}
+
+pub fn NoiseSuppressor.new() -> NoiseSuppressor {
+    let pi: f32 = 3.14159265358979323846
+    NoiseSuppressor {
+        fourier: Fourier.new()
+        window: Vec.from_fn<f32>(FRAME) { i => std.f32.sin(pi * (i.to_f32() + 0.5) / FRAME.to_f32()) }
+        frame: Vec.filled<f32>(FRAME, 0.0)
+        tail: Vec.filled<f32>(HOP, 0.0)
+        re: Vec.filled<f32>(FRAME, 0.0)
+        im: Vec.filled<f32>(FRAME, 0.0)
+        floor: Floor {
+            noise: Vec.filled<f32>(BINS, 0.0), smooth: Vec.filled<f32>(BINS, 0.0), least: Vec.filled<f32>(BINS, 0.0)
+            recent: Vec.filled<f32>(BINS, 0.0), speech: Vec.filled<f32>(BINS, 0.0), clean: Vec.filled<f32>(BINS, 0.0)
+        }
+    }
+}
+
+/// Takes sound in and returns what is ready, which goes on right after what came out before.
+pub fn NoiseSuppressor.process(mut n: NoiseSuppressor, samples: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(samples.len() + HOP)
+    n.taken = n.taken + samples.len()
+    n.fill(samples, true, mut out)
+    out
+}
+
+/// Returns the rest of the sound: with it, as much has come out as went in. What comes next is a new
+/// stretch of the same microphone, so the noise is still known.
+pub fn NoiseSuppressor.finish(mut n: NoiseSuppressor) -> Vec<f32> {
+    let left = n.taken - n.given
+    let out = Vec.with_capacity<f32>(FRAME + HOP)
+    if left > 0 { n.fill(Vec.filled<f32>(FRAME, 0.0), false, mut out) }
+    out.truncate(left)
+    n.frame = Vec.filled<f32>(FRAME, 0.0)
+    n.tail = Vec.filled<f32>(HOP, 0.0)
+    n.filled = 0
+    n.taken = 0
+    n.given = 0
+    n.begun = false
+    out
+}
+
+priv fn NoiseSuppressor.fill(mut n: NoiseSuppressor, samples: [f32], learn: bool, mut out: Vec<f32>) {
+    let at: u64 = 0
+    while at < samples.len() {
+        let count = std.num.min(samples.len() - at, HOP - n.filled)
+        for i in 0..count { n.frame[HOP + n.filled + i] = samples[at + i] }
+        n.filled = n.filled + count
+        at = at + count
+        if n.filled == HOP { n.turn(learn, mut out) }
+    }
+}
+
+/// Filters the full frame, and hands out its first half.
+priv fn NoiseSuppressor.turn(mut n: NoiseSuppressor, learn: bool, mut out: Vec<f32>) {
+    for i in 0..FRAME {
+        n.re[i] = n.frame[i] * n.window[i]
+        n.im[i] = 0.0
+    }
+    n.fourier.transform(mut n.re, mut n.im)
+    n.floor.filter(mut n.re, mut n.im, learn)
+    // The other half mirrors this one, because sound has no imaginary part. The mirror image of a
+    // spectrum goes through the same transform to come back.
+    for k in 0..BINS { n.im[k] = -n.im[k] }
+    for k in 1..HOP {
+        n.re[FRAME - k] = n.re[k]
+        n.im[FRAME - k] = -n.im[k]
+    }
+    n.fourier.transform(mut n.re, mut n.im)
+    let scale: f32 = 1.0 / FRAME.to_f32()
+    if n.begun {
+        for i in 0..HOP { out.push(n.tail[i] + n.re[i] * n.window[i] * scale) }
+        n.given = n.given + HOP
+    }
+    n.begun = true
+    for i in 0..HOP {
+        n.tail[i] = n.re[HOP + i] * n.window[HOP + i] * scale
+        n.frame[i] = n.frame[HOP + i]
+    }
+    n.filled = 0
+}
+
+/// Lowers every frequency of a frame by the noise in it.
+priv fn Floor.filter(mut f: Floor, mut re: [f32], mut im: [f32], learn: bool) {
+    if learn { f.learn(re, im) }
+    if f.frames < LISTENING { return }
+    for k in 0..BINS {
+        let power = re[k] * re[k] + im[k] * im[k]
+        // Without noise everything passes. Some headsets send pure silence between the words.
+        if f.noise[k] <= 0.0 { continue }
+        let over = std.num.min(power / f.noise[k], MOST_RATIO)
+        // Mostly from the frame before, so that noise doesn't flicker into tones.
+        let ratio = 0.94 * f.clean[k] + 0.06 * std.num.max(over - 1.0, 0.0f32)
+        let gain = std.num.max(ratio / (1.0 + ratio), LEAST_GAIN)
+        f.clean[k] = gain * gain * over
+        re[k] = re[k] * gain
+        im[k] = im[k] * gain
+    }
+}
+
+/// Moves the noise floor towards this frame wherever nobody speaks.
+priv fn Floor.learn(mut f: Floor, re: [f32], im: [f32]) {
+    let first = f.frames == 0
+    // A plain average until there are enough frames, then the last 200 ms or so.
+    let keep = std.num.min(f.frames.to_f32() / (f.frames.to_f32() + 1.0), 0.95f32)
+    f.frames = f.frames + 1
+    f.age = f.age + 1
+    let renew = f.age == MEMORY
+    if renew { f.age = 0 }
+    let before = re[1] * re[1] + im[1] * im[1]
+    let power = re[0] * re[0] + im[0] * im[0]
+    for k in 0..BINS {
+        let after = if k + 1 < BINS { re[k + 1] * re[k + 1] + im[k + 1] * im[k + 1] } else { before }
+        let around = 0.25 * before + 0.5 * power + 0.25 * after
+        let smooth = if first { around } else { 0.8 * f.smooth[k] + 0.2 * around }
+        f.smooth[k] = smooth
+        f.least[k] = if first { smooth } else { std.num.min(f.least[k], smooth) }
+        f.recent[k] = if first { smooth } else { std.num.min(f.recent[k], smooth) }
+        let speaking: f32 = if smooth > SPEECH_RISE * f.least[k] { 1.0 } else { 0.0 }
+        f.speech[k] = 0.2 * f.speech[k] + 0.8 * speaking
+        let hold = keep + (1.0 - keep) * f.speech[k]
+        f.noise[k] = std.num.min(hold * f.noise[k] + (1.0 - hold) * power, FLOOR_RISE * f.least[k])
+        if renew {
+            f.least[k] = f.recent[k]
+            f.recent[k] = smooth
+        }
+        before = power
+        power = after
+    }
+}
+
+/// The Fourier transform of a frame, by the Cooley and Tukey method.
+priv struct Fourier {
+    /// Where each value goes first: its place with the bits in reverse.
+    order: Vec<u64>
+    cos: Vec<f32>
+    sin: Vec<f32>
+}
+
+priv fn Fourier.new() -> Fourier {
+    let order = Vec.filled<u64>(FRAME, 0)
+    for i in 1..FRAME { order[i] = order[i / 2] / 2 + (i % 2) * HOP }
+    let step: f64 = 2.0 * 3.14159265358979323846 / FRAME.to_f64()
+    Fourier {
+        order
+        cos: Vec.from_fn<f32>(HOP) { i => std.f64.cos(i.to_f64() * step).to_f32() }
+        sin: Vec.from_fn<f32>(HOP) { i => std.f64.sin(i.to_f64() * step).to_f32() }
+    }
+}
+
+priv fn Fourier.transform(f: Fourier, mut re: [f32], mut im: [f32]) {
+    for i in 0..FRAME {
+        let j = f.order[i]
+        if j > i {
+            let (a, b) = (re[i], im[i])
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = a
+            im[j] = b
+        }
+    }
+    let half: u64 = 1
+    while half < FRAME {
+        let step = HOP / half
+        let start: u64 = 0
+        while start < FRAME {
+            for k in 0..half {
+                let (c, s) = (f.cos[k * step], f.sin[k * step])
+                let a = start + k
+                let b = a + half
+                let x = re[b] * c + im[b] * s
+                let y = im[b] * c - re[b] * s
+                re[b] = re[a] - x
+                im[b] = im[a] - y
+                re[a] = re[a] + x
+                im[a] = im[a] + y
+            }
+            start = start + 2 * half
+        }
+        half = half * 2
+    }
+}

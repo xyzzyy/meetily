@@ -185,6 +185,19 @@ int64_t meetily_sound_devices(uint64_t handle, int32_t system, uint8_t *text, si
     return finished(c, op, WAIT_MS) ? (int64_t)l.used : -1;
 }
 
+/* Whether a source belongs to a Bluetooth device, or -1 when its name doesn't say. PulseAudio calls them
+ * `bluez_sink.*.monitor` and `bluez_source.*`, and PipeWire `bluez_output.*.monitor` and `bluez_input.*`. */
+int32_t meetily_sound_bluetooth(uint64_t handle, const uint8_t *source, size_t source_size) {
+    (void)handle;
+    if (source_size >= 6 && memcmp(source, "bluez_", 6) == 0) return 1;
+    return source_size >= 5 && memcmp(source, "alsa_", 5) == 0 ? 0 : -1;
+}
+
+/* The sound server doesn't ask on Linux. */
+int32_t meetily_sound_mic_permission(void) { return 1; }
+int32_t meetily_sound_request_mic_permission(void) { return 1; }
+int32_t meetily_sound_system_audio_permission(void) { return 1; }
+
 /* Starts recording 32-bit float at 48 kHz. The server converts from whatever the device uses, and
  * delivers every 50 ms. Without ADJUST_LATENCY it may hold back a second or more.
  * Returns 0 on failure. */

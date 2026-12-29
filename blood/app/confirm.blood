@@ -1,0 +1,69 @@
+/// Asks before the window does something that can't be undone.
+namespace meetily.app
+
+pub enum Sure {
+    /// Delete a model from this computer.
+    Model(Kind, str)
+    /// The one that tells speakers apart.
+    Voices
+    /// One that Ollama has.
+    OllamaModel(str)
+    /// Forget the key of the provider in use.
+    Key
+    /// Find out who speaks in the open meeting, although the user has said so for some lines.
+    Speakers
+    /// Give up what was typed into the summary.
+    Edits
+}
+
+/// How to ask: the title, what happens, and what the button says.
+pub fn State.question(s: State) -> (str, str, str) {
+    let .Some(sure) = s.sure else { return ("", "", "") }
+    let again = "To use it again, you have to download it again."
+    match sure {
+        .Model(kind, id) => ("Delete ${if kind is .Speech { listener(id) } else { writer_name(id) }}?", again, "Delete")
+        .Voices => ("Delete the speaker model?", "Meetily can't tell speakers apart without it. The voices that it remembers stay. $again", "Delete")
+        .OllamaModel(name) => ("Delete $name?", "Ollama deletes it from the computer that it runs on. $again", "Delete")
+        .Key => ("Forget this API key?", "Meetily can't use ${s.writer.provider().name()} until you enter a key again.", "Forget")
+        .Speakers => ("Replace manual speaker edits?", "You have named speakers or corrected lines in this meeting. Listening again replaces all of that.", "Replace")
+        .Edits => ("Discard your changes?", "What you have changed in this summary is lost.", "Discard")
+    }
+}
+
+/// Asks. The dialog that is open now comes back afterwards.
+priv fn confirm(mut s: State, move what: Sure) {
+    if !(s.ask is .Sure) { s.before = s.ask }
+    s.sure = .Some(move what)
+    s.ask = .Sure
+}
+
+/// Does what the user has confirmed.
+priv fn go_ahead(mut s: State) needs { meetily.files.Files, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db } fails { sql.Error } {
+    let .Some(sure) = s.sure.take() else { return }
+    s.ask = s.before
+    match move sure {
+        .Model(kind, id) => {
+            if kind is .Speech { if !s.listens() { meetily.transcribe.Models.order(.Remove(id)) } } else { meetily.summarize.Reports.order(.Remove(id)) }
+            look(mut s)
+        }
+        .Voices => {
+            if !s.listens() { meetily.transcribe.Models.order(.RemoveVoices) }
+            look(mut s)
+        }
+        .OllamaModel(name) => {
+            s.writer.deleting = name.clone()
+            s.writer.searching = true
+            s.writer.unasked = false
+            s.writer.works = false
+            meetily.summarize.Reports.delete_ollama(meetily.summarize.Access { model: name, ..s.writer.access() })
+        }
+        .Key => {
+            s.writer.key.set("")
+            set_key(mut s.writer.settings, s.writer.provider(), "")
+            s.writer.found = []
+            meetily.store.save_summary_settings(s.writer.settings)?
+        }
+        .Speakers => identify(mut s)?
+        .Edits => s.editing = .None
+    }
+}

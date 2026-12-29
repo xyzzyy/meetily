@@ -31,6 +31,8 @@ pub enum EditAct {
     Enter
     /// Put a mark around what is selected, or take it away.
     Around(str)
+    /// Put a mark at the start of the selected lines, or take it away.
+    Before(str)
     Undo
     Redo
     Copy
@@ -52,6 +54,20 @@ pub fn caret(at: u64) -> ui.doc.Selection { ui.doc.Selection { anchor: at, caret
 
 pub fn Editor.selected(e: Editor) -> str { e.text[low(e.at)..high(e.at)].clone() }
 
+pub fn Editor.undoes(e: Editor) -> bool { !e.done.is_empty() }
+
+pub fn Editor.redoes(e: Editor) -> bool { !e.undone.is_empty() }
+
+/// The time in the recording that the caret is in or beside, like `[12:05]`, in seconds.
+pub fn Editor.time(e: Editor) -> Option<u64> {
+    let end = line_end(e.text, e.at.caret)
+    for i in line_start(e.text, e.at.caret)..end {
+        if e.text.byte(i) != '[' { continue }
+        if meetily.view.time_range(e.text, i + 1) is .Some((time, after)) && i <= e.at.caret && e.at.caret <= after { return .Some(time) }
+    }
+    .None
+}
+
 pub fn edit(mut e: Editor, act: EditAct) needs { Clipboard } {
     if !(act is .Compose(_) || act is .Focus(_)) { e.composing = "" }
     match act {
@@ -62,6 +78,7 @@ pub fn edit(mut e: Editor, act: EditAct) needs { Clipboard } {
         .Replace(at, text) => change(mut e, at, text)
         .Enter => enter(mut e)
         .Around(mark) => around(mut e, mark)
+        .Before(mark) => before(mut e, mark)
         .Undo => step(mut e, true)
         .Redo => step(mut e, false)
         .Copy => if low(e.at) < high(e.at) { let _ = Clipboard.put(e.selected()) }
@@ -165,7 +182,8 @@ priv fn next_mark(mark: str) -> str {
 
 priv fn around(mut e: Editor, mark: str) {
     let (lo, hi, n) = (low(e.at), high(e.at), mark.len())
-    let on = lo >= n && hi + n <= e.text.len() && e.text[lo - n..lo] == mark && e.text[hi..hi + n] == mark
+    // The stars of bold words aren't those of slanted ones, but three are both.
+    let on = if mark == "*" { stars(e.text, lo, hi) % 2 == 1 } else { lo >= n && hi + n <= e.text.len() && e.text[lo - n..lo] == mark && e.text[hi..hi + n] == mark }
     let words = e.selected()
     if on {
         change(mut e, ui.doc.Selection { anchor: lo - n, caret: hi + n }, words)
@@ -174,6 +192,67 @@ priv fn around(mut e: Editor, mark: str) {
         change(mut e, ui.doc.Selection { anchor: lo, caret: hi }, "$mark$words$mark")
         e.at = ui.doc.Selection { anchor: lo + n, caret: hi + n }
     }
+}
+
+/// How many stars there are on both sides of a part of the text.
+priv fn stars(text: str, lo: u64, hi: u64) -> u64 {
+    let n: u64 = 0
+    while n < lo && hi + n < text.len() && text.byte(lo - n - 1) == '*' && text.byte(hi + n) == '*' { n += 1 }
+    n
+}
+
+/// What a line starts with: how far in it is, and how long its mark is, like `## `, `- ` or `- [x] `.
+priv fn line_mark(line: str) -> (u64, u64) {
+    let inset: u64 = 0
+    while inset < line.len() && line.byte(inset) == ' ' { inset += 1 }
+    let i = inset
+    while i < line.len() && line.byte(i) == '#' { i += 1 }
+    if i > inset && i - inset <= 6 && i < line.len() && line.byte(i) == ' ' { return (inset, i + 1 - inset) }
+    (inset, std.num.max(item_mark(line), inset) - inset)
+}
+
+/// Whether a line has this kind of mark. A ticked box is one as well as an empty one.
+priv fn is_marked(line: str, mark: str) -> bool {
+    let (inset, long) = line_mark(line)
+    let has = line[inset..inset + long]
+    if mark == BULLET { has == "- " || has == "* " || has == "+ " } else if mark == CHECK { has.len() == CHECK.len() && has.contains("] ") } else { has == mark }
+}
+
+pub const HEADING: str = "## "
+pub const BULLET: str = "- "
+pub const CHECK: str = "- [ ] "
+
+/// Marks the selected lines, in place of the mark that they have. Lines that all have it lose it.
+priv fn before(mut e: Editor, mark: str) {
+    let (lo, hi) = (low(e.at), high(e.at))
+    let from = line_start(e.text, lo)
+    // A selection that ends where a line starts doesn't have that line.
+    let to = line_end(e.text, if hi > lo && line_start(e.text, hi) == hi { hi - 1 } else { hi })
+    let lines: Vec<str> = []
+    let all = e.text[from..to].clone()
+    for line in all.split("\n") { lines.push(line.clone()) }
+    let one = lines.len() == 1
+    let on = true
+    for line in lines { if (one || !line.trim().is_empty()) && !is_marked(line, mark) { on = false } }
+    let (had, has): (u64, u64) = (0, 0)
+    let out: Vec<str> = []
+    for line in lines {
+        if !one && line.trim().is_empty() { out.push(line.clone()); continue }
+        let (inset, long) = line_mark(line)
+        // Only an item can be a part of another one.
+        let room = if mark == HEADING && !on { "" } else { line[0..inset].clone() }
+        let start = "$room${if on { "" } else { mark.clone() }}"
+        had = inset + long
+        has = start.len()
+        out.push("$start${line[had..line.len()]}")
+    }
+    let text = std.text.join(out, "\n")
+    let at = e.at
+    change(mut e, ui.doc.Selection { anchor: from, caret: to }, text)
+    if !one { e.at = ui.doc.Selection { anchor: from, caret: from + text.len() }; return }
+    // The caret stays with its words, and is never in the mark.
+    let anchor = std.num.max(std.num.min(at.anchor, to), from + had) - had + has
+    e.at = ui.doc.Selection { anchor, caret: std.num.max(std.num.min(at.caret, to), from + had) - had + has }
 }
 
 /// The text laid out in lines that fit a width.

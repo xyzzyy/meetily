@@ -1,0 +1,111 @@
+/// The window's side of cutting a recording down to a part of it.
+/// Port of `TrimRecordingDialog` of https://github.com/xyzzyy/meetily/pull/99.
+namespace meetily.app
+
+/// Gets the dialog ready: all of the recording is chosen, as far as its length is known.
+priv fn measure(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    s.desk.length = 0.0
+    if s.open is .Some(o) && o.meeting.folder_path is .Some(folder) && meetily.record.audio_in(folder) is .Some(audio) { s.desk.length = (try meetily.files.length(audio)).ok() ?? 0.0 }
+    s.desk.from.set("00:00")
+    s.desk.to.set(if s.desk.length > 0.0 { elapsed(s.desk.length) } else { "" })
+}
+
+/// The seconds of `MM:SS` or `HH:MM:SS`, or nothing for anything else.
+pub fn time_in(typed: str) -> Option<f64> {
+    let parts = typed.trim().split(":")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let total: u64 = 0
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part.len() > 4 || !all_digits(part) { return .None }
+        let n = (try std.num.parse_u64(part)).ok() ?? 0
+        // Only the first part may be larger than a clock would show, as in `90:00`.
+        if i > 0 && (part.len() > 2 || n > 59) { return .None }
+        total = total * 60 + n
+    }
+    .Some(total.to_f64())
+}
+
+priv fn all_digits(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    true
+}
+
+/// The part that the fields name, or what is wrong with them.
+fn Desk.range(d: Desk) -> (f64, f64, str) {
+    let (.Some(from), .Some(to)) = (time_in(d.from.value), time_in(d.to.value)) else { return (0.0, 0.0, "Enter the times as MM:SS or HH:MM:SS.") }
+    // The field has whole seconds, and the recording can end within one.
+    if d.length > 0.0 && std.f64.abs(to - d.length) < 1.0 { to = d.length }
+    (from, to, meetily.files.bad_range(from, to, d.length))
+}
+
+/// Trims the recording of the open meeting, if nothing speaks against that.
+priv fn trim(mut s: State) needs { meetily.files.Files, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(o) = s.open else { return }
+    let .Some(folder) = o.meeting.folder_path else { return }
+    let (id, folder) = (o.meeting.id.clone(), folder.clone())
+    let (from, to, bad) = s.desk.range()
+    if !bad.is_empty() {
+        s.problem = bad
+        return
+    }
+    for m in meetily.store.meetings()? {
+        if m.id != id && m.folder_path is .Some(other) && same_place(other, folder) {
+            s.problem = "“${m.title}” uses the same recording, so it can't be trimmed."
+            return
+        }
+    }
+    if s.desk.now.work.is_some() {
+        s.problem = "Meetily is still busy with a recording. Try again when that is done."
+        return
+    }
+    if !let_in(mut s) { return }
+    put_away(mut s)?
+    s.desk.doing = .Trim
+    meetily.files.Files.order(.Hold(s.recording()))
+    // Everything about the old recording goes, so its speakers are found anew.
+    meetily.files.Files.trim(meetily.files.Trim { meeting: id, folder, start_s: from, end_s: to, ear: s.ear(s.desk.model) })
+    s.ask = .Nothing
+}
+
+/// Saves what is left of a trimmed meeting. Returns false when that is gone.
+fn keep_trimmed(done: meetily.files.Trimmed) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let id = done.meeting.clone()
+    // The folder comes first: its words must match its sound, whatever happens to the database.
+    meetily.record.replace_transcript(done.folder, done.lines)
+    if !meetily.store.replace_transcript(id, to_store(done.lines, true), named_in(done.lines))? { return false }
+    meetily.store.clear_summary(id)?
+    meetily.store.forget_earlier(id)?
+    meetily.store.forget(earlier_model(id))?
+    if done.lines.is_empty() { meetily.store.forget(own_model(id))? } else { meetily.store.prefer(own_model(id), done.model)? }
+    true
+}
+
+/// Takes what is left of a trimmed recording. The old transcript and summary are about sound that is
+/// gone, so they go too, even when there is no new transcript.
+priv fn take_trimmed(mut s: State, done: meetily.files.Trimmed) needs { meetily.summarize.Reports, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    if !done.audio_replaced {
+        s.problem = done.problem.clone()
+        return
+    }
+    let id = done.meeting.clone()
+    meetily.summarize.Reports.order(.Stop(id.clone()))
+    s.desk.next = s.desk.next.filter({ n => n.meeting != id })
+    s.desk.to_summarize = s.desk.to_summarize.filter({ m => m != id })
+    // A summary that was finished meanwhile is about the old recording as well.
+    s.writer.now.done = s.writer.now.done.filter({ d => d.meeting != id })
+    let open = s.open_id() == .Some(id.clone())
+    if open {
+        s.editing = .None
+        s.changes = .None
+        s.cast.picked = .None
+    }
+    if !keep_trimmed(done)? { return }
+    s.notice_meeting = if open { .None } else { .Some(id.clone()) }
+    s.good = done.problem.is_empty()
+    let prefix = "The recording is trimmed, but it has no new transcript yet: "
+    let detail = if done.problem.starts_with(prefix) { done.problem[prefix.len()..done.problem.len()].clone() } else { done.problem.clone() }
+    s.notice = if done.problem.is_empty() { "The recording of ${s.title_of(id)} is trimmed, and has a new transcript." }
+        else { "The trimmed recording of ${s.title_of(id)} is saved, but it has no transcript yet. Press “Transcribe again” to write one. $detail" }
+    if open { reopen(mut s, id)? }
+}

@@ -172,19 +172,50 @@ int64_t meetily_sound_devices(uint64_t handle, int32_t system, uint8_t *text, si
     return (int64_t)used;
 }
 
+/* Finds a device by the name that `describe` gave it, or NULL. */
+static IMMDevice *find(struct connection *c, const uint8_t *source, size_t source_size) {
+    wchar_t id[512];
+    IMMDevice *device = NULL;
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)source, (int)source_size, id, 511);
+    if (n <= 0) return NULL;
+    id[n] = 0;
+    return SUCCEEDED(IMMDeviceEnumerator_GetDevice(c->devices, id, &device)) ? device : NULL;
+}
+
+/* Whether a device is connected over Bluetooth, or -1 when Windows doesn't say. */
+int32_t meetily_sound_bluetooth(uint64_t handle, const uint8_t *source, size_t source_size) {
+    IMMDevice *device = find(from(handle), source, source_size);
+    IPropertyStore *store = NULL;
+    PROPVARIANT value;
+    int32_t answer = -1;
+    if (!device) return -1;
+    PropVariantInit(&value);
+    /* The driver that found it: BTHENUM, BTHHFENUM, HDAUDIO, USB, or ROOT for one made of software. */
+    if (SUCCEEDED(IMMDevice_OpenPropertyStore(device, STGM_READ, &store)) &&
+        SUCCEEDED(IPropertyStore_GetValue(store, &PKEY_Device_EnumeratorName, &value)) && value.vt == VT_LPWSTR && value.pwszVal) {
+        if (_wcsnicmp(value.pwszVal, L"BTH", 3) == 0) answer = 1;
+        else if (_wcsicmp(value.pwszVal, L"HDAUDIO") == 0 || _wcsicmp(value.pwszVal, L"USB") == 0) answer = 0;
+    }
+    PropVariantClear(&value);
+    if (store) IPropertyStore_Release(store);
+    IMMDevice_Release(device);
+    return answer;
+}
+
+/* Desktop programs don't have to ask on Windows. */
+int32_t meetily_sound_mic_permission(void) { return 1; }
+int32_t meetily_sound_request_mic_permission(void) { return 1; }
+int32_t meetily_sound_system_audio_permission(void) { return 1; }
+
 /* Starts recording 32-bit float at 48 kHz. Windows converts from whatever the device uses, and
  * keeps up to a second for a thread that is busy. Returns 0 on failure. */
 int32_t meetily_sound_record(uint64_t handle, const uint8_t *source, size_t source_size, uint32_t channels, int32_t chosen) {
     (void)chosen;
     struct connection *c = from(handle);
-    wchar_t id[512];
-    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)source, (int)source_size, id, 511);
-    if (n <= 0) return 0;
-    id[n] = 0;
-    IMMDevice *device = NULL;
+    IMMDevice *device = find(c, source, source_size);
     IMMEndpoint *end = NULL;
     EDataFlow flow = eCapture;
-    if (FAILED(IMMDeviceEnumerator_GetDevice(c->devices, id, &device))) return 0;
+    if (!device) return 0;
     int ok = SUCCEEDED(IMMDevice_QueryInterface(device, &IID_IMMEndpoint, (void **)&end)) && SUCCEEDED(IMMEndpoint_GetDataFlow(end, &flow)) &&
              SUCCEEDED(IMMDevice_Activate(device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&c->client));
     if (end) IMMEndpoint_Release(end);

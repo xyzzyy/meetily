@@ -86,11 +86,21 @@ priv fn threads() -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 
 /// The text of a piece of speech, 16 kHz mono and at most 300 s long. `language` is a code from `LANGUAGES`.
 pub fn Engine.transcribe(e: Engine, samples: [f32], language: str) -> str needs { http.Client } fails { Failure } {
-    if family(e.model) is .Nemotron { return e.nemotron(samples, language, false)?.0 }
-    let body = e.ask_crisp(samples, language, "json")?
-    if text_in(body) is .Some(text) { return if family(e.model) is .Whisper { clean(text) } else { text } }
-    fail Failure.Refused("The transcription engine gave no text.")
+    if silent(samples) { return "" }
+    match family(e.model) {
+        .Nemotron => e.nemotron(samples, language, false, [])?.0
+        // Only this has Whisper's segments, which noise labels fill as a whole.
+        .Whisper => whisper_reply(e.ask_crisp(samples, language, "verbose_json")?, seconds_of(samples))?.0
+        _ => {
+            let .Some(text) = text_in(e.ask_crisp(samples, language, "json")?) else { fail Failure.Refused(NO_TEXT) }
+            if family(e.model) is .FunAsr { without_silence(text) } else { text }
+        }
+    }
 }
+
+priv const NO_TEXT: str = "The transcription engine gave no text."
+
+priv fn seconds_of(samples: [f32]) -> f64 { samples.len().to_f64() / meetily.speech.RATE.to_f64() }
 
 /// A word of a transcript, with its times in seconds from the start of the sound.
 @derive(Eq)
@@ -98,15 +108,62 @@ pub struct Word { pub text: str, pub start: f64, pub end: f64 }
 
 /// The text of a piece, and its words with their times. Together the words are the text, with its
 /// spaces and punctuation. There are no words when the engine gave no times for all of the text.
-pub fn Engine.transcribe_words(e: Engine, samples: [f32], language: str) -> (str, Vec<Word>) needs { http.Client } fails { Failure } {
-    if family(e.model) is .Nemotron { return e.nemotron(samples, language, true)? }
+/// `turns` may say when someone speaks, as starts and ends in seconds from the start of the piece.
+/// Nemotron's words that it can't place otherwise go there.
+pub fn Engine.transcribe_words(e: Engine, samples: [f32], language: str, turns: Vec<(f64, f64)> = []) -> (str, Vec<Word>) needs { http.Client } fails { Failure } {
+    if silent(samples) { return ("", []) }
+    if family(e.model) is .Nemotron { return e.nemotron(samples, language, true, turns)? }
     let body = e.ask_crisp(samples, language, "verbose_json")?
-    let .Ok(reply) = try std.json.decode<VerboseReply>(body) else { fail Failure.Refused("The transcription engine gave no text.") }
-    let text = reply.text.trim()
-    // What Whisper makes up has no place in the transcript, and its words would be wrong then.
-    if family(e.model) is .Whisper && clean(text) != text { return (clean(text), []) }
+    match family(e.model) {
+        .Whisper => whisper_reply(body, seconds_of(samples))?
+        .FunAsr => funasr_reply(body)?
+        _ => {
+            let reply = verbose(body)?
+            let text = reply.text.trim()
+            (text.clone(), spaced(text, reply.words()))
+        }
+    }
+}
+
+priv fn verbose(body: str) -> VerboseReply fails { Failure } {
+    let .Ok(reply) = try std.json.decode<VerboseReply>(body) else { fail Failure.Refused(NO_TEXT) }
+    reply
+}
+
+priv fn VerboseReply.words(r: VerboseReply) -> Vec<TimedWord> {
     let words: Vec<TimedWord> = []
-    for segment in reply.segments { words.append_cloned(segment.words) }
+    for segment in r.segments { words.append_cloned(segment.words) }
+    words
+}
+
+/// What Whisper heard in `seconds` of sound. There are no words when a loop was cut, since they would
+/// say it all again.
+priv fn whisper_reply(body: str, seconds: f64) -> (str, Vec<Word>) fails { Failure } {
+    let reply = verbose(body)?
+    let texts: Vec<str> = []
+    let words: Vec<TimedWord> = []
+    for segment in reply.segments {
+        if only_labels(segment.text) { continue }
+        texts.push(segment.text.clone())
+        words.append_cloned(segment.words)
+    }
+    // An answer without segments, or without their text, still has the whole.
+    if reply.segments.all({ s => s.text.is_empty() }) {
+        texts = [reply.text.clone()]
+        words = reply.words()
+    }
+    let all = joined_segments(texts)
+    let text = clean(texts, seconds)
+    if text.is_empty() || text != all { return (text, []) }
+    (text.clone(), spaced(text, words))
+}
+
+priv fn funasr_reply(body: str) -> (str, Vec<Word>) fails { Failure } {
+    let reply = verbose(body)?
+    let text = without_silence(reply.text.trim())
+    if text.is_empty() { return ("", []) }
+    let words = reply.words()
+    for i in 0..words.len() { words[i].word = without_silence(words[i].word) }
     (text.clone(), spaced(text, words))
 }
 
@@ -133,13 +190,26 @@ priv fn Engine.ask_crisp(e: Engine, samples: [f32], language: str, format: str) 
 
 /// Nemotron hears sound in a chat message. Without a language it detects it.
 /// Nemotron makes up text on long requests, so it hears at most a minute at a time, as in the
-/// shipped app. The words keep their times from the start of `samples`.
-priv fn Engine.nemotron(e: Engine, samples: [f32], language: str, timed: bool) -> (str, Vec<Word>) needs { http.Client } fails { Failure } {
+/// shipped app. The words keep their times from the start of `samples`. When it is `timed`, it hears
+/// everything twice, since the times of a plain request can be wrong: see `retimed`.
+priv fn Engine.nemotron(e: Engine, samples: [f32], language: str, timed: bool, turns: Vec<(f64, f64)>) -> (str, Vec<Word>) needs { http.Client } fails { Failure } {
     let parts: Vec<Part> = []
     let rate = meetily.speech.RATE.to_f64()
     for range in request_ranges(samples, NEMOTRON_SAMPLES) {
-        let (text, words) = e.ask_nemotron(samples[range.0..range.1], language, timed)?
-        parts.push(Part { text, words, start: range.0.to_f64() / rate, end: range.1.to_f64() / rate })
+        let piece = samples[range.0..range.1]
+        let reply = e.ask_nemotron(piece, language, timed, "")?
+        let said = reply.choices[0].message.content.trim()
+        let start = range.0.to_f64() / rate
+        let end = range.1.to_f64() / rate
+        let heard: Vec<Word> = []
+        if timed && !said.is_empty() {
+            // Without an answer to this one, the plain times have to do.
+            let tagged = try { e.ask_nemotron(piece, language, true, speaker_instruction(heard_as(e.model, language)))?.transcription.timed() } catch { _ => [] }
+            let near: Vec<(f64, f64)> = []
+            for t in turns { near.push((t.0 - start, t.1 - start)) }
+            heard = retimed(whole(said, reply.transcription.timed(), end - start), tagged, near)
+        }
+        parts.push(Part { text: said, words: heard, start, end })
     }
     joined(parts, timed)
 }
@@ -165,6 +235,14 @@ fn joined(parts: Vec<Part>, timed: bool) -> (str, Vec<Word>) {
         }
     }
     (text, words)
+}
+
+/// The words of `said`, or all of it as one word when some of them have no time, so that none is lost.
+priv fn whole(said: str, timed: Vec<TimedWord>, seconds: f64) -> Vec<Word> {
+    let words = spaced(said, timed)
+    let text = ""
+    for w in words { text = "$text${w.text}" }
+    if text == said { words } else { [Word { text: said.clone(), start: 0.0, end: seconds }] }
 }
 
 priv const NEMOTRON_SAMPLES: u64 = 60 * meetily.speech.RATE
@@ -199,37 +277,60 @@ pub fn request_ranges(samples: [f32], max: u64) -> Vec<(u64, u64)> {
     out
 }
 
-priv fn Engine.ask_nemotron(e: Engine, samples: [f32], language: str, timed: bool) -> (str, Vec<Word>) needs { http.Client } fails { Failure } {
+/// Asks Nemotron. With an `instruction`, it does that instead of only writing down what it hears.
+/// The answer has at least one choice.
+priv fn Engine.ask_nemotron(e: Engine, samples: [f32], language: str, timed: bool, instruction: str) -> ChatReply needs { http.Client } fails { Failure } {
     let seconds = samples.len() / meetily.speech.RATE
     let heard = heard_as(e.model, language)
     let hint = if heard == ANY { "" } else { ",\"language\":\"$heard\"" }
+    let order = if instruction.is_empty() { "" } else { "{\"type\":\"text\",\"text\":${std.json.encode(instruction)}}," }
     let sound = std.enc.base64_str(wav(samples), .Standard)
-    let body = "{\"model\":\"nemotron\",\"word_timestamps\":$timed,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"$sound\",\"format\":\"wav\"}}]}]$hint}"
+    let body = "{\"model\":\"nemotron\",\"word_timestamps\":$timed,\"messages\":[{\"role\":\"user\",\"content\":[$order{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"$sound\",\"format\":\"wav\"}}]}]$hint}"
     let answer = try {
         let request = http.ClientRequest.post("http://127.0.0.1:${e.server.port}/v1/chat/completions")
             .with_bearer(e.server.key)?.with_json_body(body).with_timeout(meetily.local.patience(600_000 + 2000 * seconds))
         http.Client.execute(request)?
     } catch { _ => fail Failure.Broken("The transcription engine stopped answering.") }
     let text = try { answer.text()? } catch { _ => "" }
-    if answer.is_ok() && (try std.json.decode<ChatReply>(text)) is .Ok(reply) && !reply.choices.is_empty() {
-        let said = reply.choices[0].message.content.trim()
-        return (said.clone(), if timed { spaced(said, reply.transcription.words) } else { [] })
-    }
+    if answer.is_ok() && (try std.json.decode<ChatReply>(text)) is .Ok(reply) && !reply.choices.is_empty() { return reply.clone() }
     fail Failure.Refused(error_in(text) ?? "The transcription engine answered with status ${answer.status}.")
 }
 
+/// NVIDIA's instruction for who said what, as in the Rust app. A request with an instruction of its own
+/// doesn't get the engine's hint for the language, so this gives it.
+priv fn speaker_instruction(language: str) -> str {
+    let order = "Transcribe this audio with punctuation and capitalization. Include all spoken words and verbal fillers. Write numbers in their standard written form. Put speaker tags <spk:0> <spk:1> <spk:2> <spk:3> on the transcription."
+    if language == ANY { return order }
+    // What NeMo-Speech.cpp calls them, where that isn't the name in `LANGUAGES`.
+    let name = if language == "nn" { "Norwegian" } else if language == "tl" { "Filipino" } else { "" }
+    for l in LANGUAGES { if name.is_empty() && l.0 == language { name = l.1.clone() } }
+    "$order The speech is in $name."
+}
+
 @derive(std.Json)
-priv struct ChatReply { choices: Vec<Choice>, transcription: Timed = Timed {} }
+priv struct ChatReply { choices: Vec<Choice>, transcription: ChatTimes = ChatTimes {} }
 @derive(std.Json)
-priv struct Timed { words: Vec<TimedWord> = [] }
+priv struct ChatTimes { words: Vec<ChatWord> = [] }
+/// The engine may leave out a time.
 @derive(std.Json)
-priv struct VerboseReply { text: str, segments: Vec<Timed> = [] }
+priv struct ChatWord { word: str = "", start: Option<f64> = .None, end: Option<f64> = .None }
+@derive(std.Json)
+priv struct VerboseReply { text: str, segments: Vec<Segment> = [] }
+@derive(std.Json)
+priv struct Segment { text: str = "", words: Vec<TimedWord> = [] }
 @derive(std.Json)
 pub struct TimedWord { pub word: str, pub start: f64, pub end: f64 }
 @derive(std.Json)
 priv struct Choice { message: ChatMessage }
 @derive(std.Json)
 priv struct ChatMessage { content: str }
+
+/// The words that have both times.
+priv fn ChatTimes.timed(t: ChatTimes) -> Vec<TimedWord> {
+    let out: Vec<TimedWord> = []
+    for w in t.words { if w.start is .Some(start) && w.end is .Some(end) { out.push(TimedWord { word: w.word.clone(), start, end }) } }
+    out
+}
 
 @derive(std.Json)
 priv struct TextReply { text: str }

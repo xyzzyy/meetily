@@ -30,13 +30,34 @@ layer Reading: meetily.files.Files, ReadScript {
         }
         tape.with_mutex { mut t => t.orders.push(word) }
     }
+    fn refine(r: meetily.files.Refine) {
+        let (word, meeting) = ("refine ${r.meeting} ${r.stretches.len()} ${r.speaker_model};", r.meeting.clone())
+        tape.with_mutex { mut t =>
+            t.orders.push(word)
+            t.status.work = .Some(meetily.files.Work { meeting: meeting.clone(), stage: .Speakers })
+        }
+    }
+    fn trim(r: meetily.files.Trim) {
+        let (word, meeting) = ("trim ${r.meeting} ${r.start_s}-${r.end_s};", r.meeting.clone())
+        tape.with_mutex { mut t =>
+            t.orders.push(word)
+            t.status.work = .Some(meetily.files.Work { meeting: meeting.clone(), stage: .Trimming })
+        }
+    }
+    fn prepare_speaker_model(model: str) {
+        let name = model.clone()
+        tape.with_mutex { mut t =>
+            t.orders.push("prepare $name;")
+            t.status.work = .Some(meetily.files.Work { title: name.clone() })
+        }
+    }
     fn news() -> meetily.files.Status { tape.with_mutex { mut t => meetily.files.take_news(mut t.status) } }
-    fn finish(status: meetily.files.Status) { tape.with_mutex { mut t => t.status = meetily.files.Status { work: status.work.clone(), chosen: status.chosen.clone(), problem: status.problem.clone(), imported: status.imported.clone(), rewritten: status.rewritten.clone(), heard: status.heard.clone() } } }
+    fn finish(status: meetily.files.Status) { tape.with_mutex { mut t => t.status = meetily.files.Status { work: status.work.clone(), chosen: status.chosen.clone(), problem: status.problem.clone(), imported: status.imported.clone(), rewritten: status.rewritten.clone(), heard: status.heard.clone(), refined: status.refined.clone(), trimmed: status.trimmed.clone(), prepared: status.prepared.clone() } } }
     fn file_orders() -> str { tape.with_mutex { mut t => t.orders.clone() } }
 }
 
 test "a chosen file is imported under its own name and opens when it is done" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         on(mut s, .Ask(.Import))
         on(mut s, .File(.Choose))
@@ -63,7 +84,7 @@ test "a chosen file is imported under its own name and opens when it is done" {
 }
 
 test "a meeting gets a new transcript, and the old one back" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         meetily.store.save(meetily.store.NewMeeting {
             id: "c", title: "Call", created_at: "2026-12-03T09:00:00Z", folder_path: .Some("/none/c")
@@ -99,9 +120,10 @@ test "a meeting gets a new transcript, and the old one back" {
 }
 
 test "without a model the window says where to get one" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         on(mut s, .Model(.Speech, .Remove("cohere-transcribe-2-nano-q8_0")))
+        on(mut s, .Sure)
         s.desk.path.set("a.wav")
         on(mut s, .File(.Import))
         assert s.ask is .Speech && s.problem == "Download a model first." && ReadScript.file_orders() == ""

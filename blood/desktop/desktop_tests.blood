@@ -1,0 +1,65 @@
+/// What doesn't need a desktop. The rest is tried with the real app.
+namespace meetily.desktop
+
+test "the menu is written a line for each item" {
+    assert written([.{ id: 3, label: "Stop\nnow" }, .{ id: 9 }, .{ id: 8, label: "Saving…", enabled: false }]) == "3+Stop now\n9+\n8-Saving…\n"
+}
+
+test "only names of settings are opened" {
+    provide { Host } {
+        for pane in ["", "a b", "Privacy&x=1", "../x", "http://x"] { assert !open_privacy_settings(pane) }
+        if !std.os.macos() { assert !open_privacy_settings("Privacy_Microphone") }
+    }
+}
+
+fn new_folder() -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let place = if std.os.windows() { (std.sys.Env.var("TEMP") ?? "C:/tmp").replace("\\", "/") } else { "/tmp" }
+    let folder = "$place/meetily-log-${std.sys.Clock.now()}"
+    std.sys.Fs.make_dir_all(folder)?
+    folder
+}
+
+fn remove(folder: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(folder) }
+
+test "the log has a line for each message, without secrets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let folder = new_folder()?
+        defer remove(folder)
+        log_line(folder, "INFO", "Started")
+        log_line(folder, "ERROR", "No answer\r\nfrom http://ana:pw@host/v1 with Bearer abc and key: def or sk-1")
+        let lines = std.sys.Fs.read_text("$folder/logs/meetily.log")?.lines()
+        assert lines.len() == 2
+        assert lines[0].ends_with("Z INFO Started") && lines[0].starts_with("20")
+        assert lines[1].ends_with("Z ERROR No answer from … with Bearer … and key: … or …")
+    }
+}
+
+test "the log starts over when it is full, and keeps the one before" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let folder = new_folder()?
+        defer remove(folder)
+        for i in 0..30 { write_line(folder, "INFO", "Message $i", 200) }
+        let now = std.sys.Fs.read_text("$folder/logs/meetily.log")?
+        let old = std.sys.Fs.read_text("$folder/logs/meetily.log.old")?
+        assert now.len() <= 200 && old.len() <= 200 && now.ends_with("Message 29\n")
+        // The new one goes on where the old one ends.
+        let all = "$old$now".lines()
+        for i in 0..all.len() { assert all[i].ends_with("Message ${30 - all.len() + i}") }
+        // Two logs and the lock.
+        assert std.sys.Fs.list("$folder/logs")?.len() == 3
+        let long = ""
+        for _ in 0..1000 { long.push("words ") }
+        assert plain(long, 500).len() < 510
+    }
+}
+
+test "a log that can't be written is no trouble" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let folder = new_folder()?
+        defer remove(folder)
+        // A file is where the folder should be.
+        std.sys.write_text("$folder/logs", "x")?
+        log_line(folder, "INFO", "Started")
+        assert std.sys.Fs.read_text("$folder/logs")? == "x"
+    }
+}

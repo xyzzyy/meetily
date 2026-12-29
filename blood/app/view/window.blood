@@ -11,8 +11,9 @@ pub fn window(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
         v.row("panes", ui.Box { h: .Fill }) { mut v =>
             sidebar(s, mut v)
             ui.kit.divider_v(mut v, "edge", look)
-            v.col("main", ui.Box { h: .Fill }) { mut v =>
-                if !s.problem.is_empty() && !(s.ask is .General || s.ask is .Recordings || s.ask is .Speech || s.ask is .Summary || s.ask is .Import || s.ask is .Speakers || s.ask is .Person) {
+            // Without the sidebar the window's buttons on macOS are over this.
+            v.col("main", ui.Box { h: .Fill, pad: ui.Insets { top: if s.mac && s.panes.folded { TITLE_BAR } else { 0.0 } } }) { mut v =>
+                if !s.problem.is_empty() && !(s.ask is .General || s.ask is .Recordings || s.ask is .Speech || s.ask is .Summary || s.ask is .Import || s.ask is .Trim || s.ask is .Speakers || s.ask is .Person) {
                     v.col("problem", ui.Box { pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
                         ui.kit.callout(mut v, "text", .Danger, "", s.problem, look)
                         if s.problem == meetily.record.refusal(.Microphone) { allow(look, .Microphone, mut v) }
@@ -27,7 +28,8 @@ pub fn window(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
                         }
                     }
                 }
-                if !s.notice.is_empty() { v.col("notice", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => ui.kit.callout(mut v, "text", if s.good { .Info } else { .Warn }, "", s.notice, look) } }
+                if !s.notice.is_empty() { note(look, "notice", if s.good { .Info } else { .Warn }, s.notice, "View", if s.notice_meeting is .Some(id) { .Some(meetily.app.Msg.View(id.clone())) } else { .None }, mut v) }
+                if !s.bluetooth().is_empty() && (s.open.is_some() || s.recording()) { note(look, "bluetooth", .Warn, bluetooth_words(s.bluetooth()), "Dismiss", .Some(meetily.app.Msg.Choose(.Bluetooth)), mut v) }
                 if s.open is .Some(o) { meeting(s, o, mut v) }
                 else if s.recording() { live(s, mut v) }
                 else if s.greets() { welcome(s, mut v) }
@@ -42,8 +44,22 @@ pub fn window(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
     }
 }
 
+/// Something to know, with a button if there is something to do about it.
+priv fn note(look: ui.tokens.Theme, key: str, tone: ui.kit.FeedbackTone, words: str, label: str, act: Option<meetily.app.Msg>, mut v: ui.View<meetily.app.Msg>) {
+    v.row(key, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.col("what", ui.Box {}) { mut v => ui.kit.callout(mut v, "text", tone, "", words, look) }
+        if act is .Some(msg) { ui.kit.button(mut v, "act", label, ui.kit.ButtonStyle {}, look, msg.clone()) }
+    }
+}
+
+/// The warning of `BluetoothPlaybackWarning.tsx`.
+priv fn bluetooth_words(name: str) -> str { "You're using $name for playback. Recordings may sound distorted or sped up through Bluetooth devices. For accurate review, please use computer speakers or wired headphones." }
+
 /// The height of the title bar of a window on macOS, which shows what is under it.
 priv const TITLE_BAR: f32 = 40.0
+
+/// How far a ring around something with the keys goes beyond it.
+priv const RING: f32 = 3.0
 
 priv fn sidebar(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
     let look = s.look()
@@ -51,29 +67,43 @@ priv fn sidebar(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
     let side = v.style(ui.Style { bg: .Some(t.surface) })
     let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(t.text) })
     let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-    let row = ui.Style { radius: 6.0, pad: ui.Insets.xy(10.0, 8.0), hover_bg: .Some(t.border), clip_children: true }
-    let idle = v.style(row)
-    let chosen = v.style(ui.Style { bg: .Some(t.border), ..row })
+    let inside = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), clip_children: true })
     let open_id = s.open_id() ?? ""
     // On macOS the window's buttons are drawn over its top left corner.
-    let pad = ui.Insets { top: if std.os.macos() { TITLE_BAR } else { 12.0 }, ..ui.Insets.all(12.0) }
-    v.col("side", ui.Box { w: .Fixed(256.0), h: .Fill, gap: 8.0, style: side, pad }) { mut v =>
-        field(mut v, "search", "Search meetings", s.search, look) { move c => meetily.app.Msg.Search(move c) }
-        v.scroll("list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+    let pad = ui.Insets { top: if s.mac { TITLE_BAR } else { 12.0 }, ..ui.Insets.all(12.0) }
+    if s.panes.folded { return strip(s, side, pad, mut v) }
+    // The list cuts off what is outside of it, and the ring around a meeting with the keys needs a little room there.
+    let ring = ui.Insets.xy(RING, 0.0)
+    v.col("side", ui.Box { w: .Fixed(meetily.app.SIDEBAR), h: .Fill, gap: 8.0 - RING, style: side, pad: ui.Insets { left: pad.left - RING, right: pad.right - RING, ..pad } }) { mut v =>
+        v.row("top", ui.Box { gap: 6.0, align: .Center, pad: ring }) { mut v =>
+            fold_button(s, mut v)
+            v.col("find", ui.Box {}) { mut v => field(mut v, "search", "Search meetings", s.search, look) { move c => meetily.app.Msg.Search(move c) } }
+        }
+        v.scroll("list", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.all(RING) }) { mut v =>
             if s.shown.is_empty() && !s.search.value.is_empty() { v.text("none", "No matches", faint) }
             for i in 0..s.shown.len() {
                 let hit = s.shown[i]
-                v.col(hit.meeting.id, ui.Box { gap: 2.0, style: if hit.meeting.id == open_id { chosen } else { idle } }) { mut v =>
-                    v.on_click(meetily.app.Msg.Open(hit.meeting.id.clone()))
-                    v.text_box("title", hit.meeting.title, .Fill, .Hug, name)
-                    if !hit.excerpt.is_empty() { v.text_box("excerpt", hit.excerpt, .Fill, .Fixed(32.0), faint) }
+                let chosen = hit.meeting.id == open_id
+                // Only a real button shows that it has the keys, so there is one under the words.
+                v.stack(hit.meeting.id, ui.Box {}) { mut v =>
+                    let id = v.scope_id().child("open")
+                    let under = v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), radius: 6.0, pad: ui.Insets.zero(), bg: .Some(if chosen { t.border } else { ui.Color.clear() }), hover_bg: .Some(t.border), pressed_bg: .Some(t.border), focus_for: id })
+                    v.button_box("open", if hit.excerpt.is_empty() { hit.meeting.title } else { "${hit.meeting.title}: ${hit.excerpt}" }, .Fill, .Fill, under, meetily.app.Msg.Open(hit.meeting.id.clone()))
+                    v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    v.col("words", ui.Box { gap: 2.0, style: inside }) { mut v =>
+                        v.decorative()
+                        v.text_box("title", hit.meeting.title, .Fill, .Hug, name)
+                        if !hit.excerpt.is_empty() { v.text_box("excerpt", hit.excerpt, .Fill, .Fixed(32.0), faint) }
+                    }
                 }
             }
         }
         // The Record button is at the bottom, above Import and Settings, as in the earlier Meetily.
-        recording(look, s.live, s.open.is_some(), mut v)
-        file_work(s, mut v)
-        transcription_button(s, mut v)
+        v.col("below", ui.Box { gap: 8.0, pad: ring }) { mut v =>
+            recording(look, s.live, s.open.is_some(), mut v)
+            file_work(s, mut v)
+            transcription_button(s, mut v)
+        }
     }
 }
 
@@ -139,16 +169,19 @@ priv fn meeting(s: meetily.app.State, o: meetily.app.Open, mut v: ui.View<meetil
         changes(s, c, mut v)
         return
     }
+    let (left, right) = s.sides(v.vw)
     v.row("split", ui.Box { h: .Fill }) { mut v =>
-        v.col("transcript", ui.Box { h: .Fill }) { mut v =>
-            if s.cast.picked is .Some(picked) { picking(s, picked, mut v) } else { transcript_orders(s, o, mut v) }
-            v.scroll(o.meeting.id, ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.col("transcript", ui.Box { w: .Fixed(left), h: .Fill }) { mut v =>
+            // A dialog or a file over the window gets the key first.
+            if s.cast.picked.is_some() && s.ask is .Nothing && !s.dragging { v.key(.Escape, ui.Mods {}, meetily.app.Msg.Person(.Correct)) }
+            if s.cast.picked is .Some(picked) { picking(s, picked, left, mut v) } else { transcript_orders(s, o, left, mut v) }
+            v.scroll(o.meeting.id, ui.Box { h: .Fill, gap: 10.0, pad: beside_line(ui.Insets.all(20.0), true) }) { mut v =>
                 if o.lines.is_empty() { v.text("none", "No transcript", faint) }
-                for i in 0..o.lines.len() { meeting_line(s, o, i, mut v) }
+                for i in 0..o.lines.len() { meeting_line(s, o, i, left, mut v) }
             }
         }
-        ui.kit.divider_v(mut v, "middle", look)
-        summary(s, o, mut v)
+        handle(s, mut v)
+        summary(s, o, right, mut v)
     }
 }
 
@@ -173,6 +206,11 @@ priv fn dialogs(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
         let recorded = s.open is .Some(o) && o.meeting.folder_path.is_some()
         v.text_box("sure", "Are you sure you want to delete this meeting? This action cannot be undone.${if recorded { " The audio stays in its folder." } else { "" }}", .Fill, .Hug, body)
         choices(look, mut v, "Delete", .Danger, false, .Delete)
+    }
+    let (title, about, button) = s.question()
+    ui.kit.dialog(mut v, "confirm", s.ask is .Sure, title, look, meetily.app.Msg.Ask(.Nothing)) { mut v =>
+        v.text_box("about", about, .Fill, .Hug, body)
+        choices(look, mut v, button, .Danger, false, .Sure)
     }
     drop_dialog(s, body, mut v)
 }

@@ -110,3 +110,62 @@ test "Enter goes on with a list, and marks go around words" {
         assert e.text == "2024 was good\n"
     }
 }
+
+/// Applies an order to a text in which `|` is the caret, or both ends of what is selected.
+fn after(text: str, act: EditAct) -> str needs { Clipboard } {
+    let ends = text.split("|")
+    let e = Editor.new(text.replace("|", ""))
+    let from = ends[0].len()
+    edit(mut e, .Select { at: ui.doc.Selection { anchor: from, caret: if ends.len() > 2 { from + ends[1].len() } else { from } } })
+    edit(mut e, act)
+    let (lo, hi) = (low(e.at), high(e.at))
+    "${e.text[0..lo]}|${e.text[lo..hi]}${if hi > lo { "|" } else { "" }}${e.text[hi..e.text.len()]}"
+}
+
+test "buttons put marks around words, and take them away again" {
+    provide { Pocket, Panel } {
+        assert after("a |word|", .Around("**")) == "a **|word|**" && after("a **|word|**", .Around("**")) == "a |word|"
+        assert after("a |word|", .Around("*")) == "a *|word|*" && after("a *|word|*", .Around("*")) == "a |word|"
+        assert after("a |word|", .Around("`")) == "a `|word|`" && after("a `|word|`", .Around("`")) == "a |word|"
+        // Bold words can be slanted too, and stop being that again.
+        assert after("**|word|**", .Around("*")) == "***|word|***" && after("***|word|***", .Around("*")) == "**|word|**"
+        // With nothing selected the caret is where the words go.
+        assert after("a |", .Around("**")) == "a **|**"
+    }
+}
+
+test "buttons mark lines, and take the marks away again" {
+    provide { Pocket, Panel } {
+        assert after("one\ntw|o\nthree", .Before(HEADING)) == "one\n## tw|o\nthree" && after("## tw|o", .Before(HEADING)) == "tw|o"
+        assert after("tw|o", .Before(BULLET)) == "- tw|o" && after("* tw|o", .Before(BULLET)) == "tw|o"
+        assert after("tw|o", .Before(CHECK)) == "- [ ] tw|o" && after("  - [x] tw|o", .Before(CHECK)) == "  tw|o"
+        // One mark takes the place of another one.
+        assert after("### tw|o", .Before(BULLET)) == "- tw|o" && after("  - tw|o", .Before(CHECK)) == "  - [ ] tw|o" && after("  1. |two", .Before(HEADING)) == "## |two"
+        assert after("|", .Before(BULLET)) == "- |" && after("|- two", .Before(BULLET)) == "|two" && after("#tag|", .Before(HEADING)) == "## #tag|"
+        // All lines of a selection, but not the empty ones and not the one after it.
+        assert after("|one\n\n- two\n|three", .Before(BULLET)) == "|- one\n\n- two|\nthree"
+        assert after("|- one\n- two|\nthree", .Before(BULLET)) == "|one\ntwo|\nthree"
+    }
+}
+
+test "a mark is undone at once" {
+    provide { Pocket, Panel } {
+        let e = Editor.new("one\ntwo")
+        assert !e.undoes() && !e.redoes()
+        edit(mut e, .Select { at: ui.doc.Selection { anchor: 0, caret: 7 } })
+        edit(mut e, .Before(CHECK))
+        assert e.text == "- [ ] one\n- [ ] two" && e.undoes()
+        edit(mut e, .Undo)
+        assert e.text == "one\ntwo" && !e.undoes() && e.redoes()
+        edit(mut e, .Redo)
+        assert e.text == "- [ ] one\n- [ ] two" && !e.redoes()
+    }
+}
+
+test "the caret finds the time that it is in or beside" {
+    let e = Editor.new("é [01:05] and [2:00 - 3:00]\n[00:07]")
+    for (at, time) in [(0u64, Option<u64>.None), (3, .Some(65)), (6, .Some(65)), (10, .Some(65)), (11, .None), (15, .Some(120)), (28, .Some(120)), (29, .Some(7)), (36, .Some(7))] {
+        e.at = caret(at)
+        assert e.time() == time
+    }
+}

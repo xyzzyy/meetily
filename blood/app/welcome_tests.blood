@@ -1,7 +1,7 @@
 namespace meetily.app
 
 test "someone new is greeted once, with models that fit the computer" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         assert best_writer(8 * 1024 * 1024) == "qwen3.5:2b" && best_writer(16 * 1024 * 1024) == "qwen3.5:4b" && best_writer(0) == "qwen3.5:2b"
         meetily.store.prepare()?
         // Someone with a model isn't new.
@@ -19,7 +19,7 @@ test "someone new is greeted once, with models that fit the computer" {
 }
 
 test "what the earlier app has comes over from the first screen" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let folder = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("meetily-first")?)
         defer { let _ = try std.sys.Fs.remove_tree(folder) }
         let old = std.path.join(folder, "com.meetily.ai")
@@ -52,4 +52,25 @@ INSERT INTO transcripts VALUES ('t1', 'm1', 'First', 'x', 1.0, 2.0);
             assert !s.greets() && s.brought
         }
     }
+}
+
+test "models for summaries say what they are good for" {
+    assert writer_tags("qwen3.5:2b", 8 * 1024 * 1024) == ["Balanced", "Recommended"] && writer_tags("qwen3.5:2b", 16 * 1024 * 1024) == ["Balanced"]
+    assert writer_tags("qwen3.5:4b", 16 * 1024 * 1024) == ["High quality", "Recommended"] && writer_tags("gemma3:1b", 0) == ["Fast"] && writer_tags("other", 0).is_empty()
+    // None of them is forgotten here.
+    for m in meetily.summarize.library("").models { assert !writer_tags(m.id, 0).is_empty() }
+}
+
+test "the settings say which model is being downloaded" {
+    let s = State {}
+    assert s.downloading().is_none()
+    let d: Option<meetily.local.Download> = .Some(meetily.local.Download { model: "m", done: 1, total: 4 })
+    s.writer.now.pull = d.clone()
+    assert s.downloading() == .Some(("Ollama model: 25%", .Summary))
+    s.speech.voices.download = d.clone()
+    assert s.downloading() == .Some(("Speaker model: 25%", .Speakers))
+    s.writer.now.shelf.download = d.clone()
+    assert s.downloading() == .Some(("Summary model: 25%", .Summary))
+    s.speech.shelf.download = d.clone()
+    assert s.downloading() == .Some(("Downloading model: 25%", .Speech))
 }

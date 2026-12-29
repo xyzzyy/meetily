@@ -182,23 +182,32 @@ test "the templates are the ones of the Rust app" {
 fn temporary() -> str needs { std.sys.Env } { if std.os.windows() { (std.sys.Env.var("TEMP") ?? "C:/tmp").replace("\\", "/") } else { "/tmp" } }
 
 /// Serves one answer: a Python script that writes what it was sent to `$1/asked`, and tells its port.
+/// `$2` has the status of each answer, and the last one goes on. 0 breaks the connection off. COUNT in
+/// the answer becomes the number of the request.
 const SERVER: str = r#"
 import sys, http.server
-folder, status, answer = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+folder, statuses, answer = sys.argv[1], [int(s) for s in sys.argv[2].split(',')], sys.argv[3]
+count = 0
 class H(http.server.BaseHTTPRequestHandler):
     def reply(self):
+        global count
+        status = statuses[min(count, len(statuses) - 1)]
+        count += 1
         n = int(self.headers.get('Content-Length') or 0)
         body = self.rfile.read(n).decode()
         keep = [f'{k}: {v}' for k, v in self.headers.items() if k.lower() in ('authorization', 'x-api-key', 'content-type')]
         open(folder + '/asked', 'w', encoding='utf8', newline='').write('\n'.join([self.command + ' ' + self.path] + keep + [body]))
+        if status == 0:
+            self.close_connection = True
+            return
         self.send_response(status)
         self.end_headers()
-        self.wfile.write(answer.encode())
+        self.wfile.write(answer.replace('COUNT', str(count)).encode())
         self.wfile.flush()
         if '"slow"' in body:
             import time
             time.sleep(20)
-    do_GET = do_POST = reply
+    do_GET = do_POST = do_DELETE = reply
     def log_message(self, *a): pass
 s = http.server.HTTPServer(('127.0.0.1', 0), H)
 print(s.server_port, flush=True)
@@ -206,12 +215,15 @@ s.serve_forever()
 "#
 
 /// Runs `body` with the address of a server that gives this answer, and returns what it was asked.
-fn served(status: u64, answer: str, body: |str| -> ()) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn served(status: u64, answer: str, body: |str| -> ()) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } { served_in_turn("$status", answer) { at => body(at) } }
+
+/// The same with a status for each request, as in "503,200".
+fn served_in_turn(statuses: str, answer: str, body: |str| -> ()) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let dir = "${temporary()}/meetily-chat-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
     let _ = try std.sys.Fs.make_dir_all(dir)
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
     let asked = ""
-    if (try std.sys.spawn_io(std.sys.argv_command([if std.os.windows() { "python" } else { "python3" }, "-c", SERVER, dir.clone(), "$status", answer.clone()]), options)) is .Ok(server) {
+    if (try std.sys.spawn_io(std.sys.argv_command([if std.os.windows() { "python" } else { "python3" }, "-c", SERVER, dir.clone(), statuses.clone(), answer.clone()]), options)) is .Ok(server) {
         let port = std.bytes.Bytes.with_capacity(64)
         let _ = try server.read_stdout_within(mut port, 20_000_000_000)
         let number = port.to_str() ?? ""
@@ -269,11 +281,210 @@ test "models are listed, and a refusal is explained without its text" {
         let got = ""
         let _ = served(401, "bad key sk-123") { at => got = said(Access { provider: .Custom, key: "sk-123", address: at.clone() }, "q") }
         assert got.contains("refused the API key") && !got.contains("sk-123")
-        let _ = served(503, "http://user:sk-123@host") { at => got = said(Access { provider: .Custom, key: "sk-123", address: at.clone() }, "q") }
+        let _ = served(503, "http://user:sk-123@host") { at => got = tried(Access { provider: .Custom, key: "sk-123", address: at.clone() }, []) }
         assert got.contains("Try again later") && !got.contains("sk-123")
         assert said(Access { provider: .Ollama, address: "http://127.0.0.1:9" }, "q") == "problem: Couldn't reach Ollama. Is it running?"
         assert said(Access { provider: .Custom }, "q") == "problem: Enter the address of the service first."
     }
+}
+
+/// What comes of a question with a new try after each of `waits`, in ns.
+fn tried(a: Access, waits: [u64]) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+    try { ask_patiently(a, "Sys", "q", 9000, waits) { _ => true }? } catch {
+        meetily.local.Problem { why } => "problem: $why"
+        meetily.local.Cancelled {} => "cancelled"
+    }
+}
+
+const COUNTED: str = "data: {\"choices\":[{\"delta\":{\"content\":\"Try COUNT\"}}]}\n"
+
+test "trouble that passes gets new tries, but not forever" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let got = ""
+        let _ = served_in_turn("503,0,200", COUNTED) { at => got = tried(Access { provider: .Custom, address: at.clone() }, [1000, 1000]) }
+        assert got == "Try 3"
+        let _ = served_in_turn("429,200", COUNTED) { at => got = tried(Access { provider: .Custom, address: at.clone() }, [1000, 1000]) }
+        assert got == "Try 2"
+        let _ = served_in_turn("500,502,504,200", COUNTED) { at => got = tried(Access { provider: .Custom, address: at.clone() }, [1000, 1000]) }
+        assert got == "problem: ${Trouble.Server.says(Provider.Custom.name())}"
+        // These would only fail again.
+        for status in ["400", "401", "403", "404", "413"] {
+            let _ = served_in_turn("$status,200", COUNTED) { at => got = tried(Access { provider: .Custom, address: at.clone() }, [1000, 1000]) }
+            assert got.starts_with("problem: ")
+        }
+        assert WAITS.len() == 2 && WAITS[0] < WAITS[1]
+    }
+}
+
+test "waiting for a new try can be stopped" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let got = ""
+        let took: u64 = 0
+        let _ = served(503, "") { at =>
+            let began = std.sys.Clock.now()
+            got = try { ask_patiently(Access { provider: .Custom, address: at.clone() }, "", "", 1, [60_000_000_000]) { _ => std.sys.Clock.now() - began < 1_500_000_000 }? } catch {
+                meetily.local.Problem { why } => why.clone()
+                meetily.local.Cancelled {} => "cancelled"
+            }
+            took = std.sys.Clock.now() - began
+        }
+        assert got == "cancelled" && took < 5_000_000_000
+    }
+}
+
+test "what curl says only becomes words of our own" {
+    let secret = "curl: (3) http://user:hunter22@host/v1?api_key=sk-123"
+    for code in 0..100 {
+        let says = refusal(code.to_i32(), secret).says("Groq")
+        assert !says.contains("hunter22") && !says.contains("sk-123") && !says.contains("://")
+    }
+    let cases: Vec<(i32, str, Trouble)> = [
+        (6, "", Trouble.Offline), (7, "", Trouble.Unreachable), (28, "", Trouble.Slow), (35, "", Trouble.Insecure), (60, "", Trouble.Insecure), (52, "", Trouble.Broken), (56, "", Trouble.Broken)
+        (22, "400", Trouble.Request), (22, "401", Trouble.Key), (22, "403", Trouble.Key), (22, "404", Trouble.Missing), (22, "413", Trouble.TooLong), (22, "429", Trouble.Limit)
+        (22, "500", Trouble.Server), (22, "529", Trouble.Server), (22, "418", Trouble.Other), (-1, "", Trouble.Other)
+    ]
+    for c in cases { assert refusal(c.0, "curl: (22) The requested URL returned error: ${c.1}\n") == c.2 }
+    assert refusal(3, secret).says("Groq") == "Groq didn't answer. Check your connection and settings."
+}
+
+test "what a service says is shown without secrets" {
+    let a = Access { provider: .Custom, model: "qwen3.5-2b-instruct-q4", key: "my secret 1", address: "http://review-user:review-password@host/v1?token=review-query" }
+    assert a.harmless("Overloaded") == "Overloaded"
+    assert a.harmless("Bad key my secret 1.\nAsk review-user or review-password about review-query") == "Bad key …. Ask … or … about …"
+    assert a.harmless("No model qwen3.5-2b-instruct-q4 at https://other/x, key sk-proj-1 a1b2c3d4e5f6g7h8i9j0k1") == "No model qwen3.5-2b-instruct-q4 at … key … …"
+    let long = ""
+    for _ in 0..200 { long.push("words ") }
+    assert a.harmless(long).len() < 210
+}
+
+test "a problem in the middle of a reply is told without secrets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let got = ""
+        let _ = served(200, "data: {\"error\":{\"message\":\"Key sk-123 at http://x/ is over its limit\"}}\n") { at => got = said(Access { provider: .Custom, key: "sk-123", address: at.clone() }, "q") }
+        assert got == "problem: ${Provider.Custom.name()} stopped: Key … at … is over its limit"
+        let _ = served(200, "{\"error\":\"model runner has stopped\"}\n") { at => got = said(Access { provider: .Ollama, address: at.clone() }, "q") }
+        assert got == "problem: Ollama stopped: model runner has stopped"
+        // Nobody listens there.
+        assert !said(Access { provider: .Custom, address: "http://review-user:review-password@127.0.0.1:9/v1?api_key=review-query" }, "q").contains("review")
+    }
+}
+
+test "Ollama deletes a model" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let got = ""
+        let asked = served(200, "") { at => got = deleted(at) }
+        assert got == "deleted" && asked.starts_with("DELETE /api/delete\n") && asked.ends_with("{\"name\":\"gemma3:1b\"}")
+        let _ = served(404, "{\"error\":\"no\"}") { at => got = deleted(at) }
+        assert got == "Ollama doesn't know this model or address."
+    }
+}
+
+fn deleted(at: str) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+    try {
+        delete_ollama_model(Access { provider: .Ollama, model: "gemma3:1b", address: at.clone() })?
+        "deleted"
+    } catch { meetily.local.Problem { why } => why.clone(), meetily.local.Cancelled {} => "cancelled" }
+}
+
+test "the window has a model deleted, and gets the ones that are left" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (shelf, desk) = open(library("${temporary()}/meetily-none"), "")
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let queries = std.sync.Channel.unbounded<Query>()
+        let installs = std.sync.Channel.unbounded<str>()
+        let listed: Option<Listed> = .None
+        let _ = served(200, "{\"models\":[{\"name\":\"left\"}]}") { at =>
+            provide { Live(shelf, desk, jobs, queries, installs) } {
+                Reports.delete_ollama(Access { provider: .Ollama, model: "gone", address: at.clone() })
+                queries.close()
+                run_queries(queries, desk)
+                listed = Reports.news().listed
+            }
+        }
+        assert listed is .Some(l) && l.models == ["left"] && l.problem == "" && l.provider is .Ollama
+        queries.release()
+        jobs.release()
+        installs.release()
+        desk.release_mutex()
+        shelf.release_mutex()
+    }
+}
+
+/// Who wrote the report that was ordered and what is saved, or why there is none.
+fn written_by(r: Request) -> str needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+    let l = library("${temporary()}/meetily-none")
+    let (shelf, desk) = open(l, "")
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let queries = std.sync.Channel.unbounded<Query>()
+    let installs = std.sync.Channel.unbounded<str>()
+    let told = ""
+    provide { Live(shelf, desk, jobs, queries, installs) } {
+        Reports.order(.Write(r.clone()))
+        jobs.close()
+        run(l, jobs, shelf, desk)
+        for o in Reports.news().done {
+            told.push("${o.provider.id()} ${o.model}: ${o.problem}")
+            if o.report is .Some(report) {
+                let saved = std.json.decode<Saved>(report.saved) ?? Saved {}
+                told.push("${saved.markdown} by ${saved.provider ?? "-"} ${saved.model ?? "-"}")
+            }
+        }
+    }
+    queries.release()
+    jobs.release()
+    installs.release()
+    desk.release_mutex()
+    shelf.release_mutex()
+    told
+}
+
+test "another model writes the report when the first can't" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let got = ""
+            let r = request([ENGLISH])
+            r.access = Access { provider: .Ollama, model: "off", address: "http://127.0.0.1:9" }
+            // The second isn't installed.
+            r.fallbacks = [Access { model: "nothing" }]
+            assert written_by(r) == "ollama off: Couldn't reach Ollama. Is it running? Choose a model for summaries first."
+            let _ = served(200, "data: {\"choices\":[{\"delta\":{\"content\":\"# Title\\n\\nText.\"}}]}\n") { at =>
+                r.fallbacks.push(Access { provider: .Custom, model: "third", address: at.clone() })
+                got = written_by(r)
+            }
+            assert got == "custom-openai third: Text. by custom-openai third"
+            r.lines = []
+            assert written_by(r) == "ollama off: $NO_TRANSCRIPT"
+        }
+    }
+}
+
+test "a report says who wrote it, and an older one can still be read" {
+    let t = run_script(request([ENGLISH]), 32768, [REPORT])
+    assert t.saved.contains("\"provider\":\"builtin-ai\"") && t.saved.contains("\"model\":\"tiny\"")
+    let old = std.json.decode<Saved>("{\"markdown\":\"Text\"}")?
+    assert old.markdown == "Text" && old.provider.is_none() && old.model.is_none()
+}
+
+test "a short meeting takes less memory" {
+    assert context_for(request([ENGLISH])) < 10000
+    // Every length that fits takes one question, and leaves room for the longest reply.
+    for count in [1u64, 20, 100, 200, 300, 400] {
+        let lines: Vec<str> = []
+        for _ in 0..count { lines.push(ENGLISH.clone()) }
+        let r = request(lines)
+        r.context = "Ana leads this."
+        let context = context_for(r)
+        assert context % STEP == 0 && context >= 4096 && context <= CONTEXT
+        let t = run_script(r, context, [REPORT])
+        assert t.problem == "" && t.asked.len() == 1 && tokens(t.asked[0]) + REPLY <= context
+    }
+    let lines: Vec<str> = []
+    for _ in 0..2000 { lines.push(ENGLISH.clone()) }
+    assert context_for(request(lines)) == CONTEXT
+    // A translation reads a whole report and writes another.
+    let r = request([ENGLISH])
+    r.language = .Some("de")
+    assert context_for(r) >= 2 * REPLY + ROOM && context_for(request([GERMAN])) >= 2 * REPLY + ROOM
 }
 
 fn checked(a: Access) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Process } {

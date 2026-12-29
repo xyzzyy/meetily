@@ -21,6 +21,9 @@ pub struct Line {
     pub sure: f64 = 0.0
     /// Whether the user has said so.
     pub checked: bool = false
+    /// Whether that is settled, by the user or by an analysis of the whole recording. Otherwise it is
+    /// what was guessed while recording.
+    pub finalized: bool = false
 }
 
 /// A meeting that matches a search, with the words around the first match. `excerpt` is empty when
@@ -39,7 +42,7 @@ pub fn title(meeting_id: str) -> str needs { sql.Db } fails { sql.Error } {
 }
 
 priv fn lines_of(meeting_id: str) -> sql.Query {
-    sql"SELECT t.transcript, t.audio_start_time, t.audio_end_time, ifnull(s.speaker, '') AS speaker, ifnull(s.sure, 0.0) AS sure, ifnull(s.checked, 0) AS checked FROM transcripts t LEFT JOIN line_speakers s ON s.transcript_id = t.id WHERE t.meeting_id = ${meeting_id} ORDER BY t.audio_start_time, t.rowid"
+    sql"SELECT t.transcript, t.audio_start_time, t.audio_end_time, ifnull(s.speaker, '') AS speaker, ifnull(s.sure, 0.0) AS sure, ifnull(s.checked, 0) AS checked, ifnull(s.finalized, 0) AS finalized FROM transcripts t LEFT JOIN line_speakers s ON s.transcript_id = t.id WHERE t.meeting_id = ${meeting_id} ORDER BY t.audio_start_time, t.rowid"
 }
 
 pub fn transcript(meeting_id: str) -> Vec<Line> needs { sql.Db } fails { sql.Error } {
@@ -101,6 +104,37 @@ pub fn summary(meeting_id: str) -> Option<str> needs { sql.Db } fails { sql.Erro
 pub fn summary_json(meeting_id: str) -> str needs { sql.Db } fails { sql.Error } {
     // The outer row is missing without a report, and the value is empty when none was finished.
     sql.scalar_opt<str>("SELECT ifnull(result, '') FROM summary_processes WHERE meeting_id = ?", [sql.text(meeting_id)])? ?? ""
+}
+
+/// Who wrote the report of a meeting: the provider and its model. Both are empty when nobody knows. A
+/// report that the user has changed still has its writer beside it.
+pub fn summary_writer(meeting_id: str) -> (str, str) needs { sql.Db } fails { sql.Error } {
+    let by = (try std.json.decode<Writer>(summary_json(meeting_id)?)).ok() ?? Writer {}
+    if by.model is .Some(model) && !model.is_empty() { return (by.provider.clone() ?? "", model.clone()) }
+    let rows = sql.query_as<Written>("SELECT c.model AS provider, c.model_name AS model FROM transcript_chunks c JOIN summary_processes s ON s.meeting_id = c.meeting_id WHERE c.meeting_id = ?", [sql.text(meeting_id)])?
+    if rows.is_empty() { ("", "") } else { (rows[0].provider.clone(), rows[0].model.clone()) }
+}
+
+@derive(std.Json)
+priv struct Writer { provider: Option<str> = .None, model: Option<str> = .None }
+
+@derive(sql.Row)
+priv struct Written { pub provider: str, pub model: str }
+
+/// Deletes the report of a meeting, when what it is about is gone.
+pub fn clear_summary(meeting_id: str) needs { sql.Db } fails { sql.Error } { clear(meeting_id, ["summary_processes", "transcript_chunks"])? }
+
+/// Deletes the transcript that `swap_transcript` would bring back.
+pub fn forget_earlier(meeting_id: str) needs { sql.Db } fails { sql.Error } { clear(meeting_id, ["earlier_transcripts"])? }
+
+priv fn clear(meeting_id: str, tables: [str]) needs { sql.Db } fails { sql.Error } {
+    let tries: u64 = 0
+    loop {
+        tries = tries + 1
+        try {
+            return sql.tx_write { mut tx => for table in tables { let _ = tx.exec(sql"DELETE FROM ${sql.ident(table)} WHERE meeting_id = ${meeting_id}")? } }?
+        } catch { e => if !(e is .Busy) || tries == TRIES { fail e } }
+    }
 }
 
 /// Saves a finished report in place of the last one, and the text it was made from, which the Rust

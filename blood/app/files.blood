@@ -9,13 +9,60 @@ pub struct Desk {
     pub name: ui.TextField = ui.TextField {}
     /// The model that listens.
     pub model: str = ""
+    /// What is being done, while `now` has work.
+    pub doing: Doing = .Import
+    /// What to keep of the open meeting's recording, and how many seconds that has, or 0.
+    pub from: ui.TextField = ui.TextField {}
+    pub to: ui.TextField = ui.TextField {}
+    pub length: f64 = 0.0
     /// Recordings to listen to again, and meetings that get a summary after that.
     next: Vec<Next> = []
     to_summarize: Vec<str> = []
+    /// The meeting whose speakers the user wants anew, whatever they have said about them before.
+    overwrite: str = ""
 }
 
-/// With a `person`, the recording is only listened to for how they sound.
-struct Next { meeting: str, folder: str, person: str }
+@derive(Copy, Eq)
+pub enum Doing { Import, Again, Listen, Refine, Trim, Prepare }
+
+/// Its name in the log.
+fn Doing.word(d: Doing) -> str {
+    match d { .Import => "Import", .Again => "New transcript", .Listen => "Learning a voice", .Refine => "Speaker analysis", .Trim => "Trim", .Prepare => "Speaker model" }
+}
+
+/// Work on a recording that waits for its turn.
+struct Next { meeting: str, folder: str, work: Later }
+
+enum Later {
+    /// Write the transcript again.
+    Again
+    /// Find out who says each line.
+    Refine
+    /// Listen for how a person sounds.
+    Listen(str)
+}
+
+/// Whether there is work, or something that nobody has taken yet.
+fn Desk.busy(d: Desk) -> bool { d.now.work.is_some() || !d.next.is_empty() || !d.to_summarize.is_empty() || !d.now.chosen.is_empty() || !d.now.imported.is_empty() || !d.now.rewritten.is_empty() || !d.now.heard.is_empty() || !d.now.refined.is_empty() || !d.now.trimmed.is_empty() || !d.now.prepared.is_empty() }
+
+/// Asks the thread for files for news. What it has handed over before stays until it is taken.
+priv fn hear_files(mut s: State) needs { meetily.files.Files } {
+    let old = std.mem.replace(mut s.desk.now, meetily.files.Files.news())
+    if s.desk.now.chosen.is_empty() { s.desk.now.chosen = old.chosen.clone() }
+    if s.desk.now.problem.is_empty() { s.desk.now.problem = old.problem.clone() }
+    if s.desk.now.prepared.is_empty() { s.desk.now.prepared = old.prepared.clone() }
+    s.desk.now.imported = both(old.imported, s.desk.now.imported)
+    s.desk.now.rewritten = both(old.rewritten, s.desk.now.rewritten)
+    s.desk.now.heard = both(old.heard, s.desk.now.heard)
+    s.desk.now.refined = both(old.refined, s.desk.now.refined)
+    s.desk.now.trimmed = both(old.trimmed, s.desk.now.trimmed)
+}
+
+priv fn both<T: std.Clone>(first: Vec<T>, then: Vec<T>) -> Vec<T> {
+    let out = first.clone()
+    out.append_cloned(then)
+    out
+}
 
 pub enum FileAct {
     Choose
@@ -27,6 +74,11 @@ pub enum FileAct {
     Import
     /// Transcribe the open meeting again.
     Again
+    /// Which part of the open meeting's recording to keep.
+    From(ui.FieldChange)
+    To(ui.FieldChange)
+    /// Delete the rest of it, and transcribe that part.
+    Trim
     /// Show what the last new transcript changed, or stop that.
     Compare
     /// Put the transcript before the last one back, or return from it.
@@ -34,9 +86,12 @@ pub enum FileAct {
     Cancel
 }
 
-priv fn files(mut s: State, move act: FileAct) needs { meetily.files.Files, meetily.record.Recording, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+priv fn files(mut s: State, move act: FileAct) needs { meetily.files.Files, meetily.record.Recording, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { sql.Error } {
     match move act {
-        .Choose => meetily.files.Files.order(.Choose)
+        .Choose => {
+            if s.desk.now.work.is_none() { s.desk.doing = .Import }
+            meetily.files.Files.order(.Choose)
+        }
         .Path(c) => {
             let _ = s.desk.path.apply_change(c)
             s.desk.name.set(name_of(s.desk.path.value))
@@ -62,6 +117,7 @@ priv fn files(mut s: State, move act: FileAct) needs { meetily.files.Files, meet
                 s.problem = meetily.files.unusable(path)
                 if !s.problem.is_empty() { return }
                 let typed = s.desk.name.value.trim()
+                s.desk.doing = .Import
                 hand_in(s, .Import(meetily.files.Import { path, title: if typed.is_empty() { name_of(path) } else { typed }, ear: s.ear(s.desk.model) }))
                 s.desk.path.set("")
                 s.desk.name.set("")
@@ -70,10 +126,14 @@ priv fn files(mut s: State, move act: FileAct) needs { meetily.files.Files, meet
         }
         .Again => {
             if s.open is .Some(o) && o.meeting.folder_path is .Some(folder) && let_in(mut s) {
+                s.desk.doing = .Again
                 hand_in(s, .Again(meetily.files.Again { meeting: o.meeting.id.clone(), folder: folder.clone(), ear: s.ear_again(s.desk.model, o.meeting.id)? }))
                 s.ask = .Nothing
             }
         }
+        .From(c) => { let _ = s.desk.from.apply_change(c) }
+        .To(c) => { let _ = s.desk.to.apply_change(c) }
+        .Trim => trim(mut s)?
         .Compare => {
             let shown = s.changes.is_some()
             s.changes = .None
@@ -92,9 +152,20 @@ priv fn files(mut s: State, move act: FileAct) needs { meetily.files.Files, meet
                 rewrite_folder(mut s, id)?
             }
         }
-        .Cancel => meetily.files.Files.order(.Cancel)
+        .Cancel => {
+            // Nobody wants the rest of the work on this recording either.
+            if s.desk.now.work is .Some(w) && !(s.desk.doing is .Listen) { s.desk.next = s.desk.next.filter({ n => n.meeting != w.meeting || n.work is .Listen(_) }) }
+            meetily.files.Files.order(.Cancel)
+        }
     }
-    s.desk.now = meetily.files.Files.news()
+    hear_files(mut s)
+}
+
+/// Ends all work on a meeting that is deleted.
+priv fn give_up(mut s: State, meeting: str) needs { meetily.files.Files } {
+    if s.desk.now.work is .Some(w) && w.meeting == meeting { meetily.files.Files.order(.Cancel) }
+    s.desk.next = s.desk.next.filter({ n => n.meeting != meeting })
+    s.desk.to_summarize = s.desk.to_summarize.filter({ id => id != meeting })
 }
 
 /// Whether there is a model to work with. If not, the window shows where to get one.
@@ -107,12 +178,12 @@ priv fn let_in(mut s: State) -> bool {
 
 fn State.ear(s: State, model: str) -> meetily.files.Ear {
     let model = if s.speech.shelf.installed.contains(model) { model } else { s.speech.shelf.model.clone() }
-    meetily.files.Ear { language: meetily.transcribe.heard_as(model, s.speech.language), model, speakers: s.tells_speakers(), known: s.known() }
+    meetily.files.Ear { language: meetily.transcribe.heard_as(model, s.speech.language), model, speakers: s.tells_speakers(), known: s.known(), speaker_model: s.cast.model.clone() }
 }
 
 /// The same for a meeting that is there. If it has speakers they are kept, unless the speaker program
 /// divides the transcript between them.
-priv fn State.ear_again(s: State, model: str, meeting: str) -> meetily.files.Ear needs { sql.Db } fails { sql.Error } {
+fn State.ear_again(s: State, model: str, meeting: str) -> meetily.files.Ear needs { sql.Db } fails { sql.Error } {
     meetily.files.Ear { keep: !meetily.store.people(meeting)?.is_empty(), ..s.ear(model) }
 }
 
@@ -157,52 +228,92 @@ priv fn name_of(path: str) -> str {
 /// Takes what is done: new meetings, and new transcripts for old ones.
 priv fn take_files(mut s: State) needs { meetily.files.Files, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if s.desk.now.work.is_some() { meetily.files.Files.order(.Hold(s.recording())) }
-    s.desk.now = meetily.files.Files.news()
-    if !s.desk.now.problem.is_empty() { s.problem = s.desk.now.problem.clone() }
-    if !s.desk.now.chosen.is_empty() {
-        s.desk.path.set(s.desk.now.chosen)
-        s.desk.name.set(name_of(s.desk.now.chosen))
+    hear_files(mut s)
+    let problem = std.mem.replace(mut s.desk.now.problem, "")
+    if !problem.is_empty() {
+        s.log("ERROR", "${s.desk.doing.word()} failed")
+        s.problem = problem
+    }
+    let chosen = std.mem.replace(mut s.desk.now.chosen, "")
+    if !chosen.is_empty() {
+        s.desk.path.set(chosen)
+        s.desk.name.set(name_of(chosen))
+    }
+    let prepared = std.mem.replace(mut s.desk.now.prepared, "")
+    if !prepared.is_empty() {
+        s.log("INFO", "Speaker model is ready")
+        try { use_finder(mut s, prepared)? } catch { _ => s.problem = "Couldn't save your settings." }
     }
     for done in std.mem.replace(mut s.desk.now.imported, []) {
-        arrive(mut s, done, false)
+        s.log("INFO", "Import done with ${done.lines.len()} lines")
+        arrive(mut s, done, [], true)
         if done.lines.is_empty() { s.good = false; s.notice = "Found no speech in the file, so “${done.title}” has no transcript." }
     }
     for done in std.mem.replace(mut s.desk.now.rewritten, []) {
+        s.log("INFO", "New transcript done with ${done.lines.len()} lines")
         try { take_rewritten(mut s, done)? } catch { _ => s.problem = "Couldn't save the new transcript. The old one is still there." }
     }
     for heard in std.mem.replace(mut s.desk.now.heard, []) {
         try { take_heard(mut s, heard)? } catch { _ => s.problem = "Couldn't save who the speakers are." }
     }
+    for done in std.mem.replace(mut s.desk.now.refined, []) {
+        s.log("INFO", "Speaker analysis done")
+        try { take_refined(mut s, done)? } catch { _ => s.problem = "Couldn't save who the speakers are." }
+    }
+    for done in std.mem.replace(mut s.desk.now.trimmed, []) {
+        s.log(if done.problem.is_empty() { "INFO" } else { "ERROR" }, if done.problem.is_empty() { "Trim done with ${done.lines.len()} lines" } else { "Trim done, but without a transcript" })
+        try { take_trimmed(mut s, done)? } catch { _ => s.problem = "The recording of ${s.title_of(done.meeting)} is trimmed, but its new transcript couldn't be saved. “Transcribe again” writes another one." }
+    }
     go_on(mut s)
 }
 
-/// Starts the next transcript, and the summaries that waited for one. Those are written even when
-/// the new transcript failed.
+/// Starts the next work, and the summaries that waited for all work on their recording. Those are
+/// written even when that failed.
 priv fn go_on(mut s: State) needs { meetily.files.Files, meetily.summarize.Reports, sql.Db } {
-    if s.desk.now.work.is_none() && (try s.desk.next.remove(0)) is .Ok(n) {
-        let Next { meeting, folder, person } = n.clone()
-        try {
-            hand_in(s, if person.is_empty() { .Again(meetily.files.Again { ear: s.ear_again(s.second_model(), meeting)?, meeting, folder }) }
-                else { .Listen(meetily.files.Listen { stretches: clearly(meeting, person)?, meeting, folder, person }) })
-        } catch { _ => s.problem = "Couldn't read the transcript of ${s.title_of(n.meeting)}." }
-        s.desk.now = meetily.files.Files.news()
+    while s.desk.now.work.is_none() && (try s.desk.next.remove(0)) is .Ok(n) {
+        try { start_next(mut s, n)? } catch { _ => s.problem = "Couldn't read the transcript of ${s.title_of(n.meeting)}." }
     }
     let waiting = std.mem.replace(mut s.desk.to_summarize, [])
     for id in move waiting {
         let busy = s.desk.now.work is .Some(w) && w.meeting == id
-        for n in s.desk.next { if n.meeting == id && n.person.is_empty() { busy = true } }
+        for n in s.desk.next { if n.meeting == id && !(n.work is .Listen(_)) { busy = true } }
         if busy { s.desk.to_summarize.push(move id) } else { try { write(s, id)? } catch { _ => s.problem = "Couldn't summarize ${s.title_of(id)}." } }
     }
+}
+
+priv fn start_next(mut s: State, n: Next) needs { meetily.files.Files, sql.Db } fails { sql.Error } {
+    match n.work {
+        .Again => {
+            // What the user has said about the speakers meanwhile goes on to the new transcript. The
+            // guesses from the recording make way for a better look.
+            let ear = meetily.files.Ear { keep: meetily.store.has_manual_speaker_edits(n.meeting)?, ..s.ear(s.second_model()) }
+            s.desk.doing = .Again
+            hand_in(s, .Again(meetily.files.Again { meeting: n.meeting.clone(), folder: n.folder.clone(), ear }))
+        }
+        .Refine => {
+            // That can be settled already: by a new transcript, or by the user.
+            let lines = meetily.store.transcript(n.meeting)?
+            if lines.is_empty() || lines.any({ l => l.finalized || l.checked }) { return }
+            refine(mut s, n.meeting, n.folder)?
+        }
+        .Listen(person) => {
+            s.desk.doing = .Listen
+            hand_in(s, .Listen(meetily.files.Listen { stretches: clearly(n.meeting, person)?, meeting: n.meeting.clone(), folder: n.folder.clone(), person: person.clone() }))
+        }
+    }
+    hear_files(mut s)
 }
 
 priv fn take_rewritten(mut s: State, done: meetily.files.Rewritten) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let old = meetily.store.transcript(done.meeting)?
     let speakers = old.any({ l => !l.speaker.is_empty() })
     let nobody: Vec<meetily.store.Named> = []
-    let (new, named) = if !speakers { (to_store(done.lines), named_in(done.lines)) }
-        else if done.divided { meetily.store.keep_confirmed(old, meetily.store.people(done.meeting)?, to_store(done.lines), named_in(done.lines)) }
-        else { (meetily.store.carry_over(old, to_store(done.lines)), nobody) }
+    let (new, named) = if !speakers { (to_store(done.lines, true), named_in(done.lines)) }
+        else if done.divided { meetily.store.keep_confirmed(old, meetily.store.people(done.meeting)?, to_store(done.lines, true), named_in(done.lines)) }
+        else { (meetily.store.carry_over(old, to_store(done.lines, false)), nobody) }
     if !meetily.store.replace_transcript(done.meeting, new, named)? { return }
+    // There is nothing to go back to after a trim that didn't get a transcript.
+    if old.is_empty() { meetily.store.forget_earlier(done.meeting)? }
     wrote(done.meeting, done.model)?
     let open = s.open_id() == .Some(done.meeting.clone())
     if open { s.changes = .None; s.cast.picked = .None }
@@ -210,7 +321,8 @@ priv fn take_rewritten(mut s: State, done: meetily.files.Rewritten) needs { sql.
     let gaps = lost(old, new)
     s.good = gaps.is_empty()
     let which = if open { "The new transcript" } else { "The new transcript of ${s.title_of(done.meeting)}" }
-    s.notice = if gaps.is_empty() { "$which is ready. “Compare” shows what is different, and can bring the old one back." }
+    s.notice_meeting = if open { .None } else { .Some(done.meeting.clone()) }
+    s.notice = if old.is_empty() { "$which is ready." } else if gaps.is_empty() { "$which is ready. “Compare” shows what is different, and can bring the old one back." }
         else { "$which has no words at ${std.text.join(gaps, ", ")}, where the old one had some. “Compare” shows both, and can bring the old one back." }
     if open { reopen(mut s, done.meeting)? }
 }
@@ -225,9 +337,10 @@ priv fn wrote(meeting: str, model: str) needs { sql.Db } fails { sql.Error } {
     meetily.store.prefer(own_model(meeting), model)?
 }
 
-pub fn to_store(lines: Vec<meetily.speech.Line>) -> Vec<meetily.store.Line> {
+/// `settled` says whether the speakers come from an analysis of the whole recording.
+pub fn to_store(lines: Vec<meetily.speech.Line>, settled: bool = false) -> Vec<meetily.store.Line> {
     let out: Vec<meetily.store.Line> = []
-    for line in lines { out.push(meetily.store.Line { transcript: line.text.clone(), audio_start_time: .Some(line.start), audio_end_time: .Some(line.end), speaker: line.by.id.clone(), sure: line.by.sure }) }
+    for line in lines { out.push(meetily.store.Line { transcript: line.text.clone(), audio_start_time: .Some(line.start), audio_end_time: .Some(line.end), speaker: line.by.id.clone(), sure: line.by.sure, finalized: settled && !line.by.id.is_empty() }) }
     out
 }
 

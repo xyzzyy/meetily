@@ -12,18 +12,18 @@ fn sample() -> State needs { meetily.desktop.Desktop, std.sys.Fs, meetily.summar
 }
 
 test "opening a meeting loads its lines and report" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         assert s.shown.len() == 2 && s.shown[0].meeting.id == "b"
         on(mut s, .Open("a"))
         let .Some(o) = s.open else { assert false; return }
         assert o.when == "2026-12-01 09:00" && o.lines[0].time == "[01:15]"
-        assert o.report == [.Heading { level: 1, text: "Budget" }, .Item { depth: 0, mark: "•", text: meetily.view.Said { text: "Cut travel" } }]
+        assert o.report == [.Heading { level: 1, text: "Budget" }, .Item { depth: 0, mark: "•", text: meetily.view.Said { text: "Cut travel", marks: [meetily.view.Mark { from: 0, to: 3, look: .Bold }] } }]
     }
 }
 
 test "renaming trims the title, keeps the meeting open and updates the sidebar" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         on(mut s, .Open("a"))
         on(mut s, .Ask(.Rename))
@@ -38,7 +38,7 @@ test "renaming trims the title, keeps the meeting open and updates the sidebar" 
 }
 
 test "deleting closes the meeting" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = sample()?
         on(mut s, .Open("a"))
         on(mut s, .Delete)
@@ -47,7 +47,7 @@ test "deleting closes the meeting" {
 }
 
 test "a database failure becomes a message" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
         let s = start("", "/recordings")
         assert s.problem == "Couldn't load your meetings."
     }

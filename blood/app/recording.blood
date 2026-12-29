@@ -8,7 +8,7 @@ pub const TICK_MS: i64 = 200
 pub fn State.recording(s: State) -> bool { !(s.live.phase is .Idle) }
 
 /// Whether the window must keep asking for news.
-pub fn State.waits(s: State) -> bool { s.recording() || s.speech.shelf.download.is_some() || s.speech.voices.download.is_some() || s.writer.busy() || s.desk.now.work.is_some() || !s.desk.next.is_empty() || s.ask is .Recordings }
+pub fn State.waits(s: State) -> bool { s.recording() || s.speech.shelf.download.is_some() || s.speech.voices.download.is_some() || s.writer.busy() || s.desk.busy() || s.ask is .Recordings || s.asked.is_some() }
 
 priv fn begin(mut s: State) needs { meetily.record.Recording, std.sys.Clock } {
     if s.recording() { return }
@@ -17,6 +17,7 @@ priv fn begin(mut s: State) needs { meetily.record.Recording, std.sys.Clock } {
         title: s.recorded.clone(), save_audio: s.choices.save_audio
         microphone: if s.choices.microphone is .Some(d) { d.name.clone() } else { "" }
         system: if s.choices.speakers is .Some(d) { d.name.clone() } else { "" }
+        folder: s.choices.folder.clone(), noise_suppression: s.choices.quiet
     }))
     if s.choices.remind { s.notice = "Tell the others that you are recording. In many places the law asks for it." }
     s.live = meetily.record.Recording.news()
@@ -35,32 +36,44 @@ priv fn default_title() -> str needs { std.sys.Clock } {
 /// A finished recording becomes a meeting and opens, unless a dialog is asking about the meeting
 /// that is open now.
 priv fn listen(mut s: State) needs { meetily.record.Recording, meetily.summarize.Reports, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let before = s.live.phase
     s.live = meetily.record.Recording.news()
+    if !(before is .Recording || before is .Paused) && s.live.phase is .Recording { s.log("INFO", "Recording started") }
+    if !(before is .Idle) && !s.recording() { s.log("INFO", "Recording stopped") }
+    if !s.live.problem.is_empty() { s.log("ERROR", "Recording failed or was cut short") }
     for line in std.mem.replace(mut s.live.lines, []) { let new = just_said(mut s, line); s.said.push(move new) }
     // The tray can stop a recording while the window asks whether to.
     if !s.recording() && s.ask is .Leave { s.ask = .Nothing }
     if !s.live.problem.is_empty() { s.problem = s.live.problem.clone() }
     for done in std.mem.replace(mut s.live.saved, []) {
-        arrive(mut s, meetily.record.Saved { model: s.speech.shelf.model.clone(), ..done.clone() }, s.choices.again_always && s.speech.shelf.installed.contains(s.second_model()) && !done.lines.is_empty() && meetily.record.audio_in(done.folder).is_some())
+        s.log("INFO", "Recording saved with ${done.lines.len()} lines")
+        let later: Vec<Later> = []
+        if !done.lines.is_empty() && meetily.record.audio_in(done.folder).is_some() {
+            if s.choices.again_always && s.speech.shelf.installed.contains(s.second_model()) { later.push(.Again) }
+            // A new transcript comes with its speakers. This is only for when there is none, or it fails.
+            if s.refines() { later.push(.Refine) }
+        }
+        arrive(mut s, meetily.record.Saved { model: s.speech.shelf.model.clone(), ..done.clone() }, later, false)
     }
 }
 
-/// Puts a new meeting in the list and opens it. With `again` a better transcript is on its way.
-priv fn arrive(mut s: State, done: meetily.record.Saved, again: bool) needs { meetily.summarize.Reports, sql.Db, std.sys.Clock, std.sys.Random } {
+/// Puts a new meeting in the list and opens it. `later` is what else will be done with its recording,
+/// and `settled` says whether its speakers come from an analysis of all of it.
+priv fn arrive(mut s: State, done: meetily.record.Saved, later: Vec<Later>, settled: bool) needs { meetily.summarize.Reports, sql.Db, std.sys.Clock, std.sys.Random } {
     try {
-        let id = keep(done)?
+        let id = keep(done, settled)?
         s.search.set("")
         refresh(mut s)?
         if s.ask is .Nothing && s.editing.is_none() { open(mut s, id)? }
-        if again { s.desk.next.push(Next { meeting: id.clone(), folder: done.folder.clone(), person: "" }) }
-        if s.writer.automatic && s.writer.ready() && !done.lines.is_empty() { if again { s.desk.to_summarize.push(id.clone()) } else { write(s, id)? } }
+        for work in later { s.desk.next.push(Next { meeting: id.clone(), folder: done.folder.clone(), work: work.clone() }) }
+        if s.writer.automatic && s.writer.ready() && !done.lines.is_empty() { if later.is_empty() { write(s, id)? } else { s.desk.to_summarize.push(id.clone()) } }
     } catch { _ => s.problem = not_listed(done) }
 }
 
-/// Adds a finished recording to the meetings. Returns the meeting's id.
-pub fn keep(done: meetily.record.Saved) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+/// Adds a finished recording or import to the meetings. Returns the meeting's id.
+pub fn keep(done: meetily.record.Saved, settled: bool = false) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let id = "meeting-${std.Uuid.v4()?}"
-    meetily.store.save(meetily.store.NewMeeting { id: id.clone(), title: done.title.clone(), created_at: done.created_at.clone(), folder_path: .Some(done.folder.clone()), lines: to_store(done.lines), named: named_in(done.lines) })?
+    meetily.store.save(meetily.store.NewMeeting { id: id.clone(), title: done.title.clone(), created_at: done.created_at.clone(), folder_path: .Some(done.folder.clone()), lines: to_store(done.lines, settled), named: named_in(done.lines) })?
     if !done.model.is_empty() && !done.lines.is_empty() { meetily.store.prefer(own_model(id), done.model)? }
     id
 }

@@ -43,13 +43,16 @@ pub struct Desk {
     priv problem: str = ""
     priv lines: Vec<meetily.speech.Line> = []
     priv waiting: u64 = 0
+    /// Goes up whenever a recording begins or ends, so that nothing said in one gets into another.
+    priv generation: u64 = 0
     priv speakers: bool = false
     priv known: Vec<meetily.voices.Known> = []
 }
 
 pub enum Job {
     Begin
-    Piece(meetily.speech.Speech)
+    /// Something said, and the generation of the recording that it is from.
+    Piece(u64, meetily.speech.Speech)
     End
     /// Remember the model and the language.
     Save
@@ -79,18 +82,26 @@ pub layer Live(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk
         desk.with_mutex { mut d =>
             d.lines = []
             d.waiting = 0
+            d.generation = d.generation + 1
         }
         let _ = jobs.send(.Begin)
     }
     fn send(piece: meetily.speech.Speech) {
         if chosen(shelf).is_empty() { return }
-        desk.with_mutex { mut d => d.waiting = d.waiting + 1 }
-        let _ = jobs.send(.Piece(piece.clone()))
+        let generation = desk.with_mutex { mut d =>
+            d.waiting = d.waiting + 1
+            d.generation
+        }
+        let _ = jobs.send(.Piece(generation, piece.clone()))
     }
     fn collect() -> meetily.speech.Written {
-        desk.with_mutex { mut d => meetily.speech.Written { lines: std.mem.replace(mut d.lines, []), waiting: d.waiting } }
+        desk.with_mutex { mut d => meetily.speech.Written { lines: std.mem.replace(mut d.lines, []), waiting: d.waiting, loading: d.loading } }
     }
-    fn end() { let _ = jobs.send(.End) }
+    fn end() {
+        // What is still in `jobs` has nobody waiting for it any more.
+        desk.with_mutex { mut d => d.generation = d.generation + 1 }
+        let _ = jobs.send(.End)
+    }
 }
 
 priv fn news_of(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, voices: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Status {
@@ -139,7 +150,7 @@ priv fn take_order(shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, 
 }
 
 /// Transcribes until `jobs` closes. The engine only runs during a recording.
-pub fn run(l: meetily.local.Library, voices: meetily.local.Library, jobs: std.sync.Channel<Job>, shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, voice_shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+pub fn run(l: meetily.local.Library, voices: meetily.local.Library, jobs: std.sync.Channel<Job>, shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, voice_shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let engine: Option<Engine> = .None
     // An engine that can't start won't start for the next piece either.
     let hopeless = false
@@ -155,17 +166,15 @@ pub fn run(l: meetily.local.Library, voices: meetily.local.Library, jobs: std.sy
                 ear = .None
                 hopeless = !get_ready(l, shelf, desk, mut engine)
             }
-            .Piece(piece) => {
+            .Piece(generation, piece) => {
+                if !current(desk, generation) { continue }
                 let text = ""
                 if !hopeless {
                     if engine.is_none() || engine is .Some(e) && e.model != chosen(shelf) { hopeless = !get_ready(l, shelf, desk, mut engine) }
-                    if !hopeless { text = write(l, shelf, desk, mut engine, piece) }
+                    if !hopeless { text = write(l, shelf, desk, generation, mut engine, piece) }
                 }
                 let by = if text.is_empty() { meetily.speech.Speaker {} } else { speaker(voices, desk, mut ear, piece) }
-                desk.with_mutex { mut d =>
-                    d.waiting = if d.waiting > 0 { d.waiting - 1 } else { 0 }
-                    if !text.is_empty() { d.lines.push(meetily.speech.Line { text: text.clone(), start: piece.start_seconds(), end: piece.end_seconds(), by: by.clone() }) }
-                }
+                wrote(desk, generation, meetily.speech.Line { text, start: piece.start_seconds(), end: piece.end_seconds(), by })
             }
             .End => {
                 stop(mut engine)
@@ -183,6 +192,20 @@ pub fn run(l: meetily.local.Library, voices: meetily.local.Library, jobs: std.sy
                 voices.remove(VOICES)
                 voice_shelf.with_mutex { mut s => s.removed(VOICES) }
             }
+        }
+    }
+}
+
+/// Whether the recording that this is from still goes on.
+priv fn current(desk: std.sync.Shared<std.sync.Mutex<Desk>>, generation: u64) -> bool { desk.with_mutex { mut d => d.generation == generation } }
+
+/// Hands over the line of a piece, which is empty when there was no word in it. The recording may have
+/// ended, and another one begun, while the engine was busy with it. Then nobody gets the line.
+priv fn wrote(desk: std.sync.Shared<std.sync.Mutex<Desk>>, generation: u64, line: meetily.speech.Line) {
+    desk.with_mutex { mut d =>
+        if d.generation == generation {
+            d.waiting = if d.waiting > 0 { d.waiting - 1 } else { 0 }
+            if !line.text.is_empty() { d.lines.push(line.clone()) }
         }
     }
 }
@@ -236,20 +259,44 @@ priv fn get_ready(l: meetily.local.Library, shelf: std.sync.Shared<std.sync.Mute
     problem.is_empty()
 }
 
-/// The text of a piece, or nothing if there is no word in it or it can't be had.
-priv fn write(l: meetily.local.Library, shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, mut engine: Option<Engine>, piece: meetily.speech.Speech) -> str needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+/// The text of a piece, or nothing if there is no word in it or it can't be had. Interrupts a hung
+/// engine if the recording ends (generation changes) so later recordings and shutdown aren't blocked.
+priv fn write(l: meetily.local.Library, shelf: std.sync.Shared<std.sync.Mutex<meetily.local.Shelf>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, generation: u64, mut engine: Option<Engine>, piece: meetily.speech.Speech) -> str needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     if piece.samples.len() < SHORTEST { return "" }
     let problem = ""
     // A second engine gets the piece that the first one died on.
     for _ in 0..2 {
+        if !current(desk, generation) { return "" }
         if !get_ready(l, shelf, desk, mut engine) { return "" }
-        let answer = if engine is .Some(e) { try e.transcribe(piece.samples, language(desk)) } else { return "" }
+        let .Some(e) = engine else { return "" }
+        let breaker = e.breaker()
+        let answered = std.sync.Channel.new<()>(1)
+        let lang = language(desk)
+        let answer = scope {
+            let guard = fork { give_up_stale(breaker, desk, generation, answered) }
+            let answer: std.Result<str, Failure> = try e.transcribe(piece.samples, lang)
+            answered.close()
+            guard.join_ok()
+            move answer
+        }
+        answered.release()
+        if !current(desk, generation) {
+            if answer is .Err(.Broken(_)) { stop(mut engine) }
+            return ""
+        }
         match move answer {
             .Ok(text) => return text
             .Err(.Refused(why)) => { problem = move why; break }
             .Err(.Broken(why)) => { problem = move why; stop(mut engine) }
         }
     }
-    desk.with_mutex { mut d => d.problem = "Part of the recording couldn't be transcribed: $problem" }
+    desk.with_mutex { mut d => if d.generation == generation { d.problem = "Part of the recording couldn't be transcribed: $problem" } }
     ""
+}
+
+/// Interrupts the engine if the recording ends while a request is still running.
+priv fn give_up_stale(engine: meetily.local.Breaker, desk: std.sync.Shared<std.sync.Mutex<Desk>>, generation: u64, answered: std.sync.Channel<()>) needs { std.sys.Process } {
+    while answered.recv_timeout(100_000_000) is .Err(.Timeout) {
+        if !current(desk, generation) { return engine.interrupt() }
+    }
 }

@@ -213,3 +213,145 @@ test "capacity counts real samples and drops only the newest overflow" {
     append(mut expected, flat(5, 2.0))
     assert mic == expected
 }
+
+fn loudest(samples: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for x in samples { most = std.num.max(most, x.abs()) }
+    most
+}
+
+test "near-silence is raised by 24 dB at most" {
+    // About -65 LUFS. Without a limit this would be raised by 42 dB.
+    let quiet = Vec.from_fn<f32>(96000) { i => 0.0008 * std.f32.sin((i % 48).to_f32() * 0.1308997) }
+    let n = LoudnessNormalizer.new(48000)
+    let out = n.process(quiet)
+    assert (n.gain - 15.8489).abs() < 0.001
+    assert (loudest(out.view_of()[48000..96000]) / 0.0008 - 15.8489).abs() < 0.01
+}
+
+test "a new gain comes in gradually" {
+    // A quiet constant, so that a step in the gain is a step in the sound. The meter's filter hears
+    // only its beginning, which is enough for a first gain.
+    let n = LoudnessNormalizer.new(48000)
+    let out = n.process(Vec.from_fn<f32>(48000) { i => if i < 4800 { 0.05 * std.f32.sin(i.to_f32() * 0.1308997) } else { 0.01 } })
+    let gain = n.gain
+    assert gain > 2.0
+    let biggest: f32 = 0.0
+    for i in 4801..48000u64 { biggest = std.num.max(biggest, (out[i] - out[i - 1]).abs()) }
+    // The whole way at once would be `0.01 * (gain - 1)`.
+    assert biggest > 0.0 && biggest < 0.01 * (gain - 1.0) / 256.0
+}
+
+/// Random numbers from -1 to 1 that are the same every time.
+struct Hiss { state: u64 }
+
+fn Hiss.next(mut h: Hiss) -> f32 {
+    h.state = (h.state * 1103515245 + 12345) % 2147483648
+    (h.state / 65536).to_f32() / 16384.0 - 1.0
+}
+
+fn hiss(count: u64, size: f32) -> Vec<f32> {
+    let h = Hiss { state: 7 }
+    Vec.from_fn<f32>(count) { _ => size * h.next() }
+}
+
+/// Something like a voice: the harmonics of 140 Hz, in syllables of 180 ms with 70 ms between them,
+/// and a pause of half a second after every sixth.
+fn voice(count: u64) -> Vec<f32> {
+    let pi: f32 = 3.14159265358979323846
+    Vec.from_fn<f32>(count) { i =>
+        let at = i % 96000
+        let syllable = at % 12000
+        if at >= 72000 || syllable >= 8640 { return 0.0 }
+        let t = (i % 4800).to_f32() / 48000.0
+        let shape = std.f32.sin(pi * syllable.to_f32() / 8640.0)
+        let sum: f32 = 0.0
+        for h in 1..=20u64 {
+            let hz = 140.0 * h.to_f32()
+            let near = (hz - 600.0) / 500.0
+            sum = sum + std.f32.sin(2.0 * pi * hz * t) * (0.15 + 1.0 / (1.0 + near * near))
+        }
+        0.05 * shape * sum
+    }
+}
+
+fn energy(samples: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for x in samples { sum = sum + x.to_f64() * x.to_f64() }
+    sum
+}
+
+fn decibels(a: f64, b: f64) -> f64 { 10.0 * std.f64.log10(a / b) }
+
+fn added(a: [f32], b: [f32], sign: f32) -> Vec<f32> { Vec.from_fn<f32>(a.len()) { i => a[i] + sign * b[i] } }
+
+fn suppressed(samples: [f32], piece: u64) -> Vec<f32> {
+    let n = NoiseSuppressor.new()
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at < samples.len() {
+        let next = std.num.min(at + piece, samples.len())
+        append(mut out, n.process(samples[at..next]))
+        at = next
+    }
+    append(mut out, n.finish())
+    out
+}
+
+test "noise suppression lowers steady noise by more than 10 dB" {
+    let noise = hiss(192000, 0.02)
+    let out = suppressed(noise, 480)
+    assert out.len() == noise.len()
+    // From half a second on, the floor is known.
+    assert decibels(energy(noise.view_of()[24000..192000]), energy(out.view_of()[24000..192000])) > 10.0
+}
+
+test "noise suppression brings a voice out of the noise" {
+    let clean = voice(384000)
+    // As strong as the noise of a laptop's fan: 10 dB below the voice.
+    let noise = hiss(384000, 1.0)
+    let size = std.f64.sqrt(energy(clean) / energy(noise) / 10.0).to_f32()
+    for i in 0..noise.len() { noise[i] = noise[i] * size }
+    let noisy = added(clean, noise, 1.0)
+    let out = suppressed(noisy, 480)
+    let heard = clean.view_of()[96000..384000]
+    let before = decibels(energy(heard), energy(noise.view_of()[96000..384000]))
+    let wrong = added(out, clean, -1.0)
+    let after = decibels(energy(heard), energy(wrong.view_of()[96000..384000]))
+    assert after > before + 5.0
+    // The voice itself keeps its strength.
+    let kept: f64 = 0.0
+    for i in 96000..384000u64 { kept = kept + out[i].to_f64() * clean[i].to_f64() }
+    assert kept / energy(heard) > 0.85
+}
+
+test "noise suppression leaves a clean voice alone" {
+    let clean = voice(384000)
+    let wrong = added(suppressed(clean, 480), clean, -1.0)
+    assert decibels(energy(clean), energy(wrong)) > 20.0
+}
+
+test "noise suppression keeps every sample in its place" {
+    let input = added(voice(20000), hiss(20000, 0.01), 1.0)
+    let whole = suppressed(input, 20000)
+    assert whole.len() == 20000
+    for piece in [1u64, 333, 480, 1024, 9600] { assert suppressed(input, piece) == whole }
+    for length in [0u64, 1, 511, 512, 513, 1024, 1025] { assert suppressed(input.view_of()[0..length], 480).len() == length }
+    // Silence stays silence, and a click comes out where it went in.
+    let click = flat(9600, 0.0)
+    click[5000] = 0.5
+    let out = suppressed(click, 480)
+    for i in 0..9600u64 { assert (out[i] - click[i]).abs() < 0.0001 }
+}
+
+test "noise suppression goes on after a stretch ends" {
+    let n = NoiseSuppressor.new()
+    let noise = hiss(96000, 0.02)
+    assert n.process(noise).len() + n.finish().len() == 96000
+    assert n.finish().is_empty()
+    // The second stretch is quiet from its first half frame, because the noise is known.
+    let again = n.process(noise.view_of()[0..4800])
+    append(mut again, n.finish())
+    assert again.len() == 4800
+    assert decibels(energy(noise.view_of()[1024..4800]), energy(again.view_of()[1024..4800])) > 10.0
+}

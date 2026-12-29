@@ -208,6 +208,60 @@ priv fn crisp_models() -> Vec<meetily.local.Model> {
     ]
 }
 
+/// The Whisper model to suggest for a computer with this much memory, in KiB as from
+/// `Desktop.memory_kb`. Memory counts in whole GiB, rounded down, and as 8 when it is unknown (0), and
+/// the steps at 12 and 16 are those of `hardware_detector.rs`. That one only sets how Whisper runs, so
+/// which model belongs to which step is a choice made here. Below 12 it is the default of `whisper.ts`,
+/// and below 8 the one that `whisper.ts` has for slow computers. The full Large v3 is never suggested,
+/// because it is too slow for most computers.
+pub fn recommended_whisper(memory_kb: u64) -> str {
+    let gb = if memory_kb == 0 { 8 } else { memory_kb / (1024 * 1024) }
+    if gb >= 16 { return "whisper-large-v3-turbo" }
+    if gb >= 12 { return "whisper-large-v3-turbo-q5_0" }
+    if gb >= 8 { "whisper-medium-q5_0" } else { "whisper-small" }
+}
+
+/// `Fast`, `Balanced` or `Accurate`: what `model` is best at. Empty for one that isn't known.
+pub fn model_tier(id: str) -> str {
+    for t in TIERS { if t.0 == id { return t.1.clone() } }
+    ""
+}
+
+/// Whisper's and Parakeet's are from the speeds and accuracies in `whisper.ts` and `parakeet.ts`.
+priv const TIERS: [(str, str); 22] = [
+    ("cohere-transcribe-2-nano-q8_0", "Fast"), ("cohere-transcribe-2-q5_k", "Balanced"), ("cohere-transcribe-2-q8_0", "Accurate")
+    ("parakeet-tdt-0.6b-v3-q8_0", "Fast"), ("parakeet-tdt-0.6b-v3-f16", "Accurate"), ("parakeet-tdt-0.6b-v2-q8_0", "Fast")
+    ("whisper-large-v3-turbo-q5_0", "Balanced"), ("whisper-large-v3-turbo", "Balanced"), ("whisper-large-v3-q5_0", "Accurate"), ("whisper-large-v3", "Accurate")
+    ("whisper-medium-q5_0", "Balanced"), ("whisper-medium", "Accurate"), ("whisper-small-q5_1", "Fast"), ("whisper-small", "Balanced")
+    ("whisper-base-q5_1", "Fast"), ("whisper-base", "Fast"), ("whisper-tiny-q5_1", "Fast"), ("whisper-tiny", "Fast")
+    ("funasr-nano-2512-q4_k", "Fast"), ("funasr-nano-2512-q8_0", "Balanced")
+    ("nemotron-3.5-transcribe-q2_0_m", "Accurate"), ("nemotron-3.5-transcribe-iq4_nl", "Accurate")
+]
+
+/// A few words to tell `id` from the other models: what it is best at, its languages, the memory it
+/// needs if that is much, and whether it is the one to start with among its own kind. Whisper's depends
+/// on the computer: see `recommended_whisper`. Empty for a model that isn't known.
+pub fn model_tags(id: str, memory_kb: u64 = 0) -> Vec<str> {
+    let tier = model_tier(id)
+    if tier.is_empty() { return [] }
+    let tags = [tier]
+    tags.push(match family(id) {
+        .Cohere => "${COHERE.len()} languages"
+        .Parakeet => if id.contains("-v2-") { "English only" } else { "25 languages" }
+        .Whisper => "99+ languages"
+        .FunAsr => "3 languages"
+        .Nemotron => "40 languages"
+    })
+    if id == "nemotron-3.5-transcribe-q2_0_m" { tags.push("24 GB+ RAM") }
+    if id == "nemotron-3.5-transcribe-iq4_nl" { tags.push("32 GB+ RAM") }
+    if STARTERS.any({ s => s == id }) || id == recommended_whisper(memory_kb) { tags.push("Recommended") }
+    tags
+}
+
+/// The first choice of every family but Whisper: the defaults of the Rust app for Parakeet and FUN-ASR,
+/// what the welcome screen offers for Cohere, and the Nemotron that needs less memory.
+priv const STARTERS: [str; 4] = ["cohere-transcribe-2-nano-q8_0", "parakeet-tdt-0.6b-v3-q8_0", "funasr-nano-2512-q4_k", "nemotron-3.5-transcribe-q2_0_m"]
+
 /// Models that work alike.
 @derive(Eq)
 pub enum Family { Cohere, Parakeet, Whisper, FunAsr, Nemotron }

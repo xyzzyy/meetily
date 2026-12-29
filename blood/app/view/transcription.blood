@@ -7,6 +7,16 @@ priv fn live(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
     let t = colors(look)
     let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    if !s.said.is_empty() || !s.speech.shelf.model.is_empty() {
+        v.row("head", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 14.0) }) { mut v =>
+            v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("title", "Live transcript", title)
+                v.text("order", "Newest first", faint)
+            }
+            if s.picks_language() { ui.kit.button(mut v, "language", "Language: ${s.language_name()}", ui.kit.ButtonStyle {}, look, meetily.app.Msg.LiveLanguage) }
+        }
+        ui.kit.divider_h(mut v, "under", look)
+    }
     if s.said.is_empty() {
         if s.speech.shelf.model.is_empty() {
             if s.speech.shelf.download is .Some(d) { ui.kit.empty_state(mut v, "none", "", "No transcript yet", "The model is downloading: ${meetily.app.percent(d)}.", "", look, .None) }
@@ -15,13 +25,6 @@ priv fn live(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
         else { ui.kit.empty_state(mut v, "none", "", "Listening", "What is said appears here a moment later.", "", look, .None) }
         return
     }
-    v.row("head", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 14.0) }) { mut v =>
-        v.col("names", ui.Box { gap: 2.0 }) { mut v =>
-            v.text("title", "Live transcript", title)
-            v.text("order", "Newest first", faint)
-        }
-    }
-    ui.kit.divider_h(mut v, "under", look)
     v.scroll("said", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(20.0) }) { mut v =>
         for i in 0..s.said.len() {
             let line = s.said[s.said.len() - 1 - i]
@@ -31,14 +34,15 @@ priv fn live(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
 }
 
 /// One line of a transcript, when it was said and, if `named`, by whom. `key` stays with the line, and
-/// `act` is what happens when the name is pressed.
-priv fn spoken(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>, key: u64, line: meetily.app.Spoken, pointed: bool, named: bool, act: Option<meetily.app.PersonAct>) {
+/// `act` is what happens when the name is pressed. If `long`, it says how long the line took.
+priv fn spoken(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>, key: u64, line: meetily.app.Spoken, pointed: bool, named: bool, act: Option<meetily.app.PersonAct>, long: bool = false) {
     let t = colors(look)
     let time = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.muted) })
     let said = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(t.text) })
     v.row_ix(key, ui.Box { gap: 10.0 }) { mut v =>
         if pointed { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-10.0, -2.0, 3.0, 22.0), fill: t.accent, radius: 1.5 }) }
         v.text_box("time", line.time, .Fixed(58.0), .Hug, time)
+        if long { v.text_box("took", line.took(), .Fixed(38.0), .Hug, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.subtle) })) }
         if !named { return v.text_box("text", line.text, .Fill, .Hug, said) }
         v.col("words", ui.Box { gap: 2.0 }) { mut v =>
             speaker_name(look, mut v, line, act)
@@ -50,9 +54,8 @@ priv fn spoken(look: ui.tokens.Theme, mut v: ui.View<meetily.app.Msg>, key: u64,
 /// Opens the settings, and says when they need attention or are busy.
 priv fn transcription_button(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
     let look = s.look()
-    let label = if s.speech.shelf.download is .Some(d) { "Downloading model: ${meetily.app.percent(d)}" }
-        else if s.speech.shelf.model.is_empty() { "Set up transcription" } else { "Settings" }
-    ui.kit.button(mut v, "speech", label, ui.kit.ButtonStyle { fill: true }, look, meetily.app.Msg.Ask(if label == "Settings" { .General } else { .Speech }))
+    let (label, ask) = s.downloading() ?? if s.speech.shelf.model.is_empty() { ("Set up transcription", .Speech) } else { ("Settings", .General) }
+    ui.kit.button(mut v, "speech", label, ui.kit.ButtonStyle { fill: true }, look, meetily.app.Msg.Ask(ask))
 }
 
 priv fn transcription_dialog(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
@@ -91,7 +94,7 @@ priv fn speech_models(s: meetily.app.State, mut v: ui.View<meetily.app.Msg>) {
     ui.kit.segments(mut v, "families", family_names(), s.family, 380.0, look) { i => meetily.app.Msg.Family(i) }
     v.col("models", ui.Box { gap: 12.0 }) { mut v =>
         for m in meetily.transcribe.models() {
-            if meetily.transcribe.family(m.id) == shown { model(look, s.speech.shelf, .Speech, s.listens(), m, mut v) }
+            if meetily.transcribe.family(m.id) == shown { model(look, s.speech.shelf, .Speech, s.listens(), m, meetily.transcribe.model_tags(m.id, s.memory_kb), mut v) }
         }
     }
     if shown is .Nemotron { v.text_box("nemotron", "NVIDIA's model runs on the graphics of this Mac. It loads for up to a few minutes when a recording starts.", .Fill, .Hug, faint) }
@@ -126,8 +129,8 @@ priv fn family_names() -> Vec<str> {
 }
 
 /// A model: choose it when it is here, download it when it isn't. None can be deleted while they are
-/// `busy`, or while one downloads, which may share files with it.
-priv fn model(look: ui.tokens.Theme, shelf: meetily.local.Shelf, kind: meetily.app.Kind, busy: bool, m: meetily.local.Model, mut v: ui.View<meetily.app.Msg>) {
+/// `busy`, or while one downloads, which may share files with it. `tags` are what sets it apart from the others.
+priv fn model(look: ui.tokens.Theme, shelf: meetily.local.Shelf, kind: meetily.app.Kind, busy: bool, m: meetily.local.Model, tags: Vec<str>, mut v: ui.View<meetily.app.Msg>) {
     let t = colors(look)
     let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(t.text) })
     let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
@@ -144,9 +147,32 @@ priv fn model(look: ui.tokens.Theme, shelf: meetily.local.Shelf, kind: meetily.a
             else if here { ui.kit.button(mut v, "remove", "Delete", ui.kit.ButtonStyle { disabled: busy || shelf.download.is_some() }, look, meetily.app.Msg.Model(kind, .Remove(m.id.clone()))) }
             else { ui.kit.button(mut v, "get", "Download ${meetily.app.size(m.bytes())}", ui.kit.ButtonStyle { disabled: shelf.download.is_some() }, look, meetily.app.Msg.Model(kind, .Get(m.id.clone()))) }
         }
+        if !tags.is_empty() { badges(look, tags, mut v) }
         if coming is .Some(d) {
             ui.kit.progress_bar(mut v, "progress", meetily.app.part_done(d), 0.0, look)
             v.text("bytes", if d.total == 0 { "Starting…" } else if d.done == d.total { "Checking…" } else { "${meetily.app.size(d.done)} of ${meetily.app.size(d.total)}" }, faint)
         }
     }
 }
+
+/// What sets a model apart, in as many rows as that takes in a dialog.
+priv fn badges(look: ui.tokens.Theme, tags: Vec<str>, mut v: ui.View<meetily.app.Msg>) {
+    let rows: Vec<Vec<u64>> = [[]]
+    let left: f32 = 0.0
+    for i in 0..tags.len() {
+        // As `ui.kit.badge` draws it.
+        let w = v.measure_text(tags[i], ui.Font.sized(11.0, ui.FACE_MEDIUM)) + 12.0
+        if left + w > IN_DIALOG && left > 0.0 { rows.push([]); left = 0.0 }
+        let last = rows.len() - 1
+        rows[last].push(i)
+        left += w + 6.0
+    }
+    v.col("tags", ui.Box { gap: 4.0 }) { mut v =>
+        for r in 0..rows.len() {
+            v.row_ix(r, ui.Box { gap: 6.0 }) { mut v => for i in rows[r] { ui.kit.badge(mut v, "tag$i", tags[i], if tags[i] == "Recommended" { .Ok } else if i == 0 { .Link } else { .Neutral }, look) } }
+        }
+    }
+}
+
+/// How wide something in a dialog can be.
+priv const IN_DIALOG: f32 = 372.0

@@ -35,6 +35,15 @@ pub fn part_done(d: meetily.local.Download) -> f32 {
 
 pub fn percent(d: meetily.local.Download) -> str { "${(part_done(d) * 100.0).to_u64()}%" }
 
+/// The model that is being downloaded and how far that is, in words, with the settings that it belongs to.
+pub fn State.downloading(s: State) -> Option<(str, Ask)> {
+    if s.speech.shelf.download is .Some(d) { return .Some(("Downloading model: ${percent(d)}", .Speech)) }
+    if s.writer.now.shelf.download is .Some(d) { return .Some(("Summary model: ${percent(d)}", .Summary)) }
+    if s.speech.voices.download is .Some(d) { return .Some(("Speaker model: ${percent(d)}", .Speakers)) }
+    if s.writer.now.pull is .Some(d) { return .Some(("Ollama model: ${percent(d)}", .Summary)) }
+    .None
+}
+
 /// The language to expect, by its code. A model that doesn't know the chosen one detects it.
 pub fn State.language(s: State) -> str { meetily.transcribe.heard_as(s.speech.shelf.model, s.speech.language) }
 
@@ -45,6 +54,9 @@ pub fn State.language_name(s: State) -> str {
 
 /// The name of the chosen model.
 pub fn State.speech_model(s: State) -> str { listener(s.speech.shelf.model) }
+
+/// Whether the model in use can be told which language to expect.
+pub fn State.picks_language(s: State) -> bool { !s.speech.shelf.model.is_empty() && !(meetily.transcribe.family(s.speech.shelf.model) is .Parakeet) }
 
 /// The name of a model for transcription by its id, or nothing.
 pub fn listener(id: str) -> str {

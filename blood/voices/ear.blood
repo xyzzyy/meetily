@@ -9,6 +9,10 @@ priv const WINDOW: u64 = 400
 priv const HOP: u64 = 160
 priv const SPAN: u64 = 512
 priv const PI: f32 = 3.14159265358979
+/// The network was trained on 16-bit samples, not on ones from -1 to 1. The average takes the
+/// difference out again, but not for quiet sound that has fallen below `QUIETEST` by then.
+priv const LOUDEST: f32 = 32768.0
+priv const QUIETEST: f32 = 0.00000011920929
 
 struct Ear {
     window: Vec<f32>
@@ -54,7 +58,7 @@ fn Ear.new() -> Ear {
     Ear { window, bands, cos, sin }
 }
 
-/// One row of `PITCHES` per 10 ms. Nothing when there isn't a whole window.
+/// One row of `PITCHES` per 10 ms, for samples from -1 to 1. Nothing when there isn't a whole window.
 fn Ear.hear(e: Ear, samples: [f32]) -> Vec<f32> {
     if samples.len() < WINDOW { return [] }
     let steps = 1 + (samples.len() - WINDOW) / HOP
@@ -67,13 +71,13 @@ fn Ear.hear(e: Ear, samples: [f32]) -> Vec<f32> {
         let sum: f32 = 0.0
         for x in sound { sum = sum + x }
         let mean = sum / WINDOW.to_f32()
-        let last = sound[0] - mean
+        let last = (sound[0] - mean) * LOUDEST
         for i in 0..SPAN {
             re[i] = 0.0
             im[i] = 0.0
         }
         for i in 0..WINDOW {
-            let x = sound[i] - mean
+            let x = (sound[i] - mean) * LOUDEST
             re[turned(i)] = (x - 0.97 * last) * e.window[i]
             last = x
         }
@@ -85,7 +89,7 @@ fn Ear.hear(e: Ear, samples: [f32]) -> Vec<f32> {
                 let f = first + i
                 energy = energy + e.bands[p].1[i] * (re[f] * re[f] + im[f] * im[f])
             }
-            let loud = std.f32.ln(std.num.max(energy, 0.00000011920929f32))
+            let loud = std.f32.ln(std.num.max(energy, QUIETEST))
             means[p] = means[p] + loud / steps.to_f32()
             out.push(loud)
         }

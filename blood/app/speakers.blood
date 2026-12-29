@@ -7,6 +7,15 @@ pub struct Cast {
     /// Whether to tell speakers apart, and whether to show them during a recording.
     pub on: bool = false
     pub show: bool = true
+    /// Where the program is that finds who speaks in a finished recording, or empty without it, and
+    /// where it keeps its models.
+    pub program: str = ""
+    pub finders: str = ""
+    /// Which of `meetily.files.SPEAKER_MODELS` it uses, and which are downloaded.
+    pub model: str = "wespeaker"
+    pub ready: Vec<str> = []
+    /// Whether it does that after every recording.
+    pub refine: bool = true
     /// The voices that are remembered.
     pub voices: Vec<meetily.store.Voice> = []
     /// Who the dialog is about: someone in the open meeting, or a remembered voice.
@@ -43,6 +52,10 @@ pub enum PersonAct {
     Identify
     Enable
     Show
+    /// Whether to do that after every recording.
+    Refine
+    /// The model that finds the speakers of a finished recording. It is downloaded first if need be.
+    Model(str)
     Get
     Cancel
     Remove
@@ -63,6 +76,22 @@ pub fn State.tells_speakers(s: State) -> bool { s.cast.on && s.has_voices() }
 pub fn State.divides(s: State) -> bool { s.cast.divides && !s.speech.shelf.model.is_empty() }
 pub fn State.has_voices(s: State) -> bool { !s.speech.voices.installed.is_empty() }
 
+/// Whether the speakers of each new recording are found again once it is finished.
+pub fn State.refines(s: State) -> bool { s.tells_speakers() && s.cast.refine && !s.cast.program.is_empty() }
+
+/// The model with this name, or the usual one.
+priv fn finder(name: str) -> str { if meetily.files.SPEAKER_MODELS.any({ m => m.0 == name }) { name.clone() } else { meetily.files.SPEAKER_MODELS[0].0.clone() } }
+
+/// The models that the speaker program needs no download for.
+fn State.ready_finders(s: State) -> Vec<str> needs { std.sys.Fs } { if s.cast.program.is_empty() { [] } else { meetily.files.speaker_models_installed(s.cast.finders) } }
+
+/// Uses a model that is ready.
+priv fn use_finder(mut s: State, model: str) needs { sql.Db } fails { sql.Error } {
+    if !s.cast.ready.contains(model) { s.cast.ready.push(model.clone()) }
+    meetily.store.prefer("speaker model", model)?
+    s.cast.model = model.clone()
+}
+
 /// The person that the dialog is about.
 pub fn State.person(s: State) -> Option<meetily.store.Person> {
     if s.open is .Some(o) { for p in o.people { if p.id == s.cast.person { return .Some(p.clone()) } } }
@@ -80,7 +109,8 @@ priv fn know(mut s: State) needs { meetily.transcribe.Models, sql.Db } fails { s
     meetily.transcribe.Models.order(.Speakers(s.cast.on, s.known()))
 }
 
-fn State.known(s: State) -> Vec<meetily.voices.Known> { s.cast.voices.map({ v => meetily.voices.Known { id: v.id.clone(), name: v.name.clone(), print: v.print.clone() } }) }
+/// The voices to recognize. One of an earlier version sounds like nobody, or like somebody else.
+fn State.known(s: State) -> Vec<meetily.voices.Known> { s.cast.voices.filter({ v => v.compatible }).map({ v => meetily.voices.Known { id: v.id.clone(), name: v.name.clone(), print: v.print.clone() } }) }
 
 priv fn cast(mut s: State, move act: PersonAct) needs { meetily.files.Files, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     let id = s.open_id() ?? ""
@@ -100,6 +130,7 @@ priv fn cast(mut s: State, move act: PersonAct) needs { meetily.files.Files, mee
         .Save => {
             if !s.cast.same.is_empty() {
                 meetily.store.merge_people(id, s.cast.person, s.cast.same)?
+                s.desk.overwrite = ""
                 s.ask = .Nothing
                 know(mut s)?
                 reopen(mut s, id)?
@@ -110,9 +141,10 @@ priv fn cast(mut s: State, move act: PersonAct) needs { meetily.files.Files, mee
             let known = meetily.store.voice_named(name)?
             let (name, voice) = if known is .Some(v) { (v.name.clone(), v.id.clone()) } else { (name, "") }
             meetily.store.name_person(id, s.cast.person, name, voice)?
+            s.desk.overwrite = ""
             s.ask = .Nothing
             if s.open is .Some(o) && o.meeting.folder_path is .Some(folder) && s.has_voices() && meetily.record.audio_in(folder).is_some() {
-                s.desk.next.push(Next { meeting: id.clone(), folder: folder.clone(), person: s.cast.person.clone() })
+                s.desk.next.push(Next { meeting: id.clone(), folder: folder.clone(), work: .Listen(s.cast.person.clone()) })
                 go_on(mut s)
             }
             reopen(mut s, id)?
@@ -140,20 +172,30 @@ priv fn cast(mut s: State, move act: PersonAct) needs { meetily.files.Files, mee
                 return
             }
             if s.divides() {
+                let folder = folder.clone()
                 // With the model that wrote the transcript, if it is still here.
                 let model = meetily.store.preference(own_model(id))?
                 if !s.speech.shelf.installed.contains(model) { model = s.second_model() }
                 // The user wants an answer, so CAM++ gives one when the program can't.
-                hand_in(s, .Again(meetily.files.Again { meeting: id, folder: folder.clone(), ear: meetily.files.Ear { speakers: true, keep: false, ..s.ear(model) } }))
-            } else { hand_in(s, .Listen(meetily.files.Listen { meeting: id, folder: folder.clone(), stretches: o.lines.map({ l => (l.from ?? 0.0, l.to ?? 0.0) }) })) }
-            s.desk.now = meetily.files.Files.news()
-            s.ask = .Nothing
+                s.desk.doing = .Again
+                hand_in(s, .Again(meetily.files.Again { meeting: id, folder, ear: meetily.files.Ear { speakers: true, keep: false, ..s.ear(model) } }))
+                hear_files(mut s)
+                s.ask = .Nothing
+            } else if meetily.store.has_manual_speaker_edits(id)? { confirm(mut s, .Speakers) } else { identify(mut s)? }
         }
         .Enable => {
             s.cast.on = turn_over("tell speakers apart", s.cast.on)?
             know(mut s)?
         }
         .Show => s.cast.show = turn_over("live speaker names", s.cast.show)?
+        .Refine => s.cast.refine = turn_over("auto refine speakers", s.cast.refine)?
+        .Model(model) => {
+            if s.cast.ready.contains(model) { return use_finder(mut s, model)? }
+            if s.desk.now.work.is_some() { return }
+            s.desk.doing = .Prepare
+            meetily.files.Files.prepare_speaker_model(model)
+            hear_files(mut s)
+        }
         .Get => {
             meetily.transcribe.Models.order(.InstallVoices)
             // Whoever downloads it wants to use it.
@@ -165,10 +207,7 @@ priv fn cast(mut s: State, move act: PersonAct) needs { meetily.files.Files, mee
             meetily.transcribe.Models.order(.CancelVoices)
             look(mut s)
         }
-        .Remove => {
-            if !s.listens() { meetily.transcribe.Models.order(.RemoveVoices) }
-            look(mut s)
-        }
+        .Remove => { if !s.listens() { confirm(mut s, .Voices) } }
         .Voice(voice) => {
             s.cast.voice = move voice
             s.cast.name.set(if s.voice() is .Some(v) { v.name.clone() } else { "" })
@@ -192,51 +231,85 @@ priv fn cast(mut s: State, move act: PersonAct) needs { meetily.files.Files, mee
     }
 }
 
+/// Finds out who says each line of the open meeting, whatever was known about that.
+priv fn identify(mut s: State) needs { meetily.files.Files, sql.Db } fails { sql.Error } {
+    let .Some(o) = s.open else { return }
+    let .Some(folder) = o.meeting.folder_path else { return }
+    let (id, folder) = (o.meeting.id.clone(), folder.clone())
+    s.ask = .Nothing
+    if s.desk.now.work.is_some() {
+        s.problem = "Meetily is still busy with a recording. Try again when that is done."
+        return
+    }
+    s.desk.overwrite = id.clone()
+    refine(mut s, id, folder)?
+    hear_files(mut s)
+}
+
+/// Orders a look at who speaks when in a whole recording.
+priv fn refine(mut s: State, meeting: str, folder: str) needs { meetily.files.Files, sql.Db } fails { sql.Error } {
+    let stretches: Vec<(f64, f64)> = []
+    for l in meetily.store.transcript(meeting)? { let from = l.audio_start_time ?? 0.0; stretches.push((from, l.audio_end_time ?? from)) }
+    s.desk.doing = .Refine
+    meetily.files.Files.order(.Hold(s.recording()))
+    meetily.files.Files.refine(meetily.files.Refine { meeting: meeting.clone(), folder: folder.clone(), stretches, known: s.known(), speaker_model: s.cast.model.clone() })
+}
+
+/// Takes who says each line. That is settled then.
+priv fn take_refined(mut s: State, done: meetily.files.Refined) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let asked = std.mem.replace(mut s.desk.overwrite, "") == done.meeting
+    let lines = meetily.store.transcript(done.meeting)?
+    if lines.is_empty() { return }
+    let title = s.title_of(done.meeting)
+    if !asked && meetily.store.has_manual_speaker_edits(done.meeting)? {
+        s.good = true
+        s.notice = "You have said who speaks in $title meanwhile, so that stays as it is."
+        return
+    }
+    let named: Vec<meetily.store.Named> = []
+    let new: Vec<meetily.store.Line> = []
+    for i in 0..std.num.min(lines.len(), done.speakers.len()) {
+        let who = done.speakers[i]
+        meet(mut named, who)
+        new.push(meetily.store.Line { speaker: who.id.clone(), sure: who.sure, checked: false, finalized: true, ..lines[i].clone() })
+    }
+    if lines.len() != done.speakers.len() || !meetily.store.save_speakers(done.meeting, new, named)? {
+        s.problem = "The transcript of $title has changed meanwhile. Try again."
+        return
+    }
+    if s.open_id() == .Some(done.meeting.clone()) { return reopen(mut s, done.meeting)? }
+    s.good = true
+    s.notice = "Meetily has found out who speaks in $title."
+    s.notice_meeting = .Some(done.meeting.clone())
+}
+
 /// The picked lines get their speaker, and the next ones can be picked.
 priv fn give(mut s: State, id: str, person: str, new: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let picked = s.cast.picked.clone() ?? []
     if picked.is_empty() { return }
     meetily.store.assign(id, picked, person, new)?
+    s.desk.overwrite = ""
     s.cast.picked = .Some([])
     s.ask = .Nothing
     reopen(mut s, id)?
 }
 
-/// Takes the voice prints that are ready.
+/// Learns how someone sounds.
 priv fn take_heard(mut s: State, heard: meetily.files.Heard) needs { meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
-    if heard.person.is_empty() {
-        let lines = meetily.store.transcript(heard.meeting)?
-        let (lines, named) = tell_apart(lines, heard.prints, s.known())
-        if !meetily.store.save_speakers(heard.meeting, lines, named)? { s.problem = "The transcript of ${s.title_of(heard.meeting)} has changed meanwhile. Try again." }
-    } else {
-        // The user may have changed their mind since.
-        let person: Option<meetily.store.Person> = .None
-        for p in meetily.store.people(heard.meeting)? { if p.id == heard.person { person = .Some(p.clone()) } }
-        let .Some(p) = person else { return }
-        if heard.seconds < TO_LEARN || heard.prints.is_empty() || heard.prints[0].is_empty() {
-            s.good = false
-            s.notice = "There isn't enough clear speech of ${p.name} to remember the voice. It takes ${TO_LEARN.to_u64()} seconds."
-            return
-        }
-        let voice = if meetily.store.voice_named(p.name)? is .Some(v) { v.id.clone() } else { "${meetily.store.VOICE}${std.Uuid.v4()?}" }
-        meetily.store.learn(voice, p.name, heard.meeting, p.id, heard.prints[0], heard.seconds)?
-        meetily.store.name_person(heard.meeting, p.id, p.name, voice)?
-        know(mut s)?
+    // The user may have changed their mind since.
+    let person: Option<meetily.store.Person> = .None
+    for p in meetily.store.people(heard.meeting)? { if p.id == heard.person { person = .Some(p.clone()) } }
+    let .Some(p) = person else { return }
+    if heard.seconds < TO_LEARN || heard.prints.is_empty() || heard.prints[0].is_empty() {
+        s.good = false
+        s.notice = "There isn't enough clear speech of ${p.name} to remember the voice. It takes ${TO_LEARN.to_u64()} seconds."
+        return
     }
+    let voice = if meetily.store.voice_named(p.name)? is .Some(v) { v.id.clone() } else { "${meetily.store.VOICE}${std.Uuid.v4()?}" }
+    meetily.store.learn(voice, p.name, heard.meeting, p.id, heard.prints[0], heard.seconds)?
+    meetily.store.name_person(heard.meeting, p.id, p.name, voice)?
+    know(mut s)?
     if s.open_id() == .Some(heard.meeting.clone()) { reopen(mut s, heard.meeting)? }
-}
-
-/// Who says each line, going by one voice print for each.
-pub fn tell_apart(lines: Vec<meetily.store.Line>, prints: Vec<Vec<f32>>, known: Vec<meetily.voices.Known>) -> (Vec<meetily.store.Line>, Vec<meetily.store.Named>) {
-    let people = meetily.voices.People.new(known)
-    let named: Vec<meetily.store.Named> = []
-    let out: Vec<meetily.store.Line> = []
-    for i in 0..lines.len() {
-        let who = people.who(.Anywhere, if i < prints.len() { prints[i].clone() } else { [] })
-        meet(mut named, who)
-        out.push(meetily.store.Line { speaker: who.id.clone(), sure: who.sure, checked: false, ..lines[i].clone() })
-    }
-    (out, named)
 }
 
 /// Adds someone to the people of a meeting.

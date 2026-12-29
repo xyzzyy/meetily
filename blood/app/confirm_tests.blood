@@ -1,0 +1,59 @@
+/// Questions before something is lost for good.
+namespace meetily.app
+
+test "a model is only deleted after a question" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        PenScript.tell(with_model())
+        let s = sample()?
+        on(mut s, .Ask(.Speech))
+        on(mut s, .Model(.Speech, .Remove("cohere-transcribe-2-nano-q8_0")))
+        assert s.ask is .Sure && s.question().0 == "Delete ${listener("cohere-transcribe-2-nano-q8_0")}?" && !s.speech.shelf.model.is_empty()
+        on(mut s, .Ask(.Nothing))
+        assert s.ask is .Speech && !s.speech.shelf.installed.is_empty()
+        on(mut s, .Model(.Speech, .Remove("cohere-transcribe-2-nano-q8_0")))
+        on(mut s, .Sure)
+        assert s.ask is .Speech && s.speech.shelf.installed.is_empty() && s.sure.is_none()
+        // A second press has nothing left to do.
+        on(mut s, .Sure)
+        assert s.ask is .Speech
+        on(mut s, .Ask(.Summary))
+        on(mut s, .Summary(.Page(.Provider)))
+        on(mut s, .Model(.Summary, .Remove("qwen3.5:2b")))
+        assert s.question().0 == "Delete ${writer_name("qwen3.5:2b")}?" && PenScript.others() == ""
+        on(mut s, .Sure)
+        assert PenScript.others() == "remove qwen3.5:2b;" && s.ask is .Summary && s.writer.page is .Provider
+        on(mut s, .Person(.Get))
+        on(mut s, .Ask(.Speakers))
+        on(mut s, .Person(.Remove))
+        assert s.question().0 == "Delete the speaker model?" && s.has_voices()
+        on(mut s, .Sure)
+        assert !s.has_voices() && s.ask is .Speakers && s.problem == ""
+    }
+}
+
+test "Ollama deletes a model after a question, and the app stops using it" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, sql.sqlite.Memory, Scripted, Quiet, Pen, Reading, Pocket, Panel, Aide } {
+        let s = sample()?
+        on(mut s, .Ask(.Summary))
+        on(mut s, .Summary(.Page(.Provider)))
+        on(mut s, .Summary(.Provider(.Ollama)))
+        PenScript.tell(listing(.Ollama, ["a:1b", "b:4b"]))
+        on(mut s, .Tick)
+        on(mut s, .Summary(.Pick("a:1b")))
+        on(mut s, .Summary(.DeleteOllama("a:1b")))
+        assert s.ask is .Sure && s.question().0 == "Delete a:1b?" && !PenScript.others().contains("delete")
+        on(mut s, .Sure)
+        assert PenScript.others().ends_with("delete a:1b;") && s.waits() && s.writer.model_id() == "a:1b"
+        PenScript.tell(listing(.Ollama, ["b:4b"]))
+        on(mut s, .Tick)
+        assert s.writer.found == ["b:4b"] && s.writer.model_id() == "" && s.writer.model.value == "" && !s.waits() && s.problem == ""
+        assert start("", "/recordings").writer.model_id() == ""
+        // One that can't be deleted stays.
+        on(mut s, .Summary(.Pick("b:4b")))
+        on(mut s, .Summary(.DeleteOllama("b:4b")))
+        on(mut s, .Sure)
+        PenScript.tell(meetily.summarize.Status { listed: .Some(meetily.summarize.Listed { provider: .Ollama, problem: "Ollama refused." }) })
+        on(mut s, .Tick)
+        assert s.problem == "Ollama refused." && s.writer.found == ["b:4b"] && s.writer.model_id() == "b:4b" && !s.waits()
+    }
+}

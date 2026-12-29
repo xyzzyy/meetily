@@ -13,15 +13,20 @@ pub struct State {
     pub speech: meetily.transcribe.Status = meetily.transcribe.Status {}
     /// Whether the list of languages is open.
     pub languages: bool = false
+    /// Whether that list goes back to the window, and not to the settings.
+    straight: bool = false
     /// Which of `meetily.transcribe.families()` the list of models shows.
     pub family: u64 = 0
     pub writer: Writer = Writer {}
     pub desk: Desk = Desk {}
     pub choices: Choices = Choices {}
     pub cast: Cast = Cast {}
+    pub panes: Panes = Panes {}
+    /// Whether the window has a face for italics.
+    pub italic: bool = false
     /// Whether the desktop prefers dark windows.
     pub dark: bool = true
-    /// The folder with the recordings.
+    /// The folder with the recordings, unless the user has chosen another one.
     pub recordings: str = ""
     /// The folder with the user's own templates for summaries.
     pub templates: str = ""
@@ -47,12 +52,29 @@ pub struct State {
     pub search: ui.TextField = ui.TextField {}
     pub open: Option<Open> = .None
     pub ask: Ask = .Nothing
+    /// What the user has to confirm, and the dialog that asked for it.
+    pub sure: Option<Sure> = .None
+    before: Ask = .Nothing
     pub title: ui.TextField = ui.TextField {}
     /// The last thing that went wrong, in words for the user.
     pub problem: str = ""
     /// Something to know that isn't a failure, and whether it is good news.
     pub notice: str = ""
     pub good: bool = false
+    /// The meeting that the notice is about, when another one is open.
+    pub notice_meeting: Option<str> = .None
+    /// The Bluetooth speakers that the user needs no warning about any more.
+    pub warned: str = ""
+    /// For how many more ticks to wait for what the recording thread finds out about the speakers.
+    peek: u64 = 0
+    /// Whether this is macOS, what that lets the app record, and what the user is being asked.
+    pub mac: bool = false
+    pub allowed: Allowed = Allowed {}
+    pub asked: Option<Question> = .None
+    /// The memory of this computer in KiB, or 0.
+    pub memory_kb: u64 = 0
+    /// The folder with everything, which the log goes to. Without it there is no log.
+    pub data: str = ""
     /// The summary that the user is changing.
     pub editing: Option<Editing> = .None
     /// What a new transcript changed, while the user looks at that.
@@ -80,6 +102,8 @@ pub struct Open {
     pub pointed: Option<u64> = .None
     /// Whether the transcript replaced another one.
     pub earlier: bool = false
+    /// Who wrote the summary, in words for the user, where that is known.
+    pub by: str = ""
 }
 
 pub struct Spoken {
@@ -96,8 +120,15 @@ pub struct Spoken {
     pub checked: bool = false
 }
 
+/// How long a line took, like `12 s`, or nothing where that isn't known.
+pub fn Spoken.took(s: Spoken) -> str {
+    let (Option.Some(from), Option.Some(to)) = (s.from, s.to) else { return "" }
+    let n = (to - from + 0.5).max(0.0).to_u64()
+    if n == 0 { "" } else { "$n s" }
+}
+
 @derive(Copy, Eq)
-pub enum Ask { Nothing, Rename, Delete, General, Recordings, Speech, Summary, Import, Again, Leave, Speakers, People, Person, Lines }
+pub enum Ask { Nothing, Rename, Delete, General, Recordings, Speech, Summary, Import, Again, Trim, Leave, Speakers, People, Person, Lines, Sure }
 
 /// What a model is for.
 @derive(Copy, Eq)
@@ -120,12 +151,18 @@ pub enum ModelAct { Use(str), Get(str), Cancel, Remove(str) }
 pub enum Msg {
     Search(ui.FieldChange)
     Open(str)
+    /// Open the meeting that a notice is about, wherever it is.
+    View(str)
     Ask(Ask)
+    /// Do what the user was asked about.
+    Sure
     Title(ui.FieldChange)
     Rename
     Delete
     ShowFolder
     Visit(Site)
+    /// Open a page that a summary links to.
+    Browse(str)
     /// Open the page of the system's settings that lets the app record this.
     Allow(meetily.audio.Source)
     Record
@@ -138,6 +175,8 @@ pub enum Msg {
     /// The language that is spoken, by its code.
     Spoken(str)
     Languages
+    /// Choose the language during a recording.
+    LiveLanguage
     /// Show other models for transcription, by the place in `meetily.transcribe.families()`.
     Family(u64)
     Summary(Summarize)
@@ -148,6 +187,10 @@ pub enum Msg {
     /// Change the summary by hand.
     Report(ReportAct)
     Edit(EditAct)
+    /// The same from a button beside the text, which gets the keys back.
+    Format(EditAct)
+    /// Divide the window in another way.
+    Pane(PaneAct)
     Copy(Part)
     /// Show what was said at this time, in seconds.
     Jump(u64)
@@ -164,14 +207,17 @@ pub enum Msg {
 /// recordings go to. `old` is where the Rust app keeps its meetings. `divides` says whether the speaker
 /// program is there.
 pub fn start(templates: str, move recordings: str, old: str = "", divides: bool = false) -> State needs { meetily.desktop.Desktop, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Fs } {
-    let s = State { recordings, templates: templates.clone() }
+    let s = State { recordings, templates: templates.clone(), mac: std.os.macos(), memory_kb: meetily.desktop.Desktop.memory_kb() }
     s.cast.divides = divides
     look(mut s)
     s.writer.templates = meetily.summarize.templates(templates)
     try {
         s.choices = recall()?
+        s.panes = recall_panes()?
         s.cast.on = meetily.store.preference("tell speakers apart")? == "yes"
         s.cast.show = meetily.store.preference("live speaker names")? != "no"
+        s.cast.refine = meetily.store.preference("auto refine speakers")? != "no"
+        s.cast.model = finder(meetily.store.preference("speaker model")?)
         know(mut s)?
         refresh(mut s)?
         remember(mut s)?
@@ -180,46 +226,58 @@ pub fn start(templates: str, move recordings: str, old: str = "", divides: bool 
     s
 }
 
-pub fn on(mut s: State, move msg: Msg) needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+pub fn on(mut s: State, move msg: Msg) needs { sql.sqlite.Sqlite, Clipboard, System, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
     if msg is .Tick {
         listen(mut s)
         look(mut s)
         collect(mut s)
         take_files(mut s)
+        take_answers(mut s)
+        s.peek = s.peek - std.num.min(s.peek, 1)
         return
     }
     if msg is .Focused(now) {
         s.focused = now
+        if now { look_allowed(mut s) }
         return
     }
-    if msg is .Edit(act) {
-        if move s.editing.take() is .Some(e) {
-            let types = !(act is .Press(_) || act is .Release || act is .Focus(_))
-            edit(mut e.editor, act)
-            s.editing = .Some(move e)
-            if types { s.reveal = .Some(meetily.view.caret_place()) }
-        }
+    if msg is .Edit(act) { return edit_report(mut s, act) }
+    if msg is .Format(act) {
+        edit_report(mut s, act)
+        s.focus = .Some(meetily.view.typing_place())
         return
     }
+    if msg is .Pane(act) { return arrange_panes(mut s, act) }
     let problem = match msg {
         .Search(_) => "Couldn't search your meetings."
-        .Open(_) => "Couldn't open that meeting."
+        .Open(_) | .View(_) => "Couldn't open that meeting."
         .Rename => "Couldn't rename the meeting."
         .Delete => "Couldn't delete the meeting."
         .Summary(_) | .Choose(_) | .Welcome(_) => "Couldn't save your settings."
         .File(_) => "Couldn't change the transcript."
         .Person(_) => "Couldn't save who the speakers are."
         .Report(_) | .Leave | .Close => "Couldn't save the summary."
+        .Sure => "Couldn't do that. Try again."
         _ => ""
     }
     s.problem = ""
     s.notice = ""
     s.good = false
+    s.notice_meeting = .None
     s.copied = .None
     try { act(mut s, move msg)? } catch { _ => s.problem = problem }
+    if s.open.is_none() || s.changes.is_some() { s.panes.held = .None }
 }
 
-priv fn act(mut s: State, move msg: Msg) needs { sql.sqlite.Sqlite, Clipboard, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { sql.Error } {
+/// Changes the text that the user is working on, and keeps the caret in sight.
+priv fn edit_report(mut s: State, act: EditAct) needs { Clipboard } {
+    let .Some(e) = move s.editing.take() else { return }
+    edit(mut e.editor, act)
+    s.editing = .Some(move e)
+    if !(act is .Press(_) || act is .Release || act is .Focus(_)) { s.reveal = .Some(meetily.view.caret_place()) }
+}
+
+priv fn act(mut s: State, move msg: Msg) needs { sql.sqlite.Sqlite, Clipboard, System, meetily.desktop.Desktop, meetily.files.Files, meetily.record.Recording, meetily.summarize.Reports, meetily.transcribe.Models, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { sql.Error } {
     match move msg {
         .Search(change) => {
             let _ = s.search.apply_change(change)
@@ -228,7 +286,17 @@ priv fn act(mut s: State, move msg: Msg) needs { sql.sqlite.Sqlite, Clipboard, m
         .Open(id) => {
             put_away(mut s)?
             open(mut s, id)?
+            look_at_output(mut s)
         }
+        .View(id) => {
+            put_away(mut s)?
+            s.search.set("")
+            refresh(mut s)?
+            s.ask = .Nothing
+            open(mut s, id)?
+            look_at_output(mut s)
+        }
+        .Sure => go_ahead(mut s)?
         .Ask(ask) => bring_up(mut s, ask)
         .Title(change) => { let _ = s.title.apply_change(change) }
         .Rename => {
@@ -244,7 +312,8 @@ priv fn act(mut s: State, move msg: Msg) needs { sql.sqlite.Sqlite, Clipboard, m
             let .Some(id) = s.open_id() else { return }
             let _ = meetily.store.delete(id)?
             for name in [own_language(id), own_model(id), earlier_model(id)] { meetily.store.forget(name)? }
-            meetily.summarize.Reports.order(.Stop(id))
+            meetily.summarize.Reports.order(.Stop(id.clone()))
+            give_up(mut s, id)
             s.open = .None
             s.editing = .None
             s.changes = .None
@@ -253,6 +322,7 @@ priv fn act(mut s: State, move msg: Msg) needs { sql.sqlite.Sqlite, Clipboard, m
         }
         .ShowFolder => { if s.open is .Some(o) && o.meeting.folder_path is .Some(path) { s.problem = show_folder(path) } }
         .Visit(site) => { if !hand_over(site.address()) { s.problem = "Couldn't open a browser. The page is ${site.address()}" } }
+        .Browse(link) => { if meetily.view.web_address(link) is .Some(page) && !hand_over(page) { s.problem = "Couldn't open a browser. The page is $page" } }
         .Allow(source) => { if !hand_over(meetily.record.privacy_page(source)) { s.problem = "Couldn't open System Settings. Look there under Privacy & Security." } }
         .Record => {
             put_away(mut s)?
@@ -265,15 +335,28 @@ priv fn act(mut s: State, move msg: Msg) needs { sql.sqlite.Sqlite, Clipboard, m
             put_away(mut s)?
             s.open = .None
         }
-        .Languages => s.languages = !s.languages
+        .Languages => {
+            s.languages = !s.languages
+            if s.straight { bring_up(mut s, .Nothing) }
+        }
+        .LiveLanguage => {
+            bring_up(mut s, .Speech)
+            s.languages = true
+            s.straight = true
+        }
         .Family(i) => s.family = i
         .Model(kind, order) => {
+            if order is .Remove(id) {
+                if kind is .Speech && s.listens() { return }
+                return confirm(mut s, .Model(kind, id.clone()))
+            }
             if kind is .Speech { order_speech(s, move order) } else { order_writer(mut s, move order)? }
             look(mut s)
         }
         .Spoken(code) => {
             meetily.transcribe.Models.order(.Language(code))
             s.languages = false
+            if s.straight { bring_up(mut s, .Nothing) }
             look(mut s)
         }
         .Summary(o) => summarize(mut s, move o)?
@@ -293,22 +376,42 @@ priv fn act(mut s: State, move msg: Msg) needs { sql.sqlite.Sqlite, Clipboard, m
             put_away(mut s)?
             s.hidden = true
         }
-        .Edit(_) | .Tick | .Focused(_) => {}
+        .Edit(_) | .Format(_) | .Pane(_) | .Tick | .Focused(_) => {}
     }
 }
 
 /// Opens a dialog, or closes the one that is open.
-priv fn bring_up(mut s: State, ask: Ask) needs { meetily.record.Recording } {
+priv fn bring_up(mut s: State, ask: Ask) needs { meetily.record.Recording, std.sys.Fs, std.sys.Process } {
+    // Whoever changes their mind is back where they were.
+    if s.ask is .Sure && ask is .Nothing {
+        s.sure = .None
+        s.ask = s.before
+        return
+    }
+    s.sure = .None
     if s.open is .Some(o) { s.title.set(o.meeting.title) }
     s.ask = ask
     s.languages = false
+    s.straight = false
     if !s.speech.shelf.model.is_empty() { s.family = family_of(s.speech.shelf.model) }
     s.writer.page = .Overview
     s.cast.voice = ""
     if ask is .Lines { s.cast.name.set("") }
-    s.desk.model = if ask is .Again { s.second_model() } else { s.speech.shelf.model.clone() }
+    s.desk.model = if ask is .Again || ask is .Trim { s.second_model() } else { s.speech.shelf.model.clone() }
     if ask is .Recordings { meetily.record.Recording.order(.Devices) }
+    if ask is .Speakers { s.cast.ready = s.ready_finders() }
+    if ask is .Trim { measure(mut s) }
 }
+
+/// Finds out whether the sound goes to Bluetooth speakers now. A recording does that by itself.
+priv fn look_at_output(mut s: State) needs { meetily.record.Recording } {
+    if s.recording() || s.open.is_none() { return }
+    meetily.record.Recording.order(.Devices)
+    s.peek = 10
+}
+
+/// The Bluetooth speakers to warn the user about, or nothing.
+pub fn State.bluetooth(s: State) -> str { if s.live.bluetooth_output == s.warned { "" } else { s.live.bluetooth_output.clone() } }
 
 priv fn refresh(mut s: State) needs { sql.Db } fails { sql.Error } {
     if std.text.trim(s.search.value).is_empty() {
@@ -341,6 +444,7 @@ priv fn open(mut s: State, id: str) needs { sql.Db, std.sys.Clock } fails { sql.
             let markdown = meetily.store.summary(id)? ?? ""
             s.open = .Some(Open {
                 earlier: meetily.store.earlier_transcript(id)?.is_some()
+                by: written_by(id)?
                 meeting: hit.meeting.clone()
                 when: day(hit.meeting.created_at)
                 lines: move lines

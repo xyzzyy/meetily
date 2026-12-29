@@ -1,8 +1,8 @@
 /// Who speaks when in a finished recording, as the shipped app finds it on a Mac. Its speaker
 /// program, which runs FluidAudio's offline diarizer, gives the turns. Every word then goes to the
 /// turn that it overlaps most, and a line ends where the speaker changes.
-/// Port of `rebuild_windows` and `speaker_key` in `diarization/finalize.rs`, and of
-/// `group_words_with_separator` in `audio/enhancement.rs`.
+/// Port of `drop_microphone_echo`, `rebuild_windows` and `speaker_key` in `diarization/finalize.rs`, and
+/// of `group_words_with_separator` in `audio/enhancement.rs`.
 namespace meetily.files
 
 /// A stretch in which the same people speak, in seconds. `speaker` is empty when several speak.
@@ -27,30 +27,97 @@ pub fn speaker_program() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process
 
 priv const PROGRAM: str = "meetily-diarization"
 
+/// The models that the speaker program can use after a recording: its name for them, and ours.
+/// The first is the one that is used unless another is chosen.
+pub const SPEAKER_MODELS: [(str, str, str); 4] = [
+    ("wespeaker", "WeSpeaker + Meetily preset", "Use WeSpeaker CAM++ live and Community-1 with Meetily’s clustering settings after recording.")
+    ("nemotronInt8", "Nemotron 3 INT8", "Post-call analysis with 99 MB of model files. Supports up to eight speakers.")
+    ("nemotronFp16", "Nemotron 3 FP16", "Post-call analysis with 193 MB of model files. Supports up to eight speakers.")
+    ("pyannote", "Pyannote Community-1", "Use the same files as the Meetily preset with Pyannote’s default clustering settings.")
+]
+
+/// Where the speaker program keeps its models, beside the model that makes voice prints.
+pub fn speaker_models_root(voices: meetily.local.Library) -> str { std.path.join(voices.root, "fluid") }
+
+/// A name from `SPEAKER_MODELS`, also for one that isn't there.
+priv fn known_model(model: str) -> str { if SPEAKER_MODELS.any({ m => m.0 == model }) { model.clone() } else { SPEAKER_MODELS[0].0.clone() } }
+
+/// Our name for a model.
+priv fn model_name(model: str) -> str {
+    for m in SPEAKER_MODELS { if m.0 == model { return m.1.clone() } }
+    model.clone()
+}
+
+/// The folder that the program gets for a model. The two clustering presets share their files. Each
+/// Nemotron has a folder of its own, so that an interrupted download can't harm the other one.
+priv fn model_folder(root: str, model: str) -> str {
+    match model { "nemotronInt8" => std.path.join(root, "int8"), "nemotronFp16" => std.path.join(root, "fp16"), _ => root.clone() }
+}
+
+/// An empty file that says that a model is complete.
+priv fn ready_mark(root: str, model: str) -> str { std.path.join(root, ".ready-$model") }
+
+priv fn mark_ready(root: str, model: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(root)
+    let _ = try std.sys.Fs.write_atomic(ready_mark(root, model), "")
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)) is .Ok(true) }
+
+/// Whether all files of a model are there. Port of `offline_models_present` in `diarization/finalize.rs`.
+priv fn complete(root: str, model: str) -> bool needs { std.sys.Fs } {
+    let nemotron = model.starts_with("nemotron")
+    let folder = std.path.join(model_folder(root, model), if nemotron { "nemotron-3-diarization" } else { "speaker-diarization" })
+    let files: Vec<str> = if !nemotron { ["plda-parameters.json"] } else if model == "nemotronInt8" { [".fluidaudio-nemotron3-weights", "learnable_sil_emb.bin", "pre_encode_proj_t.bin"] } else { [".fluidaudio-nemotron3-weights", "learnable_sil_emb.bin"] }
+    let bundles: Vec<str> = if !nemotron { ["Embedding", "FBank", "PldaRho", "Segmentation"] } else if model == "nemotronInt8" { ["split/Nemotron3Diarizer_c128_split_w8a8"] } else { ["monolithic/v2/Nemotron3Diarizer_fast128"] }
+    for b in bundles {
+        files.push("$b.mlmodelc/coremldata.bin")
+        files.push("$b.mlmodelc/weights/weight.bin")
+    }
+    for f in files { if !there(std.path.join(folder, f)) { return false } }
+    true
+}
+
+/// The models that need no download any more. It only looks at files, so a window may ask often.
+pub fn speaker_models_installed(models_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for m in SPEAKER_MODELS {
+        // What is ready for one preset is ready for the other.
+        let shared = !m.0.starts_with("nemotron") && (there(ready_mark(models_root, "wespeaker")) || there(ready_mark(models_root, "pyannote")))
+        if shared || there(ready_mark(models_root, m.0)) || complete(models_root, m.0) { out.push(m.0.clone()) }
+    }
+    out
+}
+
+/// Downloads a model from `SPEAKER_MODELS`, unless it is there already, and checks that it loads.
+pub fn prepare_speaker_model(program: str, models_root: str, model: str, wanted: || -> bool) needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Problem, meetily.local.Cancelled } {
+    if program.is_empty() { fail meetily.local.Problem { why: "Speaker models for finished recordings need an Apple Silicon Mac with macOS 14.4 or later." } }
+    if !SPEAKER_MODELS.any({ m => m.0 == model }) { fail meetily.local.Problem { why: "Meetily doesn't know the speaker model “$model”." } }
+    // If it turns out to be damaged, it isn't ready any more.
+    let _ = try std.sys.Fs.remove(ready_mark(models_root, model))
+    let request = Request { model: model.clone(), action: "prepare", meetingId: "model-preparation", modelCachePath: model_folder(models_root, model), outputPath: "", sources: [] }
+    let .Some(reply) = ask(program, request, wanted)? else { fail meetily.local.Problem { why: "The speaker program stopped before the model was ready." } }
+    if !reply.ok { fail meetily.local.Problem { why: "Couldn't get the speaker model ready: ${reply.error ?? "unknown error"}" } }
+    mark_ready(models_root, model)
+}
+
 @derive(std.Json)
-priv struct Request { model: str, action: str, meetingId: str, modelCachePath: str, outputPath: str, sources: Vec<Source> }
-@derive(std.Json)
-priv struct Source { kind: str, path: str }
+priv struct Request { model: str, action: str, meetingId: str, modelCachePath: str, outputPath: str = "", sources: Vec<Source> }
+/// Sound to find turns in. `kind` is "microphone", "system" or "mixed".
+@derive(std.Json, Eq)
+pub struct Source { pub kind: str, pub path: str }
 @derive(std.Json)
 priv struct Reply { ok: bool, intervals: Vec<Interval>, error: Option<str> = .None }
 @derive(std.Json)
-priv struct Interval { speakerId: str, start: f64, end: f64 }
+priv struct Interval { speakerId: str, source: str = MIXED, start: f64, end: f64 }
 
-/// The turns in the sound at `audio`, in order. Nothing when the program isn't there, fails or hears
-/// nobody, so that the transcript gets its speakers in the usual way. `models` is where the program
-/// keeps its models, which it downloads the first time.
-pub fn turns_in(program: str, models: str, audio: str, wanted: || -> bool) -> Vec<Window> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { meetily.local.Cancelled } {
-    if program.is_empty() { return [] }
-    // The program reads files with macOS, which doesn't know Ogg, WebM, Matroska or WMA. So FFmpeg
-    // reads all of them for it, as it does for the transcript.
-    let folder = try { std.path.join(std.sys.temp_dir(), "meetily-sound-${std.Uuid.v4()?}") } catch { _ => return [] }
-    if !((try std.sys.Fs.create_dir_mode(folder, 0o700)) is .Ok(_)) { return [] }
-    defer { let _ = try std.sys.Fs.remove_tree(folder) }
-    let sound = std.path.join(folder, "sound.wav")
-    if !decode(audio, sound, wanted)? { return [] }
-    let reply = std.path.join(folder, "reply.json")
-    ask_for_turns(program, models, sound, reply, wanted)?
-}
+pub const MICROPHONE: str = "microphone"
+pub const SYSTEM: str = "system"
+pub const MIXED: str = "mixed"
+
+/// Someone speaks on one source, from `start` to `end` in seconds.
+@derive(Eq)
+pub struct TurnInterval { pub source: str, pub speaker: str, pub start: f64, end: f64 }
 
 /// Writes the sound of a file to `wav`, as one channel at 16 kHz. Returns whether that worked.
 fn decode(audio: str, wav: str, wanted: || -> bool) -> bool needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Cancelled } {
@@ -71,13 +138,13 @@ fn decode(audio: str, wav: str, wanted: || -> bool) -> bool needs { std.sys.Fs, 
     (try ffmpeg.close()) is .Ok(done) && done.status is .Code { code: 0 }
 }
 
-priv fn ask_for_turns(program: str, models: str, audio: str, reply: str, wanted: || -> bool) -> Vec<Window> needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Cancelled } {
-    let request = std.json.encode(Request { model: "wespeaker", action: "process", meetingId: "meetily", modelCachePath: models.clone(), outputPath: reply.clone(), sources: [Source { kind: "mixed", path: audio.clone() }] })
+/// Sends the program a request and waits for the answer. Nothing when it doesn't start or gives none.
+priv fn ask(program: str, request: Request, wanted: || -> bool) -> Option<Reply> needs { std.sys.Fs, std.sys.Process } fails { meetily.local.Cancelled } {
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
-    let child = try { std.sys.spawn_io(std.sys.argv_command([program.clone()]), options)? } catch { _ => return [] }
-    if !((try child.write_all(request)) is .Ok(_)) {
+    let child = try { std.sys.spawn_io(std.sys.argv_command([program.clone()]), options)? } catch { _ => return .None }
+    if !((try child.write_all(std.json.encode(request))) is .Ok(_)) {
         child.abort()
-        return []
+        return .None
     }
     child.close_stdin()
     let out = std.bytes.Bytes.new()
@@ -92,13 +159,33 @@ priv fn ask_for_turns(program: str, models: str, audio: str, reply: str, wanted:
     // What is left after the program ended.
     while (try { child.read_stdout_within(mut out, WAIT_NS)? } catch { _ => 0 }) > 0 {}
     let ended = try { child.close()? }
-    if !(ended is .Ok(done) && done.status is .Code { code: 0 }) { return [] }
+    let well = ended is .Ok(done) && done.status is .Code { code: 0 }
     // Prefer the clean file written to `outputPath` so library logs on stdout can never interfere.
-    let written: Option<str> = try std.sys.Fs.read_text(reply)
-    if written is .Some(text) {
-        if (try std.json.decode<Reply>(text.trim())) is .Ok(parsed) { return windows(turns_from(parsed)) }
+    if !request.outputPath.is_empty() {
+        let written: Option<str> = try std.sys.Fs.read_text(request.outputPath)
+        if written is .Some(text) {
+            if (try std.json.decode<Reply>(text.trim())) is .Ok(reply) {
+                return if reply.ok && !well { .None } else { .Some(move reply) }
+            }
+        }
     }
-    windows(turns_of(std.sys.decode_utf8_lossy(out.into_vec())))
+    let .Some(reply) = reply_of(std.sys.decode_utf8_lossy(out.into_vec())) else { return .None }
+    if reply.ok && !well { return .None }
+    .Some(move reply)
+}
+
+/// Scans from the end for the last line that decodes as a reply, because the libraries in the program
+/// may write messages of their own before or after it.
+priv fn reply_of(said: str) -> Option<Reply> {
+    let lines = said.split("\n")
+    let i = lines.len()
+    while i > 0 {
+        i = i - 1
+        let line = lines[i].trim()
+        if !line.starts_with("{") { continue }
+        if (try std.json.decode<Reply>(line)) is .Ok(reply) { return .Some(move reply) }
+    }
+    .None
 }
 
 /// The turns in one decoded reply from the speaker program.
@@ -108,19 +195,124 @@ priv fn turns_from(reply: Reply) -> Vec<(str, f64, f64)> {
     turns
 }
 
-/// The turns in what the program says: a speaker, a start and an end. Scans from the end for the
-/// last line that decodes as a reply, because the libraries in the program may write messages of
-/// their own before or after it.
+/// The turns in what the program says: a speaker, a start and an end.
 fn turns_of(said: str) -> Vec<(str, f64, f64)> {
-    let lines = said.split("\n")
-    let i = lines.len()
-    while i > 0 {
-        i = i - 1
-        let line = lines[i].trim()
-        if !line.starts_with("{") { continue }
-        if (try std.json.decode<Reply>(line)) is .Ok(reply) { return turns_from(reply) }
+    if reply_of(said) is .Some(reply) { turns_from(reply) } else { [] }
+}
+
+/// The turns in `sources`, as the program gives them. Nothing when the program isn't there, fails or
+/// hears nobody, so that the transcript gets its speakers in the usual way. `models` is where the
+/// program keeps its models, which it downloads the first time.
+pub fn intervals_in(program: str, models: str, sources: Vec<Source>, speaker_model: str, wanted: || -> bool) -> Vec<TurnInterval> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { meetily.local.Cancelled } {
+    if program.is_empty() || sources.is_empty() { return [] }
+    // The program reads files with macOS, which doesn't know Ogg, WebM, Matroska or WMA. So FFmpeg
+    // reads all of them for it, as it does for the transcript.
+    let folder = try { std.path.join(std.sys.temp_dir(), "meetily-sound-${std.Uuid.v4()?}") } catch { _ => return [] }
+    if !((try std.sys.Fs.create_dir_mode(folder, 0o700)) is .Ok(_)) { return [] }
+    defer { let _ = try std.sys.Fs.remove_tree(folder) }
+    let decoded: Vec<Source> = []
+    for s in sources {
+        let name = if sources.len() == 1 { "sound.wav" } else { "${s.kind}.wav" }
+        let sound = std.path.join(folder, name)
+        if !decode(s.path, sound, wanted)? { return [] }
+        decoded.push(Source { kind: s.kind.clone(), path: move sound })
     }
-    []
+    let reply_path = std.path.join(folder, "reply.json")
+    let model = known_model(speaker_model)
+    let request = Request { model: model.clone(), action: "process", meetingId: "meetily", modelCachePath: model_folder(models, model), outputPath: reply_path, sources: decoded }
+    let .Some(reply) = ask(program, request, wanted)? else { return [] }
+    if !reply.ok { return [] }
+    mark_ready(models, model)
+    let turns: Vec<TurnInterval> = []
+    for i in reply.intervals { turns.push(TurnInterval { source: i.source.clone(), speaker: i.speakerId.clone(), start: i.start, end: i.end }) }
+    turns
+}
+
+/// Who speaks when in one file, in order.
+pub fn turns_in(program: str, models: str, audio: str, wanted: || -> bool, speaker_model: str = "wespeaker") -> Vec<Window> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { meetily.local.Cancelled } {
+    windows(as_turns(intervals_in(program, models, [Source { kind: MIXED, path: audio.clone() }], speaker_model, wanted)?))
+}
+
+/// Who speaks when in a recording whose whole sound is `audio`, in order. If the microphone and the
+/// system have files of their own, those are heard one by one, without what the microphone only picked
+/// up from the loudspeakers.
+pub fn turns_for_folder(program: str, models: str, folder: str, audio: str, speaker_model: str, wanted: || -> bool) -> Vec<Window> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { meetily.local.Cancelled } {
+    if program.is_empty() { return [] }
+    windows(as_turns(filter_mic_echo(intervals_in(program, models, sources_of(folder, audio), speaker_model, wanted)?)))
+}
+
+/// How much longer or shorter than the recording its sources may be, in seconds. AAC pads its sound.
+priv const APART: f64 = 0.1
+
+/// The sound to work with: both sources of a recording, or `audio` when one is missing or they aren't
+/// as long as `audio`, which means that they belong to another version of it.
+pub fn sources_of(folder: str, audio: str) -> Vec<Source> needs { std.sys.Fs, std.sys.Process } {
+    let whole: Vec<Source> = [Source { kind: MIXED, path: audio.clone() }]
+    let (microphone, system) = meetily.record.source_stems(folder)
+    let .Some(mic) = microphone else { return whole }
+    let .Some(sys) = system else { return whole }
+    let seconds = (try length(audio)).ok() ?? 0.0
+    if seconds <= 0.0 { return whole }
+    for stem in [mic.clone(), sys.clone()] { if std.f64.abs(((try length(stem)).ok() ?? 0.0) - seconds) > APART { return whole } }
+    [Source { kind: MICROPHONE, path: mic.clone() }, Source { kind: SYSTEM, path: sys.clone() }]
+}
+
+priv fn as_turns(intervals: Vec<TurnInterval>) -> Vec<(str, f64, f64)> { intervals.map({ i => (i.speaker.clone(), i.start, i.end) }) }
+
+priv fn TurnInterval.valid(i: TurnInterval) -> bool { std.f64.is_finite(i.start) && std.f64.is_finite(i.end) && i.end > i.start }
+
+/// A voice on the microphone is an echo when at least this much of it is while the system plays speech.
+priv const ECHO: f64 = 0.8
+
+/// Port of `drop_microphone_echo`: loudspeakers play the other side of a call into the microphone, which
+/// then has a voice that talks almost only while the system does, and every remote turn looks like two
+/// people. What such a voice says meanwhile goes away, since the system has it too. The rest stays.
+pub fn filter_mic_echo(intervals: Vec<TurnInterval>) -> Vec<TurnInterval> {
+    let played: Vec<(f64, f64)> = []
+    for i in intervals { if i.source == SYSTEM && i.valid() { played.push((i.start, i.end)) } }
+    played.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    // Each voice on the microphone, how long it talks, and how much of that is on its own.
+    let voices: Vec<(str, f64, f64)> = []
+    for i in intervals {
+        if i.source != MICROPHONE || !i.valid() { continue }
+        let alone = 0.0
+        for p in outside(i.start, i.end, played) { alone = alone + (p.1 - p.0) }
+        if voices.find_index({ v => v.0 == i.speaker }) is .Some(k) {
+            voices[k].1 = voices[k].1 + (i.end - i.start)
+            voices[k].2 = voices[k].2 + alone
+        } else { voices.push((i.speaker.clone(), i.end - i.start, alone)) }
+    }
+    let out: Vec<TurnInterval> = []
+    for i in intervals {
+        let echo = i.source == MICROPHONE && voices.any({ v => v.0 == i.speaker && (v.1 - v.2) / v.1 >= ECHO })
+        if !echo { out.push(i.clone()); continue }
+        if !i.valid() { continue }
+        for p in outside(i.start, i.end, played) { out.push(TurnInterval { start: p.0, end: p.1, ..i.clone() }) }
+    }
+    out
+}
+
+/// What of a stretch of time is in none of `taken`, which are in order of their starts.
+priv fn outside(start: f64, end: f64, taken: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let at = start
+    for t in taken {
+        if t.1 <= at || t.0 >= end { continue }
+        if t.0 > at { out.push((at, t.0)) }
+        at = std.f64.max(at, t.1)
+    }
+    if at < end { out.push((at, end)) }
+    out
+}
+
+/// When someone speaks between `start` and `end`, in seconds from `start`.
+priv fn turns_within(turns: Vec<TurnInterval>, start: f64, end: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for t in turns {
+        let (from, to) = (std.f64.max(t.start, start), std.f64.min(t.end, end))
+        if to > from { out.push((from - start, to - start)) }
+    }
+    out
 }
 
 /// How long to wait for the program before asking whether it is still wanted.

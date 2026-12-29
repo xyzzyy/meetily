@@ -13,6 +13,10 @@ pub shareable extern service Capture {
     priv fn record(handle: u64, source: [u8], channels: u32, chosen: i32) -> i32 = "meetily_sound_record";
     priv fn read(handle: u64, mut out: [f32], mut start_ns: u64, mut first_frame: u64) -> i64 = "meetily_sound_read";
     priv fn refused(handle: u64, system: i32) -> i32 = "meetily_sound_refused";
+    priv fn bluetooth(handle: u64, source: [u8]) -> i32 = "meetily_sound_bluetooth";
+    priv fn mic_permission() -> i32 = "meetily_sound_mic_permission";
+    priv fn request_mic_permission() -> i32 = "meetily_sound_request_mic_permission";
+    priv fn system_audio_permission() -> i32 = "meetily_sound_system_audio_permission";
 }
 
 pub const SAMPLE_RATE: u32 = 48000
@@ -74,6 +78,49 @@ pub fn Server.wanted(s: Server, source: meetily.audio.Source, chosen: str) -> Op
     if !chosen.is_empty() { for d in s.devices(source)? { if d.name == chosen { return .Some(d.clone()) } } }
     s.default_device(source)?
 }
+
+/// The speakers or headphones that sound plays on now. `name` is what people call them.
+@derive(Eq)
+pub struct OutputInfo { pub name: str = "", pub is_bluetooth: bool = false }
+
+/// What plays sound now, or nothing when that can't be found out.
+/// Port of `get_active_audio_output` in `audio/playback_monitor.rs`.
+pub fn Server.active_output(s: Server) -> OutputInfo needs { Capture } {
+    let .Ok(.Some(device)) = (try s.default_device(.System)) else { return OutputInfo {} }
+    // How the device is connected decides. The name does only when the system doesn't say.
+    let connected = Capture.bluetooth(s.handle, device.name)
+    let is_bluetooth = if connected >= 0 { connected > 0 } else { named_bluetooth(device.label, BLUETOOTH_WORDS) || named_bluetooth(device.label, own_words()) }
+    OutputInfo { name: device.label.clone(), is_bluetooth }
+}
+
+/// What the Rust app looks for in names: everywhere, and on each system.
+priv const BLUETOOTH_WORDS: [str; 4] = ["airpods", "bluetooth", "wireless", "wh-"]
+priv const MAC_WORDS: [str; 5] = ["beats", "bose", "jabra", "jbl", "anker"]
+priv const WINDOWS_WORDS: [str; 2] = ["bt ", "headset"]
+priv const LINUX_WORDS: [str; 2] = ["bluez", "a2dp"]
+
+priv fn own_words() -> Vec<str> {
+    let words: Vec<str> = []
+    if std.os.macos() { for w in MAC_WORDS { words.push(w.clone()) } } else if std.os.windows() { for w in WINDOWS_WORDS { words.push(w.clone()) } } else { for w in LINUX_WORDS { words.push(w.clone()) } }
+    words
+}
+
+priv fn named_bluetooth(name: str, words: [str]) -> bool {
+    let small = std.text.ascii_lower_str(name)
+    words.any({ w => small.contains(w) })
+}
+
+/// Whether the app may record the microphone: 1 when it may, 0 when nobody has been asked yet, and -1
+/// when it may not. Only macOS asks.
+pub fn mic_permission() -> i32 needs { Capture } { Capture.mic_permission() }
+
+/// Lets macOS ask for the microphone, unless that was decided before, and waits for the answer. Don't
+/// call it on the window's thread, which would stand still meanwhile. Returns whether the app may record.
+pub fn request_mic_permission() -> bool needs { Capture } { Capture.request_mic_permission() != 0 }
+
+/// Whether system audio can be recorded at all. On macOS that needs 14.2 or later. When people have refused
+/// it, macOS doesn't say so but records silence, and it asks them when the first recording starts.
+pub fn system_audio_permission() -> bool needs { Capture } { Capture.system_audio_permission() != 0 }
 
 priv fn c_text(bytes: [u8]) -> str {
     let end: u64 = 0

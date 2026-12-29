@@ -1,11 +1,16 @@
 /* The desktop over D-Host, for `desktop.blood`: an icon in the tray (StatusNotifierItem) with a menu
  * (com.canonical.dbusmenu), notifications, and whether the user prefers dark windows. One thread
  * uses a connection, and nothing waits for an answer once it is open. */
+#define _GNU_SOURCE /* for pipe2 */
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <systemd/sd-bus.h>
 #include <unistd.h>
 
@@ -480,3 +485,71 @@ uint64_t meetily_desktop_bind(uint64_t handle, const uint8_t *name, size_t size)
 }
 
 void meetily_desktop_stay(uint64_t handle) { (void)handle; }
+
+/* Only macOS has these settings. */
+int32_t meetily_desktop_privacy(const uint8_t *pane, size_t size) {
+    (void)pane, (void)size;
+    return 0;
+}
+
+/* Prints the folder that the user picks. `$1` is the title. */
+static const char chooser[] =
+    "if command -v kdialog >/dev/null && { [ \"$XDG_CURRENT_DESKTOP\" = KDE ] || ! command -v zenity >/dev/null; }; then\n"
+    "    exec kdialog --title \"$1\" --getexistingdirectory \"$HOME\"\n"
+    "fi\n"
+    "command -v zenity >/dev/null || exit 127\n"
+    "exec zenity --file-selection --directory --title=\"$1\"\n";
+
+static _Atomic pid_t folder_child;
+static _Atomic int folder_closing;
+
+/* Lets the user pick a folder. Writes its path into `out` and returns how long it is, 0 when they
+ * change their mind, or -1 when it doesn't work. */
+int64_t meetily_desktop_folder(const uint8_t *title, size_t title_size, uint8_t *out, size_t room) {
+    if (atomic_load(&folder_closing)) return 0;
+    char caption[256];
+    size_t length = title_size < sizeof caption ? title_size : sizeof caption - 1;
+    memcpy(caption, title, length);
+    caption[length] = 0;
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC) != 0) return -1;
+    pid_t child = fork();
+    if (child == 0) {
+        setpgid(0, 0);
+        dup2(ends[1], STDOUT_FILENO);
+        execl("/bin/sh", "sh", "-c", chooser, "sh", caption, (char *)NULL);
+        _exit(127);
+    }
+    close(ends[1]);
+    if (child > 0) {
+        atomic_store(&folder_child, child);
+        if (atomic_load(&folder_closing)) kill(-child, SIGTERM);
+    }
+    size_t size = 0;
+    ssize_t got = child < 0 ? 0 : 1;
+    while (got != 0 && size < room) {
+        got = read(ends[0], out + size, room - size);
+        if (got > 0) size += (size_t)got;
+        else if (got < 0 && errno != EINTR) break;
+    }
+    close(ends[0]);
+    int status = 0;
+    if (child < 0) return -1;
+    while (waitpid(child, &status, 0) < 0)
+        if (errno != EINTR) {
+            atomic_store(&folder_child, 0);
+            return -1;
+        }
+    atomic_store(&folder_child, 0);
+    if (atomic_load(&folder_closing)) return 0;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) > 1 || size == room) return -1;
+    if (WEXITSTATUS(status) == 1) return 0;
+    if (size > 0 && out[size - 1] == '\n') size--;
+    return (int64_t)size;
+}
+
+void meetily_desktop_dismiss_folder(void) {
+    atomic_store(&folder_closing, 1);
+    pid_t child = atomic_load(&folder_child);
+    if (child > 0) kill(-child, SIGTERM);
+}

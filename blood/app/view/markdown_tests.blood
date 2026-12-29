@@ -14,7 +14,7 @@ test "a table keeps its cells, and short rows are padded" {
     let got = read_markdown("| A | B |\n|---|---|\n| **x** | y\\|z |\n| only |\n")
     assert got == [
         .Row { cells: [Said { text: "A" }, Said { text: "B" }], head: true }
-        .Row { cells: [Said { text: "x" }, Said { text: "y|z" }], head: false }
+        .Row { cells: [Said { text: "x", marks: [Mark { from: 0, to: 1, look: .Bold }] }, Said { text: "y|z" }], head: false }
         .Row { cells: [Said { text: "only" }, Said { text: "" }], head: false }
     ]
 }
@@ -29,8 +29,8 @@ test "a paragraph in bold is the name of a section" {
         .Heading { level: 3, text: "Key Decisions" }
         .Para { text: Said { text: "First second" } }
         .Heading { level: 3, text: "All" }
-        .Para { text: Said { text: "One and two" } }
-        .Item { depth: 0, mark: "•", text: Said { text: "x" } }
+        .Para { text: Said { text: "One and two", marks: [Mark { from: 0, to: 3, look: .Bold }, Mark { from: 8, to: 11, look: .Bold }] } }
+        .Item { depth: 0, mark: "•", text: Said { text: "x", marks: [Mark { from: 0, to: 1, look: .Bold }] } }
     ]
 }
 
@@ -39,4 +39,61 @@ test "times in a report are taken out of the words" {
     assert said("Costs went up. [01:02 - 01:09], [02:00]") == Said { text: "Costs went up.", times: [Time { label: "01:02 - 01:09", at: 62 }, Time { label: "02:00", at: 120 }] }
     for words in ["[x] a [1] b [1:2] c [12:05", "[12345:00]", "é [", "[12:05-x]", "a, b"] { assert said(words) == Said { text: words.clone() } }
     assert read_markdown("- Ann sends it [00:07]") == [.Item { depth: 0, mark: "•", text: Said { text: "Ann sends it", times: [Time { label: "00:07", at: 7 }] } }]
+}
+
+fn only(markdown: str) -> Said {
+    match read_markdown(markdown)[0] {
+        .Para { text } | .Item { text, .. } => text.clone()
+        _ => Said { text: "" }
+    }
+}
+
+test "words keep how they look, wherever they are" {
+    assert only("A **bold** and *slanted* `x = 1` [page](https://a.b/c)") == Said { text: "A bold and slanted x = 1 page", marks: [
+        Mark { from: 2, to: 6, look: .Bold }, Mark { from: 11, to: 18, look: .Italic }, Mark { from: 19, to: 24, look: .Code }
+        Mark { from: 25, to: 29, look: .Link, address: "https://a.b/c" }
+    ] }
+    // One in another, and one that times are taken out of.
+    assert only("***both*** ~~gone~~") == Said { text: "both gone", marks: [Mark { from: 0, to: 4, look: .Bold }, Mark { from: 0, to: 4, look: .Italic }] }
+    assert only("- **Ann [00:07]** sends *it* [00:09]") == Said { text: "Ann sends it", times: [Time { label: "00:07", at: 7 }, Time { label: "00:09", at: 9 }], marks: [Mark { from: 0, to: 3, look: .Bold }, Mark { from: 10, to: 12, look: .Italic }] }
+    assert only("**[00:07]** then `é`") == Said { text: "then é", times: [Time { label: "00:07", at: 7 }], marks: [Mark { from: 5, to: 7, look: .Code }] }
+    let table = read_markdown("| `A` | B |\n|---|---|\n| [x](http://a.b) | *y* |\n")
+    assert table == [
+        .Row { cells: [Said { text: "A", marks: [Mark { from: 0, to: 1, look: .Code }] }, Said { text: "B" }], head: true }
+        .Row { cells: [Said { text: "x", marks: [Mark { from: 0, to: 1, look: .Link, address: "http://a.b" }] }, Said { text: "y", marks: [Mark { from: 0, to: 1, look: .Italic }] }], head: false }
+    ]
+}
+
+test "only pages on the web are links" {
+    assert only("See https://a.b/c?d=1 or www.a.b") == Said { text: "See https://a.b/c?d=1 or www.a.b", marks: [Mark { from: 4, to: 21, look: .Link, address: "https://a.b/c?d=1" }, Mark { from: 25, to: 32, look: .Link, address: "http://www.a.b" }] }
+    for link in ["javascript:alert(1)", "file:///C:/Windows/system32/calc.exe", "mailto:a@b.c", "/etc/passwd", "ms-settings:privacy", "https:///x"] { assert only("[words]($link)") == Said { text: "words" } }
+    assert web_address("HTTPS://a.b") == .Some("HTTPS://a.b") && web_address("https://a.b/é") == .Some("https://a.b/é")
+    for bad in ["", "https://", "http://?x", "https://a.b/\" /select,C:\\", "https://a.b/ c", "https://a.b\n", "https://a.b/<x>", "https://a.b\\c", "ftp://a.b"] { assert web_address(bad).is_none() }
+}
+
+fn drawn(s: Said, width: f32) -> str {
+    let all = runs(s)
+    let out: Vec<str> = []
+    for line in (flow(s.text, all, width, 4.0) { words, _ => words.len().to_f32() * 10.0 }) {
+        let parts: Vec<str> = []
+        for p in line { parts.push(s.text[p.from..p.to].clone()) }
+        out.push(std.text.join(parts, "|"))
+    }
+    std.text.join(out, " / ")
+}
+
+test "lines break between words, and stretches that look alike stay together" {
+    let s = only("one **two three** four")
+    assert runs(s).len() == 3 && runs(s)[1] == Run { from: 4, to: 13, bold: true }
+    assert drawn(s, 1000.0) == "one|two three|four" && drawn(s, 90.0) == "one|two / three / four"
+    // A word that is partly bold stays in one piece, and one that is too long doesn't.
+    assert drawn(only("a **un**expected"), 110.0) == "a / un|expected" && drawn(only("**abcdefgh** i"), 30.0) == "abc / def / gh / i"
+    // Code needs a little more room.
+    assert drawn(only("ab `cd` e"), 50.0) == "ab / cd|e" && drawn(only("ab `cd` e"), 54.0) == "ab|cd / e"
+    assert drawn(only("*a*  \nb"), 100.0) == "a / b"
+    // Languages without spaces, including a mark ending on a comma popped before a second time.
+    assert drawn(only("**会議**です。次"), 100.0) == "会議|で / す。次"
+    let cjk = only("[00:01] **要点,** [00:02]次")
+    assert cjk == Said { text: "要点次", times: [Time { label: "00:01", at: 1 }, Time { label: "00:02", at: 2 }], marks: [Mark { from: 0, to: 6, look: .Bold }] }
+    assert drawn(cjk, 100.0) == "要点|次"
 }
