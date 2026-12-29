@@ -468,7 +468,7 @@ impl WhisperEngine {
                     .map(|token| token.p);
                 transcript.push(&text, probabilities);
             }
-            let (text, confidence) = transcript.finish(duration_seconds);
+            let (text, confidence) = transcript.finish();
             Ok((text, confidence, is_partial))
         })
         .await

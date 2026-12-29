@@ -24,15 +24,11 @@ impl Transcript {
         }
     }
 
-    pub(super) fn finish(mut self, seconds: f64) -> (String, f32) {
-        // Use the whole audio duration as a conservative bound. Whisper can
-        // split a loop across segments and token timestamps are disabled.
-        if let Some(end) = loop_prefix(&self.text, seconds) {
-            self.text.truncate(end);
-        }
+    pub(super) fn finish(self) -> (String, f32) {
         // Mean decoder probability, not a calibrated probability of speech.
         let confidence = (self.probability_sum / self.tokens.max(1) as f64) as f32;
-        (self.text, confidence)
+        // Whisper can split a loop across segments, so check the joined text.
+        (shorten_loops(&self.text), confidence)
     }
 }
 
@@ -66,37 +62,66 @@ fn annotations_only(mut text: &str) -> bool {
     true
 }
 
-// Only shorten an exact loop covering the entire output. Require both four
-// copies and an implausible rate (>10 whitespace-delimited words per second).
+// A decoder loop repeats the same few words many times in a row, at any speed
+// and with other text around it. People repeat themselves too, so shorten a run
+// only at eight copies, a limit chosen from loops in real recordings.
 // Keep one copy in case the decoder started looping after real speech.
-fn loop_prefix(text: &str, seconds: f64) -> Option<usize> {
-    let count = text.split_whitespace().count();
-    if count < 4 || count as f64 <= seconds * 10.0 {
-        return None;
+const LOOP_COPIES: usize = 8;
+const LOOP_WORDS: usize = 5;
+
+fn shorten_loops(text: &str) -> String {
+    let words = words(text);
+    let mut result = String::with_capacity(text.len());
+    let (mut copied, mut i) = (0, 0);
+    while i < words.len() {
+        let run = (1..=LOOP_WORDS).find_map(|width| {
+            let same = words[i..]
+                .iter()
+                .zip(words.get(i + width..)?)
+                .take_while(|(a, b)| a.0 == b.0)
+                .count();
+            let copies = same / width + 1;
+            (copies >= LOOP_COPIES).then_some((width, copies))
+        });
+        let Some((width, copies)) = run else {
+            i += 1;
+            continue;
+        };
+        // Cut between the last words of the first and final copies, so that the
+        // punctuation after the run stays.
+        result.push_str(&text[copied..words[i + width - 1].1]);
+        i += width * copies;
+        copied = words[i - 1].1;
     }
-    let words: Vec<_> = text.split_whitespace().collect();
-    for width in 1..=5.min(count / 4) {
-        if count % width == 0 && words[width..] == words[..count - width] {
-            let mut end = 0;
-            for word in &words[..width] {
-                end += text[end..].len() - text[end..].trim_start().len() + word.len();
-            }
-            return Some(end);
+    result.push_str(&text[copied..]);
+    result
+}
+
+/// Each word without case and punctuation, with the byte offset of its end.
+fn words(text: &str) -> Vec<(String, usize)> {
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '\'' | '’');
+    let mut words = Vec::new();
+    let mut end = 0;
+    for part in text.split_inclusive(|c| !in_word(c)) {
+        let word = part.trim_end_matches(|c| !in_word(c));
+        if !word.is_empty() {
+            words.push((word.to_lowercase(), end + word.len()));
         }
+        end += part.len();
     }
-    None
+    words
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn render(segments: &[&str], seconds: f64) -> String {
+    fn render(segments: &[&str]) -> String {
         let mut result = Transcript::default();
         for text in segments {
             result.push(text, std::iter::empty());
         }
-        result.finish(seconds).0
+        result.finish().0
     }
 
     #[test]
@@ -129,60 +154,79 @@ mod tests {
             "[laughter)",
             "(inaudible)",
         ] {
-            assert_eq!(render(&[text], 5.0), text);
+            assert_eq!(render(&[text]), text);
         }
     }
 
     #[test]
     fn drops_only_complete_annotation_segments() {
         assert_eq!(
-            render(
-                &[" We agreed. ", "[Applause]", "(MUSIC)", " Next slide. "],
-                3.0
-            ),
+            render(&[" We agreed. ", "[Applause]", "(MUSIC)", " Next slide. "]),
             "We agreed. Next slide."
         );
         assert_eq!(
-            render(
-                &[
-                    "[Music playing]. (laughter)",
-                    "[Laughter and applause]",
-                    " "
-                ],
-                2.0
-            ),
+            render(&[
+                "[Music playing]. (laughter)",
+                "[Laughter and applause]",
+                " "
+            ]),
             ""
         );
+        assert_eq!(render(&["We had", "had enough."]), "We had had enough.");
+    }
+
+    #[test]
+    fn shortens_loops_of_up_to_five_words_anywhere_in_the_text() {
+        for (text, expected) in [
+            ("yeah ".repeat(50), "yeah"),
+            (
+                format!("So we agreed, {}", "you ".repeat(50)),
+                "So we agreed, you",
+            ),
+            (
+                format!("{}Next item.", "Merci  beaucoup. ".repeat(24)),
+                "Merci  beaucoup. Next item.",
+            ),
+            (format!("Yes{}.", ", yes".repeat(7)), "Yes."),
+            (format!("L’été{} fini", "，l’été".repeat(8)), "L’été fini"),
+            ("நன்றி? ".repeat(24), "நன்றி?"),
+            (
+                format!(
+                    "{}{}",
+                    "no ".repeat(9),
+                    "one two three four five. ".repeat(8)
+                ),
+                "no one two three four five.",
+            ),
+        ] {
+            assert_eq!(render(&[&text]), expected);
+        }
         assert_eq!(
-            render(&["We had", "had enough."], 2.0),
-            "We had had enough."
+            render(&["go go go", "go go go", "go go", "Done."]),
+            "go Done."
         );
     }
 
     #[test]
-    fn requires_both_an_exact_loop_and_an_excessive_rate() {
-        let phrase = "Merci  beaucoup. ";
-        let repeated = phrase.repeat(12);
-        assert_eq!(render(&[&repeated], 1.0), phrase.trim());
-        assert_eq!(render(&[&repeated], 8.0), repeated.trim());
-        assert_eq!(
-            render(&[&repeated, "Done."], 1.0),
-            format!("{repeated}Done.")
-        );
-        assert_eq!(
-            render(&["go go go go", "go go go go", "go go go go"], 1.0),
-            "go"
-        );
-        assert_eq!(render(&["no no no"], 0.1), "no no no");
+    fn keeps_repeats_below_the_loop_limit() {
+        for text in [
+            "No, no, no, no.".to_string(),
+            "yeah ".repeat(7),
+            format!("Well, {}bye.", "thank you ".repeat(7)),
+            "one two three four five six. ".repeat(8),
+            "... - ".repeat(10),
+        ] {
+            assert_eq!(render(&[&text]), text.trim());
+        }
     }
 
     #[test]
     fn confidence_weights_text_tokens_and_never_gates_speech() {
-        assert_eq!(Transcript::default().finish(1.0), (String::new(), 0.0));
+        assert_eq!(Transcript::default().finish(), (String::new(), 0.0));
         let mut result = Transcript::default();
         result.push("[Music]", [1.0].into_iter());
         result.push("Yes.", [0.0, f32::NAN].into_iter());
         result.push("We agree.", [0.5, 1.0].into_iter());
-        assert_eq!(result.finish(2.0), ("Yes. We agree.".into(), 0.5));
+        assert_eq!(result.finish(), ("Yes. We agree.".into(), 0.5));
     }
 }
