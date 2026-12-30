@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 
@@ -14,11 +15,14 @@ for (const [ref, repo, status] of [
   ['staging', { id: 2 }, 1],
   ['staging', null, 1],
 ]) {
-  test(`main PR from ${ref} in repository ${repo?.id} exits with ${status}`, () => {
+  test(`main PR from ${ref} in repository ${repo?.id} exits with ${status}`, (t) => {
     const event = { repository: { id: 1 }, pull_request: { head: { ref, repo } } };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-main-source-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const eventPath = path.join(dir, 'event.json');
+    fs.writeFileSync(eventPath, JSON.stringify(event));
     const result = spawnSync('bash', ['-ec', script], {
-      env: { ...process.env, GITHUB_EVENT_PATH: '/dev/stdin' },
-      input: JSON.stringify(event),
+      env: { ...process.env, GITHUB_EVENT_PATH: eventPath },
       encoding: 'utf8',
     });
     assert.equal(result.stderr, '');
