@@ -6,10 +6,6 @@ on:
       platform:
         required: true
         type: string
-      runner:
-        required: false
-        type: string
-        default: ""
       target:
         required: true
         type: string
@@ -52,7 +48,7 @@ jobs:
   build:
     permissions:
       contents: write
-    runs-on: ${{ inputs.runner || inputs.platform }}
+    runs-on: ${{ inputs.platform }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

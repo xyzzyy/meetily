@@ -297,7 +297,7 @@ jobs:
               || github.event_name == 'workflow_dispatch'
               || (github.event_name == 'push' && github.ref == 'refs/heads/main'
                   && (needs.scope.result != 'success' || needs.scope.outputs.cargo-deps == 'true'))) }}
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -343,7 +343,7 @@ jobs:
               || github.event_name == 'workflow_dispatch'
               || (github.event_name == 'push' && github.ref == 'refs/heads/main'
                   && (needs.scope.result != 'success' || needs.scope.outputs.macos-app-cache-deps == 'true'))) }}
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

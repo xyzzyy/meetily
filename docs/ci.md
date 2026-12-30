@@ -6,7 +6,7 @@ only ignored documentation or template paths (`docs/**`, `**.md`,
 `.github/ISSUE_TEMPLATE/**`) skip the workflow.
 
 The workflow splits Ubuntu checks (`ubuntu-24.04`) from native builds and tests
-on Apple Silicon Blacksmith runners (`blacksmith-6vcpu-macos-15`):
+on pinned Apple Silicon runners (`macos-15`):
 
 - **Ubuntu checks (`ubuntu-24.04`):** `scope` classifies changed PR and push
   paths fail-open into `scope` (`docs`, `frontend`, or `all`), `rust-tests`,
@@ -24,11 +24,11 @@ on Apple Silicon Blacksmith runners (`blacksmith-6vcpu-macos-15`):
   Cargo/build dependencies, using lightweight `frontend/out` and sidecar stubs
   for `tauri_build` and a dedicated Cargo cache. The `meetily` crate is
   compiled at opt-level 0; dependencies keep release settings.
-- **Rust unit tests (macOS) (`blacksmith-6vcpu-macos-15`):** runs `--lib` for
+- **Rust unit tests (macOS) (`macos-15`):** runs `--lib` for
   pull requests into `main`, manual runs, and `main` pushes that change
   Cargo/build dependencies, using the same opt-level 0 settings and stubs on
   Apple Silicon. Rust caches are saved only from pushes.
-- **macOS app build (`blacksmith-6vcpu-macos-15`):** runs only for pull
+- **macOS app build (`macos-15`):** runs only for pull
   requests into `main` (such as `staging` into `main`), manual runs, and `main`
   pushes that change Cargo/build dependencies or native helper inputs; pull
   requests into `staging` and pushes to `staging` skip it. It restores

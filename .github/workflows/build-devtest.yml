@@ -26,7 +26,7 @@ env:
 jobs:
   build-devtest:
     name: Build ${{ matrix.platform-name }}
-    runs-on: ${{ matrix.runner || matrix.platform }}
+    runs-on: ${{ matrix.platform }}
     permissions:
       contents: write
     strategy:
@@ -34,7 +34,6 @@ jobs:
       matrix:
         include:
           - platform: macos-latest
-            runner: blacksmith-6vcpu-macos-15
             platform-name: macOS
             target: aarch64-apple-darwin
             args: --target aarch64-apple-darwin
