@@ -14,7 +14,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-build-${{ github.event.pull_request.number || github.ref }}
+  # Keep each push independent so a later push cannot replace a pending cache update.
+  group: pr-build-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
