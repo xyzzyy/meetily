@@ -14,7 +14,7 @@ jobs:
     if: >-
       github.event.issue.state == 'open' &&
       (github.event.action != 'unlabeled' || github.event.label.name == 'template-grace')
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 5
     concurrency:
       group: issue-template-${{ github.event.issue.number }}
@@ -25,7 +25,7 @@ jobs:
       contents: read
     steps:
       - name: Check out issue checks
-        uses: actions/checkout@v4
+        uses: useblacksmith/checkout@v1
         with:
           sparse-checkout: .github/scripts
           sparse-checkout-cone-mode: false

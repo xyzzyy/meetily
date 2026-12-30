@@ -25,7 +25,7 @@ jobs:
       github.event.issue.state == 'closed' &&
       !github.event.issue.pull_request &&
       contains(github.event.comment.body, '/reopen')
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 5
     concurrency:
       group: issue-template-${{ github.event.issue.number }}
@@ -36,7 +36,7 @@ jobs:
       contents: read
     steps:
       - name: Check out issue checks
-        uses: actions/checkout@v4
+        uses: useblacksmith/checkout@v1
         with:
           sparse-checkout: .github/scripts
           sparse-checkout-cone-mode: false
@@ -54,7 +54,7 @@ jobs:
 
   sweep:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 10
     concurrency:
       group: issue-template-nightly
@@ -65,7 +65,7 @@ jobs:
       contents: read
     steps:
       - name: Check out issue checks
-        uses: actions/checkout@v4
+        uses: useblacksmith/checkout@v1
         with:
           sparse-checkout: .github/scripts
           sparse-checkout-cone-mode: false

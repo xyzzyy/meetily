@@ -24,12 +24,12 @@ env:
 jobs:
   scope:
     name: Determine PR scope
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
       scope: ${{ steps.classify.outputs.scope }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         if: github.event_name == 'pull_request'
         with:
           fetch-depth: 2
@@ -50,7 +50,7 @@ jobs:
 
   node-quick:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     strategy:
       fail-fast: false
@@ -65,7 +65,7 @@ jobs:
           - name: PR scope selector tests
             test: .github/scripts/pr-scope.test.cjs
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -75,20 +75,20 @@ jobs:
 
   benchmark-tests:
     name: Diarization benchmark tests
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s diarization-sidecar/Benchmarks -p 'test_*.py' -v
 
   funasr-tests:
     name: FUN-ASR embedding tests
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
       - run: |
@@ -97,10 +97,10 @@ jobs:
 
   swift-tests:
     name: Swift interval tests
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
       - run: |
@@ -114,10 +114,10 @@ jobs:
     name: Frontend unit tests
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs') }}
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-frontend
@@ -131,10 +131,10 @@ jobs:
     name: Frontend production build
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs') }}
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-frontend
@@ -157,14 +157,14 @@ jobs:
     name: Browser release tests (${{ matrix.browser }})
     needs: [scope, frontend-build]
     if: ${{ !cancelled() && needs.frontend-build.result == 'success' && (needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs') }}
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         browser: [chromium, webkit]
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-frontend
@@ -189,7 +189,7 @@ jobs:
     name: Rust unit tests
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || (needs.scope.outputs.scope != 'docs' && needs.scope.outputs.scope != 'frontend')) }}
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -225,7 +225,7 @@ jobs:
     # Staging PRs and pushes skip the full app build. It runs for PRs into
     # main (staging into main), pushes to main and manual runs.
     if: ${{ !cancelled() && (github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && needs.frontend-build.result == 'success' && (needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs') }}
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -351,7 +351,7 @@ jobs:
       - rust-tests
       - macos-app
     if: ${{ github.event_name == 'pull_request' && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     # A runner has no one to answer permission prompts, so bound the job.
     # Large pull requests can take just over 20 minutes; leave headroom so the
     # review can post its findings instead of being cancelled mid-review.
@@ -367,7 +367,7 @@ jobs:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: useblacksmith/checkout@v1
         with:
           fetch-depth: 0
           persist-credentials: false
