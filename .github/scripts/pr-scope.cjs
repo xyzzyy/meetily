@@ -44,10 +44,19 @@ const CARGO_DEP_FILES = new Set([
   'Cargo.toml',
   'Cargo.lock',
   'frontend/src-tauri/Cargo.toml',
+  'llama-helper/Cargo.toml',
   'frontend/src-tauri/build.rs',
   'frontend/src-tauri/build/ffmpeg.rs',
   'frontend/src-tauri/build/onnxruntime.rs',
   '.github/workflows/pr-build.yml',
+]);
+
+const HELPER_CACHE_FILES = new Set([
+  ...SIDECAR_BUILD_SCRIPTS,
+  'frontend/scripts/auto-detect-gpu.js',
+  'diarization-sidecar/Package.swift',
+  'diarization-sidecar/Package.resolved',
+  'funasr-helper/CMakeLists.txt',
 ]);
 
 function isDocOrMeta(filePath) {
@@ -72,6 +81,8 @@ function isFrontendOnly(filePath) {
 
 // Paths that do not affect `cargo test -p meetily --lib` (which stubs sidecar binaries).
 function isNonRustTestPath(filePath) {
+  // llama-helper/Cargo.toml is a workspace manifest; editing it affects `cargo test --locked`.
+  if (filePath === 'llama-helper/Cargo.toml') return false;
   if (isDocOrMeta(filePath) || isFrontendOnly(filePath)) return true;
   if (SIDECAR_BUILD_SCRIPTS.has(filePath)) return true;
   if (NON_RUST_CI_FILES.has(filePath)) return true;
@@ -90,6 +101,16 @@ function isCargoDepPath(filePath) {
   return (
     filePath.startsWith('.cargo/') ||
     filePath.startsWith('.github/actions/setup-native/')
+  );
+}
+
+// Inputs to the helper binary caches and release Rust cache in `macos-app`.
+function isMacosAppCachePath(filePath) {
+  if (isCargoDepPath(filePath) || HELPER_CACHE_FILES.has(filePath)) return true;
+  return (
+    filePath.startsWith('diarization-sidecar/Sources/') ||
+    filePath.startsWith('funasr-helper/src/') ||
+    filePath.startsWith('llama-helper/')
   );
 }
 
@@ -120,13 +141,14 @@ function classifyChangedFiles(files) {
 function classifyScope(files) {
   const paths = (files || []).filter((p) => typeof p === 'string' && p.length > 0);
   if (paths.length === 0) {
-    return { scope: 'all', rustTests: true, cargoDeps: true };
+    return { scope: 'all', rustTests: true, cargoDeps: true, macosAppCacheDeps: true };
   }
 
   const scope = classifyChangedFiles(paths);
   const rustTests = paths.some((file) => !isNonRustTestPath(file));
   const cargoDeps = paths.some((file) => isCargoDepPath(file));
-  return { scope, rustTests, cargoDeps };
+  const macosAppCacheDeps = paths.some((file) => isMacosAppCachePath(file));
+  return { scope, rustTests, cargoDeps, macosAppCacheDeps };
 }
 
 if (require.main === module) {
@@ -135,7 +157,7 @@ if (require.main === module) {
   if (process.argv.includes('--github-output')) {
     const result = classifyScope(files);
     process.stdout.write(
-      `scope=${result.scope}\nrust-tests=${result.rustTests}\ncargo-deps=${result.cargoDeps}\n`
+      `scope=${result.scope}\nrust-tests=${result.rustTests}\ncargo-deps=${result.cargoDeps}\nmacos-app-cache-deps=${result.macosAppCacheDeps}\n`
     );
   } else {
     process.stdout.write(`${classifyChangedFiles(files)}\n`);

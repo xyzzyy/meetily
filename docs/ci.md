@@ -10,28 +10,28 @@ on Apple Silicon Blacksmith runners (`blacksmith-6vcpu-macos-15`):
 
 - **Ubuntu checks (`ubuntu-24.04`):** `scope` classifies changed PR and push
   paths fail-open into `scope` (`docs`, `frontend`, or `all`), `rust-tests`,
-  and `cargo-deps` (`docs` skips frontend unit tests, `frontend-build`, browser
-  tests, and native jobs; `rust-tests` skips Rust unit tests when only docs,
-  frontend, sidecars, native e2e, or unrelated CI files changed; errors or
-  unrecognized paths fail open). Fast unit suites (`node-quick`, diarization
-  benchmarks, FUN-ASR embedding tests, Swift interval tests, and per-file
-  frontend unit tests) run alongside `frontend-build` (with `.next/cache`).
-  After `frontend-build` succeeds, a `[chromium, webkit]` matrix runs all
-  Playwright release specs (`fullyParallel`, 4 CI workers), including the
-  normal-usage walkthrough.
+  `cargo-deps`, and `macos-app-cache-deps` (`docs` skips frontend unit tests,
+  `frontend-build`, browser tests, and native jobs; `rust-tests` skips Rust
+  unit tests when only docs, frontend, sidecar sources/scripts, native e2e, or
+  unrelated CI files changed; errors or unrecognized paths fail open). Fast
+  unit suites (`node-quick`, diarization benchmarks, FUN-ASR embedding tests,
+  Swift interval tests, and per-file frontend unit tests) run alongside
+  `frontend-build` (with `.next/cache`). After `frontend-build` succeeds, a
+  `[chromium, webkit]` matrix runs all Playwright release specs
+  (`fullyParallel`, 4 CI workers), including the normal-usage walkthrough.
 - **Rust unit tests (Linux) (`ubuntu-24.04`):** runs `--lib` on non-`main` PRs
-  (such as PRs into `staging`) and on `staging` pushes that change Cargo/build
-  dependencies, using lightweight `frontend/out` and sidecar stubs for
-  `tauri_build` and a dedicated Cargo cache. The `meetily` crate is compiled at
-  opt-level 0; dependencies keep release settings.
+  (such as PRs into `staging`), manual runs, and `staging` pushes that change
+  Cargo/build dependencies, using lightweight `frontend/out` and sidecar stubs
+  for `tauri_build` and a dedicated Cargo cache. The `meetily` crate is
+  compiled at opt-level 0; dependencies keep release settings.
 - **Rust unit tests (macOS) (`blacksmith-6vcpu-macos-15`):** runs `--lib` for
   pull requests into `main`, manual runs, and `main` pushes that change
   Cargo/build dependencies, using the same opt-level 0 settings and stubs on
   Apple Silicon. Rust caches are saved only from pushes.
 - **macOS app build (`blacksmith-6vcpu-macos-15`):** runs only for pull
   requests into `main` (such as `staging` into `main`), manual runs, and `main`
-  pushes that change Cargo/build dependencies; pull requests into `staging` and
-  pushes to `staging` skip it. It restores
+  pushes that change Cargo/build dependencies or native helper inputs; pull
+  requests into `staging` and pushes to `staging` skip it. It restores
   content-addressed binary caches for the diarization, FUN-ASR, and Llama
   helpers (building any missed helper cleanly and running `llama-helper` unit
   tests on a Llama binary cache miss before bundling; the Llama helper is built
