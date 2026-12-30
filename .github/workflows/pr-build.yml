@@ -277,7 +277,7 @@ jobs:
       - run: cargo test --locked --release -p meetily --lib --config 'profile.release.package.meetily.opt-level=0'
 
   rust-tests:
-    name: Rust unit tests
+    name: Rust unit tests (macOS)
     needs: scope
     # macOS Rust unit tests run for PRs into main, manual runs, and pushes to
     # main when Cargo/build deps change (to keep the shared Rust cache warm).
@@ -321,7 +321,7 @@ jobs:
       - run: cargo test --locked --release -p meetily --lib --config 'profile.release.package.meetily.opt-level=0'
 
   macos-app:
-    name: macOS app build, helpers, and launch
+    name: macOS app build
     needs: [scope, frontend-build]
     # Staging PRs and pushes skip the full app build. It runs for PRs into
     # main (staging into main), manual runs, and pushes to main when Cargo/build

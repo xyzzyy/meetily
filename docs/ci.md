@@ -6,25 +6,32 @@ only ignored documentation or template paths (`docs/**`, `**.md`,
 `.github/ISSUE_TEMPLATE/**`) skip the workflow.
 
 The workflow splits Ubuntu checks (`ubuntu-24.04`) from native builds and tests
-on pinned Apple Silicon runners (`macos-15`):
+on Apple Silicon Blacksmith runners (`blacksmith-6vcpu-macos-15`):
 
-- **Ubuntu checks (`ubuntu-24.04`):** `scope` classifies changed PR paths
-  fail-open as `docs`, `frontend`, or `all` (`docs` skips frontend unit tests,
-  `frontend-build`, browser tests, and macOS jobs; `frontend` skips
-  `rust-tests`; errors or unrecognized paths run `all`). Fast unit suites
-  (`node-quick`, diarization benchmarks, FUN-ASR embedding tests, Swift interval
-  tests, and per-file frontend unit tests) run alongside `frontend-build` (with
-  `.next/cache`). After `frontend-build` succeeds, a `[chromium, webkit]` matrix
-  runs all Playwright release specs (`fullyParallel`, 4 CI workers), including
-  the normal-usage walkthrough.
-- **Rust unit tests (`macos-15`):** run `--lib` in their own job alongside the
-  app build, using lightweight `frontend/out` and sidecar stubs for
-  `tauri_build` and a dedicated Cargo cache. The `meetily` crate is compiled
-  at opt-level 0; dependencies keep release settings. Rust caches are saved
-  only from pushes to `main` and `staging`.
-- **macOS app build, helpers, and launch (`macos-15`):** runs only for pull
-  requests into `main` (such as `staging` into `main`), pushes to `main` and
-  manual runs; pull requests into `staging` and pushes to `staging` skip it. It restores
+- **Ubuntu checks (`ubuntu-24.04`):** `scope` classifies changed PR and push
+  paths fail-open into `scope` (`docs`, `frontend`, or `all`), `rust-tests`,
+  and `cargo-deps` (`docs` skips frontend unit tests, `frontend-build`, browser
+  tests, and native jobs; `rust-tests` skips Rust unit tests when only docs,
+  frontend, sidecars, native e2e, or unrelated CI files changed; errors or
+  unrecognized paths fail open). Fast unit suites (`node-quick`, diarization
+  benchmarks, FUN-ASR embedding tests, Swift interval tests, and per-file
+  frontend unit tests) run alongside `frontend-build` (with `.next/cache`).
+  After `frontend-build` succeeds, a `[chromium, webkit]` matrix runs all
+  Playwright release specs (`fullyParallel`, 4 CI workers), including the
+  normal-usage walkthrough.
+- **Rust unit tests (Linux) (`ubuntu-24.04`):** runs `--lib` on non-`main` PRs
+  (such as PRs into `staging`) and on `staging` pushes that change Cargo/build
+  dependencies, using lightweight `frontend/out` and sidecar stubs for
+  `tauri_build` and a dedicated Cargo cache. The `meetily` crate is compiled at
+  opt-level 0; dependencies keep release settings.
+- **Rust unit tests (macOS) (`blacksmith-6vcpu-macos-15`):** runs `--lib` for
+  pull requests into `main`, manual runs, and `main` pushes that change
+  Cargo/build dependencies, using the same opt-level 0 settings and stubs on
+  Apple Silicon. Rust caches are saved only from pushes.
+- **macOS app build (`blacksmith-6vcpu-macos-15`):** runs only for pull
+  requests into `main` (such as `staging` into `main`), manual runs, and `main`
+  pushes that change Cargo/build dependencies; pull requests into `staging` and
+  pushes to `staging` skip it. It restores
   content-addressed binary caches for the diarization, FUN-ASR, and Llama
   helpers (building any missed helper cleanly and running `llama-helper` unit
   tests on a Llama binary cache miss before bundling; the Llama helper is built
@@ -74,14 +81,15 @@ with `swiftc` and run it as a small executable. They cover overlap splitting,
 speaker candidates, and interval normalization without FluidAudio, downloaded
 models, or audio devices.
 
-The Rust native tests run in their own macOS job (`rust-tests`) using temporary
-files, fixtures, and placeholder `frontend/out` and sidecar stubs for
-`tauri_build`; none require audio hardware or system permissions. CI does not
-run documentation tests: building them compiles the crate a second time. Put
-checks that must run in unit tests. The macOS job packages and verifies an ad
-hoc signed `.app` bundle. The workflow does not test Windows or Linux native
-builds, DMG packaging, Developer ID signing, or notarization. Use the existing
-manual build workflows for those steps.
+The Rust native tests run in `rust-tests-linux` (on `staging` PRs) and
+`rust-tests` (on `main` PRs) using temporary files, fixtures, and placeholder
+`frontend/out` and sidecar stubs for `tauri_build`; none require audio hardware
+or system permissions. CI does not run documentation tests: building them
+compiles the crate a second time. Put checks that must run in unit tests. The
+`macOS app build` job packages and verifies an ad hoc signed `.app` bundle. The
+workflow does not test Windows or Linux native builds, DMG packaging, Developer
+ID signing, or notarization. Use the existing manual build workflows for those
+steps.
 
 The build and test checks use a read-only GitHub token and no repository
 secrets; `Claude review` reads `CLAUDE_CODE_OAUTH_TOKEN` when configured and
