@@ -564,11 +564,7 @@ impl WhisperEngine {
         for pair in segments.windows(2) {
             let (_, prev_end) = sample_bounds(&pair[0]);
             let (next_start, _) = sample_bounds(&pair[1]);
-            let split = if next_start >= prev_end {
-                prev_end + (next_start - prev_end) / 2
-            } else {
-                prev_end
-            };
+            let split = prev_end.min(next_start) + prev_end.abs_diff(next_start) / 2;
             if split >= cursor + MIN_SPLIT_SAMPLES && audio.len() >= split + MIN_SPLIT_SAMPLES {
                 slices.push(&audio[cursor..split]);
                 cursor = split;
@@ -1614,5 +1610,15 @@ mod tests {
         assert_eq!(multi.len(), 2);
         assert_eq!(multi.iter().map(|s| s.len()).sum::<usize>(), ten_seconds.len());
         assert!(multi.iter().all(|s| s.len() >= 24_000));
+
+        // Overlapping padded VAD spans split at the midpoint of the overlap.
+        let overlap = WhisperEngine::loop_retry_slices(
+            &ten_seconds,
+            &[seg(0.0, 2_400.0), seg(2_200.0, 9_500.0)],
+        )
+        .unwrap();
+        assert_eq!(overlap.len(), 2);
+        assert_eq!(overlap[0].len(), 36_800); // 2.3 s
+        assert_eq!(overlap[0].len() + overlap[1].len(), ten_seconds.len());
     }
 }
