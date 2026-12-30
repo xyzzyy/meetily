@@ -232,13 +232,13 @@ jobs:
   rust-tests-linux:
     name: Rust unit tests (Linux)
     needs: scope
-    # Staging PRs run Rust unit tests on GitHub's Linux runner to conserve macOS
-    # runner capacity. Pushes to staging only re-run when Cargo/build deps change
-    # so the shared dependency cache stays warm without duplicate post-merge runs.
+    # Runs Rust unit tests on GitHub's Linux runner for all PRs and manual runs.
+    # Pushes to staging only re-run when Cargo/build deps change so the shared
+    # dependency cache stays warm without duplicate post-merge runs.
     if: >-
       ${{ !cancelled()
           && (needs.scope.result != 'success' || needs.scope.outputs.rust-tests == 'true')
-          && ((github.event_name == 'pull_request' && github.base_ref != 'main')
+          && (github.event_name == 'pull_request'
               || github.event_name == 'workflow_dispatch'
               || (github.event_name == 'push' && github.ref == 'refs/heads/staging'
                   && (needs.scope.result != 'success' || needs.scope.outputs.cargo-deps == 'true'))) }}
@@ -283,50 +283,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ffmpeg"
           ln -sf "$PWD/frontend/src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu" "$RUNNER_TEMP/ffmpeg/ffmpeg"
           echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
-      - run: cargo test --locked --release -p meetily --lib --config 'profile.release.package.meetily.opt-level=0'
-
-  rust-tests:
-    name: Rust unit tests (macOS)
-    needs: scope
-    # macOS Rust unit tests run for PRs into main, manual runs, and pushes to
-    # main when Cargo/build deps change (to keep the shared Rust cache warm).
-    if: >-
-      ${{ !cancelled()
-          && (needs.scope.result != 'success' || needs.scope.outputs.rust-tests == 'true')
-          && ((github.event_name == 'pull_request' && github.base_ref == 'main')
-              || github.event_name == 'workflow_dispatch'
-              || (github.event_name == 'push' && github.ref == 'refs/heads/main'
-                  && (needs.scope.result != 'success' || needs.scope.outputs.cargo-deps == 'true'))) }}
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-native
-        with:
-          cache-key: pr-macos-rust-tests
-      - name: Prepare build stubs
-        run: |
-          mkdir -p frontend/out frontend/src-tauri/binaries
-          printf '<!doctype html><title>test</title>\n' > frontend/out/index.html
-          for bin in llama-helper meetily-diarization funasr-helper; do
-            target_bin="frontend/src-tauri/binaries/${bin}-aarch64-apple-darwin"
-            printf '#!/bin/sh\nexit 0\n' > "$target_bin"
-            chmod +x "$target_bin"
-          done
-      # Tests that run ffmpeg fall back to ffmpeg-sidecar's download, whose
-      # macOS arm64 URL now returns 404. Use the binary build.rs stages instead.
-      # The link can point at it before the build creates it. Build and test in
-      # one cargo run: a second run would compile meetily again whenever
-      # build.rs stages a new ffmpeg (tauri-build watches the sidecar files).
-      - name: Put the staged ffmpeg on PATH
-        run: |
-          mkdir -p "$RUNNER_TEMP/ffmpeg"
-          ln -sf "$PWD/frontend/src-tauri/binaries/ffmpeg-aarch64-apple-darwin" "$RUNNER_TEMP/ffmpeg/ffmpeg"
-          echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
-      # Compile only the meetily crate at opt-level 0, as in the app build.
-      # Dependencies keep the release settings and stay in the cache.
       - run: cargo test --locked --release -p meetily --lib --config 'profile.release.package.meetily.opt-level=0'
 
   macos-app:
@@ -420,6 +376,15 @@ jobs:
         # Dependencies keep the release settings, and the release workflows
         # are not affected.
         run: cargo tauri build --ci --bundles app --config '{"build":{"beforeBuildCommand":""}}' -- --locked --config 'profile.release.package.meetily.opt-level=0'
+      - name: Run macOS Rust unit tests
+        if: needs.scope.result != 'success' || needs.scope.outputs.rust-tests == 'true'
+        # Reuse the already-compiled release dependencies and staged ffmpeg on
+        # this runner so macOS-only unit tests (e.g. CoreAudio) run without
+        # acquiring a second macOS runner.
+        run: |
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          ln -sf "$PWD/frontend/src-tauri/binaries/ffmpeg-aarch64-apple-darwin" "$RUNNER_TEMP/ffmpeg/ffmpeg"
+          PATH="$RUNNER_TEMP/ffmpeg:$PATH" cargo test --locked --release -p meetily --lib --config 'profile.release.package.meetily.opt-level=0'
       - name: Verify and archive the app
         run: |
           app="target/release/bundle/macos/Meetily Branch.app"
@@ -467,7 +432,6 @@ jobs:
       - frontend-build
       - browser-tests
       - rust-tests-linux
-      - rust-tests
       - macos-app
     if: ${{ github.event_name == 'pull_request' && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-24.04

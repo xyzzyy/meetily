@@ -19,19 +19,15 @@ on pinned Apple Silicon runners (`macos-15`):
   `frontend-build` (with `.next/cache`). After `frontend-build` succeeds, a
   `[chromium, webkit]` matrix runs all Playwright release specs
   (`fullyParallel`, 4 CI workers), including the normal-usage walkthrough.
-- **Rust unit tests (Linux) (`ubuntu-24.04`):** runs `--lib` on non-`main` PRs
-  (such as PRs into `staging`), manual runs, and `staging` pushes that change
-  Cargo/build dependencies, using lightweight `frontend/out` and sidecar stubs
-  for `tauri_build` and a dedicated Cargo cache. The `meetily` crate is
-  compiled at opt-level 0; dependencies keep release settings.
-- **Rust unit tests (macOS) (`macos-15`):** runs `--lib` for
-  pull requests into `main`, manual runs, and `main` pushes that change
-  Cargo/build dependencies, using the same opt-level 0 settings and stubs on
-  Apple Silicon. Rust caches are saved only from pushes.
-- **macOS app build (`macos-15`):** runs only for pull
-  requests into `main` (such as `staging` into `main`), manual runs, and `main`
-  pushes that change Cargo/build dependencies or native helper inputs; pull
-  requests into `staging` and pushes to `staging` skip it. It restores
+- **Rust unit tests (Linux) (`ubuntu-24.04`):** runs `--lib` on all PRs,
+  manual runs, and `staging` pushes that change Cargo/build dependencies,
+  using lightweight `frontend/out` and sidecar stubs for `tauri_build` and a
+  dedicated Cargo cache. The `meetily` crate is compiled at opt-level 0;
+  dependencies keep release settings. Rust caches are saved only from pushes.
+- **macOS app build (`macos-15`):** runs only for pull requests into `main`
+  (such as `staging` into `main`), manual runs, and `main` pushes that change
+  Cargo/build dependencies or native helper inputs; pull requests into
+  `staging` and pushes to `staging` skip it. It restores
   content-addressed binary caches for the diarization, FUN-ASR, and Llama
   helpers (building any missed helper cleanly and running `llama-helper` unit
   tests on a Llama binary cache miss before bundling; the Llama helper is built
@@ -39,7 +35,8 @@ on pinned Apple Silicon runners (`macos-15`):
   and verifies the
   ad hoc signed release arm64 `.app` with the standalone `cargo-tauri` CLI
   (the `meetily` crate itself is compiled at opt-level 0 to save time;
-  dependencies keep release settings),
+  dependencies keep release settings), runs the macOS Rust unit tests (reusing
+  the same runner and compiled release dependencies when Rust files changed),
   uploads `meetily-macos-arm64-app`, and runs the unpacked `.app` launch and
   setup UI test (`test-macos-app.sh`). Xcode and the Apple SDKs are already
   installed on the runner.
@@ -81,15 +78,15 @@ with `swiftc` and run it as a small executable. They cover overlap splitting,
 speaker candidates, and interval normalization without FluidAudio, downloaded
 models, or audio devices.
 
-The Rust native tests run in `rust-tests-linux` (on `staging` PRs) and
-`rust-tests` (on `main` PRs) using temporary files, fixtures, and placeholder
-`frontend/out` and sidecar stubs for `tauri_build`; none require audio hardware
-or system permissions. CI does not run documentation tests: building them
-compiles the crate a second time. Put checks that must run in unit tests. The
-`macOS app build` job packages and verifies an ad hoc signed `.app` bundle. The
-workflow does not test Windows or Linux native builds, DMG packaging, Developer
-ID signing, or notarization. Use the existing manual build workflows for those
-steps.
+The Rust native tests run in `rust-tests-linux` (on `ubuntu-24.04` for all PRs)
+and inside `macos-app` (on `macos-15` for `main` PRs, covering macOS-only code
+such as CoreAudio) using temporary files and fixtures; none require audio
+hardware or system permissions. CI does not run documentation tests: building
+them compiles the crate a second time. Put checks that must run in unit tests.
+The `macOS app build` job packages and verifies an ad hoc signed `.app` bundle.
+The workflow does not test Windows or Linux native builds, DMG packaging,
+Developer ID signing, or notarization. Use the existing manual build workflows
+for those steps.
 
 The build and test checks use a read-only GitHub token and no repository
 secrets; `Claude review` reads `CLAUDE_CODE_OAUTH_TOKEN` when configured and
