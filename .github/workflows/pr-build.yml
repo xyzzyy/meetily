@@ -107,6 +107,8 @@ jobs:
             test: .github/scripts/issue-workflows.test.cjs
           - name: PR template tests
             test: .github/scripts/pr-template.test.cjs
+          - name: Main branch policy tests
+            test: .github/scripts/pr-main-source.test.cjs
           - name: PR scope selector tests
             test: .github/scripts/pr-scope.test.cjs
     steps:

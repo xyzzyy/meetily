@@ -1,5 +1,11 @@
 # Pull request build checks
 
+Open change PRs against `staging`. For a release, open a PR from this
+repository's `staging` branch into `main`. The `Require staging for main`
+check in [pr-main-source.yml](../.github/workflows/pr-main-source.yml)
+compares the source branch name and repository ID. A fork's `staging`
+branch fails this check. The check runs again if the PR target changes to `main`.
+
 `.github/workflows/pr-build.yml` runs for pull requests, pushes to
 `main` and `staging`, and manual requests from the Actions tab. Pushes touching
 only ignored documentation or template paths (`docs/**`, `**.md`,
