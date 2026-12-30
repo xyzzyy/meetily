@@ -381,7 +381,7 @@ impl WhisperEngine {
     }
 
     async fn transcribe_with_param_overrides(&self,audio_data:Vec<f32>,language:Option<String>,batch:bool,
-        beam_override:Option<i32>,configure:impl FnOnce(&mut FullParams<'_, '_>) + Send + 'static) -> Result<(String,f32,bool)> {
+        beam_override:Option<i32>,configure:impl Fn(&mut FullParams<'_, '_>) + Send + 'static) -> Result<(String,f32,bool)> {
         // The owned guard moves into the blocking task, so unload_model still
         // waits for an active transcription before it frees the model.
         let loaded = self.current_context.clone().read_owned().await;
@@ -401,78 +401,205 @@ impl WhisperEngine {
             if audio_data.iter().all(|&sample| sample == 0.0) {
                 return Ok((String::new(), 0.0, is_partial));
             }
-            let sampling = if beam_size <= 1 {
-                SamplingStrategy::Greedy { best_of: 1 }
-            } else {
-                SamplingStrategy::BeamSearch {
-                    beam_size,
-                    patience: 1.0,
-                }
-            };
-            let mut params = FullParams::new(sampling);
-
             let (language_code, should_translate) = match language.as_deref() {
                 Some("auto") | None => (None, false),
                 Some("auto-translate") => (None, true),
                 Some(lang) => (Some(lang), false),
             };
-            params.set_language(language_code);
-            params.set_translate(should_translate);
+            let build_params = || {
+                let sampling = if beam_size <= 1 {
+                    SamplingStrategy::Greedy { best_of: 1 }
+                } else {
+                    SamplingStrategy::BeamSearch {
+                        beam_size,
+                        patience: 1.0,
+                    }
+                };
+                let mut params = FullParams::new(sampling);
+                params.set_language(language_code);
+                params.set_translate(should_translate);
 
-            // CRITICAL: Disable timestamp tokens to prevent whisper.cpp chunking heuristics.
-            // The "single timestamp ending - skip entire chunk" optimization incorrectly
-            // discards complete, valid transcriptions. Nothing reads token-level
-            // timestamps, so skip that alignment as well.
-            params.set_no_timestamps(true);
-            params.set_token_timestamps(false);
+                // CRITICAL: Disable timestamp tokens to prevent whisper.cpp chunking heuristics.
+                // The "single timestamp ending - skip entire chunk" optimization incorrectly
+                // discards complete, valid transcriptions. Nothing reads token-level
+                // timestamps, so skip that alignment as well.
+                params.set_no_timestamps(true);
+                params.set_token_timestamps(false);
 
-            params.set_print_special(false);
-            params.set_print_progress(false);
-            params.set_print_realtime(false);
-            params.set_print_timestamps(false);
+                params.set_print_special(false);
+                params.set_print_progress(false);
+                params.set_print_realtime(false);
+                params.set_print_timestamps(false);
 
-            params.set_suppress_blank(true);
-            params.set_suppress_non_speech_tokens(true);
-            params.set_temperature(if batch { 0.0 } else { adaptive_config.temperature });
-            params.set_max_initial_ts(1.0);
-            params.set_entropy_thold(2.4);
-            params.set_logprob_thold(-1.0);
-            // Batch decoding must not inherit the live display's character limit.
-            params.set_max_len(if batch { 0 } else { 200 });
-            params.set_single_segment(false);
+                params.set_suppress_blank(true);
+                params.set_suppress_non_speech_tokens(true);
+                params.set_temperature(if batch { 0.0 } else { adaptive_config.temperature });
+                params.set_max_initial_ts(1.0);
+                params.set_entropy_thold(2.4);
+                params.set_logprob_thold(-1.0);
+                // Batch decoding must not inherit the live display's character limit.
+                params.set_max_len(if batch { 0 } else { 200 });
+                params.set_single_segment(false);
 
-            if let Some(max_threads) = adaptive_config.max_threads {
-                // Do not go below whisper.cpp's own default of min(4, cores).
-                let default_threads = hardware_profile.cpu_cores.min(4) as usize;
-                params.set_n_threads(max_threads.max(default_threads).max(1) as i32);
-            }
+                if let Some(max_threads) = adaptive_config.max_threads {
+                    // Do not go below whisper.cpp's own default of min(4, cores).
+                    let default_threads = hardware_profile.cpu_cores.min(4) as usize;
+                    params.set_n_threads(max_threads.max(default_threads).max(1) as i32);
+                }
 
-            // Reuse the allocation without retaining prompts from previous recordings.
-            params.set_no_context(true);
-            configure(&mut params);
+                // Reuse the allocation without retaining prompts from previous recordings.
+                params.set_no_context(true);
+                configure(&mut params);
+                params
+            };
             // whisper.cpp resets the state for each request, so a panic in an
             // earlier request must not make the model unusable.
             let model = loaded.as_ref()
                 .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
             let mut state = model.state.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.full(params, &audio_data)?;
             let mut transcript = super::transcript::Transcript::default();
-            for i in 0..state.full_n_segments()? {
-                let Ok(text) = state.full_get_segment_text_lossy(i) else {
-                    continue;
-                };
-                let probabilities = (0..state.full_n_tokens(i)?)
-                    .filter_map(|j| state.full_get_token_data(i, j).ok())
-                    .filter(|token| token.id < model.first_special_token)
-                    .map(|token| token.p);
-                transcript.push(&text, probabilities);
+            Self::decode_into_transcript(
+                &mut state,
+                model.first_special_token,
+                build_params(),
+                &audio_data,
+                &mut transcript,
+            )?;
+
+            let original_max_copies = transcript.max_loop_copies();
+            let mut audio_evidence = None;
+            if original_max_copies >= super::transcript::SUSPECT_LOOP_COPIES {
+                // Only inspect the audio when Whisper emits a repeated run.
+                // Splitting on 400 ms pauses can break decoder loops and drop
+                // non-speech tails without altering normal speech.
+                let speech = crate::audio::vad::analyze_speech(&audio_data, 400).ok();
+                let vad_speech_seconds = speech.as_ref().map(|analysis| analysis.speech_seconds);
+
+                if let Some(analysis) = speech.as_ref() {
+                    if let Some(slices) = Self::loop_retry_slices(&audio_data, &analysis.segments) {
+                        let non_loop_words = transcript.non_loop_word_count();
+                        let mut redecoded = super::transcript::Transcript::default();
+                        let mut ok = true;
+                        for slice in slices {
+                            if slice.iter().all(|&sample| sample == 0.0) {
+                                continue;
+                            }
+                            if Self::decode_into_transcript(
+                                &mut state,
+                                model.first_special_token,
+                                build_params(),
+                                slice,
+                                &mut redecoded,
+                            )
+                            .is_err()
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok
+                            && !redecoded.is_empty()
+                            && redecoded.max_loop_copies() < super::transcript::SUSPECT_LOOP_COPIES
+                            && redecoded.word_count() * 100 >= non_loop_words * 85
+                        {
+                            transcript = redecoded;
+                        }
+                    }
+                }
+
+                if transcript.max_loop_copies() >= super::transcript::SUSPECT_LOOP_COPIES {
+                    audio_evidence = Some(super::transcript::AudioLoopEvidence::analyze(
+                        &audio_data,
+                        vad_speech_seconds,
+                    ));
+                }
             }
-            let (text, confidence) = transcript.finish();
+
+            let (text, confidence) = transcript.finish_with_audio(audio_evidence.as_ref());
             Ok((text, confidence, is_partial))
         })
         .await
         .map_err(|e| anyhow!("Whisper transcription task failed: {}", e))?
+    }
+
+    /// Build audio slices for a one-shot retry when Whisper emits a repeated run.
+    /// - When VAD finds one speech span that trims >= 25% non-speech (such as a
+    ///   long silent or noisy tail), retry that span alone (if >= 1 s).
+    /// - When VAD finds multiple speech spans, split the full chunk at the
+    ///   midpoints of the quiet gaps between spans so no quiet speech is dropped,
+    ///   keeping every slice >= 1.5 s to avoid whisper.cpp short-input issues.
+    fn loop_retry_slices<'a>(
+        audio: &'a [f32],
+        segments: &[crate::audio::vad::SpeechSegment],
+    ) -> Option<Vec<&'a [f32]>> {
+        const SAMPLE_RATE: f64 = 16_000.0;
+        const MIN_TRIMMED_SAMPLES: usize = 16_000; // 1.0 s
+        const MIN_SPLIT_SAMPLES: usize = 24_000; // 1.5 s
+
+        let sample_bounds = |seg: &crate::audio::vad::SpeechSegment| -> (usize, usize) {
+            let start = ((seg.start_timestamp_ms * SAMPLE_RATE / 1000.0).round() as usize)
+                .min(audio.len());
+            let end = ((seg.end_timestamp_ms * SAMPLE_RATE / 1000.0).round() as usize)
+                .min(audio.len())
+                .max(start);
+            (start, end)
+        };
+
+        if segments.len() == 1 {
+            let (start, end) = sample_bounds(&segments[0]);
+            let len = end - start;
+            if len >= MIN_TRIMMED_SAMPLES && len * 4 <= audio.len() * 3 {
+                return Some(vec![&audio[start..end]]);
+            }
+            return None;
+        }
+
+        if segments.len() < 2 {
+            return None;
+        }
+
+        let mut slices = Vec::new();
+        let mut cursor = 0usize;
+        for pair in segments.windows(2) {
+            let (_, prev_end) = sample_bounds(&pair[0]);
+            let (next_start, _) = sample_bounds(&pair[1]);
+            let split = if next_start >= prev_end {
+                prev_end + (next_start - prev_end) / 2
+            } else {
+                prev_end
+            };
+            if split >= cursor + MIN_SPLIT_SAMPLES && audio.len() >= split + MIN_SPLIT_SAMPLES {
+                slices.push(&audio[cursor..split]);
+                cursor = split;
+            }
+        }
+        if slices.is_empty() {
+            return None;
+        }
+        slices.push(&audio[cursor..]);
+        Some(slices)
+    }
+
+    fn decode_into_transcript(
+        state: &mut whisper_rs::WhisperState,
+        first_special_token: whisper_rs::WhisperToken,
+        params: FullParams<'_, '_>,
+        samples: &[f32],
+        transcript: &mut super::transcript::Transcript,
+    ) -> Result<()> {
+        state.full(params, samples)?;
+        for i in 0..state.full_n_segments()? {
+            let Ok(text) = state.full_get_segment_text_lossy(i) else {
+                continue;
+            };
+            let probabilities = (0..state.full_n_tokens(i)?)
+                .filter_map(|j| state.full_get_token_data(i, j).ok())
+                .filter(|token| token.id < first_special_token)
+                .map(|token| token.p);
+            transcript.push(&text, probabilities);
+        }
+        Ok(())
     }
 
     pub async fn transcribe_audio(
@@ -1458,5 +1585,34 @@ mod tests {
         assert!(!model_path.exists());
         let models = engine.discover_models().await.unwrap();
         assert!(matches!(tiny_model(&models).status, ModelStatus::Missing));
+    }
+
+    #[test]
+    fn loop_retry_slices_covers_full_audio_and_respects_minimum_lengths() {
+        let seg = |start_ms: f64, end_ms: f64| crate::audio::vad::SpeechSegment {
+            samples: Vec::new(),
+            start_timestamp_ms: start_ms,
+            end_timestamp_ms: end_ms,
+            confidence: 0.9,
+        };
+
+        // Single segment trimming >= 25% non-speech trims the tail.
+        let ten_seconds = vec![0.1_f32; 160_000];
+        let trimmed = WhisperEngine::loop_retry_slices(&ten_seconds, &[seg(0.0, 3_000.0)]).unwrap();
+        assert_eq!(trimmed.len(), 1);
+        assert_eq!(trimmed[0].len(), 48_000);
+
+        // Single segment covering most of the chunk skips redundant re-decode.
+        assert!(WhisperEngine::loop_retry_slices(&ten_seconds, &[seg(0.0, 9_000.0)]).is_none());
+
+        // Multiple segments split at gap midpoints without dropping audio or creating <1.5s slices.
+        let multi = WhisperEngine::loop_retry_slices(
+            &ten_seconds,
+            &[seg(0.0, 2_000.0), seg(3_000.0, 3_600.0), seg(4_000.0, 9_500.0)],
+        )
+        .unwrap();
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi.iter().map(|s| s.len()).sum::<usize>(), ten_seconds.len());
+        assert!(multi.iter().all(|s| s.len() >= 24_000));
     }
 }
