@@ -74,6 +74,8 @@ pub enum CancelDownloadOutcome {
 }
 
 const CANCEL_DOWNLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Keeps a pause-heavy chunk from stalling the single live transcription worker.
+const MAX_LIVE_RETRY_SLICES: usize = 4;
 
 struct LoadedWhisper {
     state: std::sync::Mutex<whisper_rs::WhisperState>,
@@ -456,64 +458,64 @@ impl WhisperEngine {
             // earlier request must not make the model unusable.
             let model = loaded.as_ref()
                 .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
-            let mut state = model.state.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let lock_state = || {
+                model.state.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            };
             let mut transcript = super::transcript::Transcript::default();
             Self::decode_into_transcript(
-                &mut state,
+                &mut lock_state(),
                 model.first_special_token,
                 build_params(),
                 &audio_data,
                 &mut transcript,
             )?;
 
-            let original_max_copies = transcript.max_loop_copies();
             let mut audio_evidence = None;
-            if original_max_copies >= super::transcript::SUSPECT_LOOP_COPIES {
-                // Only inspect the audio when Whisper emits a repeated run.
+            if transcript.max_loop_copies() >= super::transcript::SUSPECT_LOOP_COPIES {
+                // Only inspect the audio when Whisper emits a repeated run. The
+                // state is unlocked, so that this does not delay other requests.
+                let speech = crate::audio::vad::analyze_speech(&audio_data, 400).ok();
+                let evidence = super::transcript::AudioLoopEvidence::analyze(
+                    &audio_data,
+                    speech.as_ref().map(|analysis| analysis.speech_seconds),
+                );
+
                 // Splitting on 400 ms pauses can break decoder loops and drop
                 // non-speech tails without altering normal speech.
-                let speech = crate::audio::vad::analyze_speech(&audio_data, 400).ok();
-                let vad_speech_seconds = speech.as_ref().map(|analysis| analysis.speech_seconds);
-
-                if let Some(analysis) = speech.as_ref() {
-                    if let Some(slices) = Self::loop_retry_slices(&audio_data, &analysis.segments) {
-                        let non_loop_words = transcript.non_loop_word_count();
-                        let mut redecoded = super::transcript::Transcript::default();
-                        let mut ok = true;
-                        for slice in slices {
-                            if slice.iter().all(|&sample| sample == 0.0) {
-                                continue;
-                            }
-                            if Self::decode_into_transcript(
-                                &mut state,
-                                model.first_special_token,
-                                build_params(),
-                                slice,
-                                &mut redecoded,
-                            )
-                            .is_err()
-                            {
-                                ok = false;
-                                break;
-                            }
+                let max_slices = if batch { usize::MAX } else { MAX_LIVE_RETRY_SLICES };
+                let slices = speech
+                    .as_ref()
+                    .filter(|_| transcript.needs_retry(&evidence))
+                    .and_then(|analysis| {
+                        Self::loop_retry_slices(&audio_data, &analysis.segments, max_slices)
+                    });
+                if let Some(slices) = slices {
+                    let mut state = lock_state();
+                    let mut redecoded = super::transcript::Transcript::default();
+                    let mut ok = true;
+                    for slice in slices {
+                        if slice.iter().all(|&sample| sample == 0.0) {
+                            continue;
                         }
-                        if ok
-                            && !redecoded.is_empty()
-                            && redecoded.max_loop_copies() < super::transcript::SUSPECT_LOOP_COPIES
-                            && redecoded.word_count() * 100 >= non_loop_words * 85
+                        if Self::decode_into_transcript(
+                            &mut state,
+                            model.first_special_token,
+                            build_params(),
+                            slice,
+                            &mut redecoded,
+                        )
+                        .is_err()
                         {
-                            transcript = redecoded;
+                            ok = false;
+                            break;
                         }
                     }
+                    if ok && transcript.accepts_retry(&redecoded, &evidence) {
+                        transcript = redecoded;
+                    }
                 }
-
-                if transcript.max_loop_copies() >= super::transcript::SUSPECT_LOOP_COPIES {
-                    audio_evidence = Some(super::transcript::AudioLoopEvidence::analyze(
-                        &audio_data,
-                        vad_speech_seconds,
-                    ));
-                }
+                audio_evidence = Some(evidence);
             }
 
             let (text, confidence) = transcript.finish_with_audio(audio_evidence.as_ref());
@@ -529,9 +531,11 @@ impl WhisperEngine {
     /// - When VAD finds multiple speech spans, split the full chunk at the
     ///   midpoints of the quiet gaps between spans so no quiet speech is dropped,
     ///   keeping every slice >= 1.5 s to avoid whisper.cpp short-input issues.
+    /// - Above `max_slices`, join the slices at the smallest gaps.
     fn loop_retry_slices<'a>(
         audio: &'a [f32],
         segments: &[crate::audio::vad::SpeechSegment],
+        max_slices: usize,
     ) -> Option<Vec<&'a [f32]>> {
         const SAMPLE_RATE: f64 = 16_000.0;
         const MIN_TRIMMED_SAMPLES: usize = 16_000; // 1.0 s
@@ -559,19 +563,30 @@ impl WhisperEngine {
             return None;
         }
 
-        let mut slices = Vec::new();
+        // (sample to split at, length of the quiet gap)
+        let mut splits: Vec<(usize, usize)> = Vec::new();
         let mut cursor = 0usize;
         for pair in segments.windows(2) {
             let (_, prev_end) = sample_bounds(&pair[0]);
             let (next_start, _) = sample_bounds(&pair[1]);
             let split = prev_end.min(next_start) + prev_end.abs_diff(next_start) / 2;
             if split >= cursor + MIN_SPLIT_SAMPLES && audio.len() >= split + MIN_SPLIT_SAMPLES {
-                slices.push(&audio[cursor..split]);
+                splits.push((split, next_start.saturating_sub(prev_end)));
                 cursor = split;
             }
         }
-        if slices.is_empty() {
+        while splits.len() >= max_slices.max(1) {
+            let smallest = (0..splits.len()).min_by_key(|&i| splits[i].1)?;
+            splits.remove(smallest);
+        }
+        if splits.is_empty() {
             return None;
+        }
+        let mut slices = Vec::with_capacity(splits.len() + 1);
+        let mut cursor = 0usize;
+        for (split, _) in splits {
+            slices.push(&audio[cursor..split]);
+            cursor = split;
         }
         slices.push(&audio[cursor..]);
         Some(slices)
@@ -1594,17 +1609,18 @@ mod tests {
 
         // Single segment trimming >= 25% non-speech trims the tail.
         let ten_seconds = vec![0.1_f32; 160_000];
-        let trimmed = WhisperEngine::loop_retry_slices(&ten_seconds, &[seg(0.0, 3_000.0)]).unwrap();
+        let trimmed = WhisperEngine::loop_retry_slices(&ten_seconds, &[seg(0.0, 3_000.0)], 4).unwrap();
         assert_eq!(trimmed.len(), 1);
         assert_eq!(trimmed[0].len(), 48_000);
 
         // Single segment covering most of the chunk skips redundant re-decode.
-        assert!(WhisperEngine::loop_retry_slices(&ten_seconds, &[seg(0.0, 9_000.0)]).is_none());
+        assert!(WhisperEngine::loop_retry_slices(&ten_seconds, &[seg(0.0, 9_000.0)], 4).is_none());
 
         // Multiple segments split at gap midpoints without dropping audio or creating <1.5s slices.
         let multi = WhisperEngine::loop_retry_slices(
             &ten_seconds,
             &[seg(0.0, 2_000.0), seg(3_000.0, 3_600.0), seg(4_000.0, 9_500.0)],
+            usize::MAX,
         )
         .unwrap();
         assert_eq!(multi.len(), 2);
@@ -1615,10 +1631,30 @@ mod tests {
         let overlap = WhisperEngine::loop_retry_slices(
             &ten_seconds,
             &[seg(0.0, 2_400.0), seg(2_200.0, 9_500.0)],
+            usize::MAX,
         )
         .unwrap();
         assert_eq!(overlap.len(), 2);
         assert_eq!(overlap[0].len(), 36_800); // 2.3 s
         assert_eq!(overlap[0].len() + overlap[1].len(), ten_seconds.len());
+
+        // The cap keeps the largest gaps and all of the audio.
+        let thirty_seconds = vec![0.1_f32; 480_000];
+        let pauses: Vec<_> = (0..10)
+            .map(|i| {
+                let start = f64::from(i) * 3_000.0;
+                // Longer pauses follow segments 1, 4 and 7.
+                let end = start + if i % 3 == 1 { 1_500.0 } else { 2_500.0 };
+                seg(start, end)
+            })
+            .collect();
+        let all =
+            WhisperEngine::loop_retry_slices(&thirty_seconds, &pauses, usize::MAX).unwrap();
+        assert_eq!(all.len(), 10);
+        let capped = WhisperEngine::loop_retry_slices(&thirty_seconds, &pauses, 4).unwrap();
+        assert_eq!(capped.len(), 4);
+        assert_eq!(capped.iter().map(|s| s.len()).sum::<usize>(), thirty_seconds.len());
+        assert!(capped.iter().all(|s| s.len() >= 24_000));
+        assert_eq!(capped[0].len(), 84_000); // Midpoint of the 4.5 s to 6.0 s pause.
     }
 }
