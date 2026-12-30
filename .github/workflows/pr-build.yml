@@ -15,7 +15,7 @@ permissions:
 
 concurrency:
   group: pr-build-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/staging' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,25 +28,61 @@ jobs:
     timeout-minutes: 5
     outputs:
       scope: ${{ steps.classify.outputs.scope }}
+      rust-tests: ${{ steps.classify.outputs.rust-tests }}
+      cargo-deps: ${{ steps.classify.outputs.cargo-deps }}
     steps:
       - uses: actions/checkout@v4
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
         with:
           fetch-depth: 2
           persist-credentials: false
       - name: Classify PR scope
         id: classify
         run: |
-          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
-            echo "scope=all" >> "$GITHUB_OUTPUT"
+          fail_open() {
+            {
+              echo "scope=all"
+              echo "rust-tests=true"
+              echo "cargo-deps=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
+          }
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base="HEAD^1"
+          elif [[ "${{ github.event_name }}" == "push" ]]; then
+            before="${{ github.event.before }}"
+            if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]]; then
+              fail_open
+            fi
+            if ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$before" 2>/dev/null || fail_open
+            fi
+            base="$before"
+          else
+            fail_open
           fi
           set -o pipefail
-          scope=$(git diff --no-renames --name-only -z HEAD^1 HEAD | node .github/scripts/pr-scope.cjs) || scope=all
+          output=$(git diff --no-renames --name-only -z "$base" HEAD | node .github/scripts/pr-scope.cjs --github-output) || fail_open
+          scope=$(printf '%s\n' "$output" | awk -F= '$1 == "scope" { print $2 }')
+          rust_tests=$(printf '%s\n' "$output" | awk -F= '$1 == "rust-tests" { print $2 }')
+          cargo_deps=$(printf '%s\n' "$output" | awk -F= '$1 == "cargo-deps" { print $2 }')
           case "$scope" in
-            docs|frontend|all) echo "scope=$scope" >> "$GITHUB_OUTPUT" ;;
-            *) echo "scope=all" >> "$GITHUB_OUTPUT" ;;
+            docs|frontend|all) ;;
+            *) fail_open ;;
           esac
+          case "$rust_tests" in
+            true|false) ;;
+            *) fail_open ;;
+          esac
+          case "$cargo_deps" in
+            true|false) ;;
+            *) fail_open ;;
+          esac
+          {
+            echo "scope=$scope"
+            echo "rust-tests=$rust_tests"
+            echo "cargo-deps=$cargo_deps"
+          } >> "$GITHUB_OUTPUT"
 
   node-quick:
     name: ${{ matrix.name }}
@@ -185,11 +221,74 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
+  rust-tests-linux:
+    name: Rust unit tests (Linux)
+    needs: scope
+    # Staging PRs run Rust unit tests on GitHub's Linux runner to conserve macOS
+    # runner capacity. Pushes to staging only re-run when Cargo/build deps change
+    # so the shared dependency cache stays warm without duplicate post-merge runs.
+    if: >-
+      ${{ !cancelled()
+          && (needs.scope.result != 'success' || needs.scope.outputs.rust-tests == 'true')
+          && ((github.event_name == 'pull_request' && github.base_ref != 'main')
+              || (github.event_name == 'push' && github.ref == 'refs/heads/staging'
+                  && (needs.scope.result != 'success' || needs.scope.outputs.cargo-deps == 'true'))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.99.1
+        # Pinned: Rust 1.100's cargo moved build-script OUT_DIR one level deeper; tauri-build 2.6.1 and ort-sys 2.0.0-rc.10 assume the old depth.
+        uses: dtolnay/rust-toolchain@1.99.1
+      - name: Install Linux native test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake clang libclang-dev \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
+            libasound2-dev libpulse-dev libx11-dev libxtst-dev libxrandr-dev \
+            libssl-dev
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+          shared-key: pr-linux-rust-tests-1.99.1
+          cache-workspace-crates: false
+          save-if: ${{ github.event_name == 'push' }}
+      - uses: actions/cache@v4
+        with:
+          path: frontend/src-tauri/binaries/ffmpeg-*
+          key: linux-x64-ffmpeg-${{ hashFiles('frontend/src-tauri/build.rs', 'frontend/src-tauri/build/ffmpeg.rs') }}
+      - name: Prepare build stubs
+        run: |
+          mkdir -p frontend/out frontend/src-tauri/binaries
+          printf '<!doctype html><title>test</title>\n' > frontend/out/index.html
+          for bin in llama-helper meetily-diarization funasr-helper; do
+            target_bin="frontend/src-tauri/binaries/${bin}-x86_64-unknown-linux-gnu"
+            printf '#!/bin/sh\nexit 0\n' > "$target_bin"
+            chmod +x "$target_bin"
+          done
+      - name: Put the staged ffmpeg on PATH
+        run: |
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          ln -sf "$PWD/frontend/src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu" "$RUNNER_TEMP/ffmpeg/ffmpeg"
+          echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
+      - run: cargo test --locked --release -p meetily --lib --config 'profile.release.package.meetily.opt-level=0'
+
   rust-tests:
     name: Rust unit tests
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || (needs.scope.outputs.scope != 'docs' && needs.scope.outputs.scope != 'frontend')) }}
-    runs-on: macos-15
+    # macOS Rust unit tests run for PRs into main, manual runs, and pushes to
+    # main when Cargo/build deps change (to keep the shared Rust cache warm).
+    if: >-
+      ${{ !cancelled()
+          && (needs.scope.result != 'success' || needs.scope.outputs.rust-tests == 'true')
+          && ((github.event_name == 'pull_request' && github.base_ref == 'main')
+              || github.event_name == 'workflow_dispatch'
+              || (github.event_name == 'push' && github.ref == 'refs/heads/main'
+                  && (needs.scope.result != 'success' || needs.scope.outputs.cargo-deps == 'true'))) }}
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -225,9 +324,17 @@ jobs:
     name: macOS app build, helpers, and launch
     needs: [scope, frontend-build]
     # Staging PRs and pushes skip the full app build. It runs for PRs into
-    # main (staging into main), pushes to main and manual runs.
-    if: ${{ !cancelled() && (github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && needs.frontend-build.result == 'success' && (needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs') }}
-    runs-on: macos-15
+    # main (staging into main), manual runs, and pushes to main when Cargo/build
+    # deps change (to keep the shared release Rust cache warm).
+    if: >-
+      ${{ !cancelled()
+          && needs.frontend-build.result == 'success'
+          && (needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs')
+          && ((github.event_name == 'pull_request' && github.base_ref == 'main')
+              || github.event_name == 'workflow_dispatch'
+              || (github.event_name == 'push' && github.ref == 'refs/heads/main'
+                  && (needs.scope.result != 'success' || needs.scope.outputs.cargo-deps == 'true'))) }}
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -350,6 +457,7 @@ jobs:
       - frontend-tests
       - frontend-build
       - browser-tests
+      - rust-tests-linux
       - rust-tests
       - macos-app
     if: ${{ github.event_name == 'pull_request' && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}

@@ -68,6 +68,7 @@ jobs:
       matrix:
         include:
           - platform: "macos-latest" # for Apple Silicon only (M1 and above)
+            runner: "blacksmith-6vcpu-macos-15"
             args: "--target aarch64-apple-darwin"
             target: "aarch64-apple-darwin"
           - platform: "ubuntu-22.04"
@@ -81,6 +82,7 @@ jobs:
     with:
       ref: ${{ github.sha }}
       platform: ${{ matrix.platform }}
+      runner: ${{ matrix.runner || '' }}
       target: ${{ matrix.target }}
       build-args: ${{ matrix.args }}
       sign-binaries: true

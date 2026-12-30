@@ -13,12 +13,41 @@ const DOC_AND_META_FILES = new Set([
   '.github/workflows/issue-grace.yml',
 ]);
 
-// Files under frontend/ that affect native/Rust builds or tests (e.g. include_str! in Rust).
-const FRONTEND_NATIVE_PATHS = new Set([
+const SIDECAR_BUILD_SCRIPTS = new Set([
   'frontend/scripts/build-diarization-sidecar.js',
   'frontend/scripts/build-funasr-sidecar.js',
   'frontend/scripts/build-llama-sidecar.js',
+]);
+
+// Files under frontend/ that affect native/Rust builds or tests (e.g. include_str! in Rust).
+const FRONTEND_NATIVE_PATHS = new Set([
+  ...SIDECAR_BUILD_SCRIPTS,
   'frontend/src/lib/speaker-colors.json',
+]);
+
+const NON_RUST_CI_FILES = new Set([
+  '.github/force-portable-ggml.cmake',
+  '.github/verify-portable-ggml.cjs',
+  '.github/verify-portable-ggml.test.cjs',
+  '.github/workflows/pr-template-enforce.yml',
+  '.github/workflows/pr-main-check.yml',
+  '.github/workflows/build.yml',
+  '.github/workflows/build-devtest.yml',
+  '.github/workflows/build-linux.yml',
+  '.github/workflows/build-macos.yml',
+  '.github/workflows/build-test.yml',
+  '.github/workflows/build-windows.yml',
+  '.github/workflows/release.yml',
+]);
+
+const CARGO_DEP_FILES = new Set([
+  'Cargo.toml',
+  'Cargo.lock',
+  'frontend/src-tauri/Cargo.toml',
+  'frontend/src-tauri/build.rs',
+  'frontend/src-tauri/build/ffmpeg.rs',
+  'frontend/src-tauri/build/onnxruntime.rs',
+  '.github/workflows/pr-build.yml',
 ]);
 
 function isDocOrMeta(filePath) {
@@ -38,6 +67,29 @@ function isFrontendOnly(filePath) {
     !filePath.startsWith('frontend/src-tauri/') &&
     !filePath.startsWith('frontend/e2e/native/') &&
     !FRONTEND_NATIVE_PATHS.has(filePath)
+  );
+}
+
+// Paths that do not affect `cargo test -p meetily --lib` (which stubs sidecar binaries).
+function isNonRustTestPath(filePath) {
+  if (isDocOrMeta(filePath) || isFrontendOnly(filePath)) return true;
+  if (SIDECAR_BUILD_SCRIPTS.has(filePath)) return true;
+  if (NON_RUST_CI_FILES.has(filePath)) return true;
+  return (
+    filePath.startsWith('diarization-sidecar/') ||
+    filePath.startsWith('funasr-helper/') ||
+    filePath.startsWith('llama-helper/') ||
+    filePath.startsWith('frontend/e2e/native/') ||
+    filePath.startsWith('.github/scripts/') ||
+    filePath.startsWith('.github/actions/setup-frontend/')
+  );
+}
+
+function isCargoDepPath(filePath) {
+  if (CARGO_DEP_FILES.has(filePath)) return true;
+  return (
+    filePath.startsWith('.cargo/') ||
+    filePath.startsWith('.github/actions/setup-native/')
   );
 }
 
@@ -61,9 +113,33 @@ function classifyChangedFiles(files) {
   return sawFrontend ? 'frontend' : 'docs';
 }
 
-if (require.main === module) {
-  const raw = fs.readFileSync(0, 'utf8');
-  process.stdout.write(`${classifyChangedFiles(raw.split('\0'))}\n`);
+/**
+ * Returns full scope metadata for pr-build.yml.
+ * Empty lists or unrecognized paths fail open for rustTests.
+ */
+function classifyScope(files) {
+  const paths = (files || []).filter((p) => typeof p === 'string' && p.length > 0);
+  if (paths.length === 0) {
+    return { scope: 'all', rustTests: true, cargoDeps: true };
+  }
+
+  const scope = classifyChangedFiles(paths);
+  const rustTests = paths.some((file) => !isNonRustTestPath(file));
+  const cargoDeps = paths.some((file) => isCargoDepPath(file));
+  return { scope, rustTests, cargoDeps };
 }
 
-module.exports = { classifyChangedFiles };
+if (require.main === module) {
+  const raw = fs.readFileSync(0, 'utf8');
+  const files = raw.split('\0');
+  if (process.argv.includes('--github-output')) {
+    const result = classifyScope(files);
+    process.stdout.write(
+      `scope=${result.scope}\nrust-tests=${result.rustTests}\ncargo-deps=${result.cargoDeps}\n`
+    );
+  } else {
+    process.stdout.write(`${classifyChangedFiles(files)}\n`);
+  }
+}
+
+module.exports = { classifyChangedFiles, classifyScope };
