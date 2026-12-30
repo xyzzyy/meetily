@@ -1,7 +1,7 @@
 // Commit name to recover the serial whisper engine processing for smaller meetings [Slower processing but dooes not fail] - "before parallel processing implementation"
 
 use std::path::{PathBuf};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, Mutex, RwLock};
@@ -74,12 +74,19 @@ pub enum CancelDownloadOutcome {
 }
 
 const CANCEL_DOWNLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Keeps a pause-heavy chunk from stalling the single live transcription worker.
+const MAX_LIVE_RETRY_SLICES: usize = 4;
+
+struct LoadedWhisper {
+    state: std::sync::Mutex<whisper_rs::WhisperState>,
+    first_special_token: whisper_rs::WhisperToken,
+}
 
 pub struct WhisperEngine {
     models_dir: PathBuf,
     shared_models_dir: Option<PathBuf>,
     // One state is reused between requests. It keeps its context alive.
-    current_context: Arc<RwLock<Option<std::sync::Mutex<whisper_rs::WhisperState>>>>,
+    current_context: Arc<RwLock<Option<LoadedWhisper>>>,
     current_model: Arc<RwLock<Option<String>>>,
     available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
     // A model remains active until its owning worker has completed cleanup.
@@ -293,7 +300,10 @@ impl WhisperEngine {
                     let state = ctx
                         .create_state()
                         .map_err(|e| anyhow!("Failed to create whisper state for {}: {}", model_name_owned, e))?;
-                    Ok(std::sync::Mutex::new(state))
+                    Ok(LoadedWhisper {
+                        state: std::sync::Mutex::new(state),
+                        first_special_token: ctx.token_eot(),
+                    })
                 })
                 .await
                 .map_err(|e| anyhow!("Model load task failed: {}", e))??;
@@ -346,115 +356,6 @@ impl WhisperEngine {
         self.current_context.read().await.is_some()
     }
     
-    // Enhanced function to clean repetitive text patterns and meaningless outputs
-    fn clean_repetitive_text(text: &str) -> String {
-        if text.is_empty() || Self::is_meaningless_output(text) {
-            return String::new();
-        }
-        let words: Vec<&str> = text.split_whitespace().collect();
-        if words.len() < 3 {
-            return text.to_string();
-        }
-        let mut deduped = words;
-        deduped.dedup();
-        let final_text = Self::remove_phrase_repetitions(&deduped).join(" ");
-        if Self::is_meaningless_output(&final_text) || Self::calculate_repetition_ratio(&final_text) > 0.7 {
-            String::new()
-        } else {
-            final_text
-        }
-    }
-
-    /// Whether a segment is nothing but phrases Whisper produces from silence,
-    /// music or noise rather than speech. The phrases can repeat and mix in any
-    /// order ("Applause, applause!", "Thanks for watching. Like and subscribe."),
-    /// because a stuck decoder loops them. A segment with any other word is
-    /// speech and is kept, even when it also contains one of these phrases.
-    ///
-    /// The check uses lowercase words with punctuation removed. It runs before
-    /// and after repetition cleanup.
-    fn is_meaningless_output(text: &str) -> bool {
-        const HALLUCINATED_PHRASES: &[&[&str]] = &[
-            &["thank", "you", "for", "watching"],
-            &["thanks", "for", "watching"],
-            &["like", "and", "subscribe"],
-            &["music", "playing"],
-            &["laughter", "and", "applause"],
-            &["applause"],
-            &["laughter"],
-            &["um"],
-            &["uh"],
-            &["ah"],
-        ];
-
-        let mut words: Vec<String> = text
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .map(str::to_lowercase)
-            .collect();
-        // Normalize stutters only for classification. Keep sentence boundaries
-        // and the original spelling in the transcript that we return.
-        words.dedup();
-        // covered[i] is true when the first i words split into known phrases.
-        let mut covered = vec![false; words.len() + 1];
-        covered[0] = true;
-        for start in 0..words.len() {
-            if !covered[start] {
-                continue;
-            }
-            for phrase in HALLUCINATED_PHRASES {
-                let end = start + phrase.len();
-                if end <= words.len() && words[start..end].iter().zip(phrase.iter()).all(|(word, part)| word == part) {
-                    covered[end] = true;
-                }
-            }
-        }
-        if !words.is_empty() && covered[words.len()] {
-            return true;
-        }
-
-        text.len() > 10 && text.chars().collect::<HashSet<_>>().len() <= 3
-    }
-
-    // Enhanced phrase repetition removal with variable length detection
-    fn remove_phrase_repetitions<'a>(words: &'a [&'a str]) -> Vec<&'a str> {
-        if words.len() < 4 {
-            return words.to_vec();
-        }
-        let mut final_words = Vec::with_capacity(words.len());
-        let mut i = 0;
-        while i < words.len() {
-            let matched = (2..=5.min((words.len() - i) / 2))
-                .find(|&len| words[i..i + len] == words[i + len..i + len * 2]);
-            if let Some(len) = matched {
-                final_words.extend_from_slice(&words[i..i + len]);
-                i += len * 2;
-            } else {
-                final_words.push(words[i]);
-                i += 1;
-            }
-        }
-        final_words
-    }
-
-    // Calculate repetition ratio in text
-    fn calculate_repetition_ratio(text: &str) -> f32 {
-        let words: Vec<&str> = text.split_whitespace().collect();
-        if words.len() < 4 {
-            return 0.0;
-        }
-
-        let mut word_counts = HashMap::new();
-        for word in &words {
-            *word_counts.entry(word.to_lowercase()).or_insert(0) += 1;
-        }
-
-        let total_words = words.len() as f32;
-        let repeated_words: usize = word_counts.values().map(|&count| if count > 1 { count - 1 } else { 0 }).sum();
-
-        repeated_words as f32 / total_words
-    }
-    
     /// Transcribe audio with streaming support for partial results and adaptive quality
     pub async fn transcribe_audio_with_confidence(&self, audio_data: Vec<f32>, language: Option<String>) -> Result<(String, f32, bool)> {
         self.transcribe_with_options(audio_data, language, false).await
@@ -482,7 +383,7 @@ impl WhisperEngine {
     }
 
     async fn transcribe_with_param_overrides(&self,audio_data:Vec<f32>,language:Option<String>,batch:bool,
-        beam_override:Option<i32>,configure:impl FnOnce(&mut FullParams<'_, '_>) + Send + 'static) -> Result<(String,f32,bool)> {
+        beam_override:Option<i32>,configure:impl Fn(&mut FullParams<'_, '_>) + Send + 'static) -> Result<(String,f32,bool)> {
         // The owned guard moves into the blocking task, so unload_model still
         // waits for an active transcription before it frees the model.
         let loaded = self.current_context.clone().read_owned().await;
@@ -497,105 +398,219 @@ impl WhisperEngine {
         let is_partial = duration_seconds < 15.0;
 
         tokio::task::spawn_blocking(move || -> Result<(String, f32, bool)> {
-            let sampling = if beam_size <= 1 {
-                SamplingStrategy::Greedy { best_of: 1 }
-            } else {
-                SamplingStrategy::BeamSearch {
-                    beam_size,
-                    patience: 1.0,
-                }
-            };
-            let mut params = FullParams::new(sampling);
-
+            // Digital silence has no speech. Do not set an amplitude floor
+            // that could remove quiet speakers.
+            if audio_data.iter().all(|&sample| sample == 0.0) {
+                return Ok((String::new(), 0.0, is_partial));
+            }
             let (language_code, should_translate) = match language.as_deref() {
                 Some("auto") | None => (None, false),
                 Some("auto-translate") => (None, true),
                 Some(lang) => (Some(lang), false),
             };
-            params.set_language(language_code);
-            params.set_translate(should_translate);
+            let build_params = || {
+                let sampling = if beam_size <= 1 {
+                    SamplingStrategy::Greedy { best_of: 1 }
+                } else {
+                    SamplingStrategy::BeamSearch {
+                        beam_size,
+                        patience: 1.0,
+                    }
+                };
+                let mut params = FullParams::new(sampling);
+                params.set_language(language_code);
+                params.set_translate(should_translate);
 
-            // CRITICAL: Disable timestamp tokens to prevent whisper.cpp chunking heuristics.
-            // The "single timestamp ending - skip entire chunk" optimization incorrectly
-            // discards complete, valid transcriptions. Nothing reads token-level
-            // timestamps, so skip that alignment as well.
-            params.set_no_timestamps(true);
-            params.set_token_timestamps(false);
+                // CRITICAL: Disable timestamp tokens to prevent whisper.cpp chunking heuristics.
+                // The "single timestamp ending - skip entire chunk" optimization incorrectly
+                // discards complete, valid transcriptions. Nothing reads token-level
+                // timestamps, so skip that alignment as well.
+                params.set_no_timestamps(true);
+                params.set_token_timestamps(false);
 
-            params.set_print_special(false);
-            params.set_print_progress(false);
-            params.set_print_realtime(false);
-            params.set_print_timestamps(false);
+                params.set_print_special(false);
+                params.set_print_progress(false);
+                params.set_print_realtime(false);
+                params.set_print_timestamps(false);
 
-            params.set_suppress_blank(true);
-            params.set_suppress_non_speech_tokens(true);
-            params.set_temperature(if batch { 0.0 } else { adaptive_config.temperature });
-            params.set_max_initial_ts(1.0);
-            params.set_entropy_thold(2.4);
-            params.set_logprob_thold(-1.0);
-            // 0.75 rejected valid quiet speech. 0.55 keeps it and still prevents hallucinations.
-            params.set_no_speech_thold(0.55);
-            // Batch decoding must not inherit the live display's character limit.
-            params.set_max_len(if batch { 0 } else { 200 });
-            params.set_single_segment(false);
+                params.set_suppress_blank(true);
+                params.set_suppress_non_speech_tokens(true);
+                params.set_temperature(if batch { 0.0 } else { adaptive_config.temperature });
+                params.set_max_initial_ts(1.0);
+                params.set_entropy_thold(2.4);
+                params.set_logprob_thold(-1.0);
+                // Batch decoding must not inherit the live display's character limit.
+                params.set_max_len(if batch { 0 } else { 200 });
+                params.set_single_segment(false);
 
-            if let Some(max_threads) = adaptive_config.max_threads {
-                // Do not go below whisper.cpp's own default of min(4, cores).
-                let default_threads = hardware_profile.cpu_cores.min(4) as usize;
-                params.set_n_threads(max_threads.max(default_threads).max(1) as i32);
-            }
+                if let Some(max_threads) = adaptive_config.max_threads {
+                    // Do not go below whisper.cpp's own default of min(4, cores).
+                    let default_threads = hardware_profile.cpu_cores.min(4) as usize;
+                    params.set_n_threads(max_threads.max(default_threads).max(1) as i32);
+                }
 
-            // Reuse the allocation without retaining prompts from previous recordings.
-            params.set_no_context(true);
-            configure(&mut params);
+                // Reuse the allocation without retaining prompts from previous recordings.
+                params.set_no_context(true);
+                configure(&mut params);
+                params
+            };
             // whisper.cpp resets the state for each request, so a panic in an
             // earlier request must not make the model unusable.
-            let mut state = loaded
-                .as_ref()
-                .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.full(params, &audio_data)?;
-            let num_segments = state.full_n_segments()?;
+            let model = loaded.as_ref()
+                .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
+            let lock_state = || {
+                model.state.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            };
+            let mut transcript = super::transcript::Transcript::default();
+            Self::decode_into_transcript(
+                &mut lock_state(),
+                model.first_special_token,
+                build_params(),
+                &audio_data,
+                &mut transcript,
+            )?;
 
-            let mut result = String::new();
-            let mut total_confidence = 0.0;
-            let mut segment_count = 0;
+            let mut audio_evidence = None;
+            if transcript.max_loop_copies() >= super::transcript::SUSPECT_LOOP_COPIES {
+                // Only inspect the audio when Whisper emits a repeated run. The
+                // state is unlocked, so that this does not delay other requests.
+                let speech = crate::audio::vad::analyze_speech(&audio_data, 400).ok();
+                let evidence = super::transcript::AudioLoopEvidence::analyze(
+                    &audio_data,
+                    speech.as_ref().map(|analysis| analysis.speech_seconds),
+                );
 
-            for i in 0..num_segments {
-                let segment_text = match state.full_get_segment_text_lossy(i) {
-                    Ok(text) => text,
-                    Err(_) => continue,
-                };
-                let segment_length = segment_text.len() as f32;
-                let segment_confidence = if segment_length > 0.0 {
-                    (segment_length / 100.0).min(0.9) + 0.1
-                } else {
-                    0.1
-                };
-                total_confidence += segment_confidence;
-                segment_count += 1;
-
-                let cleaned_text = segment_text.trim();
-                if !cleaned_text.is_empty() {
-                    if !result.is_empty() {
-                        result.push(' ');
+                // Splitting on 400 ms pauses can break decoder loops and drop
+                // non-speech tails without altering normal speech.
+                let max_slices = if batch { usize::MAX } else { MAX_LIVE_RETRY_SLICES };
+                let slices = speech
+                    .as_ref()
+                    .filter(|_| transcript.needs_retry(&evidence))
+                    .and_then(|analysis| {
+                        Self::loop_retry_slices(&audio_data, &analysis.segments, max_slices)
+                    });
+                if let Some(slices) = slices {
+                    let mut state = lock_state();
+                    let mut redecoded = super::transcript::Transcript::default();
+                    let mut ok = true;
+                    for slice in slices {
+                        if slice.iter().all(|&sample| sample == 0.0) {
+                            continue;
+                        }
+                        if Self::decode_into_transcript(
+                            &mut state,
+                            model.first_special_token,
+                            build_params(),
+                            slice,
+                            &mut redecoded,
+                        )
+                        .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
                     }
-                    result.push_str(cleaned_text);
+                    if ok && transcript.accepts_retry(&redecoded, &evidence) {
+                        transcript = redecoded;
+                    }
                 }
+                audio_evidence = Some(evidence);
             }
 
-            let cleaned_result = Self::clean_repetitive_text(result.trim());
-            let avg_confidence = if segment_count > 0 {
-                total_confidence / segment_count as f32
-            } else {
-                0.0
-            };
-
-            Ok((cleaned_result, avg_confidence, is_partial))
+            let (text, confidence) = transcript.finish_with_audio(audio_evidence.as_ref());
+            Ok((text, confidence, is_partial))
         })
         .await
         .map_err(|e| anyhow!("Whisper transcription task failed: {}", e))?
+    }
+
+    /// Build audio slices for a one-shot retry when Whisper emits a repeated run.
+    /// - When VAD finds one speech span that trims >= 25% non-speech (such as a
+    ///   long silent or noisy tail), retry that span alone (if >= 1 s).
+    /// - When VAD finds multiple speech spans, split the full chunk at the
+    ///   midpoints of the quiet gaps between spans so no quiet speech is dropped,
+    ///   keeping every slice >= 1.5 s to avoid whisper.cpp short-input issues.
+    /// - Above `max_slices`, join the slices at the smallest gaps.
+    fn loop_retry_slices<'a>(
+        audio: &'a [f32],
+        segments: &[crate::audio::vad::SpeechSegment],
+        max_slices: usize,
+    ) -> Option<Vec<&'a [f32]>> {
+        const SAMPLE_RATE: f64 = 16_000.0;
+        const MIN_TRIMMED_SAMPLES: usize = 16_000; // 1.0 s
+        const MIN_SPLIT_SAMPLES: usize = 24_000; // 1.5 s
+
+        let sample_bounds = |seg: &crate::audio::vad::SpeechSegment| -> (usize, usize) {
+            let start = ((seg.start_timestamp_ms * SAMPLE_RATE / 1000.0).round() as usize)
+                .min(audio.len());
+            let end = ((seg.end_timestamp_ms * SAMPLE_RATE / 1000.0).round() as usize)
+                .min(audio.len())
+                .max(start);
+            (start, end)
+        };
+
+        if segments.len() == 1 {
+            let (start, end) = sample_bounds(&segments[0]);
+            let len = end - start;
+            if len >= MIN_TRIMMED_SAMPLES && len * 4 <= audio.len() * 3 {
+                return Some(vec![&audio[start..end]]);
+            }
+            return None;
+        }
+
+        if segments.len() < 2 {
+            return None;
+        }
+
+        // (sample to split at, length of the quiet gap)
+        let mut splits: Vec<(usize, usize)> = Vec::new();
+        let mut cursor = 0usize;
+        for pair in segments.windows(2) {
+            let (_, prev_end) = sample_bounds(&pair[0]);
+            let (next_start, _) = sample_bounds(&pair[1]);
+            let split = prev_end.min(next_start) + prev_end.abs_diff(next_start) / 2;
+            if split >= cursor + MIN_SPLIT_SAMPLES && audio.len() >= split + MIN_SPLIT_SAMPLES {
+                splits.push((split, next_start.saturating_sub(prev_end)));
+                cursor = split;
+            }
+        }
+        while splits.len() >= max_slices.max(1) {
+            let smallest = (0..splits.len()).min_by_key(|&i| splits[i].1)?;
+            splits.remove(smallest);
+        }
+        if splits.is_empty() {
+            return None;
+        }
+        let mut slices = Vec::with_capacity(splits.len() + 1);
+        let mut cursor = 0usize;
+        for (split, _) in splits {
+            slices.push(&audio[cursor..split]);
+            cursor = split;
+        }
+        slices.push(&audio[cursor..]);
+        Some(slices)
+    }
+
+    fn decode_into_transcript(
+        state: &mut whisper_rs::WhisperState,
+        first_special_token: whisper_rs::WhisperToken,
+        params: FullParams<'_, '_>,
+        samples: &[f32],
+        transcript: &mut super::transcript::Transcript,
+    ) -> Result<()> {
+        state.full(params, samples)?;
+        for i in 0..state.full_n_segments()? {
+            let Ok(text) = state.full_get_segment_text_lossy(i) else {
+                continue;
+            };
+            let probabilities = (0..state.full_n_tokens(i)?)
+                .filter_map(|j| state.full_get_token_data(i, j).ok())
+                .filter(|token| token.id < first_special_token)
+                .map(|token| token.p);
+            transcript.push(&text, probabilities);
+        }
+        Ok(())
     }
 
     pub async fn transcribe_audio(
@@ -1009,112 +1024,6 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
     use tokio::time::{timeout, Duration};
-
-    #[test]
-    fn meaningless_output_drops_hallucinated_phrases() {
-        for text in [
-            "Thank you for watching.",
-            "Thanks for watching!",
-            "[Applause]",
-            "(laughter)",
-            "[Laughter and applause]",
-            "Applause",
-            "Um, um, um.",
-            "Um.",
-            "Like and subscribe.",
-            // A stuck decoder repeats and mixes them.
-            "applause applause applause",
-            "Applause applause applause",
-            "Applause, APPLAUSE, applause!",
-            "Thank you for watching. Thank you for watching.",
-            "Thanks for watching. Like and subscribe.",
-            "um uh um uh",
-        ] {
-            assert!(WhisperEngine::is_meaningless_output(text), "should drop: {text}");
-        }
-    }
-
-    #[test]
-    fn meaningless_output_keeps_real_sentences_that_mention_the_phrases() {
-        for text in [
-            "The whole room burst into laughter when he said that.",
-            "Let's give a round of applause to the team for shipping this.",
-            "Thank you for watching over the deployment last night.",
-            "Thank you for watching him.",
-            "Thanks for watching Alice.",
-            "Thank you for watching everyone",
-            "burst into laughter",
-            "round of applause",
-            "[The room burst into laughter]",
-            "Um, um, um, so I think the budget is fine.",
-            "We should plan the budget review for next week.",
-        ] {
-            assert!(!WhisperEngine::is_meaningless_output(text), "should keep: {text}");
-        }
-    }
-
-    #[test]
-    fn cleaning_keeps_real_sentences_that_mention_hallucinated_phrases() {
-        let text = "The whole room burst into laughter when he said that.";
-        assert_eq!(WhisperEngine::clean_repetitive_text(text), text);
-        assert_eq!(
-            WhisperEngine::clean_repetitive_text(
-                "thank thank you for watching over the deployment last night"
-            ),
-            "thank you for watching over the deployment last night"
-        );
-    }
-
-    #[test]
-    fn cleaning_a_repeated_hallucination_leaves_nothing() {
-        for text in [
-            "applause applause applause",
-            "Applause applause applause",
-            "Thanks for watching thanks for watching",
-            "thank thank you for watching",
-            "thanks thanks for watching",
-            "like like and subscribe",
-            "thank you for watching watching",
-            "thank you thank you for watching",
-        ] {
-            assert_eq!(WhisperEngine::clean_repetitive_text(text), "", "{text}");
-        }
-    }
-
-    #[test]
-    fn cleaning_case_and_punctuation_stutters_leaves_nothing() {
-        let inputs = [
-            "Thank - thank you for watching",
-            "thank … thank you for watching",
-            "thank — thank you for watching",
-            "Thank thank you for watching",
-            "Thanks thanks for watching",
-            "thank, thank you for watching",
-            "thank you for watching, watching",
-        ];
-        let outputs: Vec<_> = inputs
-            .iter()
-            .map(|text| WhisperEngine::clean_repetitive_text(text))
-            .collect();
-        assert_eq!(outputs, vec![""; inputs.len()]);
-    }
-
-    #[test]
-    fn cleaning_normalized_stutters_preserves_real_speech() {
-        for text in [
-            "I like it. It is good.",
-            "I met John. John was late.",
-            "Thank thank you for watching Alice",
-            "Thanks thanks for watching Alice",
-            "thank, thank you for watching Alice",
-            "thank you for watching, watching Alice",
-            "We're were the words he used.",
-            "The values are 1.5 15 and 150.",
-            "The pauses are , ; and :",
-        ] {
-            assert_eq!(WhisperEngine::clean_repetitive_text(text), text);
-        }
-    }
 
     fn tiny_model(models: &[ModelInfo]) -> &ModelInfo {
         models
@@ -1687,5 +1596,65 @@ mod tests {
         assert!(!model_path.exists());
         let models = engine.discover_models().await.unwrap();
         assert!(matches!(tiny_model(&models).status, ModelStatus::Missing));
+    }
+
+    #[test]
+    fn loop_retry_slices_covers_full_audio_and_respects_minimum_lengths() {
+        let seg = |start_ms: f64, end_ms: f64| crate::audio::vad::SpeechSegment {
+            samples: Vec::new(),
+            start_timestamp_ms: start_ms,
+            end_timestamp_ms: end_ms,
+            confidence: 0.9,
+        };
+
+        // Single segment trimming >= 25% non-speech trims the tail.
+        let ten_seconds = vec![0.1_f32; 160_000];
+        let trimmed = WhisperEngine::loop_retry_slices(&ten_seconds, &[seg(0.0, 3_000.0)], 4).unwrap();
+        assert_eq!(trimmed.len(), 1);
+        assert_eq!(trimmed[0].len(), 48_000);
+
+        // Single segment covering most of the chunk skips redundant re-decode.
+        assert!(WhisperEngine::loop_retry_slices(&ten_seconds, &[seg(0.0, 9_000.0)], 4).is_none());
+
+        // Multiple segments split at gap midpoints without dropping audio or creating <1.5s slices.
+        let multi = WhisperEngine::loop_retry_slices(
+            &ten_seconds,
+            &[seg(0.0, 2_000.0), seg(3_000.0, 3_600.0), seg(4_000.0, 9_500.0)],
+            usize::MAX,
+        )
+        .unwrap();
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi.iter().map(|s| s.len()).sum::<usize>(), ten_seconds.len());
+        assert!(multi.iter().all(|s| s.len() >= 24_000));
+
+        // Overlapping padded VAD spans split at the midpoint of the overlap.
+        let overlap = WhisperEngine::loop_retry_slices(
+            &ten_seconds,
+            &[seg(0.0, 2_400.0), seg(2_200.0, 9_500.0)],
+            usize::MAX,
+        )
+        .unwrap();
+        assert_eq!(overlap.len(), 2);
+        assert_eq!(overlap[0].len(), 36_800); // 2.3 s
+        assert_eq!(overlap[0].len() + overlap[1].len(), ten_seconds.len());
+
+        // The cap keeps the largest gaps and all of the audio.
+        let thirty_seconds = vec![0.1_f32; 480_000];
+        let pauses: Vec<_> = (0..10)
+            .map(|i| {
+                let start = f64::from(i) * 3_000.0;
+                // Longer pauses follow segments 1, 4 and 7.
+                let end = start + if i % 3 == 1 { 1_500.0 } else { 2_500.0 };
+                seg(start, end)
+            })
+            .collect();
+        let all =
+            WhisperEngine::loop_retry_slices(&thirty_seconds, &pauses, usize::MAX).unwrap();
+        assert_eq!(all.len(), 10);
+        let capped = WhisperEngine::loop_retry_slices(&thirty_seconds, &pauses, 4).unwrap();
+        assert_eq!(capped.len(), 4);
+        assert_eq!(capped.iter().map(|s| s.len()).sum::<usize>(), thirty_seconds.len());
+        assert!(capped.iter().all(|s| s.len() >= 24_000));
+        assert_eq!(capped[0].len(), 84_000); // Midpoint of the 4.5 s to 6.0 s pause.
     }
 }
