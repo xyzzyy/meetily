@@ -5,7 +5,7 @@ import { recordingService } from '@/services/recordingService';
 import { toast } from 'sonner';
 import { listen } from '@tauri-apps/api/event';
 import { resolveDeviceLabel } from '@/lib/audioDevices';
-import type { ActiveClock } from '@/lib/active-clock';
+import { activeSeconds, type ActiveClock } from '@/lib/active-clock';
 
 /**
  * Recording state synchronized with backend
@@ -102,19 +102,38 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
       const backendState = await recordingService.getRecordingState();
       // A later event or request makes this snapshot out of date.
       if (sync !== latestSyncRef.current) return;
-      setState(prev => ({
-        ...prev,
-        isRecording: backendState.is_recording,
-        isPaused: backendState.is_paused,
-        isActive: backendState.is_active,
-        activeClock: backendState.is_recording && backendState.active_duration !== null
-          ? {
-              seconds: backendState.active_duration,
-              running: backendState.is_active,
-              sampledAt: performance.now(),
-            }
-          : null,
-      }));
+      setState(prev => {
+        // A stop takes the manager before it ends. A snapshot with no
+        // active_duration has no clock or pause information, so keep both and
+        // freeze the clock at the time shown when the snapshot arrives.
+        if (backendState.is_recording && backendState.active_duration === null) {
+          return {
+            ...prev,
+            isRecording: true,
+            isActive: backendState.is_active,
+            activeClock: prev.activeClock
+              ? {
+                  seconds: activeSeconds(prev.activeClock),
+                  running: false,
+                  sampledAt: performance.now(),
+                }
+              : null,
+          };
+        }
+        return {
+          ...prev,
+          isRecording: backendState.is_recording,
+          isPaused: backendState.is_paused,
+          isActive: backendState.is_active,
+          activeClock: backendState.is_recording && backendState.active_duration !== null
+            ? {
+                seconds: backendState.active_duration,
+                running: backendState.is_active,
+                sampledAt: performance.now(),
+              }
+            : null,
+        };
+      });
       console.log('[RecordingStateContext] Synced with backend:', backendState);
     } catch (error) {
       console.error('[RecordingStateContext] Failed to sync with backend:', error);
