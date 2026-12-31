@@ -6,14 +6,14 @@
 use anyhow::Result;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+use std::sync::{atomic::Ordering, Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::task::JoinHandle;
 
 use super::{
+    lifecycle::LIFECYCLE,
     recording_manager::{RecordingStartError, RecordingStopOutcome},
     device_from_id,
     DeviceType,
@@ -41,237 +41,11 @@ pub use super::transcription::TranscriptUpdate;
 // GLOBAL STATE
 // ============================================================================
 
-// Simple recording state tracking
-static IS_RECORDING: AtomicBool = AtomicBool::new(false);
-
 #[cfg(target_os = "linux")]
 static START_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
 static START_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
-
-/// True for the whole `stop_recording` tail (manager taken -> `recording-stopped`
-/// emitted). `IS_RECORDING` must stay true through the tail — the frontend polls
-/// it to keep the stop UI up — so the mic-disconnect fallback checks this flag
-/// too, otherwise a fallback queued before Stop retries against a taken manager
-/// and surfaces a spurious "Microphone fallback failed" toast.
-static IS_RECORDING_STOPPING: AtomicBool = AtomicBool::new(false);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExitBlockState {
-    Ready,
-    Recording,
-    Saving,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SaveCompletionAction {
-    KeepRunning,
-    ExitNow,
-}
-
-struct PendingSavesState {
-    tokens: Vec<String>,
-    quit_after_save: bool,
-}
-
-impl PendingSavesState {
-    const fn new() -> Self {
-        Self {
-            tokens: Vec::new(),
-            quit_after_save: false,
-        }
-    }
-}
-
-struct PendingRecordingSaves(Mutex<PendingSavesState>);
-
-impl Default for PendingRecordingSaves {
-    fn default() -> Self {
-        Self(Mutex::new(PendingSavesState::new()))
-    }
-}
-
-#[cfg(test)]
-mod pending_save_tests {
-    use super::{PendingRecordingSaves, SaveCompletionAction};
-
-    #[test]
-    fn a_stop_holds_exit_until_its_frontend_save_finishes() {
-        let saves = PendingRecordingSaves::default();
-        assert!(!saves.has_pending());
-        let old = saves.begin();
-        let current = saves.begin();
-        assert_ne!(old, current);
-        assert_eq!(saves.finish(&old, true, false), SaveCompletionAction::KeepRunning);
-        assert!(saves.has_pending());
-        assert_eq!(saves.finish(&old, true, false), SaveCompletionAction::KeepRunning);
-        assert!(saves.has_pending(), "an old acknowledgement cannot release a later save");
-        assert_eq!(saves.finish(&current, true, false), SaveCompletionAction::KeepRunning);
-        assert!(!saves.has_pending());
-    }
-
-    #[test]
-    fn a_failed_completion_releases_its_token_and_keeps_other_saves_blocked() {
-        let saves = PendingRecordingSaves::default();
-        let failed = saves.begin();
-        let current = saves.begin();
-        saves.request_quit_after_save();
-        let result = saves.send_completion(&failed, || Err("Event delivery failed".into()));
-        assert_eq!(result, Err("Event delivery failed".into()));
-        assert!(saves.has_pending(), "a failed event must not release a different save");
-        assert_eq!(
-            saves.finish(&current, true, false),
-            SaveCompletionAction::KeepRunning,
-            "a failed event must cancel a pending quit"
-        );
-        assert!(!saves.has_pending(), "the failed event must not leave its own token pending");
-    }
-
-    #[test]
-    fn a_successful_completion_keeps_exit_blocked_until_the_frontend_acknowledges() {
-        let saves = PendingRecordingSaves::default();
-        let token = saves.begin();
-        let delivered = std::cell::Cell::new(false);
-        saves.send_completion(&token, || {
-            delivered.set(true);
-            Ok(())
-        }).unwrap();
-        assert!(delivered.get());
-        assert!(saves.has_pending());
-        assert_eq!(saves.finish(&token, true, false), SaveCompletionAction::KeepRunning);
-        assert!(!saves.has_pending());
-    }
-
-    #[test]
-    fn pending_quit_exits_only_after_the_last_save_succeeds_and_nothing_blocks() {
-        let saves = PendingRecordingSaves::default();
-        let first = saves.begin();
-        let second = saves.begin();
-        saves.request_quit_after_save();
-        assert_eq!(saves.finish(&first, true, false), SaveCompletionAction::KeepRunning);
-        assert_eq!(
-            saves.finish(&second, true, true),
-            SaveCompletionAction::KeepRunning,
-            "active recording or stopping state must keep exit blocked"
-        );
-        let third = saves.begin();
-        saves.request_quit_after_save();
-        assert_eq!(saves.finish(&third, true, false), SaveCompletionAction::ExitNow);
-        assert!(!saves.take_ready_quit(false), "exit signal must be consumed once");
-    }
-
-    #[test]
-    fn failed_save_cancels_pending_quit_and_releases_token() {
-        let saves = PendingRecordingSaves::default();
-        let token = saves.begin();
-        saves.request_quit_after_save();
-        assert_eq!(saves.finish(&token, false, false), SaveCompletionAction::KeepRunning);
-        assert!(!saves.has_pending());
-        assert!(!saves.take_ready_quit(false));
-    }
-
-    #[test]
-    fn take_ready_quit_waits_until_no_saves_or_recordings_remain() {
-        let saves = PendingRecordingSaves::default();
-        saves.request_quit_after_save();
-        let token = saves.begin();
-        assert!(!saves.take_ready_quit(false));
-        assert!(!saves.take_ready_quit(true));
-        saves.finish(&token, true, true);
-        assert!(!saves.take_ready_quit(true));
-        saves.request_quit_after_save();
-        assert!(saves.take_ready_quit(false));
-    }
-}
-
-impl PendingRecordingSaves {
-    fn begin(&self) -> String {
-        let token = uuid::Uuid::new_v4().to_string();
-        self.0.lock().unwrap().tokens.push(token.clone());
-        token
-    }
-
-    fn finish(
-        &self,
-        token: &str,
-        save_succeeded: bool,
-        still_blocking: bool,
-    ) -> SaveCompletionAction {
-        let mut state = self.0.lock().unwrap();
-        state.tokens.retain(|pending| pending != token);
-        if !save_succeeded {
-            state.quit_after_save = false;
-            return SaveCompletionAction::KeepRunning;
-        }
-        if state.quit_after_save && state.tokens.is_empty() && !still_blocking {
-            state.quit_after_save = false;
-            SaveCompletionAction::ExitNow
-        } else {
-            SaveCompletionAction::KeepRunning
-        }
-    }
-
-    fn has_pending(&self) -> bool {
-        !self.0.lock().unwrap().tokens.is_empty()
-    }
-
-    fn request_quit_after_save(&self) {
-        self.0.lock().unwrap().quit_after_save = true;
-    }
-
-    fn cancel_pending_quit(&self) {
-        self.0.lock().unwrap().quit_after_save = false;
-    }
-
-    fn take_ready_quit(&self, still_blocking: bool) -> bool {
-        let mut state = self.0.lock().unwrap();
-        if state.quit_after_save && state.tokens.is_empty() && !still_blocking {
-            state.quit_after_save = false;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn send_completion(
-        &self,
-        token: &str,
-        send: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
-        send().map_err(|error| {
-            self.finish(token, false, true);
-            error
-        })
-    }
-}
-
-static PENDING_RECORDING_SAVES: PendingRecordingSaves =
-    PendingRecordingSaves(Mutex::new(PendingSavesState::new()));
-
-pub(crate) fn exit_block_state() -> ExitBlockState {
-    if IS_RECORDING_STOPPING.load(Ordering::SeqCst) || PENDING_RECORDING_SAVES.has_pending() {
-        ExitBlockState::Saving
-    } else if IS_RECORDING.load(Ordering::SeqCst) {
-        ExitBlockState::Recording
-    } else {
-        ExitBlockState::Ready
-    }
-}
-
-pub(crate) fn request_quit_after_save() {
-    PENDING_RECORDING_SAVES.request_quit_after_save();
-}
-
-pub(crate) fn cancel_pending_quit() {
-    PENDING_RECORDING_SAVES.cancel_pending_quit();
-}
-
-pub(crate) fn take_ready_quit() -> bool {
-    let still_blocking =
-        IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst);
-    PENDING_RECORDING_SAVES.take_ready_quit(still_blocking)
-}
 
 #[tauri::command]
 pub fn complete_recording_save<R: Runtime>(
@@ -279,37 +53,18 @@ pub fn complete_recording_save<R: Runtime>(
     save_token: String,
     save_succeeded: Option<bool>,
 ) {
-    let still_blocking =
-        IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst);
-    let action =
-        PENDING_RECORDING_SAVES.finish(&save_token, save_succeeded.unwrap_or(true), still_blocking);
-    if action == SaveCompletionAction::ExitNow {
+    if LIFECYCLE.complete_save(&save_token, save_succeeded.unwrap_or(true)) {
         info!("Pending recording save completed; exiting as requested");
         app.exit(0);
     }
 }
 
-/// Recording is live and not being torn down — the only state in which the
-/// mic-disconnect fallback should run or report.
-fn recording_live() -> bool {
-    IS_RECORDING.load(Ordering::SeqCst) && !IS_RECORDING_STOPPING.load(Ordering::SeqCst)
-}
-
-/// Recording is live AND the global manager is still the session `s` belongs to.
-/// Used by the mic-disconnect fallback to refuse acting on a *later* recording
-/// after a Stop/Start swapped the manager out from under an in-flight task.
-///
-/// NOTE: this locks `RECORDING_MANAGER`. Never call it while already holding
-/// that lock (e.g. inside a `RECORDING_MANAGER.lock()` scope) — the std Mutex
-/// is non-reentrant and it would self-deadlock. All current callers invoke it
-/// outside any held lock; keep it that way.
-fn session_live(s: &Arc<super::RecordingState>) -> bool {
-    recording_live()
-        && RECORDING_MANAGER
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map_or(false, |m| Arc::ptr_eq(m.get_state(), s))
+/// `session` still records. Used by the mic-disconnect fallback to refuse
+/// acting on a *later* recording after a Stop/Start swapped the manager out
+/// from under an in-flight task. While `RECORDING_MANAGER` is locked, a live
+/// session is also the session of that manager.
+fn session_live(session: &Arc<super::RecordingState>) -> bool {
+    LIFECYCLE.is_live(session)
 }
 
 /// Result of a stop request, sent to the frontend as snake_case text. Only
@@ -322,39 +77,14 @@ pub enum StopOutcome {
     NotActive,
 }
 
-/// Guard for exclusive stop ownership. Sets the flag on acquisition and clears
-/// it on Drop, including during unwind. A failed stop cannot leave the flag
-/// set and disable microphone recovery for later recordings.
-///
-/// This unwind-clears behaviour depends on `panic = "unwind"` (the default).
-/// If a release profile ever sets `panic = "abort"`, Drop won't run on panic
-/// and the stuck-flag failure mode returns — add a start-time reset then.
-struct StoppingGuard<'a> {
-    flag: &'a AtomicBool,
-}
-impl<'a> StoppingGuard<'a> {
-    /// Acquire stop ownership only if another stop does not already own it.
-    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
-        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .ok()
-            .map(|_| Self { flag })
-    }
-}
-impl Drop for StoppingGuard<'_> {
-    fn drop(&mut self) {
-        self.flag.store(false, Ordering::SeqCst);
-    }
-}
-
 /// Shared start-path finalize. Both start commands MUST call this so a new
 /// start path can't silently ship with a per-session flag left unreset (e.g.
 /// the mic-recovery budget already exhausted).
-fn finalize_recording_start() {
-    info!("🔍 Setting IS_RECORDING to true and resetting SPEECH_DETECTED_EMITTED");
-    cancel_pending_quit();
-    IS_RECORDING.store(true, Ordering::SeqCst);
+fn finalize_recording_start(session: &Arc<super::RecordingState>) -> Result<(), String> {
+    LIFECYCLE.begin(session.clone())?;
     MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
+    Ok(())
 }
 
 // Global recording manager and transcription task to keep them alive during recording
@@ -672,9 +402,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     if START_GENERATION.load(Ordering::SeqCst) != start_generation { return Err("Recording startup cancelled".into()); }
 
     // Check if already recording
-    let current_recording_state = IS_RECORDING.load(Ordering::SeqCst);
-    info!("🔍 IS_RECORDING state check: {}", current_recording_state);
-    if current_recording_state || IS_RECORDING_STOPPING.load(Ordering::SeqCst) {
+    if LIFECYCLE.is_busy() {
         return Err("Recording already in progress".to_string());
     }
 
@@ -798,9 +526,11 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
 
-    // Store the manager globally to keep it alive
+    // Flip recording live + reset per-session flags (speech-detected latch,
+    // mic-recovery budget), and store the manager globally to keep it alive.
     {
         let mut global_manager = RECORDING_MANAGER.lock().unwrap();
+        finalize_recording_start(&session)?;
         *global_manager = Some(manager);
     }
 
@@ -808,10 +538,6 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     if let Some(receiver) = device_event_receiver {
         spawn_device_event_processor(app.clone(), receiver, session.clone(), (preferred_mic_name.is_none(), preferred_system_name.is_none()));
     }
-
-    // Flip recording live + reset per-session flags (speech-detected latch,
-    // mic-recovery budget). Shared with the other start path — see helper.
-    finalize_recording_start();
 
     // CRITICAL: Listen for transcript-update events and save to recording manager
     // This enables transcript history persistence for page reload sync
@@ -855,7 +581,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     start_managed_transcription(app.clone(), transcription_receiver, session.clone());
     drop(engine_lifecycle_guard);
     complete_recording_start(start_event_result, || {
-        stop_recording_session(app, Some(session), None, Some(false))
+        stop_recording_session(app, Some(session), None, Some(false), false)
     }).await?;
 
     info!("✅ Recording started successfully with async-first approach");
@@ -896,9 +622,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     if START_GENERATION.load(Ordering::SeqCst) != start_generation { return Err("Recording startup cancelled".into()); }
 
     // Check if already recording
-    let current_recording_state = IS_RECORDING.load(Ordering::SeqCst);
-    info!("🔍 IS_RECORDING state check: {}", current_recording_state);
-    if current_recording_state || IS_RECORDING_STOPPING.load(Ordering::SeqCst) {
+    if LIFECYCLE.is_busy() {
         return Err("Recording already in progress".to_string());
     }
 
@@ -1008,9 +732,11 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
 
-    // Store the manager globally to keep it alive
+    // Flip recording live + reset per-session flags (speech-detected latch,
+    // mic-recovery budget), and store the manager globally to keep it alive.
     {
         let mut global_manager = RECORDING_MANAGER.lock().unwrap();
+        finalize_recording_start(&session)?;
         *global_manager = Some(manager);
     }
 
@@ -1018,10 +744,6 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     if let Some(receiver) = device_event_receiver {
         spawn_device_event_processor(app.clone(), receiver, session.clone(), (mic_device_name.is_none(), system_device_name.is_none()));
     }
-
-    // Flip recording live + reset per-session flags (speech-detected latch,
-    // mic-recovery budget). Shared with the other start path — see helper.
-    finalize_recording_start();
 
     // CRITICAL: Listen for transcript-update events and save to recording manager
     // This enables transcript history persistence for page reload sync
@@ -1068,7 +790,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     start_managed_transcription(app.clone(), transcription_receiver, session.clone());
     drop(engine_lifecycle_guard);
     complete_recording_start(start_event_result, || {
-        stop_recording_session(app, Some(session), None, Some(false))
+        stop_recording_session(app, Some(session), None, Some(false), false)
     }).await?;
 
     info!("✅ Recording started with custom devices using async-first approach");
@@ -1087,7 +809,7 @@ fn start_managed_transcription<R: Runtime>(
     *TRANSCRIPTION_TASK.lock().unwrap() = Some(worker);
     tokio::spawn(async move {
         if let Err(error) = wait_for_transcription_init(init_result).await {
-            if let Err(error) = stop_recording_session(app, Some(session), Some(error), Some(false)).await {
+            if let Err(error) = stop_recording_session(app, Some(session), Some(error), Some(false), false).await {
                 error!("Recording shutdown after a transcription failure failed: {error}");
             }
         }
@@ -1114,26 +836,6 @@ where
     Ok(())
 }
 
-/// Claim shutdown and its manager before sending any failure event.
-fn claim_recording_stop<'a>(
-    recording: &AtomicBool,
-    stopping: &'a AtomicBool,
-    manager: &Mutex<Option<RecordingManager>>,
-    expected: Option<&Arc<super::RecordingState>>,
-) -> Result<(StoppingGuard<'a>, Option<RecordingManager>), StopOutcome> {
-    if !recording.load(Ordering::SeqCst) {
-        return Err(StopOutcome::NotActive);
-    }
-    let guard = StoppingGuard::try_acquire(stopping).ok_or(StopOutcome::AlreadyStopping)?;
-    let mut manager = manager.lock().unwrap();
-    if !recording.load(Ordering::SeqCst)
-        || !matches_stop_session(manager.as_ref().map(|manager| manager.get_state()), expected)
-    {
-        return Err(StopOutcome::NotActive);
-    }
-    Ok((guard, manager.take()))
-}
-
 /// Cancel a Linux startup that has not finished and stop its native capture wait.
 #[cfg(target_os = "linux")]
 fn cancel_linux_start() {
@@ -1149,16 +851,6 @@ async fn wait_for_transcription_init(
 ) -> Result<(), String> {
     result.await.unwrap_or_else(|_| {
         Err("The speech recognition worker exited before initialization finished. Restart Meetily.".to_string())
-    })
-}
-
-/// A delayed worker failure can stop only the recording that owns the worker.
-fn matches_stop_session(
-    current: Option<&Arc<super::RecordingState>>,
-    expected: Option<&Arc<super::RecordingState>>,
-) -> bool {
-    expected.map_or(true, |expected| {
-        current.map_or(false, |current| Arc::ptr_eq(current, expected))
     })
 }
 
@@ -1227,7 +919,7 @@ pub async fn stop_recording<R: Runtime>(
     app: AppHandle<R>,
     _args: RecordingArgs,
 ) -> Result<StopOutcome, String> {
-    stop_recording_session(app, None, None, None).await
+    stop_recording_session(app, None, None, None, false).await
 }
 
 /// Tray stops dispatch their completion while the owning save token is in scope.
@@ -1235,17 +927,33 @@ pub(crate) async fn stop_recording_from_tray<R: Runtime>(
     app: AppHandle<R>,
     _args: RecordingArgs,
 ) -> Result<StopOutcome, String> {
-    stop_recording_session(app, None, None, Some(true)).await
+    stop_recording_session(app, None, None, Some(true), false).await
+}
+
+/// Act on a confirmed Quit dialog, which names the recording it asked about.
+pub(crate) async fn stop_recording_for_quit<R: Runtime>(
+    app: AppHandle<R>,
+    session: Arc<super::RecordingState>,
+) -> Result<(), String> {
+    let outcome = stop_recording_session(app.clone(), Some(session), None, Some(true), true).await?;
+    if outcome == StopOutcome::NotActive {
+        // The recording ended while the dialog was open. Request Quit again:
+        // this exits, waits for a save, or asks about a newer recording.
+        app.exit(0);
+    }
+    Ok(())
 }
 
 /// `complete_event` is the `recording-stop-complete` payload this stop sends
 /// itself: `None` when the caller handles post-processing, `Some(false)` to
 /// keep a failed recording out of the database, `Some(true)` to save it.
+/// With `quit`, the app exits after the recording is saved.
 async fn stop_recording_session<R: Runtime>(
     app: AppHandle<R>,
     expected_session: Option<Arc<super::RecordingState>>,
     fatal_error: Option<String>,
     complete_event: Option<bool>,
+    quit: bool,
 ) -> Result<StopOutcome, String> {
     info!(
         "🛑 Starting optimized recording shutdown - ensuring ALL transcript chunks are preserved"
@@ -1261,15 +969,12 @@ async fn stop_recording_session<R: Runtime>(
     // Wait for start to store the manager, worker, and listener together.
     let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
 
-    let (_stopping_guard, manager_for_cleanup) = match claim_recording_stop(
-        &IS_RECORDING,
-        &IS_RECORDING_STOPPING,
-        &RECORDING_MANAGER,
-        expected_session.as_ref(),
-    ) {
-        Ok(claim) => claim,
+    // An early return below drops the ticket, which abandons a deferred Quit.
+    let ticket = match LIFECYCLE.claim_stop(expected_session.as_ref(), quit) {
+        Ok(ticket) => ticket,
         Err(outcome) => return Ok(outcome),
     };
+    let manager_for_cleanup = RECORDING_MANAGER.lock().unwrap().take();
     #[cfg(target_os = "linux")]
     {
         cancel_linux_start();
@@ -1546,14 +1251,6 @@ async fn stop_recording_session<R: Runtime>(
         (shutdown, save) => shutdown.or(save),
     };
 
-    // Keep exit blocked across the handoff to the frontend database save.
-    let save_token = PENDING_RECORDING_SAVES.begin();
-
-    // Set recording flag to false
-    info!("🔍 Setting IS_RECORDING to false");
-    IS_RECORDING.store(false, Ordering::SeqCst);
-    // IS_RECORDING_STOPPING is cleared by _stopping_guard on scope exit.
-
     // Step 4.5: Prepare metadata for frontend (NO database save)
     // NOTE: We do NOT save to database here. The frontend will save after all transcripts are displayed.
     // This ensures the user sees all transcripts streaming in before the database save happens.
@@ -1601,55 +1298,47 @@ async fn stop_recording_session<R: Runtime>(
             "meeting_name": meeting_name_str,
             "save_error": save_error,
             "transcript_warning": transcript_warning,
-            "save_token": save_token.clone()
+            "save_token": ticket.save_token()
         }),
     )
-    .map_err(|e| {
-        // No frontend can acknowledge a stop event that was not delivered.
-        PENDING_RECORDING_SAVES.finish(&save_token, false, true);
-        e.to_string()
-    })?;
+    .map_err(|e| e.to_string())?;
 
     // Update tray menu to reflect stopped state
     crate::tray::update_tray_menu(&app);
 
     if let Some(error) = save_error {
         error!("{error}");
-        cancel_pending_quit();
         // Tray and fatal-worker error paths do not call the frontend handler.
-        // Finish recovery work and acknowledge the exit token there as well.
-        if let Err(notification_error) = PENDING_RECORDING_SAVES.send_completion(&save_token, || {
-            app.emit("recording-stop-complete", false).map_err(|error| error.to_string())
-        }) {
+        // Finish recovery work there as well.
+        if let Err(notification_error) = app.emit("recording-stop-complete", false) {
             warn!("Could not notify frontend about the failed stop: {notification_error}");
         }
         return Err(error);
     }
     if let Some(call_api) = complete_event {
-        // Dispatch completion while the owning save token is tracked; release it if delivery fails.
-        PENDING_RECORDING_SAVES.send_completion(&save_token, || {
-            app.emit("recording-stop-complete", call_api)
-                .map_err(|error| error.to_string())
-        })?;
+        app.emit("recording-stop-complete", call_api).map_err(|e| e.to_string())?;
     }
     if transcript_warning.is_some() {
         warn!("Recording stopped and saved; the final transcript may be incomplete");
     } else {
         info!("Recording stopped and saved successfully");
     }
+    if ticket.finish() {
+        app.exit(0);
+    }
     Ok(StopOutcome::Stopped)
 }
 
 /// Check if recording is active
 pub async fn is_recording() -> bool {
-    IS_RECORDING.load(Ordering::SeqCst)
+    LIFECYCLE.is_busy()
 }
 
 /// Get recording statistics
 pub async fn get_transcription_status() -> TranscriptionStatus {
     TranscriptionStatus {
         chunks_in_queue: 0,
-        is_processing: IS_RECORDING.load(Ordering::SeqCst),
+        is_processing: LIFECYCLE.is_busy(),
         last_activity_ms: 0,
     }
 }
@@ -1660,7 +1349,7 @@ pub async fn pause_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String
     info!("Pausing recording");
 
     // Check if currently recording
-    if !IS_RECORDING.load(Ordering::SeqCst) {
+    if !LIFECYCLE.is_busy() {
         return Err("No recording is currently active".to_string());
     }
 
@@ -1694,7 +1383,7 @@ pub async fn resume_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), Strin
     info!("Resuming recording");
 
     // Check if currently recording
-    if !IS_RECORDING.load(Ordering::SeqCst) {
+    if !LIFECYCLE.is_busy() {
         return Err("No recording is currently active".to_string());
     }
 
@@ -1736,7 +1425,7 @@ pub async fn is_recording_paused() -> bool {
 /// Get detailed recording state
 #[tauri::command]
 pub async fn get_recording_state() -> serde_json::Value {
-    let is_recording = IS_RECORDING.load(Ordering::SeqCst);
+    let is_recording = LIFECYCLE.is_busy();
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
 
     if let Some(manager) = manager_guard.as_ref() {
@@ -1968,7 +1657,7 @@ async fn do_mic_swap(device_name: &str, expected_device_name: &str, session: &Ar
         {
             let mut guard = RECORDING_MANAGER.lock().unwrap();
             if let Some(manager) = guard.as_mut() {
-                if recording_live() && Arc::ptr_eq(manager.get_state(), session) {
+                if session_live(session) {
                     manager.set_mic_stream_after_swap(stream.take().unwrap(), device_arc, None);
                 }
             }
@@ -2051,7 +1740,7 @@ fn spawn_device_event_processor<R: Runtime>(
                     {
                         let all_ended = {
                             let guard = RECORDING_MANAGER.lock().unwrap();
-                            guard.as_ref().is_some_and(|m| recording_live() && Arc::ptr_eq(m.get_state(), &session) && !m.has_working_streams())
+                            guard.as_ref().is_some_and(|m| session_live(&session) && !m.has_working_streams())
                         };
                         linux_audio_loss_expired(&mut audio_loss_since, all_ended, tokio::time::Instant::now());
                         for (index, follow) in [follow_defaults.0, follow_defaults.1].into_iter().enumerate() {
@@ -2063,13 +1752,13 @@ fn spawn_device_event_processor<R: Runtime>(
                         }
                         let all_ended = {
                             let guard = RECORDING_MANAGER.lock().unwrap();
-                            guard.as_ref().is_some_and(|m| recording_live() && Arc::ptr_eq(m.get_state(), &session) && !m.has_working_streams())
+                            guard.as_ref().is_some_and(|m| session_live(&session) && !m.has_working_streams())
                         };
                         if linux_audio_loss_expired(&mut audio_loss_since, all_ended, tokio::time::Instant::now())
                             && !MIC_SWAP_IN_PROGRESS.load(Ordering::SeqCst)
                         {
                             let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": "Audio capture is unavailable. Stopping and saving this recording."}));
-                            let result = stop_recording_session(app.clone(), Some(session.clone()), None, Some(true)).await;
+                            let result = stop_recording_session(app.clone(), Some(session.clone()), None, Some(true), false).await;
                             if let Err(e) = result {
                                 error!("Automatic recording shutdown failed: {}", e);
                                 let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": format!("Could not finish saving the recording: {}", e)}));
@@ -2081,7 +1770,7 @@ fn spawn_device_event_processor<R: Runtime>(
                 }
             };
             // Skip if recording has stopped
-            if !recording_live() {
+            if !session_live(&session) {
                 info!("[DEVICE_EVENTS] Recording stopped — ignoring event: {:?}", event);
                 continue;
             }
@@ -2163,7 +1852,7 @@ async fn swap_linux_stream<R: Runtime>(
         let finished = {
             let guard = RECORDING_MANAGER.lock().unwrap();
             match guard.as_ref() {
-                Some(manager) if recording_live() && Arc::ptr_eq(manager.get_state(), session) => Some(manager.finish_role(microphone)),
+                Some(manager) if session_live(session) => Some(manager.finish_role(microphone)),
                 _ => None,
             }
         };
@@ -2179,7 +1868,7 @@ async fn swap_linux_stream<R: Runtime>(
     let old = {
         let mut guard = RECORDING_MANAGER.lock().unwrap();
         match guard.as_mut() {
-            Some(manager) if recording_live() && Arc::ptr_eq(manager.get_state(), session) => {
+            Some(manager) if session_live(session) => {
                 let old = if microphone { manager.take_mic_stream_for_swap() } else { manager.take_system_stream_for_swap() };
                 prepared.as_ref().unwrap().set_delivery(true);
                 if microphone { manager.set_mic_stream_after_swap(prepared.take().unwrap(), device.clone(), None); }
@@ -2293,7 +1982,7 @@ async fn repair_linux_stream<R: Runtime>(
     let (device, kind, working) = {
         let guard = RECORDING_MANAGER.lock().unwrap();
         let Some(manager) = guard.as_ref() else { return; };
-        if !recording_live() || !Arc::ptr_eq(manager.get_state(), session) { return; }
+        if !session_live(session) { return; }
         let active = if microphone { session.get_microphone_device() } else { session.get_system_device() };
         let Some(device) = active else { return; };
         if expected_device.is_some_and(|expected| expected != device.name) { return; }
@@ -2664,14 +2353,8 @@ mod recording_started_tests {
 
 #[cfg(test)]
 mod stopping_tests {
-    use super::{
-        claim_recording_stop, complete_recording_start, matches_stop_session,
-        wait_for_transcription_init, RecordingManager, StoppingGuard,
-    };
-    use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Barrier, Mutex,
-    };
+    use super::{complete_recording_start, wait_for_transcription_init};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[tokio::test]
     async fn successful_start_notification_keeps_capture_running() {
@@ -2701,54 +2384,6 @@ mod stopping_tests {
         assert!(error.contains("Recording save failed"));
     }
 
-    #[test]
-    fn stopped_worker_cannot_claim_shutdown_or_report_a_fatal_error() {
-        let recording = AtomicBool::new(false);
-        let stopping = AtomicBool::new(false);
-        let manager = Mutex::new(None);
-        let session = crate::audio::RecordingState::new();
-        assert!(matches!(
-            claim_recording_stop(&recording, &stopping, &manager, Some(&session)),
-            Err(super::StopOutcome::NotActive)
-        ));
-        assert!(!stopping.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn stale_worker_cannot_take_a_later_session_or_report_a_fatal_error() {
-        let recording = AtomicBool::new(true);
-        let stopping = AtomicBool::new(false);
-        let manager = Mutex::new(Some(RecordingManager::new()));
-        let current = manager.lock().unwrap().as_ref().unwrap().get_state().clone();
-        let old = crate::audio::RecordingState::new();
-        assert!(matches!(
-            claim_recording_stop(&recording, &stopping, &manager, Some(&old)),
-            Err(super::StopOutcome::NotActive)
-        ));
-        assert!(matches_stop_session(
-            manager.lock().unwrap().as_ref().map(|manager| manager.get_state()),
-            Some(&current),
-        ));
-        assert!(!stopping.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn current_worker_claims_its_manager_once_before_reporting_an_error() {
-        let recording = AtomicBool::new(true);
-        let stopping = AtomicBool::new(false);
-        let manager = Mutex::new(Some(RecordingManager::new()));
-        let current = manager.lock().unwrap().as_ref().unwrap().get_state().clone();
-        let owner = claim_recording_stop(&recording, &stopping, &manager, Some(&current));
-        assert!(owner.as_ref().unwrap().1.is_some());
-        assert!(manager.lock().unwrap().is_none());
-        assert!(matches!(
-            claim_recording_stop(&recording, &stopping, &manager, Some(&current)),
-            Err(super::StopOutcome::AlreadyStopping)
-        ));
-        drop(owner);
-        assert!(!stopping.load(Ordering::SeqCst));
-    }
-
     #[tokio::test]
     async fn successful_worker_init_does_not_request_shutdown() {
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -2776,51 +2411,6 @@ mod stopping_tests {
         let error = wait_for_transcription_init(receiver).await.unwrap_err();
         assert!(error.contains("exited before initialization finished"));
         assert!(worker.await.unwrap_err().is_panic());
-    }
-
-    #[test]
-    fn failed_worker_can_stop_only_its_own_session() {
-        let failed_session = crate::audio::RecordingState::new();
-        let later_session = crate::audio::RecordingState::new();
-        assert!(matches_stop_session(Some(&failed_session), Some(&failed_session)));
-        assert!(!matches_stop_session(Some(&later_session), Some(&failed_session)));
-        assert!(!matches_stop_session(None, Some(&failed_session)));
-        assert!(matches_stop_session(Some(&later_session), None));
-    }
-
-    #[test]
-    fn concurrent_stops_have_only_one_owner() {
-        let flag = AtomicBool::new(false);
-        let owners = AtomicUsize::new(0);
-        let start = Barrier::new(8);
-        let finish = Barrier::new(8);
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    start.wait();
-                    let guard = StoppingGuard::try_acquire(&flag);
-                    if guard.is_some() {
-                        owners.fetch_add(1, Ordering::SeqCst);
-                    }
-                    finish.wait();
-                    drop(guard);
-                });
-            }
-        });
-        assert_eq!(owners.load(Ordering::SeqCst), 1);
-        assert!(!flag.load(Ordering::SeqCst));
-        assert!(StoppingGuard::try_acquire(&flag).is_some());
-    }
-
-    #[test]
-    fn unwind_releases_stop_ownership() {
-        let flag = AtomicBool::new(false);
-        let result = std::panic::catch_unwind(|| {
-            let _guard = StoppingGuard::try_acquire(&flag).unwrap();
-            panic!("stop failed");
-        });
-        assert!(result.is_err());
-        assert!(StoppingGuard::try_acquire(&flag).is_some());
     }
 }
 

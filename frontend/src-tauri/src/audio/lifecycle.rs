@@ -1,130 +1,198 @@
 //! The one owner of "is a recording running, and may the app exit?".
 //!
-//! A stop saves the meeting before it ends, so no work outlives `Stopping`.
-//! A Quit request exists only inside `Stopping`: it cannot outlive its stop or
-//! carry over to a later recording.
+//! Every transition and its exit decision happen under one lock. A deferred
+//! Quit exists only while no recording is live, so it cannot carry over to a
+//! later recording.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-/// A recording is identified by the meeting ID it will be saved under.
-#[derive(Debug, Clone, PartialEq, Eq)]
+use super::{recording_commands::StopOutcome, RecordingState};
+
+pub(crate) static LIFECYCLE: Lifecycle = Lifecycle::new();
+
 enum Phase {
-    Idle,
-    Recording { id: String },
-    Stopping { id: String, quit: bool },
+    /// `quit` waits for the pending saves.
+    Idle {
+        quit: bool,
+    },
+    Recording(Arc<RecordingState>),
+    /// `quit` waits for this stop, then for the pending saves.
+    Stopping {
+        session: Arc<RecordingState>,
+        quit: bool,
+    },
+}
+
+struct State {
+    phase: Phase,
+    /// Stops whose meeting the webview has not saved yet.
+    pending_saves: Vec<String>,
+}
+
+impl State {
+    /// The only exit decision. A deferred Quit is consumed when it is due.
+    fn take_exit(&mut self) -> bool {
+        let exit =
+            self.pending_saves.is_empty() && matches!(self.phase, Phase::Idle { quit: true });
+        if exit {
+            self.phase = Phase::Idle { quit: false };
+        }
+        exit
+    }
+
+    /// Remove a save. A failed save keeps the app open so the user can see it.
+    /// Returns false when the save was already released.
+    fn release_save(&mut self, token: &str, saved: bool) -> bool {
+        let Some(index) = self
+            .pending_saves
+            .iter()
+            .position(|pending| pending == token)
+        else {
+            return false;
+        };
+        self.pending_saves.remove(index);
+        if let (false, Phase::Idle { quit } | Phase::Stopping { quit, .. }) =
+            (saved, &mut self.phase)
+        {
+            *quit = false;
+        }
+        true
+    }
 }
 
 /// What a Quit request must do now.
-#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum QuitRequest {
     ExitNow,
     /// Ask the user about this recording.
-    Confirm(String),
-    /// The running stop exits after it saves.
+    Confirm(Arc<RecordingState>),
+    /// The app exits after the running stop and all pending saves succeed.
     Deferred,
 }
 
-/// What a confirmed Quit dialog must do.
-pub(crate) enum QuitConfirmation<'a> {
-    /// Stop the recording, then exit.
-    Stop(StopTicket<'a>),
-    Deferred,
-    /// The dialog's recording is gone. Evaluate the Quit request again.
-    Stale,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ClaimError {
-    AlreadyStopping,
-    NotActive,
-}
-
-pub(crate) struct Lifecycle(Mutex<Phase>);
+pub(crate) struct Lifecycle(Mutex<State>);
 
 impl Lifecycle {
-    pub(crate) const fn new() -> Self {
-        Self(Mutex::new(Phase::Idle))
+    const fn new() -> Self {
+        Self(Mutex::new(State {
+            phase: Phase::Idle { quit: false },
+            pending_saves: Vec::new(),
+        }))
     }
 
-    fn phase(&self) -> MutexGuard<'_, Phase> {
-        // Every transition is one assignment, so a poisoned phase is still whole.
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// True from the start of a recording until its stop has saved it.
+    /// True from the start of a recording until its stop ends.
     pub(crate) fn is_busy(&self) -> bool {
-        *self.phase() != Phase::Idle
+        !matches!(self.state().phase, Phase::Idle { .. })
     }
 
-    /// True while capture runs and no stop owns it.
-    pub(crate) fn is_live(&self) -> bool {
-        matches!(*self.phase(), Phase::Recording { .. })
+    /// True while this session records and no stop owns it.
+    pub(crate) fn is_live(&self, session: &Arc<RecordingState>) -> bool {
+        matches!(&self.state().phase, Phase::Recording(live) if Arc::ptr_eq(live, session))
     }
 
-    pub(crate) fn begin(&self, id: String) {
-        *self.phase() = Phase::Recording { id };
-    }
-
-    /// Take exclusive ownership of the stop.
-    pub(crate) fn claim_stop(&self) -> Result<StopTicket<'_>, ClaimError> {
-        let mut phase = self.phase();
-        match &*phase {
-            Phase::Idle => Err(ClaimError::NotActive),
-            Phase::Stopping { .. } => Err(ClaimError::AlreadyStopping),
-            Phase::Recording { id } => {
-                *phase = Phase::Stopping { id: id.clone(), quit: false };
-                Ok(StopTicket { lifecycle: self, saved: false })
-            }
+    pub(crate) fn begin(&self, session: Arc<RecordingState>) -> Result<(), String> {
+        let mut state = self.state();
+        if !matches!(state.phase, Phase::Idle { .. }) {
+            return Err("Recording already in progress".to_string());
         }
+        state.phase = Phase::Recording(session);
+        Ok(())
+    }
+
+    /// Take exclusive ownership of the stop of `expected`, or of any recording.
+    /// With `quit`, the app exits after this stop, or after the stop that
+    /// already owns the recording.
+    pub(crate) fn claim_stop(
+        &self,
+        expected: Option<&Arc<RecordingState>>,
+        quit: bool,
+    ) -> Result<StopTicket<'_>, StopOutcome> {
+        let is_expected = |session: &Arc<RecordingState>| {
+            expected.map_or(true, |expected| Arc::ptr_eq(session, expected))
+        };
+        let mut state = self.state();
+        let session = match &mut state.phase {
+            Phase::Recording(session) if is_expected(session) => session.clone(),
+            Phase::Stopping {
+                session,
+                quit: pending,
+            } if is_expected(session) => {
+                *pending |= quit;
+                return Err(StopOutcome::AlreadyStopping);
+            }
+            _ => return Err(StopOutcome::NotActive),
+        };
+        let save_token = uuid::Uuid::new_v4().to_string();
+        state.phase = Phase::Stopping { session, quit };
+        state.pending_saves.push(save_token.clone());
+        Ok(StopTicket {
+            lifecycle: self,
+            save_token,
+            finished: false,
+        })
     }
 
     pub(crate) fn request_quit(&self) -> QuitRequest {
-        match &mut *self.phase() {
-            Phase::Idle => QuitRequest::ExitNow,
-            Phase::Recording { id } => QuitRequest::Confirm(id.clone()),
-            Phase::Stopping { quit, .. } => {
-                *quit = true;
-                QuitRequest::Deferred
-            }
+        let mut state = self.state();
+        match &mut state.phase {
+            Phase::Recording(session) => return QuitRequest::Confirm(session.clone()),
+            Phase::Idle { quit } | Phase::Stopping { quit, .. } => *quit = true,
+        }
+        if state.take_exit() {
+            QuitRequest::ExitNow
+        } else {
+            QuitRequest::Deferred
         }
     }
 
-    pub(crate) fn confirm_quit(&self, dialog_id: &str) -> QuitConfirmation<'_> {
-        let mut phase = self.phase();
-        match &mut *phase {
-            Phase::Recording { id } if id == dialog_id => {
-                *phase = Phase::Stopping { id: dialog_id.to_string(), quit: true };
-                QuitConfirmation::Stop(StopTicket { lifecycle: self, saved: false })
-            }
-            Phase::Stopping { id, quit } if id == dialog_id => {
-                *quit = true;
-                QuitConfirmation::Deferred
-            }
-            _ => QuitConfirmation::Stale,
-        }
+    /// The webview finished the save of one stop. Returns true when a deferred
+    /// Quit must exit now.
+    #[must_use]
+    pub(crate) fn complete_save(&self, token: &str, saved: bool) -> bool {
+        let mut state = self.state();
+        state.release_save(token, saved) && state.take_exit()
     }
 }
 
-/// Exclusive ownership of one stop. Dropping it, including during unwind,
-/// returns to `Idle` and abandons a deferred Quit.
+/// Exclusive ownership of one stop. Dropping it without `finish`, including
+/// during unwind, means that the stop failed: its save and any deferred Quit
+/// are abandoned.
 pub(crate) struct StopTicket<'a> {
     lifecycle: &'a Lifecycle,
-    saved: bool,
+    save_token: String,
+    finished: bool,
 }
 
 impl StopTicket<'_> {
-    /// End the stop. Returns true when a deferred Quit must exit now: the
-    /// recording is saved and nothing else is running.
-    pub(crate) fn finish(mut self, saved: bool) -> bool {
-        self.saved = saved;
-        let exit = saved && matches!(*self.lifecycle.phase(), Phase::Stopping { quit: true, .. });
-        exit
+    /// The webview releases this token with `complete_save`, before or after
+    /// `finish`.
+    pub(crate) fn save_token(&self) -> &str {
+        &self.save_token
+    }
+
+    /// End a successful stop. Returns true when a deferred Quit must exit now.
+    #[must_use]
+    pub(crate) fn finish(mut self) -> bool {
+        self.finished = true;
+        let mut state = self.lifecycle.state();
+        let quit = matches!(state.phase, Phase::Stopping { quit: true, .. });
+        state.phase = Phase::Idle { quit };
+        state.take_exit()
     }
 }
 
 impl Drop for StopTicket<'_> {
     fn drop(&mut self) {
-        *self.lifecycle.phase() = Phase::Idle;
+        if !self.finished {
+            let mut state = self.lifecycle.state();
+            state.release_save(&self.save_token, false);
+            state.phase = Phase::Idle { quit: false };
+        }
     }
 }
 
@@ -132,66 +200,178 @@ impl Drop for StopTicket<'_> {
 mod tests {
     use super::*;
 
-    fn recording(id: &str) -> Lifecycle {
+    fn recording() -> (Lifecycle, Arc<RecordingState>) {
         let lifecycle = Lifecycle::new();
-        lifecycle.begin(id.into());
-        lifecycle
+        let session = begin(&lifecycle);
+        (lifecycle, session)
+    }
+
+    fn begin(lifecycle: &Lifecycle) -> Arc<RecordingState> {
+        let session = RecordingState::new();
+        lifecycle.begin(session.clone()).unwrap();
+        session
+    }
+
+    fn claim(lifecycle: &Lifecycle) -> StopTicket<'_> {
+        lifecycle.claim_stop(None, false).ok().unwrap()
+    }
+
+    /// Stop the live recording and return the token of its pending save.
+    fn stop(lifecycle: &Lifecycle) -> String {
+        let ticket = claim(lifecycle);
+        let token = ticket.save_token().to_string();
+        assert!(!ticket.finish(), "a pending save must hold the exit");
+        token
+    }
+
+    fn exits_now(lifecycle: &Lifecycle) -> bool {
+        matches!(lifecycle.request_quit(), QuitRequest::ExitNow)
+    }
+
+    fn defers(lifecycle: &Lifecycle) -> bool {
+        matches!(lifecycle.request_quit(), QuitRequest::Deferred)
     }
 
     #[test]
-    fn one_stop_owns_a_recording_and_the_app_stays_busy_until_it_ends() {
-        let lifecycle = recording("a");
-        assert!(lifecycle.is_live());
-        let ticket = lifecycle.claim_stop().ok().unwrap();
-        assert!(lifecycle.is_busy() && !lifecycle.is_live());
-        assert_eq!(lifecycle.claim_stop().err(), Some(ClaimError::AlreadyStopping));
-        assert!(!ticket.finish(true), "no Quit was requested");
+    fn concurrent_stops_have_one_owner_and_block_a_new_start() {
+        let (lifecycle, session) = recording();
+        assert!(lifecycle.is_live(&session));
+        assert!(lifecycle.begin(RecordingState::new()).is_err());
+        let start = std::sync::Barrier::new(8);
+        let claims: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        lifecycle.claim_stop(None, false)
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect()
+        });
+        assert_eq!(claims.iter().filter(|claim| claim.is_ok()).count(), 1);
+        assert!(claims
+            .iter()
+            .all(|claim| !matches!(claim, Err(StopOutcome::NotActive))));
+        assert!(lifecycle.is_busy() && !lifecycle.is_live(&session));
+        assert!(lifecycle.begin(RecordingState::new()).is_err());
+        drop(claims);
         assert!(!lifecycle.is_busy());
-        assert_eq!(lifecycle.claim_stop().err(), Some(ClaimError::NotActive));
+        assert!(matches!(
+            lifecycle.claim_stop(None, false),
+            Err(StopOutcome::NotActive)
+        ));
     }
 
     #[test]
-    fn quit_during_a_stop_exits_only_after_a_successful_save() {
-        for saved in [true, false] {
-            let lifecycle = recording("a");
-            let ticket = lifecycle.claim_stop().ok().unwrap();
-            assert_eq!(lifecycle.request_quit(), QuitRequest::Deferred);
-            assert_eq!(ticket.finish(saved), saved);
+    fn quit_during_a_stop_exits_after_its_save_in_either_order() {
+        for save_first in [true, false] {
+            let (lifecycle, _) = recording();
+            let ticket = claim(&lifecycle);
+            let token = ticket.save_token().to_string();
+            assert!(defers(&lifecycle));
+            if save_first {
+                assert!(!lifecycle.complete_save(&token, true));
+                assert!(ticket.finish());
+            } else {
+                assert!(!ticket.finish());
+                assert!(lifecycle.complete_save(&token, true));
+            }
+            assert!(
+                !lifecycle.complete_save(&token, true),
+                "the exit is due once"
+            );
+            assert!(exits_now(&lifecycle));
         }
     }
 
     #[test]
-    fn an_abandoned_stop_drops_its_quit_request() {
-        let lifecycle = recording("a");
-        let ticket = lifecycle.claim_stop().ok().unwrap();
-        lifecycle.request_quit();
-        drop(ticket);
-        lifecycle.begin("b".into());
-        assert!(!lifecycle.claim_stop().ok().unwrap().finish(true));
+    fn quit_waits_for_every_save_and_a_failed_save_abandons_it() {
+        for saved in [true, false] {
+            let (lifecycle, _) = recording();
+            let first = stop(&lifecycle);
+            begin(&lifecycle);
+            let second = stop(&lifecycle);
+            assert!(defers(&lifecycle));
+            assert!(!lifecycle.complete_save(&first, saved));
+            assert_eq!(lifecycle.complete_save(&second, true), saved);
+            assert!(exits_now(&lifecycle));
+        }
     }
 
     #[test]
-    fn an_unconfirmed_quit_leaves_no_state_behind() {
-        let lifecycle = recording("a");
-        assert_eq!(lifecycle.request_quit(), QuitRequest::Confirm("a".into()));
-        // The user cancels: the later ordinary stop must not exit.
-        assert!(!lifecycle.claim_stop().ok().unwrap().finish(true));
+    fn a_failed_stop_releases_its_save_and_its_quit() {
+        let (lifecycle, _) = recording();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ticket = claim(&lifecycle);
+            assert!(defers(&lifecycle));
+            panic!("stop failed");
+        }));
+        assert!(result.is_err());
+        begin(&lifecycle);
+        let token = stop(&lifecycle);
+        assert!(
+            !lifecycle.complete_save(&token, true),
+            "the old Quit is gone"
+        );
+        assert!(exits_now(&lifecycle));
     }
 
     #[test]
-    fn a_dialog_acts_only_on_its_own_recording() {
-        let lifecycle = recording("a");
-        assert!(!lifecycle.claim_stop().ok().unwrap().finish(true));
-        assert!(matches!(lifecycle.confirm_quit("a"), QuitConfirmation::Stale));
-        lifecycle.begin("b".into());
-        assert!(matches!(lifecycle.confirm_quit("a"), QuitConfirmation::Stale));
-        assert!(lifecycle.is_live(), "recording b is untouched");
+    fn a_later_recording_drops_a_quit_that_waits_for_an_old_save() {
+        let (lifecycle, _) = recording();
+        let old = stop(&lifecycle);
+        assert!(defers(&lifecycle));
+        let live = begin(&lifecycle);
+        assert!(!lifecycle.complete_save(&old, true));
+        assert!(lifecycle.is_live(&live));
+        let token = stop(&lifecycle);
+        assert!(!lifecycle.complete_save(&token, true));
+    }
 
-        let QuitConfirmation::Stop(ticket) = lifecycle.confirm_quit("b") else {
-            panic!("the dialog for b must stop b");
+    #[test]
+    fn a_live_recording_needs_confirmation_even_with_a_pending_save() {
+        let (lifecycle, _) = recording();
+        let old = stop(&lifecycle);
+        let live = begin(&lifecycle);
+        let QuitRequest::Confirm(session) = lifecycle.request_quit() else {
+            panic!("a live recording must ask the user");
         };
-        assert!(matches!(lifecycle.confirm_quit("b"), QuitConfirmation::Deferred));
-        assert!(ticket.finish(true));
-        assert_eq!(lifecycle.request_quit(), QuitRequest::ExitNow);
+        assert!(Arc::ptr_eq(&session, &live));
+        // The user cancels: the later ordinary stop must not exit.
+        let token = stop(&lifecycle);
+        assert!(!lifecycle.complete_save(&old, true));
+        assert!(!lifecycle.complete_save(&token, true));
+    }
+
+    #[test]
+    fn a_stop_for_one_session_acts_only_on_that_session() {
+        let (lifecycle, old) = recording();
+        let ticket = claim(&lifecycle);
+        // A confirmed dialog joins the stop that already owns its recording.
+        assert!(matches!(
+            lifecycle.claim_stop(Some(&old), true),
+            Err(StopOutcome::AlreadyStopping)
+        ));
+        let token = ticket.save_token().to_string();
+        assert!(!ticket.finish());
+        assert!(lifecycle.complete_save(&token, true));
+
+        let live = begin(&lifecycle);
+        assert!(matches!(
+            lifecycle.claim_stop(Some(&old), true),
+            Err(StopOutcome::NotActive)
+        ));
+        assert!(lifecycle.is_live(&live), "the later recording is untouched");
+        let ticket = lifecycle.claim_stop(Some(&live), true).ok().unwrap();
+        assert!(matches!(
+            lifecycle.claim_stop(Some(&old), true),
+            Err(StopOutcome::NotActive)
+        ));
+        assert!(!lifecycle.complete_save(ticket.save_token(), true));
+        assert!(ticket.finish());
     }
 }
