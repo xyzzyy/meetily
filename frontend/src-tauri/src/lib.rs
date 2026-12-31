@@ -1071,6 +1071,7 @@ fn block_exit_if_recording<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) 
                     .show(move |should_stop_and_quit| {
                         WARNING_VISIBLE.store(false, Ordering::SeqCst);
                         if !should_stop_and_quit {
+                            LIFECYCLE.cancel_quit();
                             return;
                         }
                         tauri::async_runtime::spawn(async move {

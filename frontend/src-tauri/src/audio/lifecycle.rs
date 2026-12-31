@@ -150,6 +150,14 @@ impl Lifecycle {
         }
     }
 
+    /// The user refused to quit. This also withdraws a Quit that was deferred
+    /// while the dialog was open.
+    pub(crate) fn cancel_quit(&self) {
+        if let Phase::Idle { quit } | Phase::Stopping { quit, .. } = &mut self.state().phase {
+            *quit = false;
+        }
+    }
+
     /// The webview finished the save of one stop. Returns true when a deferred
     /// Quit must exit now.
     #[must_use]
@@ -318,6 +326,23 @@ mod tests {
             "the old Quit is gone"
         );
         assert!(exits_now(&lifecycle));
+    }
+
+    #[test]
+    fn cancel_withdraws_a_quit_that_was_deferred_behind_the_dialog() {
+        let (lifecycle, _) = recording();
+        let ticket = claim(&lifecycle);
+        let token = ticket.save_token().to_string();
+        assert!(defers(&lifecycle));
+        lifecycle.cancel_quit();
+        assert!(!ticket.finish());
+        assert!(!lifecycle.complete_save(&token, true));
+
+        begin(&lifecycle);
+        let pending = stop(&lifecycle);
+        assert!(defers(&lifecycle));
+        lifecycle.cancel_quit();
+        assert!(!lifecycle.complete_save(&pending, true));
     }
 
     #[test]

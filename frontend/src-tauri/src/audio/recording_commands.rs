@@ -944,11 +944,28 @@ pub(crate) async fn stop_recording_for_quit<R: Runtime>(
     Ok(())
 }
 
+/// Run one stop, then show its result in the tray. The stop ticket ends inside
+/// `run_stop` on every path, so the tray reads the state after that stop.
+async fn stop_recording_session<R: Runtime>(
+    app: AppHandle<R>,
+    expected_session: Option<Arc<super::RecordingState>>,
+    fatal_error: Option<String>,
+    complete_event: Option<bool>,
+    quit: bool,
+) -> Result<StopOutcome, String> {
+    let result = run_stop(app.clone(), expected_session, fatal_error, complete_event, quit).await;
+    // Another stop owns the tray while it runs.
+    if !matches!(result, Ok(StopOutcome::AlreadyStopping)) {
+        crate::tray::update_tray_menu(&app);
+    }
+    result
+}
+
 /// `complete_event` is the `recording-stop-complete` payload this stop sends
 /// itself: `None` when the caller handles post-processing, `Some(false)` to
 /// keep a failed recording out of the database, `Some(true)` to save it.
 /// With `quit`, the app exits after the recording is saved.
-async fn stop_recording_session<R: Runtime>(
+async fn run_stop<R: Runtime>(
     app: AppHandle<R>,
     expected_session: Option<Arc<super::RecordingState>>,
     fatal_error: Option<String>,
@@ -1302,9 +1319,6 @@ async fn stop_recording_session<R: Runtime>(
         }),
     )
     .map_err(|e| e.to_string())?;
-
-    // Update tray menu to reflect stopped state
-    crate::tray::update_tray_menu(&app);
 
     if let Some(error) = save_error {
         error!("{error}");
