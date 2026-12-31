@@ -388,14 +388,18 @@ async fn wait_for_transcription_workers(
     }
 }
 
-/// Add the segment to the recording, then show it in the interface.
+/// Add the segment to the recording, then show it in the interface. A segment
+/// that the recording no longer accepts is not shown: returns false.
 fn publish_transcript<R: Runtime>(
     app: &AppHandle<R>,
     transcript: &RecordingTranscript,
     update: &TranscriptUpdate,
-) -> tauri::Result<()> {
-    transcript.add(update.clone().into());
-    app.emit("transcript-update", update)
+) -> tauri::Result<bool> {
+    if !transcript.add(update.clone().into()) {
+        return Ok(false);
+    }
+    app.emit("transcript-update", update)?;
+    Ok(true)
 }
 
 /// Run the transcription workers and report failures or missing chunks.
@@ -541,18 +545,23 @@ pub fn start_transcription_task<R: Runtime>(
                                         diarization_confidence: live_speaker.confidence,
                                     };
 
-                                    if publish_transcript(&app_clone, &recording_transcript, &update).is_ok() {
-                                        stats.emitted += 1;
-                                        #[cfg(debug_assertions)]
-                                        if should_log_transcript_snippet(stats.emitted) {
-                                            debug!(
-                                                "accepted transcript result #{}: {}",
-                                                stats.emitted,
-                                                crate::utils::log_snippet(&update.text, 200)
-                                            );
+                                    match publish_transcript(&app_clone, &recording_transcript, &update) {
+                                        Ok(true) => {
+                                            stats.emitted += 1;
+                                            #[cfg(debug_assertions)]
+                                            if should_log_transcript_snippet(stats.emitted) {
+                                                debug!(
+                                                    "accepted transcript result #{}: {}",
+                                                    stats.emitted,
+                                                    crate::utils::log_snippet(&update.text, 200)
+                                                );
+                                            }
                                         }
-                                    } else {
-                                        stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit);
+                                        // The stop ended before this segment was ready.
+                                        Ok(false) => {}
+                                        Err(_) => {
+                                            stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit)
+                                        }
                                     }
                                 } else {
                                     stats.empty += 1;
@@ -777,6 +786,31 @@ fn format_recording_time(seconds: f64) -> String {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn a_closed_transcript_shows_no_late_segment() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tauri::Listener;
+
+            let app = tauri::test::mock_app();
+            let shown = std::sync::Arc::new(AtomicUsize::new(0));
+            let count = shown.clone();
+            app.listen("transcript-update", move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+            let update: crate::audio::transcription::worker::TranscriptUpdate = serde_json::from_value(serde_json::json!({
+                "meeting_id": "meeting", "text": "Hello", "timestamp": "10:00:00", "source": "mic",
+                "sequence_id": 1, "chunk_start_time": 0.0, "is_partial": false, "confidence": 1.0,
+                "audio_start_time": 0.0, "audio_end_time": 1.0, "duration": 1.0,
+            }))
+            .unwrap();
+            let transcript = crate::audio::recording_saver::RecordingTranscript::default();
+
+            assert!(crate::audio::transcription::worker::publish_transcript(app.handle(), &transcript, &update).unwrap());
+            transcript.close();
+            assert!(!crate::audio::transcription::worker::publish_transcript(app.handle(), &transcript, &update).unwrap());
+            assert_eq!(shown.load(Ordering::SeqCst), 1);
+        }
+
         use super::*;
         use crate::audio::recording_state::{AudioChunk, DeviceType, SourceActivity};
 

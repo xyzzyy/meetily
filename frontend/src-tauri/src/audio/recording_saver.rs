@@ -104,12 +104,12 @@ impl RecordingTranscript {
     }
 
     /// Add a segment, or replace the one with the same sequence ID, and update
-    /// transcripts.json. A closed transcript does not change.
-    pub fn add(&self, segment: TranscriptSegment) {
+    /// transcripts.json. A closed transcript does not change: returns false.
+    pub fn add(&self, segment: TranscriptSegment) -> bool {
         let mut segments = self.lock();
         if segments.closed {
             warn!("Ignored a transcript segment that arrived after the stop");
-            return;
+            return false;
         }
         match segments.list.iter_mut().find(|s| s.sequence_id == segment.sequence_id) {
             Some(existing) => *existing = segment,
@@ -120,6 +120,7 @@ impl RecordingTranscript {
                 warn!("Failed to write incremental transcript update");
             }
         }
+        true
     }
 
     /// End the transcript when the stop no longer waits for the worker, and
