@@ -2335,6 +2335,21 @@ mod stopping_tests {
         assert!(!std::fs::read_to_string(file).unwrap().contains("after the wait"));
     }
 
+    #[test]
+    fn a_stop_cannot_close_the_transcript_while_a_segment_is_published() {
+        let transcript = crate::audio::recording_saver::RecordingTranscript::default();
+        let stop = transcript.clone();
+        let close = transcript
+            .add_then(Default::default(), || {
+                let close = std::thread::spawn(move || stop.close().len());
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                assert!(!close.is_finished(), "the stop must wait for the publish");
+                close
+            })
+            .unwrap();
+        assert_eq!(close.join().unwrap(), 1);
+    }
+
     #[tokio::test]
     async fn successful_start_notification_keeps_capture_running() {
         assert!(complete_recording_start(Ok(()), || async {

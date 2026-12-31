@@ -388,18 +388,17 @@ async fn wait_for_transcription_workers(
     }
 }
 
-/// Add the segment to the recording, then show it in the interface. A segment
-/// that the recording no longer accepts is not shown: returns false.
+/// Add the segment to the recording and show it in the interface as one step.
+/// A segment that the recording no longer accepts is not shown: returns false.
 fn publish_transcript<R: Runtime>(
     app: &AppHandle<R>,
     transcript: &RecordingTranscript,
     update: &TranscriptUpdate,
 ) -> tauri::Result<bool> {
-    if !transcript.add(update.clone().into()) {
-        return Ok(false);
-    }
-    app.emit("transcript-update", update)?;
-    Ok(true)
+    let emitted = transcript.add_then(update.clone().into(), || {
+        app.emit("transcript-update", update)
+    });
+    Ok(emitted.transpose()?.is_some())
 }
 
 /// Run the transcription workers and report failures or missing chunks.

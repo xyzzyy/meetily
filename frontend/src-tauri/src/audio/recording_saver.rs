@@ -104,12 +104,14 @@ impl RecordingTranscript {
     }
 
     /// Add a segment, or replace the one with the same sequence ID, and update
-    /// transcripts.json. A closed transcript does not change: returns false.
-    pub fn add(&self, segment: TranscriptSegment) -> bool {
+    /// transcripts.json. Then run `publish` under the same lock, so that
+    /// `close` cannot return between the two. A closed transcript does not
+    /// change and publishes nothing: returns `None`.
+    pub fn add_then<T>(&self, segment: TranscriptSegment, publish: impl FnOnce() -> T) -> Option<T> {
         let mut segments = self.lock();
         if segments.closed {
             warn!("Ignored a transcript segment that arrived after the stop");
-            return false;
+            return None;
         }
         match segments.list.iter_mut().find(|s| s.sequence_id == segment.sequence_id) {
             Some(existing) => *existing = segment,
@@ -120,7 +122,12 @@ impl RecordingTranscript {
                 warn!("Failed to write incremental transcript update");
             }
         }
-        true
+        Some(publish())
+    }
+
+    #[cfg(test)]
+    pub fn add(&self, segment: TranscriptSegment) {
+        self.add_then(segment, || ());
     }
 
     /// End the transcript when the stop no longer waits for the worker, and
