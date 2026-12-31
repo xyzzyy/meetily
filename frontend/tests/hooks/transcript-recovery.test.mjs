@@ -24,7 +24,7 @@ const makeRequire = (metadata, recoverAudio) => name => {
     getMeetingMetadata: async () => metadata, getTranscripts: async () => [row], markMeetingSaved: async () => {},
   } };
   if (name === '@/services/storageService') return { storageService: { saveMeeting: async (...args) => {
-    saved.push(args); return { meeting_id: 'restored' };
+    saved.push(args); return { meeting_id: args[0] };
   } } };
   if (name === '@/lib/summary-language-preferences') return { applyPinnedSummaryLanguageToMeeting: async () => {} };
   return {};
@@ -42,7 +42,8 @@ const recover = (metadata, recoverAudio = async () => ({ status: 'success', chun
 };
 const result = await recover({ title: 'Recovered meeting' });
 assert.equal(result.success, true);
-const restored = saved[0][1][0];
+assert.equal(saved[0][0], 'meeting', 'Recovery must save under the recording ID');
+const restored = saved[0][2][0];
 for (const field of ['speaker_id', 'speaker_label', 'speaker_profile_id', 'speaker_source', 'speaker_color',
   'is_overlap', 'candidate_speaker_ids', 'diarization_status', 'diarization_method', 'diarization_confidence']) {
   assert.deepEqual(restored[field], row[field], `Recovery lost ${field}`);
@@ -56,7 +57,7 @@ const withoutFolder = await recover({ title: 'Recovered meeting' });
 assert.equal(withoutFolder.success, true);
 const touched = calls.filter(call => call.folder === liveFolder).map(call => call.command);
 assert.deepEqual(touched, [], `Recovery used the live recording's folder for: ${touched.join(', ')}`);
-assert.equal(saved[0][2], null, 'Recovery saved the meeting with the live recording folder');
+assert.equal(saved[0][3], null, 'Recovery saved the meeting with the live recording folder');
 assert.equal(withoutFolder.audioRecoveryStatus.status, 'none');
 
 // A saved folder is still used for audio recovery and cleanup.
@@ -67,7 +68,7 @@ assert.deepEqual(calls.filter(call => call.folder).map(call => [call.command, ca
   ['recover_audio_from_checkpoints', '/recordings/Old meeting'],
   ['cleanup_checkpoints', '/recordings/Old meeting'],
 ]);
-assert.equal(saved[0][2], '/recordings/Old meeting');
+assert.equal(saved[0][3], '/recordings/Old meeting');
 console.log('Transcript recovery only uses the folder saved with the meeting: passed');
 
 // Failed audio recovery (failure status or rejected invoke) must keep checkpoints.
@@ -91,3 +92,29 @@ for (const [label, recoverAudio] of [
   );
 }
 console.log('Transcript recovery keeps checkpoints when audio recovery does not succeed: passed');
+
+// A stored copy that is active or already in the database is not offered for recovery.
+{
+  const now = Date.now();
+  const marked = [];
+  let offered;
+  const module = { exports: {} };
+  vm.runInNewContext(compiled.outputText, {
+    module, exports: module.exports, console,
+    require: name => {
+      if (name === 'react') return { useState: value => [value, next => { if (Array.isArray(next)) offered = next; }], useCallback: fn => fn };
+      if (name === '@/services/indexedDBService') return { indexedDBService: {
+        getAllMeetings: async () => ['active', 'saved', 'lost'].map(meetingId => ({ meetingId, lastUpdated: now }))
+          .concat({ meetingId: 'expired', lastUpdated: now - 8 * 24 * 60 * 60 * 1000 }),
+        markMeetingSaved: async id => { marked.push(id); },
+      } };
+      if (name === '@/services/recordingService') return { recordingService: { getRecordingState: async () => ({ meeting_id: 'active' }) } };
+      if (name === '@/services/storageService') return { storageService: { getMeetings: async () => [{ id: 'saved', title: 'Saved' }] } };
+      return {};
+    },
+  });
+  await module.exports.useTranscriptRecovery().checkForRecoverableTranscripts();
+  assert.deepEqual(Array.from(offered, meeting => meeting.meetingId), ['lost']);
+  assert.deepEqual(marked, ['saved']);
+  console.log('Transcript recovery offers only lost recordings: passed');
+}

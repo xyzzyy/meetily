@@ -20,12 +20,18 @@ export enum RecordingStatus {
   IDLE = 'idle',                          // Not recording
   STARTING = 'starting',                  // Initiating recording
   RECORDING = 'recording',                // Active recording
-  STOPPING = 'stopping',                  // Stop initiated, waiting for backend
-  PROCESSING_TRANSCRIPTS = 'processing',  // Transcription completion wait
-  SAVING = 'saving',                      // Saving to database
-  COMPLETED = 'completed',                // Successfully saved
+  STOPPING = 'stopping',                  // Stopping audio capture
+  PROCESSING_TRANSCRIPTS = 'processing',  // Transcribing the remaining audio
+  SAVING = 'saving',                      // Saving the files and the meeting
   ERROR = 'error'                         // Error occurred
 }
+
+/** The status for each stop stage that Rust reports. Other stages keep the status. */
+const SHUTDOWN_STATUS: Record<string, RecordingStatus | undefined> = {
+  stopping_audio: RecordingStatus.STOPPING,
+  processing_transcripts: RecordingStatus.PROCESSING_TRANSCRIPTS,
+  finalizing: RecordingStatus.SAVING,
+};
 
 interface RecordingState {
   isRecording: boolean;           // Is a recording session active
@@ -190,32 +196,20 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
               ? prev
               : { ...prev, status: RecordingStatus.STARTING, statusMessage: 'Starting recording...' });
           })),
-          register(listen<{ stage: string }>('recording-shutdown-progress', ({ payload }) => {
-            if (payload.stage !== 'stopping_audio') return;
-            setState(prev => (prev.status === RecordingStatus.RECORDING ||
-              (prev.status === RecordingStatus.IDLE && prev.isRecording))
-              ? { ...prev, status: RecordingStatus.STOPPING, statusMessage: 'Stopping recording...' }
-              : prev);
+          register(listen<{ stage: string; message: string }>('recording-shutdown-progress', ({ payload }) => {
+            const status = SHUTDOWN_STATUS[payload.stage];
+            if (status) setStatus(status, payload.message);
           })),
           register(recordingService.onRecordingStopped((payload) => {
             lifecycleVersionRef.current++;
-            setState(prev => {
-              const inStopFlow = [
-                RecordingStatus.STOPPING,
-                RecordingStatus.PROCESSING_TRANSCRIPTS,
-                RecordingStatus.SAVING,
-              ].includes(prev.status);
-              const newStatus = inStopFlow ? prev.status : RecordingStatus.STOPPING;
-              return {
-                ...prev,
-                status: payload.save_error ? RecordingStatus.ERROR : newStatus,
-                statusMessage: payload.save_error || (newStatus === RecordingStatus.STOPPING ? 'Stopping recording...' : prev.statusMessage),
-                isRecording: false,
-                isPaused: false,
-                isActive: false,
-                recordingDuration: null,
-                activeDuration: null,
-              };
+            setState({
+              status: payload.save_error ? RecordingStatus.ERROR : RecordingStatus.IDLE,
+              statusMessage: payload.save_error ?? undefined,
+              isRecording: false,
+              isPaused: false,
+              isActive: false,
+              recordingDuration: null,
+              activeDuration: null,
             });
             stopPolling();
           })),
