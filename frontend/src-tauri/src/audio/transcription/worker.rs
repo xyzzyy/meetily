@@ -4,6 +4,7 @@
 
 use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
+use crate::audio::recording_saver::RecordingTranscript;
 use crate::audio::recording_state::SourceActivity;
 use crate::audio::AudioChunk;
 use crate::database::repositories::speaker_profile::SpeakerProfilesRepository;
@@ -164,6 +165,8 @@ fn emit_worker_log_snapshot(stats: WorkerLogStats, final_summary: bool) {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct TranscriptUpdate {
+    /// The recording that this segment belongs to.
+    pub meeting_id: String,
     pub text: String,
     pub timestamp: String, // Wall-clock time for reference (e.g., "14:30:05")
     pub source: String,
@@ -385,9 +388,21 @@ async fn wait_for_transcription_workers(
     }
 }
 
+/// Add the segment to the recording, then show it in the interface.
+fn publish_transcript<R: Runtime>(
+    app: &AppHandle<R>,
+    transcript: &RecordingTranscript,
+    update: &TranscriptUpdate,
+) -> tauri::Result<()> {
+    transcript.add(update.clone().into());
+    app.emit("transcript-update", update)
+}
+
 /// Run the transcription workers and report failures or missing chunks.
 pub fn start_transcription_task<R: Runtime>(
     app: AppHandle<R>,
+    meeting_id: String,
+    transcript: RecordingTranscript,
     transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
 ) -> (tokio::task::JoinHandle<Result<(), String>>, tokio::sync::oneshot::Receiver<Result<(), String>>) {
     let (init_sender, init_receiver) = tokio::sync::oneshot::channel();
@@ -422,6 +437,8 @@ pub fn start_transcription_task<R: Runtime>(
                 TranscriptionEngine::Provider(p) => TranscriptionEngine::Provider(p.clone()),
             };
             let app_clone = app.clone();
+            let meeting_id = meeting_id.clone();
+            let recording_transcript = transcript.clone();
             let work_receiver_clone = work_receiver.clone();
             let chunks_completed_clone = chunks_completed.clone();
             let chunks_queued_clone = chunks_queued.clone();
@@ -497,10 +514,10 @@ pub fn start_transcription_task<R: Runtime>(
                                         stats.record_failure(WorkerFailureCategory::SpeechDetectedEmit);
                                     }
 
-                                    // recording_commands listens to transcript-update and saves it.
                                     let sequence_id =
                                         SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
                                     let update = TranscriptUpdate {
+                                        meeting_id: meeting_id.clone(),
                                         text: transcript,
                                         timestamp: format_current_timestamp(), // Wall-clock for reference
                                         source: "Audio".to_string(),
@@ -524,7 +541,7 @@ pub fn start_transcription_task<R: Runtime>(
                                         diarization_confidence: live_speaker.confidence,
                                     };
 
-                                    if app_clone.emit("transcript-update", &update).is_ok() {
+                                    if publish_transcript(&app_clone, &recording_transcript, &update).is_ok() {
                                         stats.emitted += 1;
                                         #[cfg(debug_assertions)]
                                         if should_log_transcript_snippet(stats.emitted) {

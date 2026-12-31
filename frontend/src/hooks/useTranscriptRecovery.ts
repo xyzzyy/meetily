@@ -8,6 +8,7 @@
 import { useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { indexedDBService, MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
+import { recordingService } from '@/services/recordingService';
 import { storageService } from '@/services/storageService';
 import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-preferences';
 import { toast } from 'sonner';
@@ -41,19 +42,19 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   const checkForRecoverableTranscripts = useCallback(async () => {
     setIsLoading(true);
     try {
-      const meetings = await indexedDBService.getAllMeetings();
-
-      // Filter out meetings older than 7 days and newer than 15 seconds
-      // The 15 seconds threshold prevents showing meetings from the current session(jus in case)
-      // where recording just stopped but hasn't been fully saved yet
       const cutoffTime = Date.now() - (7 * 24 * 60 * 60 * 1000);
-      const secondsAgo = Date.now() - (15 * 1000);
+      const stored = (await indexedDBService.getAllMeetings()).filter(m => m.lastUpdated > cutoffTime);
 
-      const recentMeetings = meetings.filter(m => {
-        const isWithinRetention = m.lastUpdated > cutoffTime; // Not older than 7 days
-        const isOldEnough = m.lastUpdated < secondsAgo; // Older than 15 seconds
-        return isWithinRetention && isOldEnough;
-      });
+      // Rust saves a stopped recording before it stops reporting it. Read the
+      // active recording first, so that each stored one is active, saved, or lost.
+      const { meeting_id: activeId } = await recordingService.getRecordingState();
+      const savedIds = new Set((await storageService.getMeetings()).map(m => m.id));
+
+      // The app can quit after the save, before the stored copy is marked.
+      await Promise.all(
+        stored.filter(m => savedIds.has(m.meetingId)).map(m => indexedDBService.markMeetingSaved(m.meetingId))
+      );
+      const recentMeetings = stored.filter(m => m.meetingId !== activeId && !savedIds.has(m.meetingId));
 
       // Verify audio checkpoint availability for each meeting
       const meetingsWithAudioStatus = await Promise.all(
@@ -178,6 +179,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
 
       // 6. Save to backend database using existing save utilities
       const saveResponse = await storageService.saveMeeting(
+        meetingId,
         metadata.title,
         formattedTranscripts,
         folderPath ?? null

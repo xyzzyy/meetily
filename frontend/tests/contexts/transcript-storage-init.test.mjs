@@ -12,7 +12,6 @@ async function mountProvider({ pendingOpen = false, deferRegistration = false } 
   const registrations = [];
   const meetings = new Map();
   const transcripts = [];
-  const storage = new Map();
   const complete = result => {
     const request = { result };
     queueMicrotask(() => request.onsuccess?.());
@@ -55,7 +54,6 @@ async function mountProvider({ pendingOpen = false, deferRegistration = false } 
     if (name === '@/services/indexedDBService') return serviceModule.exports;
     if (name === '@/services/recordingService') return { recordingService: {
       onRecordingStarted: callback => subscribe('started', callback),
-      onRecordingStopped: callback => subscribe('stopped', callback),
       getRecordingMeetingName: async () => 'Recovery test',
     } };
     if (name === '@/services/transcriptService') return { transcriptService: {
@@ -67,15 +65,11 @@ async function mountProvider({ pendingOpen = false, deferRegistration = false } 
   vm.runInNewContext(compile('../../src/contexts/TranscriptContext.tsx'), {
     module, exports: module.exports, require, console: quietConsole,
     setTimeout, clearTimeout, alert: assert.fail,
-    sessionStorage: {
-      setItem: (key, value) => storage.set(key, value),
-      getItem: key => storage.get(key), removeItem: key => storage.delete(key),
-    },
   });
   let renderer;
   await act(async () => { renderer = create(React.createElement(module.exports.TranscriptProvider)); });
   return {
-    listeners, requests, registrations, meetings, transcripts, storage,
+    listeners, requests, registrations, meetings, transcripts,
     unmount: () => act(async () => renderer.unmount()),
   };
 }
@@ -85,17 +79,15 @@ test('recovery listeners survive an initial storage failure and the next recordi
   t.after(state.unmount);
   assert.equal(state.requests.length, 1);
   assert.ok(state.listeners.has('started'), 'storage failure must not disable recording recovery');
-  assert.ok(state.listeners.has('stopped'));
   await act(async () => {
-    await state.listeners.get('started')({ message: 'Started', folder_path: '/recordings/Recovery' });
+    await state.listeners.get('started')({ meeting_id: 'meeting-a', message: 'Started', folder_path: '/recordings/Recovery' });
   });
-  const meetingId = state.storage.get('indexeddb_current_meeting_id');
+  const meetingId = 'meeting-a';
   assert.equal(state.requests.length, 2);
-  assert.ok(meetingId);
   assert.equal(state.meetings.get(meetingId).title, 'Recovery test');
   assert.equal(state.meetings.get(meetingId).folderPath, '/recordings/Recovery');
   await act(async () => {
-    state.listeners.get('transcript')({ sequence_id: 1, text: 'Keep this speech', timestamp: '00:00' });
+    state.listeners.get('transcript')({ meeting_id: meetingId, sequence_id: 1, text: 'Keep this speech', timestamp: '00:00' });
     await new Promise(resolve => setTimeout(resolve, 20));
   });
   assert.equal(state.transcripts.length, 1);
@@ -107,7 +99,6 @@ test('a pending storage open does not delay registration of recording listeners'
   const state = await mountProvider({ pendingOpen: true });
   t.after(state.unmount);
   assert.ok(state.listeners.has('started'));
-  assert.ok(state.listeners.has('stopped'));
   await act(async () => state.requests[0].onerror());
 });
 
@@ -119,33 +110,15 @@ test('recording listener registration completed after unmount is released', asyn
   assert.equal(state.listeners.size, 0);
 });
 
-test('transcripts arriving right after a new recording starts use the new meeting ID before React commits', async t => {
+test('a segment is stored with the recording that it names', async t => {
   const state = await mountProvider();
   t.after(state.unmount);
-
-  // Start recording A and let React commit currentMeetingIdRef = meetingA.
   await act(async () => {
-    await state.listeners.get('started')({ message: 'Started A', folder_path: '/recordings/A' });
+    await state.listeners.get('started')({ meeting_id: 'meeting-b', folder_path: '/recordings/B' });
   });
-  const meetingA = state.storage.get('indexeddb_current_meeting_id');
-  assert.ok(meetingA);
-
-  // Wait 2ms so Date.now() produces a distinct meeting ID for recording B.
-  await new Promise(resolve => setTimeout(resolve, 2));
-
-  // Start recording B and deliver a transcript segment BEFORE React flushes state effects.
-  const startB = state.listeners.get('started')({ message: 'Started B', folder_path: '/recordings/B' });
-  const meetingB = state.storage.get('indexeddb_current_meeting_id');
-  assert.ok(meetingB);
-  assert.notEqual(meetingB, meetingA);
-
-  state.listeners.get('transcript')({ sequence_id: 1, text: 'Recording B speech', timestamp: '00:00' });
   await act(async () => {
-    await startB;
+    state.listeners.get('transcript')({ meeting_id: 'meeting-a', sequence_id: 1, text: 'Late speech', timestamp: '00:00' });
     await new Promise(resolve => setTimeout(resolve, 20));
   });
-
-  assert.equal(state.transcripts.length, 1);
-  assert.equal(state.transcripts[0].text, 'Recording B speech');
-  assert.equal(state.transcripts[0].meetingId, meetingB);
+  assert.deepEqual(state.transcripts.map(row => row.meetingId), ['meeting-a']);
 });
