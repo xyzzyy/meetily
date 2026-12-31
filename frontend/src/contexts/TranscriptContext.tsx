@@ -115,8 +115,10 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         unlistenRecordingStarted = await recordingService.onRecordingStarted(async (payload) => {
           if (cancelled) return;
           try {
-            // Generate unique meeting ID
+            // Generate unique meeting ID and update the ref synchronously so
+            // transcript events arriving before React commits use the new ID.
             const meetingId = `meeting-${Date.now()}`;
+            currentMeetingIdRef.current = meetingId;
             setCurrentMeetingId(meetingId);
 
             // Store in sessionStorage as fallback for markMeetingAsSaved
@@ -566,6 +568,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       await indexedDBService.markMeetingSaved(meetingId);
 
       // A new recording may have started while IndexedDB was being updated.
+      if (currentMeetingIdRef.current === meetingId) {
+        currentMeetingIdRef.current = null;
+      }
       setCurrentMeetingId(current => current === meetingId ? null : current);
       if (sessionStorage.getItem('indexeddb_current_meeting_id') === meetingId) {
         sessionStorage.removeItem('indexeddb_current_meeting_id');

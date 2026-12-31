@@ -118,3 +118,34 @@ test('recording listener registration completed after unmount is released', asyn
   await act(async () => state.registrations.forEach(finish => finish()));
   assert.equal(state.listeners.size, 0);
 });
+
+test('transcripts arriving right after a new recording starts use the new meeting ID before React commits', async t => {
+  const state = await mountProvider();
+  t.after(state.unmount);
+
+  // Start recording A and let React commit currentMeetingIdRef = meetingA.
+  await act(async () => {
+    await state.listeners.get('started')({ message: 'Started A', folder_path: '/recordings/A' });
+  });
+  const meetingA = state.storage.get('indexeddb_current_meeting_id');
+  assert.ok(meetingA);
+
+  // Wait 2ms so Date.now() produces a distinct meeting ID for recording B.
+  await new Promise(resolve => setTimeout(resolve, 2));
+
+  // Start recording B and deliver a transcript segment BEFORE React flushes state effects.
+  const startB = state.listeners.get('started')({ message: 'Started B', folder_path: '/recordings/B' });
+  const meetingB = state.storage.get('indexeddb_current_meeting_id');
+  assert.ok(meetingB);
+  assert.notEqual(meetingB, meetingA);
+
+  state.listeners.get('transcript')({ sequence_id: 1, text: 'Recording B speech', timestamp: '00:00' });
+  await act(async () => {
+    await startB;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  });
+
+  assert.equal(state.transcripts.length, 1);
+  assert.equal(state.transcripts[0].text, 'Recording B speech');
+  assert.equal(state.transcripts[0].meetingId, meetingB);
+});
