@@ -99,7 +99,7 @@ async fn separate_legacy_speaker_data(
         std::fs::remove_file(temp_feature_path).map_err(stringify)?;
     }
     remove_sidecar_files(temp_feature_path)?;
-    let feature_store = super::speaker_store::SpeakerFeatureStore::new(temp_feature_path)
+    let feature_store = super::speaker_store::SpeakerFeatureStore::new_temporary(temp_feature_path)
         .await
         .map_err(stringify)?;
     copy_and_verify_feature_store(pool, &feature_store, &mut marker).await?;
@@ -153,14 +153,26 @@ async fn copy_and_verify_feature_store(
     }.await;
     // Leave WAL mode before closing so sqlx's background SQLite close cannot
     // unlink `-wal`/`-shm` concurrently with a retry that recreates this path.
-    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(feature_store.pool())
-        .await;
-    let _ = sqlx::query("PRAGMA journal_mode = DELETE")
-        .execute(feature_store.pool())
-        .await;
+    let leave_wal = async {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(feature_store.pool())
+            .await
+            .map_err(stringify)?;
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+            .fetch_one(feature_store.pool())
+            .await
+            .map_err(stringify)?;
+        if !mode.eq_ignore_ascii_case("delete") {
+            return Err(format!(
+                "Temporary speaker database stayed in {mode} journal mode instead of delete"
+            ));
+        }
+        Ok::<(), String>(())
+    }
+    .await;
     feature_store.pool().close().await;
-    result
+    result?;
+    leave_wal
 }
 
 async fn has_legacy_feature_schema(pool: &SqlitePool) -> Result<bool, String> {
@@ -426,11 +438,12 @@ async fn install_database(
 
     std::fs::rename(&staging, destination).map_err(stringify)?;
     remove_sidecar_files(destination)?;
-    for path in [source.to_path_buf(), sibling(source, "wal"), sibling(source, "shm")] {
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(stringify)?;
-        }
+    match std::fs::remove_file(source) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(stringify(error)),
     }
+    remove_sidecar_files(source)?;
     Ok(())
 }
 
@@ -548,7 +561,7 @@ mod tests {
             Sqlite::create_database(&core_path.to_string_lossy()).await.unwrap();
             let core = SqlitePool::connect(&core_path.to_string_lossy()).await.unwrap();
             let temporary = dir.path().join("speaker_recognition.sqlite.tmp");
-            let store = super::super::speaker_store::SpeakerFeatureStore::new(&temporary).await.unwrap();
+            let store = super::super::speaker_store::SpeakerFeatureStore::new_temporary(&temporary).await.unwrap();
             match failure {
                 "source" => core.close().await,
                 "copy" => {
@@ -591,12 +604,55 @@ mod tests {
                 assert!(error.contains(expected), "{failure}: {error}");
             }
             assert!(store.pool().is_closed(), "temporary store stays open after {failure}");
+            assert!(!sibling(&temporary, "wal").exists(), "WAL file remained after {failure}");
+            assert!(!sibling(&temporary, "shm").exists(), "SHM file remained after {failure}");
             core.close().await;
             std::fs::remove_file(&temporary).unwrap();
             remove_sidecar_files(&temporary).unwrap();
-            let retry = super::super::speaker_store::SpeakerFeatureStore::new(&temporary).await.unwrap();
+            let retry = super::super::speaker_store::SpeakerFeatureStore::new_temporary(&temporary).await.unwrap();
             retry.pool().close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn copy_and_verify_reports_failure_when_another_connection_blocks_leaving_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let core_path = dir.path().join("core.sqlite");
+        Sqlite::create_database(&core_path.to_string_lossy()).await.unwrap();
+        let core = SqlitePool::connect(&core_path.to_string_lossy()).await.unwrap();
+        let temporary = dir.path().join("speaker_recognition.sqlite.tmp");
+        let store = super::super::speaker_store::SpeakerFeatureStore::new_temporary(&temporary).await.unwrap();
+
+        // Hold an independent read transaction on the same file so SQLite cannot
+        // take the exclusive lock required to exit WAL mode.
+        let blocker = SqlitePool::connect(&temporary.to_string_lossy()).await.unwrap();
+        let mut blocker_tx = blocker.begin().await.unwrap();
+        let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM speaker_profiles")
+            .fetch_one(&mut *blocker_tx)
+            .await
+            .unwrap();
+
+        let mut marker = MigrationMarker {
+            backup_path: dir.path().join("backup.sqlite"),
+            source_database_hash: String::new(),
+            meeting_count: 0,
+            transcript_count: 0,
+            feature_row_counts: BTreeMap::new(),
+            phase: "backup_verified".to_string(),
+        };
+
+        let error = copy_and_verify_feature_store(&core, &store, &mut marker)
+            .await
+            .unwrap_err();
+        assert!(store.pool().is_closed(), "temporary store must still close on WAL-exit failure");
+        assert!(
+            error.contains("journal mode") || error.contains("locked") || error.contains("busy"),
+            "unexpected WAL-exit error: {error}"
+        );
+
+        drop(blocker_tx);
+        blocker.close().await;
+        core.close().await;
     }
 
     #[tokio::test]
