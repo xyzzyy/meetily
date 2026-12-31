@@ -157,6 +157,19 @@ describe('paginated transcript request ownership', () => {
     expect(state.transcripts[199].text).toBe('row 199');
   });
 
+  test('a transcript response succeeding after a metadata failure preserves the metadata error', async () => {
+    await show('A');
+    const metadataReq = request('metadata', 'A');
+    const transcriptReq = request('transcripts', 'A');
+    await act(async () => { metadataReq.reject(new Error('metadata unavailable')); });
+    expect(state.error).toBe('Failed to load meeting details');
+
+    await resolve(transcriptReq, page('A'));
+    expect(state.error).toBe('Failed to load meeting details');
+    expect(state.metadata).toBeNull();
+    expect(state.isLoading).toBe(false);
+  });
+
   test('starts both reads together and ignores late A results after B finishes', async () => {
     await show('A');
     const stale = request('metadata', 'A');

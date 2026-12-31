@@ -97,7 +97,6 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
       setTotalCount(response.total_count);
       offsetRef.current = offset + newTranscripts.length;
       failedLoadMoreOffsetRef.current = null;
-      setError(null);
       return newTranscripts;
     } catch (err) {
       if (isCurrentRequest(requestId)) {
