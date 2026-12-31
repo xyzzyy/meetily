@@ -625,20 +625,9 @@ impl RecordingManager {
         }
     }
 
-    /// Add a structured transcript segment to be saved later
-    pub fn add_transcript_segment(&self, segment: super::recording_saver::TranscriptSegment) {
-        self.recording_saver.add_transcript_segment(segment);
-    }
-
-    /// Add a transcript chunk to be saved later (legacy method)
-    pub fn add_transcript_chunk(&self, text: String) {
-        self.recording_saver.add_transcript_chunk(text);
-    }
-
-    /// Get accumulated transcript segments from current recording session
-    /// Used for syncing frontend state after page reload during active recording
-    pub fn get_transcript_segments(&self) -> Vec<super::recording_saver::TranscriptSegment> {
-        self.recording_saver.get_transcript_segments()
+    /// A handle to this recording's transcript.
+    pub fn transcript(&self) -> super::recording_saver::RecordingTranscript {
+        self.recording_saver.transcript()
     }
 
     /// Get meeting name from current recording session

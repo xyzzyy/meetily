@@ -8,6 +8,7 @@ use tokio::sync::RwLock;
 use futures_util::StreamExt;
 use once_cell::sync::Lazy;
 use crate::ollama::metadata::ModelMetadataCache;
+use crate::http_error::{request_error, status_error};
 
 // Global set to track models currently being downloaded
 static DOWNLOADING_MODELS: Lazy<Arc<RwLock<HashSet<String>>>> = Lazy::new(|| {
@@ -166,25 +167,16 @@ async fn get_models_via_http_async(endpoint: Option<&str>) -> Result<Vec<OllamaM
         .timeout(Duration::from_secs(3))
         .send()
         .await
-        .map_err(|e| {
-            let msg = if e.is_timeout() {
-                "Connection timed out".to_string()
-            } else if e.is_connect() {
-                format!("Cannot connect to {}. Please check if the server is running.", base_url)
-            } else {
-                e.to_string()
-            };
-            OllamaError::NetworkError(msg).to_string()
-        })?;
+        .map_err(|e| OllamaError::NetworkError(request_error(&e).to_string()).to_string())?;
 
     if !response.status().is_success() {
-        return Err(OllamaError::ServerError(format!("HTTP {}: Server returned an error", response.status())).to_string());
+        return Err(OllamaError::ServerError(status_error(response.status())).to_string());
     }
 
     let api_response: OllamaApiResponse = response
         .json()
         .await
-        .map_err(|e| OllamaError::ParseError(e.to_string()).to_string())?;
+        .map_err(|e| OllamaError::ParseError(request_error(&e).to_string()).to_string())?;
 
     Ok(api_response
         .models
@@ -209,9 +201,8 @@ fn get_models_via_cli() -> Result<Vec<OllamaModel>, String> {
         })?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(OllamaError::ServerError(
-            format!("Ollama CLI error: {}", stderr)
+            "The Ollama CLI could not list models. Check the server status.".to_string()
         ).to_string());
     }
 
@@ -334,20 +325,17 @@ async fn pull_ollama_model_inner<R: Runtime>(
             let msg = if error.is_timeout() {
                 format!("Download timed out. The model may be large, please try using the Ollama CLI: ollama pull {}", model_name)
             } else if error.is_connect() {
-                format!("Cannot connect to {}. Please check if the Ollama server is running.", base_url)
+                request_error(&error).to_string()
             } else {
-                format!("Failed to download model: {}", error)
+                format!("Failed to download model: {}", request_error(&error))
             };
             (msg.clone(), msg)
         })?;
 
     if !response.status().is_success() {
         let status = response.status();
-        let error_text = response.text().await.unwrap_or_else(|_| "Unknown error".to_string());
-        return Err((
-            format!("HTTP {}: {}", status, error_text),
-            format!("Failed to pull model (HTTP {}): {}", status, error_text),
-        ));
+        let error_message = status_error(status);
+        return Err((error_message.clone(), format!("Failed to pull model: {error_message}")));
     }
 
     let mut stream = response.bytes_stream();
@@ -356,7 +344,7 @@ async fn pull_ollama_model_inner<R: Runtime>(
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| {
-            let msg = format!("Failed to read stream: {}", e);
+            let msg = format!("Failed to read stream: {}", request_error(&e));
             (msg.clone(), msg)
         })?;
         buffer.push_str(&String::from_utf8_lossy(&chunk));
@@ -383,8 +371,8 @@ async fn pull_ollama_model_inner<R: Runtime>(
                         }
                     }
                 }
-                if let Some(error) = json.get("error").and_then(|v| v.as_str()) {
-                    let msg = format!("Ollama error: {}", error);
+                if json.get("error").and_then(|v| v.as_str()).is_some() {
+                    let msg = "Ollama reported a model download error. Check the model name and server status.".to_string();
                     return Err((msg.clone(), msg));
                 }
             }
@@ -406,16 +394,14 @@ pub async fn delete_ollama_model(model_name: String, endpoint: Option<String>) -
             if e.is_timeout() {
                 format!("Delete request timed out for model: {}", model_name)
             } else if e.is_connect() {
-                format!("Cannot connect to {}. Please check if the Ollama server is running.", base_url)
+                request_error(&e).to_string()
             } else {
-                format!("Failed to delete model: {}", e)
+                format!("Failed to delete model: {}", request_error(&e))
             }
         })?;
 
     if !response.status().is_success() {
-        let status = response.status();
-        let error_text = response.text().await.unwrap_or_else(|_| "Unknown error".to_string());
-        return Err(format!("Failed to delete model (HTTP {}): {}", status, error_text));
+        return Err(format!("Failed to delete model: {}", status_error(response.status())));
     }
     Ok(())
 }
@@ -454,5 +440,63 @@ mod download_tests {
         }
         assert_eq!(errors.load(Ordering::Relaxed), 2);
         assert_eq!(get_ollama_download_status(model, endpoint).await.unwrap(), "error");
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+    use crate::http_error::test_support::{assert_private, closed_endpoint, respond_once};
+
+    #[tokio::test]
+    async fn connection_errors_do_not_expose_endpoint_credentials() {
+        let endpoint = closed_endpoint();
+        let error = get_models_via_http_async(Some(&endpoint))
+            .await
+            .unwrap_err();
+        assert!(error.contains("Cannot connect"));
+        assert_private(&error);
+        let error = delete_ollama_model("model".into(), Some(endpoint))
+            .await
+            .unwrap_err();
+        assert_private(&error);
+    }
+
+    #[tokio::test]
+    async fn model_response_decode_errors_do_not_echo_server_text() {
+        let (endpoint, server) =
+            respond_once("200 OK", r#"{"models":"review-header-secret"}"#).await;
+        let error = get_models_via_http_async(Some(&endpoint))
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(error.contains("decoded"));
+        assert_private(&error);
+    }
+
+    #[tokio::test]
+    async fn delete_errors_keep_the_status_without_echoing_response_credentials() {
+        let (endpoint, server) = respond_once(
+            "401 Unauthorized",
+            "review-password review-query-secret review-header-secret",
+        )
+        .await;
+        let error = delete_ollama_model("model".into(), Some(endpoint))
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(error.contains("HTTP 401"));
+        assert_private(&error);
+    }
+
+    #[tokio::test]
+    async fn credential_endpoints_still_reach_the_server() {
+        let body =
+            r#"{"models":[{"name":"model","model":"model","modified_at":"now","size":1000}]}"#;
+        let (endpoint, server) = respond_once("200 OK", body).await;
+        let models = get_models_via_http_async(Some(&endpoint)).await.unwrap();
+        let request = server.await.unwrap();
+        assert_eq!(models[0].name, "model");
+        assert!(String::from_utf8_lossy(&request).contains("review-query-secret"));
     }
 }

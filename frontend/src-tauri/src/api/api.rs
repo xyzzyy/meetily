@@ -1,4 +1,5 @@
 use log::{debug as log_debug, error as log_error, info as log_info, warn as log_warn};
+use crate::audio::recording_saver::TranscriptSegment as RecordedSegment;
 use crate::utils::url_origin_for_log;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -215,7 +216,7 @@ pub struct SaveTranscriptRequest {
     pub transcripts: Vec<TranscriptSegment>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct TranscriptSegment {
     pub id: String,
     pub text: String,
@@ -237,6 +238,29 @@ pub struct TranscriptSegment {
     pub diarization_status: Option<String>,
     pub diarization_method: Option<String>,
     pub diarization_confidence: Option<f64>,
+}
+
+impl From<RecordedSegment> for TranscriptSegment {
+    fn from(segment: RecordedSegment) -> Self {
+        Self {
+            id: segment.id,
+            text: segment.text,
+            timestamp: segment.display_time,
+            audio_start_time: Some(segment.audio_start_time),
+            audio_end_time: Some(segment.audio_end_time),
+            duration: Some(segment.duration),
+            speaker_id: segment.speaker_id,
+            speaker_label: segment.speaker_label,
+            speaker_profile_id: segment.speaker_profile_id,
+            speaker_source: segment.speaker_source,
+            speaker_color: segment.speaker_color,
+            is_overlap: segment.is_overlap,
+            candidate_speaker_ids: segment.candidate_speaker_ids,
+            diarization_status: segment.diarization_status,
+            diarization_method: segment.diarization_method,
+            diarization_confidence: segment.diarization_confidence.map(f64::from),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1074,6 +1098,7 @@ pub async fn api_save_meeting_title<R: Runtime>(
 pub async fn api_save_transcript<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
+    meeting_id: String,
     meeting_title: String,
     transcripts: Vec<serde_json::Value>,
     folder_path: Option<String>,
@@ -1099,51 +1124,86 @@ pub async fn api_save_transcript<R: Runtime>(
             )
         })?;
 
-
-    let pool = state.db_manager.pool();
-
-    // Now, call the repository with the correctly typed data.
-    match TranscriptsRepository::save_transcript(
-        pool,
+    save_meeting(
+        state.db_manager.pool(),
+        state.speaker_store.pool(),
+        &meeting_id,
         &meeting_title,
         &transcripts_to_save,
         folder_path,
     )
     .await
-    {
-        Ok(meeting_id) => {
-            // Speaker metadata is a feature-layer hook after the upstream core
-            // transaction commits. A feature-store error never rolls back or
-            // duplicates the successfully saved meeting.
-            if let Err(error) = persist_committed_speaker_metadata(
-                state.speaker_store.pool(),
-                pool,
-                &meeting_id,
-                &transcripts_to_save,
-            )
-            .await
-            {
-                log_error!(
-                    "Meeting {} was saved, but provisional speaker metadata was not: {}",
-                    meeting_id,
-                    error
-                );
-            }
-            log_info!(
-                "Successfully saved transcript and created meeting with id: {}",
-                meeting_id
-            );
-            Ok(serde_json::json!({
-                "status": "success",
-                "message": "Transcript saved successfully",
-                "meeting_id": meeting_id
-            }))
-        }
-        Err(e) => {
-            log_error!("Transcript save failed");
-            Err(format!("Failed to save transcript: {}", e))
-        }
+    .map_err(|e| {
+        log_error!("Transcript save failed");
+        format!("Failed to save transcript: {}", e)
+    })?;
+    Ok(serde_json::json!({
+        "status": "success",
+        "message": "Transcript saved successfully",
+        "meeting_id": meeting_id
+    }))
+}
+
+/// Save a meeting under its recording's ID. A second save of the same
+/// recording, such as a later manual recovery, changes nothing.
+async fn save_meeting(
+    core_pool: &sqlx::SqlitePool,
+    feature_pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+    title: &str,
+    transcripts: &[TranscriptSegment],
+    folder_path: Option<String>,
+) -> Result<(), sqlx::Error> {
+    let created =
+        TranscriptsRepository::save_transcript(core_pool, meeting_id, title, transcripts, folder_path)
+            .await?;
+    if !created {
+        return Ok(());
     }
+    // Speaker metadata is a feature-layer hook after the upstream core
+    // transaction commits. A feature-store error never rolls back or
+    // duplicates the successfully saved meeting.
+    if let Err(error) =
+        persist_committed_speaker_metadata(feature_pool, core_pool, meeting_id, transcripts).await
+    {
+        log_error!(
+            "Meeting {} was saved, but provisional speaker metadata was not: {}",
+            meeting_id,
+            error
+        );
+    }
+    log_info!("Saved meeting {}", meeting_id);
+    Ok(())
+}
+
+/// Save the meeting of a recording that just stopped.
+pub(crate) async fn save_recorded_meeting<R: Runtime>(
+    app: &AppHandle<R>,
+    meeting_id: &str,
+    title: &str,
+    mut segments: Vec<RecordedSegment>,
+    folder_path: Option<String>,
+) -> Result<(), String> {
+    use tauri::Manager;
+    let state = app
+        .try_state::<AppState>()
+        .ok_or("The database is not ready")?;
+    segments.sort_by(|a, b| {
+        a.audio_start_time
+            .total_cmp(&b.audio_start_time)
+            .then(a.sequence_id.cmp(&b.sequence_id))
+    });
+    let transcripts: Vec<TranscriptSegment> = segments.into_iter().map(Into::into).collect();
+    save_meeting(
+        state.db_manager.pool(),
+        state.speaker_store.pool(),
+        meeting_id,
+        title,
+        &transcripts,
+        folder_path,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 async fn persist_committed_speaker_metadata(
@@ -1381,11 +1441,8 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
     temperature: Option<f32>,
     top_p: Option<f32>,
 ) -> Result<serde_json::Value, String> {
-    log_info!(
-        "Custom OpenAI config save requested; endpoint_origin={}, model={}",
-        url_origin_for_log(&endpoint),
-        model
-    );
+    // Endpoints are not logged: a URL can carry a user name, password or token.
+    log_info!("Custom OpenAI config save requested; model={}", model);
 
     // Validate required fields
     if endpoint.trim().is_empty() {
@@ -1430,10 +1487,7 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
 
     match SettingsRepository::save_custom_openai_config(pool, &config).await {
         Ok(()) => {
-            log_info!(
-                "Custom OpenAI config saved; endpoint_origin={}",
-                url_origin_for_log(&config.endpoint)
-            );
+            log_info!("Custom OpenAI config saved");
             Ok(serde_json::json!({
                 "status": "success",
                 "message": "Custom OpenAI configuration saved successfully"
@@ -1459,11 +1513,7 @@ pub async fn api_get_custom_openai_config<R: Runtime>(
     match SettingsRepository::get_custom_openai_config(pool).await {
         Ok(config) => {
             if let Some(config) = &config {
-                log_info!(
-                    "Custom OpenAI config loaded; endpoint_origin={}, model={}",
-                    url_origin_for_log(&config.endpoint),
-                    config.model
-                );
+                log_info!("Custom OpenAI config loaded; model={}", config.model);
             } else {
                 log_info!("No custom OpenAI config found");
             }
@@ -1485,12 +1535,15 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
     api_key: Option<String>,
     model: String,
 ) -> Result<serde_json::Value, String> {
-    let endpoint_origin = url_origin_for_log(&endpoint);
-    log_info!(
-        "Custom OpenAI connection test requested; endpoint_origin={}, model={}",
-        endpoint_origin,
-        model
-    );
+    test_custom_openai_connection(endpoint, api_key, model).await
+}
+
+async fn test_custom_openai_connection(
+    endpoint: String,
+    api_key: Option<String>,
+    model: String,
+) -> Result<serde_json::Value, String> {
+    log_info!("Custom OpenAI connection test requested; model={}", model);
 
     if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
         return Err("Endpoint must start with http:// or https://".to_string());
@@ -1505,7 +1558,12 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|error| format!("Failed to create HTTP client: {}", error))?;
+        .map_err(|e| {
+            format!(
+                "Failed to create HTTP client: {}",
+                crate::http_error::request_error(&e)
+            )
+        })?;
     let mut request = client
         .post(&url)
         .header("Content-Type", "application/json")
@@ -1520,31 +1578,27 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
             let status = response.status();
             let response_text = response.text().await.unwrap_or_default();
             log_info!(
-                "Custom OpenAI connection response; endpoint_origin={}, status={}, response_bytes={}",
-                endpoint_origin,
+                "Custom OpenAI connection response; status={}, response_bytes={}",
                 status,
                 response_text.len()
             );
 
             if status.is_success() {
                 match serde_json::from_str::<serde_json::Value>(&response_text) {
-                    Ok(json) if json
-                        .get("choices")
-                        .and_then(serde_json::Value::as_array)
-                        .and_then(|choices| choices.first())
-                        .and_then(|choice| choice.get("message"))
-                        .and_then(|message| {
-                            message
-                                .get("content")
-                                .or_else(|| message.get("reasoning_content"))
-                        })
-                        .is_some() =>
+                    Ok(json)
+                        if json
+                            .get("choices")
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|choices| choices.first())
+                            .and_then(|choice| choice.get("message"))
+                            .and_then(|message| {
+                                message
+                                    .get("content")
+                                    .or_else(|| message.get("reasoning_content"))
+                            })
+                            .is_some() =>
                     {
-                        log_info!(
-                            "Custom OpenAI connection validated; endpoint_origin={}, status={}",
-                            endpoint_origin,
-                            status
-                        );
+                        log_info!("Custom OpenAI connection validated; status={}", status);
                         Ok(serde_json::json!({
                             "status": "success",
                             "message": "Connection successful and response validated",
@@ -1552,45 +1606,97 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
                         }))
                     }
                     Ok(_) => {
-                        log_warn!(
-                            "Custom OpenAI response is not compatible; endpoint_origin={}, status={}",
-                            endpoint_origin,
-                            status
-                        );
+                        log_warn!("Custom OpenAI response is not compatible; status={}", status);
                         Err("Endpoint is reachable but doesn't appear to be OpenAI-compatible. Response is missing 'choices' array or 'message.content' / 'message.reasoning_content' field.".to_string())
                     }
-                    Err(error) => {
-                        log_warn!(
-                            "Custom OpenAI response is invalid JSON; endpoint_origin={}, status={}",
-                            endpoint_origin,
-                            status
-                        );
-                        Err(format!("Endpoint is reachable but returned invalid JSON: {}. Response: {}", error, response_text))
+                    Err(_) => {
+                        log_warn!("Custom OpenAI response is invalid JSON; status={}", status);
+                        Err("Endpoint is reachable but returned invalid JSON.".to_string())
                     }
                 }
             } else {
-                log_warn!(
-                    "Custom OpenAI connection failed; endpoint_origin={}, status={}",
-                    endpoint_origin,
-                    status
-                );
-                Err(format!("Connection failed with status {}: {}", status, response_text))
+                let message = crate::http_error::status_error(status);
+                log_warn!("Custom OpenAI connection test failed: {}", message);
+                Err(message)
             }
         }
         Err(error) => {
+            let message = crate::http_error::request_error(&error);
             log_error!(
-                "Custom OpenAI connection request failed; endpoint_origin={}, error_class={}",
-                endpoint_origin,
-                reqwest_error_class(&error)
+                "Custom OpenAI connection test failed; error_class={}: {}",
+                reqwest_error_class(&error),
+                message
             );
-            if error.is_timeout() {
-                Err("Connection timed out. Please check the endpoint URL.".to_string())
-            } else if error.is_connect() {
-                Err("Could not connect to endpoint. Please verify the URL is correct and the server is running.".to_string())
-            } else {
-                Err(format!("Connection failed: {}", error))
+            Err(message.to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod connection_privacy_tests {
+    use super::*;
+    use crate::http_error::test_support::{assert_private, closed_endpoint, respond_once};
+    use std::sync::{Mutex, Once};
+
+    struct CapturedLogs;
+    static LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static LOGGER: CapturedLogs = CapturedLogs;
+    static INITIALIZE: Once = Once::new();
+
+    impl log::Log for CapturedLogs {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.target() == "app_lib::api::api"
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                LOGS.lock().unwrap().push(record.args().to_string());
             }
         }
+        fn flush(&self) {}
+    }
+
+    #[tokio::test]
+    async fn failed_connection_tests_keep_credentials_out_of_results_and_logs() {
+        INITIALIZE.call_once(|| {
+            log::set_logger(&LOGGER).unwrap();
+            log::set_max_level(log::LevelFilter::Info);
+        });
+        let error = test_custom_openai_connection(
+            closed_endpoint(),
+            Some("review-header-secret".into()),
+            "model".into(),
+        )
+        .await
+        .unwrap_err();
+        assert_private(&error);
+        for (status, body) in [
+            (
+                "401 Unauthorized",
+                "review-password review-query-secret review-header-secret",
+            ),
+            ("200 OK", "invalid JSON review-header-secret"),
+            ("200 OK", r#"{"unexpected":"review-header-secret"}"#),
+        ] {
+            let (endpoint, server) = respond_once(status, body).await;
+            let error = test_custom_openai_connection(
+                endpoint,
+                Some("review-header-secret".into()),
+                "model".into(),
+            )
+            .await
+            .unwrap_err();
+            server.await.unwrap();
+            assert_private(&error);
+            if status.starts_with("401") {
+                assert!(error.contains("HTTP 401"));
+            }
+        }
+        let logs = LOGS.lock().unwrap().join("\n");
+        assert!(
+            logs.contains("connection test failed"),
+            "the real error log must be captured"
+        );
+        assert_private(&logs);
     }
 }
 
@@ -1693,5 +1799,49 @@ mod external_url_tests {
         ] {
             assert!(parse_external_url(raw).is_err(), "accepted {raw:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod recorded_meeting_tests {
+    use super::*;
+
+    async fn pool(migrator: sqlx::migrate::Migrator) -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrator.run(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn a_later_recovery_keeps_the_saved_meeting_and_its_speaker_edits() {
+        let core = pool(sqlx::migrate!("./migrations")).await;
+        let feature = pool(sqlx::migrate!("./speaker-migrations")).await;
+        let segments: Vec<TranscriptSegment> = vec![RecordedSegment {
+            text: "Hello".into(),
+            speaker_id: Some("speaker-1".into()),
+            speaker_label: Some("Alice".into()),
+            diarization_status: Some("provisional".into()),
+            ..Default::default()
+        }
+        .into()];
+        let save = || save_meeting(&core, &feature, "meeting-a", "Meeting", &segments, None);
+
+        save().await.unwrap();
+        let updated = sqlx::query("UPDATE transcript_speakers SET speaker_label = 'Renamed'")
+            .execute(&feature)
+            .await
+            .unwrap();
+        assert_eq!(updated.rows_affected(), 1, "the first save stores speaker metadata");
+
+        save().await.unwrap();
+        let labels: Vec<String> = sqlx::query_scalar("SELECT speaker_label FROM transcript_speakers")
+            .fetch_all(&feature)
+            .await
+            .unwrap();
+        assert_eq!(labels, ["Renamed"]);
     }
 }

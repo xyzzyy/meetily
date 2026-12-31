@@ -28,6 +28,7 @@ import { EnhancementDialog } from '@/components/MeetingDetails/RetranscribeDialo
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 import { ThemeProvider, useTheme } from '@/contexts/ThemeContext'
 import { themeInitScript } from '@/lib/theme'
+import { TrayNavigation } from '@/components/TrayNavigation'
 
 
 const sourceSans3 = Source_Sans_3({
@@ -258,6 +259,7 @@ export default function RootLayout({
                       <SidebarProvider>
                         <TooltipProvider>
                           <RecordingPostProcessingProvider>
+                            <TrayNavigation />
                             <ImportDialogProvider onOpen={handleOpenImportDialog}>
                               <EnhancementRunProvider>
                                 {/* Download progress toast provider - listens for background downloads */}
