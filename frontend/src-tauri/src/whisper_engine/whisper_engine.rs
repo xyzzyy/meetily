@@ -472,7 +472,7 @@ impl WhisperEngine {
             )?;
 
             let mut audio_evidence = None;
-            if transcript.max_loop_copies() >= super::transcript::SUSPECT_LOOP_COPIES {
+            if transcript.has_loop() {
                 // Only inspect the audio when Whisper emits a repeated run. The
                 // state is unlocked, so that this does not delay other requests.
                 let speech = crate::audio::vad::analyze_speech(&audio_data, 400).ok();
