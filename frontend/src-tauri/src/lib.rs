@@ -1054,8 +1054,7 @@ pub fn run() {
 /// Returns `true` when exit was deferred so recording or saving can finish safely.
 fn block_exit_if_recording<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) -> bool {
     use audio::recording_commands::{
-        active_recording_session, exit_block_state, resolve_quit_after_not_active, ExitBlockState,
-        StaleQuitOutcome, StopOutcome,
+        active_recording_session, exit_block_state, ExitBlockState, QuitStopOutcome,
     };
     match exit_block_state() {
         ExitBlockState::Ready => false,
@@ -1091,24 +1090,21 @@ fn block_exit_if_recording<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) 
                     .show(move |should_stop_and_quit| {
                         WARNING_VISIBLE.store(false, Ordering::SeqCst);
                         if !should_stop_and_quit {
-                            audio::recording_commands::cancel_pending_quit();
                             return;
                         }
 
-                        audio::recording_commands::request_quit_after_save();
                         tauri::async_runtime::spawn(async move {
                             let data_dir = match handle.path().app_data_dir() {
                                 Ok(dir) => dir,
                                 Err(error) => {
                                     log::error!("Failed to get app data dir before quit: {error}");
-                                    audio::recording_commands::cancel_pending_quit();
                                     return;
                                 }
                             };
                             let timestamp =
                                 chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
                             let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
-                            match audio::recording_commands::stop_recording_session_from_tray(
+                            match audio::recording_commands::stop_recording_session_for_quit(
                                 handle.clone(),
                                 audio::recording_commands::RecordingArgs {
                                     save_path: save_path.to_string_lossy().to_string(),
@@ -1117,16 +1113,12 @@ fn block_exit_if_recording<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) 
                             )
                             .await
                             {
-                                Ok(StopOutcome::Stopped | StopOutcome::AlreadyStopping) => {}
-                                Ok(StopOutcome::NotActive) => {
-                                    if resolve_quit_after_not_active() == StaleQuitOutcome::ExitNow
-                                    {
-                                        handle.exit(0);
-                                    }
+                                Ok(QuitStopOutcome::WaitForSave | QuitStopOutcome::CancelQuit) => {}
+                                Ok(QuitStopOutcome::ExitNow) => {
+                                    handle.exit(0);
                                 }
                                 Err(error) => {
                                     log::error!("Failed to stop recording before quit: {error}");
-                                    audio::recording_commands::cancel_pending_quit();
                                 }
                             }
                         });
