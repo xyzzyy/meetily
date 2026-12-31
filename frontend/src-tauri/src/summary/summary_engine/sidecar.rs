@@ -36,6 +36,10 @@ pub struct SidecarManager {
     /// Serializes stdin write + stdout read pairs so pings never interleave with requests
     io_lock: Arc<Mutex<()>>,
 
+    /// Held while the process starts or stops, so a new request cannot use a
+    /// process that is stopping, and a slow stop cannot clear its replacement
+    lifecycle_lock: Arc<Mutex<()>>,
+
     /// Cancels background health/idle loops for the current spawned process
     loop_cancel: Arc<std::sync::Mutex<CancellationToken>>,
 
@@ -100,11 +104,16 @@ impl SidecarManager {
         );
         log::info!("Helper binary path: {}", helper_binary_path.display());
 
-        Ok(Self {
+        Ok(Self::new_with_helper(helper_binary_path, idle_timeout_secs))
+    }
+
+    fn new_with_helper(helper_binary_path: PathBuf, idle_timeout_secs: u64) -> Self {
+        Self {
             child_process: Arc::new(Mutex::new(None)),
             stdin_writer: Arc::new(Mutex::new(None)),
             stdout_reader: Arc::new(Mutex::new(None)),
             io_lock: Arc::new(Mutex::new(())),
+            lifecycle_lock: Arc::new(Mutex::new(())),
             loop_cancel: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
             last_activity: Arc::new(RwLock::new(Instant::now())),
             is_healthy: Arc::new(AtomicBool::new(false)),
@@ -114,7 +123,7 @@ impl SidecarManager {
             current_model_path: Arc::new(RwLock::new(None)),
             idle_timeout_secs,
             is_owner: true,
-        })
+        }
     }
 
     /// Resolve the path to llama-helper binary
@@ -274,6 +283,8 @@ impl SidecarManager {
 
     /// Ensure sidecar is running, spawn if needed
     pub async fn ensure_running(&self, model_path: PathBuf) -> Result<()> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+
         // Check if already running with correct model
         {
             let current_model = self.current_model_path.read().await;
@@ -288,10 +299,10 @@ impl SidecarManager {
         self.spawn(model_path).await
     }
 
-    /// Spawn the sidecar process
+    /// Spawn the sidecar process. The caller holds `lifecycle_lock`.
     async fn spawn(&self, model_path: PathBuf) -> Result<()> {
         // Shutdown existing process if running
-        self.shutdown().await?;
+        self.shutdown_locked().await?;
 
         log::info!("Spawning llama-helper sidecar");
         log::info!("Model path: {}", model_path.display());
@@ -496,6 +507,11 @@ impl SidecarManager {
 
     /// Force shutdown the sidecar
     pub async fn shutdown(&self) -> Result<()> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.shutdown_locked().await
+    }
+
+    async fn shutdown_locked(&self) -> Result<()> {
         // Set shutdown flag and cancel any background health/idle loops immediately
         self.should_shutdown.store(true, Ordering::SeqCst);
         if let Ok(guard) = self.loop_cancel.lock() {
@@ -584,6 +600,7 @@ impl SidecarManager {
             stdin_writer: self.stdin_writer.clone(),
             stdout_reader: self.stdout_reader.clone(),
             io_lock: self.io_lock.clone(),
+            lifecycle_lock: self.lifecycle_lock.clone(),
             loop_cancel: self.loop_cancel.clone(),
             last_activity: self.last_activity.clone(),
             is_healthy: self.is_healthy.clone(),
@@ -684,5 +701,46 @@ impl Drop for SidecarManager {
         // Note: Actual cleanup happens in shutdown() method
         // We can't do async work in Drop, so this is best-effort
         log::debug!("SidecarManager dropped");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A helper that answers each line, but reads nothing while it generates.
+    fn manager_with_fake_helper(directory: &std::path::Path) -> Arc<SidecarManager> {
+        let helper = directory.join("fake-helper");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\nwhile read -r line; do\n  case \"$line\" in slow) exec sleep 30;; *) echo ok;; esac\ndone\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Arc::new(SidecarManager::new_with_helper(helper, 300))
+    }
+
+    #[tokio::test]
+    async fn a_request_during_a_shutdown_gets_a_new_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = manager_with_fake_helper(directory.path());
+        let model = directory.path().join("model");
+        manager.ensure_running(model.clone()).await.unwrap();
+
+        // A cancelled generation drops its request, then shuts the helper down.
+        let generation = manager.send_request("slow".into(), Duration::from_secs(20));
+        assert!(tokio::time::timeout(Duration::from_millis(500), generation).await.is_err());
+        let stopping = manager.clone();
+        let shutdown = tokio::spawn(async move { stopping.shutdown().await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        manager.ensure_running(model).await.unwrap();
+        let response = manager.send_request("fast".into(), Duration::from_secs(20)).await;
+        shutdown.await.unwrap().unwrap();
+
+        assert_eq!(response.unwrap(), "ok");
+        assert!(manager.is_healthy(), "the old shutdown must not clear the new process");
+        manager.shutdown().await.unwrap();
     }
 }
