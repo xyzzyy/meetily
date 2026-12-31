@@ -8,7 +8,7 @@ use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Weak, Mutex,
+    Arc, Mutex,
 };
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::task::JoinHandle;
@@ -56,22 +56,12 @@ static START_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 /// too, otherwise a fallback queued before Stop retries against a taken manager
 /// and surfaces a spurious "Microphone fallback failed" toast.
 static IS_RECORDING_STOPPING: AtomicBool = AtomicBool::new(false);
-/// The session of the latest claimed stop. It stays set after that stop ends, so a
-/// late Quit confirmation can detect that another recording has stopped since.
-static LAST_STOPPED_SESSION: Mutex<Option<Weak<super::RecordingState>>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExitBlockState {
     Ready,
     Recording,
     Saving,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum QuitStopOutcome {
-    ExitNow,
-    WaitForSave,
-    CancelQuit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,16 +72,14 @@ enum SaveCompletionAction {
 
 struct PendingSavesState {
     tokens: Vec<String>,
-    next_quit_id: u64,
-    quit_requests: Vec<u64>,
+    quit_after_save: bool,
 }
 
 impl PendingSavesState {
     const fn new() -> Self {
         Self {
             tokens: Vec::new(),
-            next_quit_id: 0,
-            quit_requests: Vec::new(),
+            quit_after_save: false,
         }
     }
 }
@@ -106,61 +94,7 @@ impl Default for PendingRecordingSaves {
 
 #[cfg(test)]
 mod pending_save_tests {
-    use super::{
-        claim_recording_stop_for_quit, PendingRecordingSaves, QuitStopClaim, QuitStopOutcome,
-        RecordingManager, SaveCompletionAction,
-    };
-    use std::sync::{atomic::AtomicBool, Arc, Mutex};
-
-    #[test]
-    fn a_save_acknowledged_during_shutdown_exits_when_the_stop_is_released() {
-        let recording = AtomicBool::new(false);
-        let stopping = AtomicBool::new(false);
-        let saves = PendingRecordingSaves::default();
-        let guard = super::StoppingGuard::try_acquire(&stopping).unwrap();
-        let token = saves.begin();
-        saves.request_quit_after_save();
-        assert_eq!(saves.finish(&token, true, true), SaveCompletionAction::KeepRunning);
-        assert!(super::release_stop_and_take_ready_quit(guard, &recording, &saves));
-    }
-
-    #[test]
-    fn releasing_a_stop_keeps_running_while_its_save_is_pending() {
-        let recording = AtomicBool::new(false);
-        let stopping = AtomicBool::new(false);
-        let saves = PendingRecordingSaves::default();
-        let guard = super::StoppingGuard::try_acquire(&stopping).unwrap();
-        let token = saves.begin();
-        saves.request_quit_after_save();
-        assert!(!super::release_stop_and_take_ready_quit(guard, &recording, &saves));
-        assert_eq!(saves.finish(&token, true, false), SaveCompletionAction::ExitNow);
-    }
-
-    #[test]
-    fn stale_quit_confirmation_is_ignored_after_a_newer_recording_stopped() {
-        let recording = AtomicBool::new(false);
-        let stopping = AtomicBool::new(false);
-        let session_a = crate::audio::RecordingState::new();
-        let session_b = crate::audio::RecordingState::new();
-        let stopping_session = Mutex::new(Some(Arc::downgrade(&session_b)));
-        let manager = Mutex::new(None);
-        let saves = PendingRecordingSaves::default();
-        let confirm_a = || {
-            claim_recording_stop_for_quit(
-                &recording,
-                &stopping,
-                &stopping_session,
-                &manager,
-                &saves,
-                &session_a,
-            )
-        };
-
-        assert!(matches!(confirm_a(), QuitStopClaim::CancelQuit));
-        let token_b = saves.begin();
-        assert!(matches!(confirm_a(), QuitStopClaim::CancelQuit));
-        assert_eq!(saves.finish(&token_b, true, false), SaveCompletionAction::KeepRunning);
-    }
+    use super::{PendingRecordingSaves, SaveCompletionAction};
 
     #[test]
     fn a_stop_holds_exit_until_its_frontend_save_finishes() {
@@ -249,150 +183,6 @@ mod pending_save_tests {
         saves.request_quit_after_save();
         assert!(saves.take_ready_quit(false));
     }
-
-    #[test]
-    fn stale_quit_confirmation_ignores_a_newer_active_or_stopping_recording() {
-        let recording = AtomicBool::new(true);
-        let stopping = AtomicBool::new(false);
-        let stopping_session = Mutex::new(None);
-        let manager = Mutex::new(Some(RecordingManager::new()));
-        let session_b = manager.lock().unwrap().as_ref().unwrap().get_state().clone();
-        let session_a = crate::audio::RecordingState::new();
-        let saves = PendingRecordingSaves::default();
-
-        // Recording A ended and Recording B is active before confirmation ran.
-        assert!(matches!(
-            claim_recording_stop_for_quit(
-                &recording,
-                &stopping,
-                &stopping_session,
-                &manager,
-                &saves,
-                &session_a,
-            ),
-            QuitStopClaim::CancelQuit
-        ));
-        assert!(manager.lock().unwrap().is_some(), "recording B must stay active");
-
-        // Now Recording B begins stopping without a quit request.
-        let taken_b = manager.lock().unwrap().take();
-        *stopping_session.lock().unwrap() = Some(Arc::downgrade(&session_b));
-        stopping.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(matches!(
-            claim_recording_stop_for_quit(
-                &recording,
-                &stopping,
-                &stopping_session,
-                &manager,
-                &saves,
-                &session_a,
-            ),
-            QuitStopClaim::CancelQuit
-        ));
-        // Finishing Recording B must not exit because A's stale confirmation was ignored.
-        let token_b = saves.begin();
-        assert_eq!(
-            saves.finish(&token_b, true, false),
-            SaveCompletionAction::KeepRunning
-        );
-        drop(taken_b);
-    }
-
-    #[test]
-    fn stale_quit_confirmation_preserves_a_later_quit_request_on_recording_b() {
-        let recording = AtomicBool::new(true);
-        let stopping = AtomicBool::new(true);
-        let session_a = crate::audio::RecordingState::new();
-        let session_b = crate::audio::RecordingState::new();
-        let stopping_session = Mutex::new(Some(Arc::downgrade(&session_b)));
-        let manager = Mutex::new(None);
-        let saves = PendingRecordingSaves::default();
-
-        // Recording B is stopping and received its own Quit request.
-        let token_b = saves.begin();
-        let quit_b = saves.request_quit_after_save();
-
-        // Confirming A's stale dialog must not cancel B's Quit request.
-        assert!(matches!(
-            claim_recording_stop_for_quit(
-                &recording,
-                &stopping,
-                &stopping_session,
-                &manager,
-                &saves,
-                &session_a,
-            ),
-            QuitStopClaim::CancelQuit
-        ));
-        // Cancelling an unrelated quit request id must also preserve B's request.
-        saves.cancel_quit_request(quit_b + 1);
-        assert_eq!(
-            saves.finish(&token_b, true, false),
-            SaveCompletionAction::ExitNow
-        );
-    }
-
-    #[test]
-    fn matching_stopping_session_and_idle_session_request_quit_or_exit() {
-        let recording = AtomicBool::new(true);
-        let stopping = AtomicBool::new(true);
-        let session_a = crate::audio::RecordingState::new();
-        let stopping_session = Mutex::new(Some(Arc::downgrade(&session_a)));
-        let manager = Mutex::new(None);
-        let saves = PendingRecordingSaves::default();
-
-        // Recording A itself is already stopping when A's Quit dialog is confirmed.
-        let token_a = saves.begin();
-        assert!(matches!(
-            claim_recording_stop_for_quit(
-                &recording,
-                &stopping,
-                &stopping_session,
-                &manager,
-                &saves,
-                &session_a,
-            ),
-            QuitStopClaim::AlreadyStoppingSession
-        ));
-        assert_eq!(
-            saves.finish(&token_a, true, false),
-            SaveCompletionAction::ExitNow
-        );
-
-        // Recording A ended and its save already finished (idle).
-        recording.store(false, std::sync::atomic::Ordering::SeqCst);
-        stopping.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(matches!(
-            claim_recording_stop_for_quit(
-                &recording,
-                &stopping,
-                &stopping_session,
-                &manager,
-                &saves,
-                &session_a,
-            ),
-            QuitStopClaim::ExitNow
-        ));
-
-        // Recording A ended, no new recording started, and A's save is still pending.
-        let token_pending = saves.begin();
-        assert!(matches!(
-            claim_recording_stop_for_quit(
-                &recording,
-                &stopping,
-                &stopping_session,
-                &manager,
-                &saves,
-                &session_a,
-            ),
-            QuitStopClaim::WaitForSave
-        ));
-        assert_eq!(
-            saves.finish(&token_pending, true, false),
-            SaveCompletionAction::ExitNow
-        );
-        assert_eq!(saves.request_quit_or_exit_now(), QuitStopOutcome::ExitNow);
-    }
 }
 
 impl PendingRecordingSaves {
@@ -411,11 +201,11 @@ impl PendingRecordingSaves {
         let mut state = self.0.lock().unwrap();
         state.tokens.retain(|pending| pending != token);
         if !save_succeeded {
-            state.quit_requests.clear();
+            state.quit_after_save = false;
             return SaveCompletionAction::KeepRunning;
         }
-        if !state.quit_requests.is_empty() && state.tokens.is_empty() && !still_blocking {
-            state.quit_requests.clear();
+        if state.quit_after_save && state.tokens.is_empty() && !still_blocking {
+            state.quit_after_save = false;
             SaveCompletionAction::ExitNow
         } else {
             SaveCompletionAction::KeepRunning
@@ -426,46 +216,21 @@ impl PendingRecordingSaves {
         !self.0.lock().unwrap().tokens.is_empty()
     }
 
-    fn request_quit_after_save(&self) -> u64 {
-        let mut state = self.0.lock().unwrap();
-        state.next_quit_id += 1;
-        let id = state.next_quit_id;
-        state.quit_requests.push(id);
-        id
+    fn request_quit_after_save(&self) {
+        self.0.lock().unwrap().quit_after_save = true;
     }
 
     fn cancel_pending_quit(&self) {
-        self.0.lock().unwrap().quit_requests.clear();
-    }
-
-    fn cancel_quit_request(&self, request_id: u64) {
-        self.0
-            .lock()
-            .unwrap()
-            .quit_requests
-            .retain(|&id| id != request_id);
+        self.0.lock().unwrap().quit_after_save = false;
     }
 
     fn take_ready_quit(&self, still_blocking: bool) -> bool {
         let mut state = self.0.lock().unwrap();
-        if !state.quit_requests.is_empty() && state.tokens.is_empty() && !still_blocking {
-            state.quit_requests.clear();
+        if state.quit_after_save && state.tokens.is_empty() && !still_blocking {
+            state.quit_after_save = false;
             true
         } else {
             false
-        }
-    }
-
-    fn request_quit_or_exit_now(&self) -> QuitStopOutcome {
-        let mut state = self.0.lock().unwrap();
-        if state.tokens.is_empty() {
-            state.quit_requests.clear();
-            QuitStopOutcome::ExitNow
-        } else {
-            state.next_quit_id += 1;
-            let id = state.next_quit_id;
-            state.quit_requests.push(id);
-            QuitStopOutcome::WaitForSave
         }
     }
 
@@ -495,19 +260,17 @@ pub(crate) fn exit_block_state() -> ExitBlockState {
 }
 
 pub(crate) fn request_quit_after_save() {
-    let _ = PENDING_RECORDING_SAVES.request_quit_after_save();
+    PENDING_RECORDING_SAVES.request_quit_after_save();
 }
 
 pub(crate) fn cancel_pending_quit() {
     PENDING_RECORDING_SAVES.cancel_pending_quit();
 }
 
-pub(crate) fn active_recording_session() -> Option<Arc<super::RecordingState>> {
-    RECORDING_MANAGER
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|manager| Arc::clone(manager.get_state()))
+pub(crate) fn take_ready_quit() -> bool {
+    let still_blocking =
+        IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst);
+    PENDING_RECORDING_SAVES.take_ready_quit(still_blocking)
 }
 
 #[tauri::command]
@@ -571,7 +334,6 @@ struct StoppingGuard<'a> {
 }
 impl<'a> StoppingGuard<'a> {
     /// Acquire stop ownership only if another stop does not already own it.
-    #[cfg(test)]
     fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
         flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
@@ -582,28 +344,6 @@ impl Drop for StoppingGuard<'_> {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::SeqCst);
     }
-}
-
-fn is_session(
-    stopped: Option<&Weak<super::RecordingState>>,
-    expected: &Arc<super::RecordingState>,
-) -> bool {
-    stopped.map_or(false, |stopped| std::ptr::eq(stopped.as_ptr(), Arc::as_ptr(expected)))
-}
-
-/// Release stop ownership, then report whether a deferred Quit is now ready. The
-/// frontend can acknowledge the save while the stop is still held, and that
-/// acknowledgement cannot exit the app.
-fn release_stop_and_take_ready_quit(
-    guard: StoppingGuard<'_>,
-    recording: &AtomicBool,
-    pending_saves: &PendingRecordingSaves,
-) -> bool {
-    let stopping = guard.flag;
-    drop(guard);
-    pending_saves.take_ready_quit(
-        recording.load(Ordering::SeqCst) || stopping.load(Ordering::SeqCst),
-    )
 }
 
 /// Shared start-path finalize. Both start commands MUST call this so a new
@@ -1378,91 +1118,20 @@ where
 fn claim_recording_stop<'a>(
     recording: &AtomicBool,
     stopping: &'a AtomicBool,
-    stopping_session: &Mutex<Option<Weak<super::RecordingState>>>,
     manager: &Mutex<Option<RecordingManager>>,
     expected: Option<&Arc<super::RecordingState>>,
 ) -> Result<(StoppingGuard<'a>, Option<RecordingManager>), StopOutcome> {
     if !recording.load(Ordering::SeqCst) {
         return Err(StopOutcome::NotActive);
     }
+    let guard = StoppingGuard::try_acquire(stopping).ok_or(StopOutcome::AlreadyStopping)?;
     let mut manager = manager.lock().unwrap();
-    let mut active_stopping = stopping_session.lock().unwrap();
-    if stopping.load(Ordering::SeqCst) {
-        return if expected.map_or(true, |expected| is_session(active_stopping.as_ref(), expected)) {
-            Err(StopOutcome::AlreadyStopping)
-        } else {
-            Err(StopOutcome::NotActive)
-        };
-    }
     if !recording.load(Ordering::SeqCst)
         || !matches_stop_session(manager.as_ref().map(|manager| manager.get_state()), expected)
     {
         return Err(StopOutcome::NotActive);
     }
-    let taken = manager.take();
-    *active_stopping = taken.as_ref().map(|manager| Arc::downgrade(manager.get_state()));
-    stopping.store(true, Ordering::SeqCst);
-    Ok((
-        StoppingGuard { flag: stopping },
-        taken,
-    ))
-}
-
-enum QuitStopClaim<'a> {
-    Claimed {
-        guard: StoppingGuard<'a>,
-        manager: Option<RecordingManager>,
-        quit_request_id: u64,
-    },
-    AlreadyStoppingSession,
-    ExitNow,
-    WaitForSave,
-    CancelQuit,
-}
-
-/// Atomically match a Quit dialog confirmation against its original recording
-/// session so a stale dialog never stops a later recording, waits on a later
-/// recording's shutdown, or cancels another session's pending Quit request.
-fn claim_recording_stop_for_quit<'a>(
-    recording: &AtomicBool,
-    stopping: &'a AtomicBool,
-    stopping_session: &Mutex<Option<Weak<super::RecordingState>>>,
-    manager: &Mutex<Option<RecordingManager>>,
-    pending_saves: &PendingRecordingSaves,
-    expected: &Arc<super::RecordingState>,
-) -> QuitStopClaim<'a> {
-    let mut manager = manager.lock().unwrap();
-    let mut active_stopping = stopping_session.lock().unwrap();
-    if stopping.load(Ordering::SeqCst) {
-        if is_session(active_stopping.as_ref(), expected) {
-            let _ = pending_saves.request_quit_after_save();
-            return QuitStopClaim::AlreadyStoppingSession;
-        }
-        return QuitStopClaim::CancelQuit;
-    }
-    if recording.load(Ordering::SeqCst) {
-        if !matches_stop_session(manager.as_ref().map(|m| m.get_state()), Some(expected)) {
-            return QuitStopClaim::CancelQuit;
-        }
-        let taken = manager.take();
-        *active_stopping = taken.as_ref().map(|m| Arc::downgrade(m.get_state()));
-        stopping.store(true, Ordering::SeqCst);
-        let quit_request_id = pending_saves.request_quit_after_save();
-        return QuitStopClaim::Claimed {
-            guard: StoppingGuard { flag: stopping },
-            manager: taken,
-            quit_request_id,
-        };
-    }
-    // Another recording stopped after this dialog opened.
-    if active_stopping.is_some() && !is_session(active_stopping.as_ref(), expected) {
-        return QuitStopClaim::CancelQuit;
-    }
-    match pending_saves.request_quit_or_exit_now() {
-        QuitStopOutcome::ExitNow => QuitStopClaim::ExitNow,
-        QuitStopOutcome::WaitForSave => QuitStopClaim::WaitForSave,
-        QuitStopOutcome::CancelQuit => QuitStopClaim::CancelQuit,
-    }
+    Ok((guard, manager.take()))
 }
 
 /// Cancel a Linux startup that has not finished and stop its native capture wait.
@@ -1569,58 +1238,6 @@ pub(crate) async fn stop_recording_from_tray<R: Runtime>(
     stop_recording_session(app, None, None, Some(true)).await
 }
 
-/// Stop one specific recording session from the Quit confirmation dialog so a
-/// stale confirmation cannot stop a later recording, wait on a later
-/// recording's shutdown, or cancel another session's pending Quit request.
-pub(crate) async fn stop_recording_session_for_quit<R: Runtime>(
-    app: AppHandle<R>,
-    _args: RecordingArgs,
-    expected_session: Arc<super::RecordingState>,
-) -> Result<QuitStopOutcome, String> {
-    let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
-    let (stopping_guard, manager_for_cleanup, quit_request_id) =
-        match claim_recording_stop_for_quit(
-            &IS_RECORDING,
-            &IS_RECORDING_STOPPING,
-            &LAST_STOPPED_SESSION,
-            &RECORDING_MANAGER,
-            &PENDING_RECORDING_SAVES,
-            &expected_session,
-        ) {
-            QuitStopClaim::Claimed {
-                guard,
-                manager,
-                quit_request_id,
-            } => (guard, manager, quit_request_id),
-            QuitStopClaim::AlreadyStoppingSession | QuitStopClaim::WaitForSave => {
-                return Ok(QuitStopOutcome::WaitForSave);
-            }
-            QuitStopClaim::ExitNow => return Ok(QuitStopOutcome::ExitNow),
-            QuitStopClaim::CancelQuit => return Ok(QuitStopOutcome::CancelQuit),
-        };
-
-    match complete_claimed_recording_stop(
-        app,
-        stopping_guard,
-        manager_for_cleanup,
-        engine_lifecycle_guard,
-        None,
-        Some(true),
-    )
-    .await
-    {
-        Ok(StopOutcome::Stopped) => Ok(QuitStopOutcome::WaitForSave),
-        Ok(StopOutcome::AlreadyStopping | StopOutcome::NotActive) => {
-            PENDING_RECORDING_SAVES.cancel_quit_request(quit_request_id);
-            Ok(QuitStopOutcome::CancelQuit)
-        }
-        Err(error) => {
-            PENDING_RECORDING_SAVES.cancel_quit_request(quit_request_id);
-            Err(error)
-        }
-    }
-}
-
 /// `complete_event` is the `recording-stop-complete` payload this stop sends
 /// itself: `None` when the caller handles post-processing, `Some(false)` to
 /// keep a failed recording out of the database, `Some(true)` to save it.
@@ -1644,36 +1261,15 @@ async fn stop_recording_session<R: Runtime>(
     // Wait for start to store the manager, worker, and listener together.
     let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
 
-    let (stopping_guard, manager_for_cleanup) = match claim_recording_stop(
+    let (_stopping_guard, manager_for_cleanup) = match claim_recording_stop(
         &IS_RECORDING,
         &IS_RECORDING_STOPPING,
-        &LAST_STOPPED_SESSION,
         &RECORDING_MANAGER,
         expected_session.as_ref(),
     ) {
         Ok(claim) => claim,
         Err(outcome) => return Ok(outcome),
     };
-
-    complete_claimed_recording_stop(
-        app,
-        stopping_guard,
-        manager_for_cleanup,
-        engine_lifecycle_guard,
-        fatal_error,
-        complete_event,
-    )
-    .await
-}
-
-async fn complete_claimed_recording_stop<R: Runtime>(
-    app: AppHandle<R>,
-    stopping_guard: StoppingGuard<'static>,
-    manager_for_cleanup: Option<RecordingManager>,
-    engine_lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
-    fatal_error: Option<String>,
-    complete_event: Option<bool>,
-) -> Result<StopOutcome, String> {
     #[cfg(target_os = "linux")]
     {
         cancel_linux_start();
@@ -1956,7 +1552,7 @@ async fn complete_claimed_recording_stop<R: Runtime>(
     // Set recording flag to false
     info!("🔍 Setting IS_RECORDING to false");
     IS_RECORDING.store(false, Ordering::SeqCst);
-    // IS_RECORDING_STOPPING is cleared when stopping_guard drops.
+    // IS_RECORDING_STOPPING is cleared by _stopping_guard on scope exit.
 
     // Step 4.5: Prepare metadata for frontend (NO database save)
     // NOTE: We do NOT save to database here. The frontend will save after all transcripts are displayed.
@@ -2040,10 +1636,6 @@ async fn complete_claimed_recording_stop<R: Runtime>(
         warn!("Recording stopped and saved; the final transcript may be incomplete");
     } else {
         info!("Recording stopped and saved successfully");
-    }
-    if release_stop_and_take_ready_quit(stopping_guard, &IS_RECORDING, &PENDING_RECORDING_SAVES) {
-        info!("Recording save completed during shutdown; exiting as requested");
-        app.exit(0);
     }
     Ok(StopOutcome::Stopped)
 }
@@ -3113,17 +2705,10 @@ mod stopping_tests {
     fn stopped_worker_cannot_claim_shutdown_or_report_a_fatal_error() {
         let recording = AtomicBool::new(false);
         let stopping = AtomicBool::new(false);
-        let stopping_session = Mutex::new(None);
         let manager = Mutex::new(None);
         let session = crate::audio::RecordingState::new();
         assert!(matches!(
-            claim_recording_stop(
-                &recording,
-                &stopping,
-                &stopping_session,
-                &manager,
-                Some(&session)
-            ),
+            claim_recording_stop(&recording, &stopping, &manager, Some(&session)),
             Err(super::StopOutcome::NotActive)
         ));
         assert!(!stopping.load(Ordering::SeqCst));
@@ -3133,18 +2718,11 @@ mod stopping_tests {
     fn stale_worker_cannot_take_a_later_session_or_report_a_fatal_error() {
         let recording = AtomicBool::new(true);
         let stopping = AtomicBool::new(false);
-        let stopping_session = Mutex::new(None);
         let manager = Mutex::new(Some(RecordingManager::new()));
         let current = manager.lock().unwrap().as_ref().unwrap().get_state().clone();
         let old = crate::audio::RecordingState::new();
         assert!(matches!(
-            claim_recording_stop(
-                &recording,
-                &stopping,
-                &stopping_session,
-                &manager,
-                Some(&old)
-            ),
+            claim_recording_stop(&recording, &stopping, &manager, Some(&old)),
             Err(super::StopOutcome::NotActive)
         ));
         assert!(matches_stop_session(
@@ -3158,42 +2736,17 @@ mod stopping_tests {
     fn current_worker_claims_its_manager_once_before_reporting_an_error() {
         let recording = AtomicBool::new(true);
         let stopping = AtomicBool::new(false);
-        let stopping_session = Mutex::new(None);
         let manager = Mutex::new(Some(RecordingManager::new()));
         let current = manager.lock().unwrap().as_ref().unwrap().get_state().clone();
-        let other = crate::audio::RecordingState::new();
-        let owner = claim_recording_stop(
-            &recording,
-            &stopping,
-            &stopping_session,
-            &manager,
-            Some(&current),
-        );
+        let owner = claim_recording_stop(&recording, &stopping, &manager, Some(&current));
         assert!(owner.as_ref().unwrap().1.is_some());
         assert!(manager.lock().unwrap().is_none());
         assert!(matches!(
-            claim_recording_stop(
-                &recording,
-                &stopping,
-                &stopping_session,
-                &manager,
-                Some(&current)
-            ),
+            claim_recording_stop(&recording, &stopping, &manager, Some(&current)),
             Err(super::StopOutcome::AlreadyStopping)
-        ));
-        assert!(matches!(
-            claim_recording_stop(
-                &recording,
-                &stopping,
-                &stopping_session,
-                &manager,
-                Some(&other)
-            ),
-            Err(super::StopOutcome::NotActive)
         ));
         drop(owner);
         assert!(!stopping.load(Ordering::SeqCst));
-        assert!(super::is_session(stopping_session.lock().unwrap().as_ref(), &current));
     }
 
     #[tokio::test]
