@@ -51,8 +51,11 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       const savedIds = new Set((await storageService.getMeetings()).map(m => m.id));
 
       // The app can quit after the save, before the stored copy is marked.
+      // A failed mark is retried at the next check and must not hide lost recordings.
       await Promise.all(
-        stored.filter(m => savedIds.has(m.meetingId)).map(m => indexedDBService.markMeetingSaved(m.meetingId))
+        stored.filter(m => savedIds.has(m.meetingId)).map(m =>
+          indexedDBService.markMeetingSaved(m.meetingId)
+            .catch(error => console.warn('Failed to mark the recovery copy as saved:', error)))
       );
       const recentMeetings = stored.filter(m => m.meetingId !== activeId && !savedIds.has(m.meetingId));
 
@@ -91,18 +94,13 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   }, []);
 
   /**
-   * Load transcripts for preview
+   * Load transcripts for preview or recovery. Rejects if storage cannot be read.
    */
   const loadMeetingTranscripts = useCallback(async (meetingId: string): Promise<StoredTranscript[]> => {
-    try {
-      const transcripts = await indexedDBService.getTranscripts(meetingId);
-      // Sort by sequence ID
-      transcripts.sort((a, b) => (a.sequenceId || 0) - (b.sequenceId || 0));
-      return transcripts;
-    } catch (error) {
-      console.error('Failed to load meeting transcripts:', error);
-      return [];
-    }
+    const transcripts = await indexedDBService.getTranscripts(meetingId);
+    // Sort by sequence ID
+    transcripts.sort((a, b) => (a.sequenceId || 0) - (b.sequenceId || 0));
+    return transcripts;
   }, []);
 
   /**
@@ -196,9 +194,13 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         });
       }
 
-      // 7. Mark as saved in IndexedDB
-      await indexedDBService.markMeetingSaved(meetingId);
-
+      // 7. Mark as saved in IndexedDB. The meeting is in the database, so a
+      // failure here must not report a failed recovery.
+      try {
+        await indexedDBService.markMeetingSaved(meetingId);
+      } catch (error) {
+        console.warn('Failed to mark the recovered meeting as saved:', error);
+      }
 
       // 8. Clean up checkpoint files only after audio recovery succeeded
       if (folderPath && audioRecoveryStatus?.status === 'success') {

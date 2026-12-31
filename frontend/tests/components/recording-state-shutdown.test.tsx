@@ -26,7 +26,10 @@ test(`the status follows the stop stages that Rust reports, recovered=${recovere
   const emit = (name: string, payload: object) => act(async () => { handlers.get(name)!({ payload }); });
   try {
     await act(async () => { view = create(<RecordingStateProvider><Status /></RecordingStateProvider>); });
-    if (!recovered) await emit('recording-started', {});
+    if (!recovered) {
+      backendActive = true;
+      await emit('recording-started', {});
+    }
     for (const [stage, status] of [
       ['stopping_audio', RecordingStatus.STOPPING],
       ['processing_transcripts', RecordingStatus.PROCESSING_TRANSCRIPTS],

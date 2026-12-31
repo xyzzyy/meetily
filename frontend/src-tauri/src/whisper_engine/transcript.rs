@@ -7,7 +7,7 @@ use regex::Regex;
 /// Minimum consecutive copies that trigger audio-backed loop verification.
 /// Real recordings contain 4–6 copy decoder loops, while real speech can also
 /// repeat short words (such as "no, no, no, no").
-pub(super) const SUSPECT_LOOP_COPIES: usize = 4;
+const SUSPECT_LOOP_COPIES: usize = 4;
 
 /// At 8+ consecutive copies, shorten unconditionally even when audio cannot
 /// split or rule out a slow loop over ongoing speech.
@@ -55,26 +55,21 @@ impl Transcript {
         self.text.is_empty()
     }
 
-    pub(super) fn max_loop_copies(&self) -> usize {
-        max_loop_copies(&self.text)
+    /// Whether the text has a repeat that needs audio evidence.
+    pub(super) fn has_loop(&self) -> bool {
+        find_loop(&words(&self.text), SUSPECT_LOOP_COPIES, |_| true).is_some()
     }
 
-    /// Whether a re-decode has anything to fix: an 8+ copy loop, or a 4-7 copy
-    /// repeat that the audio does not support.
+    /// Whether a re-decode has anything to fix.
     pub(super) fn needs_retry(&self, audio: &AudioLoopEvidence) -> bool {
-        if self.max_loop_copies() >= HARD_LOOP_COPIES {
-            return true;
-        }
-        let words = words(&self.text);
-        let runs = loop_runs(&words, SUSPECT_LOOP_COPIES);
-        audio.supported_runs(words.len(), &runs).contains(&false)
+        loop_to_shorten(&words(&self.text), Some(audio)).is_some()
     }
 
     /// Whether `retry` can replace this transcript. It must keep the words
-    /// outside repeated runs in order, keep every audio-supported repeat in
-    /// full, and add no other repeat.
+    /// outside repeated runs in order, and have exactly the repeats that
+    /// `finish_with_audio` would keep in this transcript.
     pub(super) fn accepts_retry(&self, retry: &Transcript, audio: &AudioLoopEvidence) -> bool {
-        if retry.is_empty() || !self.needs_retry(audio) {
+        if retry.is_empty() || !self.needs_retry(audio) || retry.needs_retry(audio) {
             return false;
         }
         let retried = words(&retry.text);
@@ -82,7 +77,7 @@ impl Transcript {
 
         let original = words(&self.text);
         let mut in_run = vec![false; original.len()];
-        for run in loop_runs(&original, SUSPECT_LOOP_COPIES) {
+        for run in loop_runs(&original) {
             in_run[run.range()].fill(true);
         }
         let non_loop: Vec<&str> = word_texts(&original)
@@ -95,34 +90,7 @@ impl Transcript {
             return false;
         }
 
-        // Score supported repeats the same way as `finish_with_audio`.
-        let shortened = words(&shorten_loops(&self.text, HARD_LOOP_COPIES, None));
-        let shortened_text = word_texts(&shortened);
-        let runs = loop_runs(&shortened, SUSPECT_LOOP_COPIES);
-        let supported: Vec<&[&str]> = runs
-            .iter()
-            .zip(audio.supported_runs(shortened.len(), &runs))
-            .filter_map(|(run, supported)| supported.then(|| &shortened_text[run.range()]))
-            .collect();
-        let mut cursor = 0;
-        for repeat in &supported {
-            let Some(at) = retried_text[cursor..]
-                .windows(repeat.len())
-                .position(|window| window == *repeat)
-            else {
-                return false;
-            };
-            cursor += at + repeat.len();
-        }
-
-        let retry_runs = loop_runs(&retried, SUSPECT_LOOP_COPIES);
-        let retry_supported = audio.supported_runs(retried.len(), &retry_runs);
-        retry_runs.iter().zip(retry_supported).all(|(run, ok)| {
-            let repeat = &retried_text[run.range()];
-            ok && supported
-                .iter()
-                .any(|known| known.windows(repeat.len()).any(|window| window == repeat))
-        })
+        repeats(&words(&shorten_loops(&self.text, Some(audio)))) == repeats(&retried)
     }
 
     #[cfg(test)]
@@ -134,13 +102,7 @@ impl Transcript {
         // Mean decoder probability, not a calibrated probability of speech.
         let confidence = (self.probability_sum / self.tokens.max(1) as f64) as f32;
         // Whisper can split a loop across segments, so check the joined text.
-        // Shorten unconditional 8+ loops first so their excess words cannot
-        // skew the speaking-rate check for a separate 4–7 copy repeat.
-        let after_hard_loops = shorten_loops(&self.text, HARD_LOOP_COPIES, None);
-        let text = match evidence {
-            Some(audio) => shorten_loops(&after_hard_loops, SUSPECT_LOOP_COPIES, Some(audio)),
-            None => after_hard_loops,
-        };
+        let text = shorten_loops(&self.text, evidence);
         (text, confidence)
     }
 }
@@ -319,18 +281,13 @@ impl AudioLoopEvidence {
         rate_score.min(burst_score)
     }
 
-    /// Whether the audio supports each run in a transcript of `total_words`.
-    /// Other runs count as one spoken copy, so that an unsupported loop cannot
+    /// Whether the audio supports `run`. Every other loop counts as one spoken
+    /// copy (`single_copies` words in total), so that an unsupported loop cannot
     /// raise the speaking rate for a separate, real repeat.
-    fn supported_runs(&self, total_words: usize, runs: &[LoopRun]) -> Vec<bool> {
-        let excess = |run: &LoopRun| run.width * (run.copies - 1);
-        let single_copies = total_words - runs.iter().map(excess).sum::<usize>();
-        runs.iter()
-            .map(|run| {
-                self.spoken_repeat_confidence(single_copies + excess(run), run.copies)
-                    >= SPOKEN_REPEAT_MIN_CONFIDENCE
-            })
-            .collect()
+    fn supports(&self, single_copies: usize, run: &LoopRun) -> bool {
+        let excess = run.width * (run.copies - 1);
+        self.spoken_repeat_confidence(single_copies + excess, run.copies)
+            >= SPOKEN_REPEAT_MIN_CONFIDENCE
     }
 }
 
@@ -366,18 +323,6 @@ fn annotations_only(mut text: &str) -> bool {
     true
 }
 
-fn find_loop_at(words: &[(String, usize)], i: usize, min_copies: usize) -> Option<(usize, usize)> {
-    (1..=MAX_LOOP_WORDS).find_map(|width| {
-        let same = words[i..]
-            .iter()
-            .zip(words.get(i + width..)?)
-            .take_while(|(a, b)| a.0 == b.0)
-            .count();
-        let copies = same / width + 1;
-        (copies >= min_copies).then_some((width, copies))
-    })
-}
-
 /// A run of `copies` consecutive copies of a `width`-word unit.
 struct LoopRun {
     start: usize,
@@ -386,36 +331,85 @@ struct LoopRun {
 }
 
 impl LoopRun {
+    /// The run of a `width`-word unit that starts at `start`, if the text has
+    /// that many words. A unit without a repeat gives one copy.
+    fn at(words: &[(String, usize)], start: usize, width: usize) -> Option<Self> {
+        let same = words[start..]
+            .iter()
+            .zip(words.get(start + width..)?)
+            .take_while(|(a, b)| a.0 == b.0)
+            .count();
+        Some(Self {
+            start,
+            width,
+            copies: same / width + 1,
+        })
+    }
+
     fn range(&self) -> std::ops::Range<usize> {
         self.start..self.start + self.width * self.copies
     }
 }
 
+/// The first loop with `min_copies` or more that `matches`. Checks every start
+/// and unit width, so that no loop can hide inside or behind another one.
+/// Shorter units come first: a loop is judged after the loops inside its unit.
+fn find_loop(
+    words: &[(String, usize)],
+    min_copies: usize,
+    matches: impl Fn(&LoopRun) -> bool,
+) -> Option<LoopRun> {
+    (1..=MAX_LOOP_WORDS)
+        .flat_map(|width| (0..words.len()).map(move |start| (start, width)))
+        .filter_map(|(start, width)| LoopRun::at(words, start, width))
+        .find(|run| run.copies >= min_copies && matches(run))
+}
+
+/// The next loop that must become one copy: any hard loop, then any shorter loop
+/// that the audio does not support. This is the only rule for removing words.
+fn loop_to_shorten(
+    words: &[(String, usize)],
+    evidence: Option<&AudioLoopEvidence>,
+) -> Option<LoopRun> {
+    find_loop(words, HARD_LOOP_COPIES, |_| true).or_else(|| {
+        let audio = evidence?;
+        find_loop(words, SUSPECT_LOOP_COPIES, |_| true)?;
+        let single_copies = single_copy_len(words);
+        find_loop(words, SUSPECT_LOOP_COPIES, |run| {
+            !audio.supports(single_copies, run)
+        })
+    })
+}
+
+/// Number of words when every loop is one copy.
+fn single_copy_len(words: &[(String, usize)]) -> usize {
+    let mut words = words.to_vec();
+    while let Some(run) = find_loop(&words, SUSPECT_LOOP_COPIES, |_| true) {
+        words.drain(run.start + run.width..run.range().end);
+    }
+    words.len()
+}
+
 /// Non-overlapping repeated runs, from left to right.
-fn loop_runs(words: &[(String, usize)], min_copies: usize) -> Vec<LoopRun> {
+fn loop_runs(words: &[(String, usize)]) -> Vec<LoopRun> {
     let mut runs = Vec::new();
-    let mut i = 0;
-    while i < words.len() {
-        if let Some((width, copies)) = find_loop_at(words, i, min_copies) {
-            runs.push(LoopRun {
-                start: i,
-                width,
-                copies,
-            });
-            i += width * copies;
-        } else {
-            i += 1;
-        }
+    let mut start = 0;
+    while start < words.len() {
+        let run = (1..=MAX_LOOP_WORDS)
+            .filter_map(|width| LoopRun::at(words, start, width))
+            .find(|run| run.copies >= SUSPECT_LOOP_COPIES);
+        start = run.as_ref().map_or(start + 1, |run| run.range().end);
+        runs.extend(run);
     }
     runs
 }
 
-fn max_loop_copies(text: &str) -> usize {
-    loop_runs(&words(text), SUSPECT_LOOP_COPIES)
+/// The words of each repeated run, from left to right.
+fn repeats(words: &[(String, usize)]) -> Vec<Vec<&str>> {
+    loop_runs(words)
         .iter()
-        .map(|run| run.copies)
-        .max()
-        .unwrap_or(0)
+        .map(|run| word_texts(&words[run.range()]))
+        .collect()
 }
 
 fn word_texts(words: &[(String, usize)]) -> Vec<&str> {
@@ -440,27 +434,21 @@ fn common_in_order(a: &[&str], b: &[&str]) -> usize {
     row[b.len()]
 }
 
-fn shorten_loops(
-    text: &str,
-    min_copies: usize,
-    evidence: Option<&AudioLoopEvidence>,
-) -> String {
-    let words = words(text);
-    let runs = loop_runs(&words, min_copies);
-    let supported = evidence.map(|audio| audio.supported_runs(words.len(), &runs));
-    let mut result = String::with_capacity(text.len());
-    let mut copied = 0;
-    for (index, run) in runs.iter().enumerate() {
-        if supported.as_ref().is_some_and(|supported| supported[index]) {
-            continue;
-        }
+/// Shorten loops until `loop_to_shorten` finds none. Each step removes words, so
+/// this ends, and the result cannot contain a loop that the rule rejects.
+fn shorten_loops(text: &str, evidence: Option<&AudioLoopEvidence>) -> String {
+    let mut text = text.to_string();
+    loop {
+        let words = words(&text);
+        let Some(run) = loop_to_shorten(&words, evidence) else {
+            return text;
+        };
         // Cut between the last words of the first and final copies, so that the
         // punctuation after the run stays.
-        result.push_str(&text[copied..words[run.start + run.width - 1].1]);
-        copied = words[run.range().end - 1].1;
+        let first_end = words[run.start + run.width - 1].1;
+        let last_end = words[run.range().end - 1].1;
+        text.replace_range(first_end..last_end, "");
     }
-    result.push_str(&text[copied..]);
-    result
 }
 
 /// Each word without case and surrounding punctuation, with the byte offset of its end.
@@ -747,12 +735,70 @@ mod tests {
         }
         assert!(accepts("No, no, no, no.", "No.", &unsupported()));
 
-        // With a hard loop in the same chunk, a retry must keep the real repeat.
+        // With a hard loop in the same chunk, a retry must keep the real repeat
+        // exactly once.
         let audio = AudioLoopEvidence::analyze(&speech_bursts(8, 220, 120, 0.2), Some(2.5));
         let original = format!("No, no, no, no. {}", "yeah ".repeat(10));
         assert!(transcript(&original).needs_retry(&audio));
         assert!(!accepts(&original, "No. Then we left.", &audio));
+        assert!(!accepts(&original, "No, no, no, no. Then no, no, no, no.", &audio));
         assert!(accepts(&original, "No, no, no, no. Then we left.", &audio));
+    }
+
+    #[test]
+    fn nested_loops_collapse_completely() {
+        let spoken = speech_bursts(8, 220, 120, 0.2);
+        let nested = format!("{}thanks. ", "no ".repeat(8)).repeat(8);
+        assert_eq!(render(&[&nested]), "no thanks.");
+        assert_eq!(render_with_audio(&[&nested], &spoken, Some(2.5)), "no thanks.");
+
+        let audio = AudioLoopEvidence::analyze(&spoken, Some(2.5));
+        assert!(accepts(&nested, "no thanks.", &audio));
+        assert!(!accepts(&nested, &"no thanks. ".repeat(8), &audio));
+
+        // Shortening 4-7 copy loops can expose an outer loop of 4 or of 8 copies.
+        let tone = steady_tone(4.0, 0.2);
+        for text in [
+            "no no no no thanks. no no no no no thanks. ".repeat(2),
+            "no no no no thanks. no no no no no thanks. ".repeat(4),
+        ] {
+            assert_eq!(render_with_audio(&[&text], &tone, Some(0.0)), "no thanks.");
+        }
+    }
+
+    #[test]
+    fn a_supported_repeat_does_not_hide_an_unsupported_loop() {
+        // The audio supports each short repeat, but not the four-copy loop of the
+        // clause around it.
+        let audio = speech_bursts(4, 220, 120, 0.2);
+        let clause = "No no no no we cannot go there. ";
+        assert_eq!(
+            render_with_audio(&[&clause.repeat(4)], &audio, Some(1.6)),
+            clause.trim()
+        );
+    }
+
+    #[test]
+    fn output_never_contains_a_loop_that_the_rule_rejects() {
+        // Every sequence of six blocks, for several audio cases.
+        let evidence = [
+            None,
+            Some(unsupported()),
+            Some(AudioLoopEvidence::analyze(&speech_bursts(2, 220, 120, 0.2), Some(1.5))),
+            Some(AudioLoopEvidence::analyze(&speech_bursts(4, 220, 120, 0.2), Some(2.0))),
+            Some(AudioLoopEvidence::analyze(&speech_bursts(8, 220, 120, 0.2), Some(6.0))),
+        ];
+        let blocks = ["a a a a ", "a b ", "a a a b ", "b b b b b "];
+        for choice in 0..blocks.len().pow(6) {
+            let text: String = (0..6)
+                .map(|place| blocks[choice / blocks.len().pow(place) % blocks.len()])
+                .collect();
+            for audio in &evidence {
+                let once = shorten_loops(&text, audio.as_ref());
+                assert!(loop_to_shorten(&words(&once), audio.as_ref()).is_none(), "{text}");
+                assert_eq!(shorten_loops(&once, audio.as_ref()), once, "{text}");
+            }
+        }
     }
 
     #[test]

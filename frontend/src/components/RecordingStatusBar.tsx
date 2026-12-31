@@ -2,36 +2,26 @@
 
 import { motion } from 'framer-motion';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
-import { useEffect, useState } from 'react';
+import { activeSeconds } from '@/lib/active-clock';
+import { useEffect, useReducer } from 'react';
 
 interface RecordingStatusBarProps {
   isPaused?: boolean;
 }
 
 export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({ isPaused = false }) => {
-  // Get recording duration from backend-synced context (in seconds)
-  const { activeDuration, isRecording } = useRecordingState();
+  const { activeClock } = useRecordingState();
+  const seconds = Math.floor(activeSeconds(activeClock));
 
-  // Display state synced from backend, incremented locally every 1s while active
-  const [displaySeconds, setDisplaySeconds] = useState(() =>
-    activeDuration !== null ? Math.floor(activeDuration) : 0
-  );
-
-  // Sync with backend duration when it changes (handles start/pause/resume/refresh/drift-sync)
+  // Render only this bar again so that it reads the clock. Four ticks per second
+  // keep timer drift from skipping a displayed second.
+  const [, tick] = useReducer((count: number) => count + 1, 0);
+  const running = activeClock?.running ?? false;
   useEffect(() => {
-    if (activeDuration !== null) {
-      setDisplaySeconds(Math.floor(activeDuration));
-    }
-  }, [activeDuration]);
-
-  // Tick locally every second while actively recording so only this status bar re-renders
-  useEffect(() => {
-    if (!isRecording || isPaused) return;
-    const interval = setInterval(() => {
-      setDisplaySeconds((prev) => prev + 1);
-    }, 1000);
+    if (!running) return;
+    const interval = setInterval(tick, 250);
     return () => clearInterval(interval);
-  }, [isRecording, isPaused]);
+  }, [running]);
 
   const formatDuration = (seconds: number): string => {
     const mins = Math.floor(seconds / 60);
@@ -49,7 +39,7 @@ export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({ isPaused
     >
       <div className={`w-2 h-2 rounded-full ${isPaused ? 'bg-orange-500' : 'bg-red-500 animate-pulse'}`} />
       <span className={`text-sm ${isPaused ? 'text-orange-700 dark:text-orange-300' : 'text-gray-700 dark:text-ink-200'}`}>
-        {isPaused ? 'Paused' : 'Recording'} • {formatDuration(displaySeconds)}
+        {isPaused ? 'Paused' : 'Recording'} • {formatDuration(seconds)}
       </span>
     </motion.div>
   );

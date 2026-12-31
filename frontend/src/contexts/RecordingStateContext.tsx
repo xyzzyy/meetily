@@ -5,6 +5,7 @@ import { recordingService } from '@/services/recordingService';
 import { toast } from 'sonner';
 import { listen } from '@tauri-apps/api/event';
 import { resolveDeviceLabel } from '@/lib/audioDevices';
+import type { ActiveClock } from '@/lib/active-clock';
 
 /**
  * Recording state synchronized with backend
@@ -37,8 +38,7 @@ interface RecordingState {
   isRecording: boolean;           // Is a recording session active
   isPaused: boolean;              // Is the recording paused
   isActive: boolean;              // Is actively recording (recording && !paused)
-  recordingDuration: number | null;  // Total duration including pauses
-  activeDuration: number | null;     // Active recording time (excluding pauses)
+  activeClock: ActiveClock | null; // Only a backend snapshot can set a time
 
   // NEW: Lifecycle status
   status: RecordingStatus;
@@ -71,15 +71,13 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     isRecording: false,
     isPaused: false,
     isActive: false,
-    recordingDuration: null,
-    activeDuration: null,
+    activeClock: null,
     status: RecordingStatus.IDLE,  // NEW: Initialize with IDLE status
     statusMessage: undefined,       // NEW: No message initially
   });
 
-  const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
-  const lifecycleVersionRef = useRef(0);
-  const pauseVersionRef = useRef(0);
+  // Identifies the newest snapshot request. Only its response may update the state.
+  const latestSyncRef = useRef(0);
 
   // Stable status setter: avoids recreating context value on every state transition.
   const setStatus = useCallback((status: RecordingStatus, message?: string) => {
@@ -95,73 +93,40 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   }, []);
 
   /**
-   * Sync recording state with backend
-   * Called on mount (fixes refresh desync) and periodically while recording
+   * Replace the recording state with a full backend snapshot.
+   * Called on mount, after each lifecycle event, and periodically while recording.
    */
-  const syncWithBackend = async () => {
-    const version = lifecycleVersionRef.current;
-    const pauseVersion = pauseVersionRef.current;
+  const syncWithBackend = useCallback(async () => {
+    const sync = ++latestSyncRef.current;
     try {
       const backendState = await recordingService.getRecordingState();
-
-      setState(prev => {
-        // Start and stop events invalidate a snapshot for the whole session.
-        if (version !== lifecycleVersionRef.current) return prev;
-        // Pause events must not discard the mount sync that restores recording
-        // controls after a refresh. Keep the newer pause state instead.
-        const pauseChanged = pauseVersion !== pauseVersionRef.current;
-        const nextPaused = pauseChanged ? prev.isPaused : backendState.is_paused;
-        const nextActive = pauseChanged
-          ? backendState.is_recording && !prev.isPaused
-          : backendState.is_active;
-        if (
-          prev.isRecording === backendState.is_recording &&
-          prev.isPaused === nextPaused &&
-          prev.isActive === nextActive &&
-          prev.recordingDuration === backendState.recording_duration &&
-          prev.activeDuration === backendState.active_duration
-        ) {
-          return prev;
-        }
-        return {
-          ...prev,
-          isRecording: backendState.is_recording,
-          isPaused: nextPaused,
-          isActive: nextActive,
-          recordingDuration: backendState.recording_duration,
-          activeDuration: backendState.active_duration,
-        };
-      });
-
+      // A later event or request makes this snapshot out of date.
+      if (sync !== latestSyncRef.current) return;
+      setState(prev => ({
+        ...prev,
+        isRecording: backendState.is_recording,
+        isPaused: backendState.is_paused,
+        isActive: backendState.is_active,
+        activeClock: backendState.is_recording && backendState.active_duration !== null
+          ? {
+              seconds: backendState.active_duration,
+              running: backendState.is_active,
+              sampledAt: performance.now(),
+            }
+          : null,
+      }));
       console.log('[RecordingStateContext] Synced with backend:', backendState);
     } catch (error) {
       console.error('[RecordingStateContext] Failed to sync with backend:', error);
       // Don't update state on error - keep current state
     }
-  };
+  }, []);
 
-  /**
-   * Start polling backend state (called when recording starts)
-   */
-  const startPolling = () => {
-    if (pollingIntervalRef.current) {
-      clearInterval(pollingIntervalRef.current);
-    }
-
-    console.log('[RecordingStateContext] Starting drift-sync polling (15s interval)');
-    pollingIntervalRef.current = setInterval(syncWithBackend, 15000);
-  };
-
-  /**
-   * Stop polling backend state (called when recording stops)
-   */
-  const stopPolling = () => {
-    if (pollingIntervalRef.current) {
-      console.log('[RecordingStateContext] Stopping state polling');
-      clearInterval(pollingIntervalRef.current);
-      pollingIntervalRef.current = null;
-    }
-  };
+  useEffect(() => {
+    if (!state.isRecording) return;
+    const interval = setInterval(syncWithBackend, 15000);
+    return () => clearInterval(interval);
+  }, [state.isRecording, syncWithBackend]);
 
   // The mount-once listeners below cannot read state directly. They would
   // capture the initial value.
@@ -179,17 +144,15 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
       try {
         await Promise.all([
           register(recordingService.onRecordingStarted(() => {
-            lifecycleVersionRef.current++;
             setState(prev => ({
               ...prev,
               isRecording: true,
               isPaused: false,
               isActive: true,
-              recordingDuration: 0,
-              activeDuration: 0,
+              activeClock: null,
               status: RecordingStatus.RECORDING,
             }));
-            startPolling();
+            void syncWithBackend();
           })),
           register(recordingService.onRecordingStarting(() => {
             setState(prev => prev.status === RecordingStatus.RECORDING
@@ -201,25 +164,24 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
             if (status) setStatus(status, payload.message);
           })),
           register(recordingService.onRecordingStopped((payload) => {
-            lifecycleVersionRef.current++;
+            // Drop snapshots requested before the stop.
+            latestSyncRef.current++;
             setState({
               status: payload.save_error ? RecordingStatus.ERROR : RecordingStatus.IDLE,
               statusMessage: payload.save_error ?? undefined,
               isRecording: false,
               isPaused: false,
               isActive: false,
-              recordingDuration: null,
-              activeDuration: null,
+              activeClock: null,
             });
-            stopPolling();
           })),
           register(recordingService.onRecordingPaused(() => {
-            pauseVersionRef.current++;
             setState(prev => ({ ...prev, isPaused: true, isActive: false }));
+            void syncWithBackend();
           })),
           register(recordingService.onRecordingResumed(() => {
-            pauseVersionRef.current++;
             setState(prev => ({ ...prev, isPaused: false, isActive: true }));
+            void syncWithBackend();
           })),
           register(listen<{ error: boolean; message: string }>('linux-audio-notice', ({ payload }) => {
             if (cancelled) return;
@@ -267,7 +229,6 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     return () => {
       cancelled = true;
       unsubscribers.forEach(unsub => unsub());
-      stopPolling();
     };
   }, []);
 
