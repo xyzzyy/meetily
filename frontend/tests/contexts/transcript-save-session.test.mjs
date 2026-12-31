@@ -18,6 +18,7 @@ function loadMarkSaved({ contextMeetingId = 'old-recording' } = {}) {
   visit(file);
   assert.ok(initializer);
   let meetingId = 'old-recording';
+  const currentMeetingIdRef = { current: meetingId };
   const storage = new Map([['indexeddb_current_meeting_id', meetingId]]);
   const saved = [];
   let finishSave;
@@ -27,6 +28,7 @@ function loadMarkSaved({ contextMeetingId = 'old-recording' } = {}) {
   const mark = vm.runInNewContext(compiled, {
     useCallback: fn => fn,
     currentMeetingId: contextMeetingId,
+    currentMeetingIdRef,
     setCurrentMeetingId: value => { meetingId = typeof value === 'function' ? value(meetingId) : value; },
     indexedDBService: { markMeetingSaved: id => {
       saved.push(id);
@@ -43,6 +45,7 @@ function loadMarkSaved({ contextMeetingId = 'old-recording' } = {}) {
     finish: () => finishSave(),
     startNew: () => {
       meetingId = 'new-recording';
+      currentMeetingIdRef.current = meetingId;
       storage.set('indexeddb_current_meeting_id', meetingId);
     },
   };

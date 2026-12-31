@@ -46,6 +46,7 @@ async function startRecording(payload) {
       assert.equal(name, '@tauri-apps/api/core');
       return { invoke: async command => (command === 'get_meeting_folder_path' ? folder : undefined) };
     },
+    currentMeetingIdRef: { current: null },
     setCurrentMeetingId: () => {},
     setMeetingTitle: () => {},
     currentMeetingId: null,
