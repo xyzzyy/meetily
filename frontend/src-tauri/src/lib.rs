@@ -1053,7 +1053,10 @@ pub fn run() {
 /// Handle app exit requests while a recording is active, stopping, or saving.
 /// Returns `true` when exit was deferred so recording or saving can finish safely.
 fn block_exit_if_recording<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) -> bool {
-    use audio::recording_commands::{exit_block_state, ExitBlockState, StopOutcome};
+    use audio::recording_commands::{
+        active_recording_session, exit_block_state, resolve_quit_after_not_active, ExitBlockState,
+        StaleQuitOutcome, StopOutcome,
+    };
     match exit_block_state() {
         ExitBlockState::Ready => false,
         ExitBlockState::Saving => {
@@ -1065,6 +1068,14 @@ fn block_exit_if_recording<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) 
             tray::focus_main_window(app_handle);
             static WARNING_VISIBLE: AtomicBool = AtomicBool::new(false);
             if !WARNING_VISIBLE.swap(true, Ordering::SeqCst) {
+                let Some(expected_session) = active_recording_session() else {
+                    WARNING_VISIBLE.store(false, Ordering::SeqCst);
+                    if exit_block_state() == ExitBlockState::Saving {
+                        audio::recording_commands::request_quit_after_save();
+                        return true;
+                    }
+                    return false;
+                };
                 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
                 const STOP_AND_QUIT_LABEL: &str = "Stop, Save & Quit";
                 let handle = app_handle.clone();
@@ -1097,17 +1108,19 @@ fn block_exit_if_recording<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) 
                             let timestamp =
                                 chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
                             let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
-                            match audio::recording_commands::stop_recording_from_tray(
+                            match audio::recording_commands::stop_recording_session_from_tray(
                                 handle.clone(),
                                 audio::recording_commands::RecordingArgs {
                                     save_path: save_path.to_string_lossy().to_string(),
                                 },
+                                expected_session,
                             )
                             .await
                             {
                                 Ok(StopOutcome::Stopped | StopOutcome::AlreadyStopping) => {}
                                 Ok(StopOutcome::NotActive) => {
-                                    if audio::recording_commands::take_ready_quit() {
+                                    if resolve_quit_after_not_active() == StaleQuitOutcome::ExitNow
+                                    {
                                         handle.exit(0);
                                     }
                                 }

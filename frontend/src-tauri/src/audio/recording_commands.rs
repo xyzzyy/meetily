@@ -65,6 +65,13 @@ pub(crate) enum ExitBlockState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StaleQuitOutcome {
+    ExitNow,
+    WaitForSave,
+    CancelQuit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SaveCompletionAction {
     KeepRunning,
     ExitNow,
@@ -94,7 +101,7 @@ impl Default for PendingRecordingSaves {
 
 #[cfg(test)]
 mod pending_save_tests {
-    use super::{PendingRecordingSaves, SaveCompletionAction};
+    use super::{PendingRecordingSaves, SaveCompletionAction, StaleQuitOutcome};
 
     #[test]
     fn a_stop_holds_exit_until_its_frontend_save_finishes() {
@@ -183,6 +190,51 @@ mod pending_save_tests {
         saves.request_quit_after_save();
         assert!(saves.take_ready_quit(false));
     }
+
+    #[test]
+    fn stale_quit_confirmation_cancels_when_a_newer_recording_is_active() {
+        let saves = PendingRecordingSaves::default();
+        saves.request_quit_after_save();
+        // Recording A already ended and Recording B started before confirmation ran.
+        assert_eq!(
+            saves.resolve_after_not_active(true, false),
+            StaleQuitOutcome::CancelQuit
+        );
+        // Stopping Recording B later must not exit unexpectedly.
+        let token_b = saves.begin();
+        assert_eq!(
+            saves.finish(&token_b, true, false),
+            SaveCompletionAction::KeepRunning
+        );
+    }
+
+    #[test]
+    fn stale_quit_confirmation_exits_or_waits_when_no_newer_recording_started() {
+        let saves = PendingRecordingSaves::default();
+        // Recording A ended and its save already finished.
+        saves.request_quit_after_save();
+        assert_eq!(
+            saves.resolve_after_not_active(false, false),
+            StaleQuitOutcome::ExitNow
+        );
+        assert_eq!(
+            saves.resolve_after_not_active(false, false),
+            StaleQuitOutcome::CancelQuit,
+            "exit signal must be consumed once"
+        );
+
+        // Recording A ended, no new recording started, and A's save is still pending.
+        let token_a = saves.begin();
+        saves.request_quit_after_save();
+        assert_eq!(
+            saves.resolve_after_not_active(false, false),
+            StaleQuitOutcome::WaitForSave
+        );
+        assert_eq!(
+            saves.finish(&token_a, true, false),
+            SaveCompletionAction::ExitNow
+        );
+    }
 }
 
 impl PendingRecordingSaves {
@@ -224,6 +276,7 @@ impl PendingRecordingSaves {
         self.0.lock().unwrap().quit_after_save = false;
     }
 
+    #[cfg(test)]
     fn take_ready_quit(&self, still_blocking: bool) -> bool {
         let mut state = self.0.lock().unwrap();
         if state.quit_after_save && state.tokens.is_empty() && !still_blocking {
@@ -231,6 +284,23 @@ impl PendingRecordingSaves {
             true
         } else {
             false
+        }
+    }
+
+    fn resolve_after_not_active(&self, is_recording: bool, is_stopping: bool) -> StaleQuitOutcome {
+        let mut state = self.0.lock().unwrap();
+        if is_recording || is_stopping {
+            // A newer recording took over before this confirmation ran; cancel the
+            // stale deferred quit so stopping that recording later will not exit.
+            state.quit_after_save = false;
+            StaleQuitOutcome::CancelQuit
+        } else if state.quit_after_save && state.tokens.is_empty() {
+            state.quit_after_save = false;
+            StaleQuitOutcome::ExitNow
+        } else if state.quit_after_save {
+            StaleQuitOutcome::WaitForSave
+        } else {
+            StaleQuitOutcome::CancelQuit
         }
     }
 
@@ -267,10 +337,18 @@ pub(crate) fn cancel_pending_quit() {
     PENDING_RECORDING_SAVES.cancel_pending_quit();
 }
 
-pub(crate) fn take_ready_quit() -> bool {
-    let still_blocking =
-        IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst);
-    PENDING_RECORDING_SAVES.take_ready_quit(still_blocking)
+pub(crate) fn resolve_quit_after_not_active() -> StaleQuitOutcome {
+    let is_recording = IS_RECORDING.load(Ordering::SeqCst);
+    let is_stopping = IS_RECORDING_STOPPING.load(Ordering::SeqCst);
+    PENDING_RECORDING_SAVES.resolve_after_not_active(is_recording, is_stopping)
+}
+
+pub(crate) fn active_recording_session() -> Option<Arc<super::RecordingState>> {
+    RECORDING_MANAGER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|manager| Arc::clone(manager.get_state()))
 }
 
 #[tauri::command]
@@ -1236,6 +1314,16 @@ pub(crate) async fn stop_recording_from_tray<R: Runtime>(
     _args: RecordingArgs,
 ) -> Result<StopOutcome, String> {
     stop_recording_session(app, None, None, Some(true)).await
+}
+
+/// Stop one specific recording session from the Quit confirmation dialog so a
+/// stale confirmation cannot stop a later recording.
+pub(crate) async fn stop_recording_session_from_tray<R: Runtime>(
+    app: AppHandle<R>,
+    _args: RecordingArgs,
+    expected_session: Arc<super::RecordingState>,
+) -> Result<StopOutcome, String> {
+    stop_recording_session(app, Some(expected_session), None, Some(true)).await
 }
 
 /// `complete_event` is the `recording-stop-complete` payload this stop sends
