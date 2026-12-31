@@ -34,7 +34,7 @@ mock.module('../../src/lib/summary-language-preferences', () => ({
 }));
 const metadata = (id: string) => ({ id, title: id, created_at: '2026-09-01', updated_at: '2026-09-01' });
 let readMetadata: (id: string) => Promise<unknown>;
-let readTranscripts: (id: string) => Promise<unknown>;
+let readTranscripts: (id: string, args?: Record<string, unknown>) => Promise<unknown>;
 const transcriptPage = {
   transcripts: [{ id: 'transcript', text: 'Meeting transcript', timestamp: '00:00' }], total_count: 1, has_more: false,
 };
@@ -47,7 +47,7 @@ const invoke = mock(async (command: string, args?: Record<string, unknown>): Pro
   if (command === 'doodle_sync') return null;
   if (command === 'api_get_summary') return { ...savedSummary, meeting_id: args!.meetingId };
   if (command === 'api_get_meeting_metadata') return readMetadata(args!.meetingId as string);
-  if (command === 'api_get_meeting_transcripts') return readTranscripts(args!.meetingId as string);
+  if (command === 'api_get_meeting_transcripts') return readTranscripts(args!.meetingId as string, args);
   if (command === 'api_save_meeting_summary') return null;
   if (command === 'api_process_transcript') return { process_id: 'attempt-b' };
   if (command === 'api_cancel_summary') return { cancelled: true };
@@ -62,6 +62,7 @@ const { useMeetingData } = await import('../../src/hooks/meeting-details/useMeet
 let summaryState: ReturnType<typeof useSummaryGeneration>;
 let meetingData: ReturnType<typeof useMeetingData>;
 let refresh: () => Promise<void>;
+let loadMoreTranscripts: () => Promise<void>;
 let mounts = 0;
 function SummaryView(props: any) {
   const data = useMeetingData(props);
@@ -73,6 +74,7 @@ function SummaryView(props: any) {
     selectedTemplate: 'daily_standup', setAiSummary: data.setAiSummary, updateMeetingTitle: data.updateMeetingTitle,
   });
   refresh = props.onRefetchTranscripts;
+  loadMoreTranscripts = props.onLoadMore;
   useEffect(() => { mounts += 1; }, []);
   return <output>{props.meeting.id}:{summaryState.summaryStatus}:{JSON.stringify(data.aiSummary)}</output>;
 }
@@ -147,6 +149,41 @@ describe('meeting route transcript refresh', () => {
     expect(renderer!.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
     expect(text()).toContain('Summary A');
     expect(mounts).toBe(1);
+  });
+
+  test('failed loadMore retry button requests the failed page offset instead of page 1', async () => {
+    const offsets: number[] = [];
+    readTranscripts = async (_id, args) => {
+      const offset = Number(args?.offset ?? 0);
+      offsets.push(offset);
+      if (offset === 0) {
+        return {
+          transcripts: [{ id: 't1', text: 'Page 1', timestamp: '00:00', audio_start_time: 0 }],
+          total_count: 2,
+          has_more: true,
+        };
+      }
+      throw new Error('Page 2 failed');
+    };
+    await show();
+    await act(async () => { await loadMoreTranscripts(); });
+    expect(offsets).toEqual([0, 1]);
+    expect(renderer!.root.findAllByProps({ role: 'alert' })).toHaveLength(1);
+
+    readTranscripts = async (_id, args) => {
+      const offset = Number(args?.offset ?? 0);
+      offsets.push(offset);
+      return {
+        transcripts: [{ id: 't2', text: 'Page 2', timestamp: '00:01', audio_start_time: 1 }],
+        total_count: 2,
+        has_more: false,
+      };
+    };
+    const retry = renderer!.root.findAllByType('button').find(button => button.props.children === 'Retry');
+    expect(retry).toBeDefined();
+    await act(async () => { retry!.props.onClick(); });
+    expect(offsets).toEqual([0, 1, 1]);
+    expect(renderer!.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
   });
 
   test('navigation waits for the new meeting first transcript page before mounting its view', async () => {

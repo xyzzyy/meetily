@@ -33,6 +33,7 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
   const [error, setError] = useState<string | null>(null);
 
   const offsetRef = useRef(0);
+  const failedLoadMoreOffsetRef = useRef<number | null>(null);
   const activeMeetingIdRef = useRef<string | null>(null);
   const requestIdRef = useRef(0);
   const isLoadingRef = useRef(false);
@@ -48,6 +49,7 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
     isLoadingRef.current = false;
     lastLoadTimeRef.current = 0;
     offsetRef.current = 0;
+    failedLoadMoreOffsetRef.current = null;
     setMetadata(null);
     setTranscripts([]);
     setTotalCount(0);
@@ -94,27 +96,38 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
       setHasMore(response.has_more);
       setTotalCount(response.total_count);
       offsetRef.current = offset + newTranscripts.length;
+      failedLoadMoreOffsetRef.current = null;
+      setError(null);
       return newTranscripts;
     } catch (err) {
       if (isCurrentRequest(requestId)) {
         console.error('Failed to load transcripts:', err);
+        failedLoadMoreOffsetRef.current = append ? offset : null;
         setError('Failed to load transcripts');
       }
       return [];
     }
   }, [meetingId, isCurrentRequest]);
 
-  const loadMore = useCallback(async () => {
+  const loadMoreAtOffset = useCallback(async (offset: number, bypassDebounce: boolean) => {
     const requestId = requestIdRef.current;
     const now = Date.now();
-    if (!isCurrentRequest(requestId) || now - lastLoadTimeRef.current < 100 || isLoadingRef.current || !hasMore || !meetingId || isLoading) {
+    if (
+      !isCurrentRequest(requestId) ||
+      (!bypassDebounce && now - lastLoadTimeRef.current < 100) ||
+      isLoadingRef.current ||
+      !hasMore ||
+      !meetingId ||
+      isLoading
+    ) {
       return;
     }
     lastLoadTimeRef.current = now;
     isLoadingRef.current = true;
     setIsLoadingMore(true);
+    setError(null);
     try {
-      await loadTranscriptsAtOffset(requestId, offsetRef.current, true);
+      await loadTranscriptsAtOffset(requestId, offset, true);
     } finally {
       if (isCurrentRequest(requestId)) {
         setIsLoadingMore(false);
@@ -123,11 +136,16 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
     }
   }, [hasMore, meetingId, loadTranscriptsAtOffset, isLoading, isCurrentRequest]);
 
+  const loadMore = useCallback(async () => {
+    await loadMoreAtOffset(offsetRef.current, false);
+  }, [loadMoreAtOffset]);
+
   const refetch = useCallback(async () => {
     if (!meetingId || activeMeetingIdRef.current !== meetingId) return;
     const limit = Math.max(DEFAULT_PAGE_SIZE, offsetRef.current);
     const requestId = ++requestIdRef.current;
     isLoadingRef.current = true;
+    failedLoadMoreOffsetRef.current = null;
     setIsLoadingMore(false);
     setError(null);
     // Keep the loaded rows visible until the refresh succeeds.
@@ -141,6 +159,14 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
       }
     }
   }, [meetingId, loadMetadata, loadTranscriptsAtOffset, isCurrentRequest]);
+
+  const retry = useCallback(async () => {
+    if (failedLoadMoreOffsetRef.current !== null) {
+      await loadMoreAtOffset(failedLoadMoreOffsetRef.current, true);
+      return;
+    }
+    await refetch();
+  }, [loadMoreAtOffset, refetch]);
 
   useEffect(() => {
     activeMeetingIdRef.current = meetingId;
@@ -173,7 +199,7 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
 
   return {
     metadata, segments, transcripts, isLoading, isLoadingMore, hasMore, totalCount,
-    loadedCount: transcripts.length, loadMore, reset, refetch,
+    loadedCount: transcripts.length, loadMore, reset, refetch, retry,
     error: activeMeetingIdRef.current === meetingId ? error : null,
   };
 }

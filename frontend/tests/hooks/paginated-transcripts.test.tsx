@@ -108,6 +108,53 @@ describe('paginated transcript request ownership', () => {
     expect(state.transcripts.map(row => row.text)).toEqual(['A']);
     expect(state.isLoading).toBe(false);
     expect(state.error).toBe('Failed to load transcripts');
+
+    // Retrying a failed refresh reloads from offset 0.
+    await act(async () => { void state.retry(); });
+    expect(request('transcripts', 'A', 2).args).toMatchObject({ offset: 0, limit: 100 });
+    await resolve(request('metadata', 'A', 2), metadata('A'));
+    await resolve(request('transcripts', 'A', 2), page('A refreshed'));
+    expect(state.error).toBeNull();
+    expect(state.transcripts.map(row => row.text)).toEqual(['A refreshed']);
+  });
+
+  test('retry after a failed loadMore requests the failed page offset and appends rows', async () => {
+    await show('A');
+    await resolve(request('metadata', 'A'), metadata('A'));
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      id: `row-${i}`, text: `row ${i}`, timestamp: '00:00', audio_start_time: i,
+    }));
+    await resolve(request('transcripts', 'A', 0), { transcripts: page1, total_count: 200, has_more: true });
+    expect(state.loadedCount).toBe(100);
+
+    // Second page (offset 100) fails.
+    await act(async () => { void state.loadMore(); });
+    const failedPage2 = request('transcripts', 'A', 1);
+    expect(failedPage2.args).toMatchObject({ offset: 100, limit: 100 });
+    await act(async () => { failedPage2.reject(new Error('page 2 failed')); });
+    expect(state.error).toBe('Failed to load transcripts');
+    expect(state.loadedCount).toBe(100);
+
+    // First retry still fails: offset 100 must remain queued for another retry.
+    await act(async () => { void state.retry(); });
+    const secondTry = request('transcripts', 'A', 2);
+    expect(secondTry.args).toMatchObject({ offset: 100, limit: 100 });
+    await act(async () => { secondTry.reject(new Error('still failing')); });
+    expect(state.error).toBe('Failed to load transcripts');
+    expect(state.loadedCount).toBe(100);
+
+    // Next retry succeeds at offset 100 and appends rows 101-200.
+    await act(async () => { void state.retry(); });
+    const thirdTry = request('transcripts', 'A', 3);
+    expect(thirdTry.args).toMatchObject({ offset: 100, limit: 100 });
+    const page2 = Array.from({ length: 100 }, (_, i) => ({
+      id: `row-${100 + i}`, text: `row ${100 + i}`, timestamp: '00:01', audio_start_time: 100 + i,
+    }));
+    await resolve(thirdTry, { transcripts: page2, total_count: 200, has_more: false });
+    expect(state.error).toBeNull();
+    expect(state.loadedCount).toBe(200);
+    expect(state.hasMore).toBe(false);
+    expect(state.transcripts[199].text).toBe('row 199');
   });
 
   test('starts both reads together and ignores late A results after B finishes', async () => {
