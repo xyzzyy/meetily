@@ -98,6 +98,7 @@ async fn separate_legacy_speaker_data(
     if temp_feature_path.exists() {
         std::fs::remove_file(temp_feature_path).map_err(stringify)?;
     }
+    remove_sidecar_files(temp_feature_path)?;
     let feature_store = super::speaker_store::SpeakerFeatureStore::new(temp_feature_path)
         .await
         .map_err(stringify)?;
@@ -150,6 +151,14 @@ async fn copy_and_verify_feature_store(
         verify_pool(feature_store.pool()).await?;
         Ok(())
     }.await;
+    // Leave WAL mode before closing so sqlx's background SQLite close cannot
+    // unlink `-wal`/`-shm` concurrently with a retry that recreates this path.
+    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(feature_store.pool())
+        .await;
+    let _ = sqlx::query("PRAGMA journal_mode = DELETE")
+        .execute(feature_store.pool())
+        .await;
     feature_store.pool().close().await;
     result
 }
@@ -436,8 +445,10 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 fn remove_sidecar_files(database: &Path) -> Result<(), String> {
     for suffix in ["wal", "shm"] {
         let path = sibling(database, suffix);
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(stringify)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(stringify(error)),
         }
     }
     Ok(())
@@ -582,6 +593,7 @@ mod tests {
             assert!(store.pool().is_closed(), "temporary store stays open after {failure}");
             core.close().await;
             std::fs::remove_file(&temporary).unwrap();
+            remove_sidecar_files(&temporary).unwrap();
             let retry = super::super::speaker_store::SpeakerFeatureStore::new(&temporary).await.unwrap();
             retry.pool().close().await;
         }

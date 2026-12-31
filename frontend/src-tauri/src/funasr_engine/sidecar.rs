@@ -390,7 +390,18 @@ mod tests {
         response_file.write_all(response).unwrap();
         response_file.flush().unwrap();
         let path = response_file.path().to_str().unwrap().to_string();
-        let sidecar = sidecar_with_command("/bin/cat", &[&path]).await;
+        // Read the 26-byte request header from stdin before replying so the child
+        // does not exit and trigger EPIPE before `sidecar.request` finishes writing.
+        let sidecar = sidecar_with_command(
+            "/bin/sh",
+            &[
+                "-c",
+                "dd bs=1 count=26 >/dev/null 2>&1; exec /bin/cat \"$1\"",
+                "sh",
+                &path,
+            ],
+        )
+        .await;
         (response_file, sidecar)
     }
 
