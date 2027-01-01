@@ -289,7 +289,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
   };
 
   const retryParakeetDownload = async () => {
-    await invoke('parakeet_retry_download', { modelName: PARAKEET_MODEL });
+    await invoke('parakeet_download_model', { modelName: PARAKEET_MODEL });
   };
 
   const setPermissionStatus = useCallback((permission: keyof OnboardingPermissions, status: PermissionStatus) => {

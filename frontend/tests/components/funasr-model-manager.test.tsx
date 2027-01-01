@@ -37,9 +37,9 @@ afterAll(() => {
   mock.module('../../src/components/ui/progress', () => progressModule);
 });
 const model: FunAsrModelInfo = {
-  name: 'nano-q4', display_name: 'Nano Q4', path: '/fixture/model',
+  name: 'nano-q4', display_name: 'Nano Q4',
   encoder_available: true, has_partial_download: false, has_orphaned_encoder: false, size_mb: 950,
-  decoder_size_mb: 484, encoder_size_mb: 469, description: 'Test model',
+  decoder_size_mb: 484, description: 'Test model',
   recommended: false, status: 'Available',
 };
 let available: FunAsrModelInfo[];

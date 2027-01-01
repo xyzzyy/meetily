@@ -84,38 +84,6 @@ fn discover_models_standalone() -> Result<Vec<ModelInfo>, String> {
 }
 
 #[command]
-pub async fn whisper_load_model(
-    app_handle: tauri::AppHandle,
-    model_name: String,
-) -> Result<(), String> {
-    let engine = engine()?;
-    let _ = app_handle.emit("model-loading-started", serde_json::json!({ "modelName": model_name }));
-    let result = engine
-        .load_model(&model_name)
-        .await
-        .map_err(|e| format!("Failed to load model: {}", e));
-    match &result {
-        Ok(()) => {
-            let _ = app_handle.emit("model-loading-completed", serde_json::json!({ "modelName": model_name }));
-        }
-        Err(error) => {
-            let _ = app_handle.emit("model-loading-failed", serde_json::json!({ "modelName": model_name, "error": error }));
-        }
-    }
-    result
-}
-
-#[command]
-pub async fn whisper_get_current_model() -> Result<Option<String>, String> {
-    Ok(engine()?.get_current_model().await)
-}
-
-#[command]
-pub async fn whisper_is_model_loaded() -> Result<bool, String> {
-    Ok(engine()?.is_model_loaded().await)
-}
-
-#[command]
 pub async fn whisper_has_available_models() -> Result<bool, String> {
     let Ok(engine) = engine() else {
         return Ok(false);
@@ -158,11 +126,6 @@ async fn ensure_whisper_model_ready(preferred_model: Option<String>) -> Result<S
     Ok(model_name)
 }
 
-#[command]
-pub async fn whisper_validate_model_ready() -> Result<String, String> {
-    ensure_whisper_model_ready(None).await
-}
-
 pub async fn whisper_validate_model_ready_with_config<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<String, String> {
@@ -173,15 +136,6 @@ pub async fn whisper_validate_model_ready_with_config<R: Runtime>(
         .filter(|c| c.provider == "localWhisper" && !c.model.is_empty())
         .map(|c| c.model);
     ensure_whisper_model_ready(preferred).await
-}
-
-#[command]
-pub async fn whisper_transcribe_audio(audio_data: Vec<f32>) -> Result<String, String> {
-    let language = crate::get_language_preference_internal();
-    engine()?
-        .transcribe_audio(audio_data, language)
-        .await
-        .map_err(|e| format!("Transcription failed: {}", e))
 }
 
 #[command]
