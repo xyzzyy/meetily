@@ -396,7 +396,7 @@ impl FunAsrEngine {
     ) -> Result<()> {
         let url = self.download_url(artifact);
         let cancelled = AtomicBool::new(false);
-        let fetch = fetch_verified_artifact(&url, destination, artifact, &cancelled, on_progress);
+        let fetch = fetch_verified_artifact(&url, destination, artifact, &cancelled, None, on_progress);
         tokio::pin!(fetch);
         tokio::select! {
             biased;

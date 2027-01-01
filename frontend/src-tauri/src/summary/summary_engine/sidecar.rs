@@ -213,7 +213,10 @@ impl SidecarManager {
         if self.closed.is_cancelled() {
             bail!("Sidecar is shut down");
         }
-        let process = self.ensure_running(&mut slot, model_path).await?;
+        self.ensure_running(&mut slot, model_path).await?;
+        // The process goes back only after a whole exchange. A caller that drops
+        // this future kills it, so no later request reads the old answer.
+        let mut process = slot.take().context("Sidecar not running")?;
 
         let result = tokio::select! {
             biased;
@@ -223,11 +226,14 @@ impl SidecarManager {
                 result.unwrap_or_else(|_| Err(anyhow!("Request timed out after {:?}", timeout)))
             }
         };
-        process.last_activity = Instant::now();
 
-        if let Err(error) = &result {
-            log::warn!("Stopping sidecar after an unfinished request: {}", error);
-            if let Some(process) = slot.take() {
+        match &result {
+            Ok(_) => {
+                process.last_activity = Instant::now();
+                *slot = Some(process);
+            }
+            Err(error) => {
+                log::warn!("Stopping sidecar after an unfinished request: {}", error);
                 process.kill().await;
             }
         }
@@ -235,11 +241,11 @@ impl SidecarManager {
     }
 
     /// Return the running process, or start one if it is missing, dead, or on another model
-    async fn ensure_running<'a>(
+    async fn ensure_running(
         self: &Arc<Self>,
-        slot: &'a mut Option<HelperProcess>,
+        slot: &mut Option<HelperProcess>,
         model_path: &Path,
-    ) -> Result<&'a mut HelperProcess> {
+    ) -> Result<()> {
         let reusable = slot.as_mut().is_some_and(|process| {
             process.model_path == model_path && matches!(process.child.try_wait(), Ok(None))
         });
@@ -249,7 +255,7 @@ impl SidecarManager {
             }
             *slot = Some(self.spawn(model_path)?);
         }
-        slot.as_mut().ok_or_else(|| anyhow!("Sidecar not running"))
+        Ok(())
     }
 
     fn spawn(self: &Arc<Self>, model_path: &Path) -> Result<HelperProcess> {
@@ -407,6 +413,22 @@ mod tests {
         let model = Path::new("model.gguf");
         assert!(manager.send_request(model, "crash", TIMEOUT, None).await.is_err());
         assert!(manager.send_request(model, "hello", TIMEOUT, None).await.is_ok());
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_request_does_not_leave_its_process_for_the_next_one() {
+        let (_dir, manager) = manager();
+        let model = Path::new("model.gguf");
+        let first = manager.send_request(model, "hello", TIMEOUT, None).await.unwrap();
+
+        // The caller drops the request while the helper still works on it.
+        let dropped = manager.send_request(model, "hang", TIMEOUT, None);
+        assert!(tokio::time::timeout(Duration::from_millis(200), dropped).await.is_err());
+
+        let second = manager.send_request(model, "hello", PING_TIMEOUT, None).await.unwrap();
+        assert!(second.ends_with(" hello"));
+        assert_ne!(second, first);
         manager.shutdown().await;
     }
 

@@ -1,13 +1,18 @@
 use log::{error, info};
 use serde::Serialize;
-use tauri::AppHandle;
+use std::path::PathBuf;
+use tauri::{AppHandle, Emitter, Manager};
 
 use super::manager::DatabaseManager;
-use super::setup::manage_databases;
+use super::repositories::setting::SettingsRepository;
+use super::speaker_store::SpeakerFeatureStore;
+use crate::state::AppState;
+use crate::summary::summary_engine::commands::get_recommended_summary_model_for_current_system;
 
 #[derive(Serialize)]
 pub struct DatabaseCheckResult {
     pub exists: bool,
+    pub size: u64,
 }
 
 /// Check if this is the first launch (no database exists yet)
@@ -20,29 +25,109 @@ pub async fn check_first_launch(app: AppHandle) -> Result<bool, String> {
 
 /// Check for legacy database in the default app data directory
 #[tauri::command]
-pub async fn check_default_legacy_database(app: AppHandle) -> Result<Option<String>, String> {
-    let app_data_dir = crate::storage_safety::branch_app_data_dir(&app)?;
+pub async fn select_legacy_database_path(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
 
-    let legacy_db = app_data_dir.join("meeting_minutes.db");
-    info!("Checking for default legacy database at: {:?}", legacy_db);
+    info!("Opening dialog to select legacy database location");
 
-    if legacy_db.is_file() {
-        let path_str = legacy_db.to_string_lossy().to_string();
-        info!("Found default legacy database: {}", path_str);
+    let file_path = app
+        .dialog()
+        .file()
+        .add_filter("Database Files", &["db"])
+        .blocking_pick_file();
+
+    if let Some(path) = file_path {
+        let path_str = path.to_string();
+        info!("User selected path: {}", path_str);
         Ok(Some(path_str))
     } else {
-        info!("No default legacy database found");
+        info!("User cancelled file selection");
         Ok(None)
     }
 }
 
-/// Check whether an old Python backend installation left a database with content.
+/// Detect legacy database from a selected path (root repo, backend folder, or db file)
+#[tauri::command]
+pub async fn detect_legacy_database(selected_path: String) -> Result<Option<String>, String> {
+    let path = PathBuf::from(&selected_path);
+
+    info!("Detecting legacy database from path: {}", selected_path);
+
+    // Case 1: User selected the .db file directly
+    if path.is_file() {
+        if let Some(extension) = path.extension() {
+            if extension == "db" {
+                info!("Direct .db file selected: {}", selected_path);
+                return Ok(Some(selected_path));
+            }
+        }
+    }
+
+    // Case 2: User selected directory containing meeting_minutes.db
+    if path.is_dir() {
+        let direct_db = path.join("meeting_minutes.db");
+        if direct_db.exists() && direct_db.is_file() {
+            let db_path = direct_db.to_string_lossy().to_string();
+            info!("Found database in selected directory: {}", db_path);
+            return Ok(Some(db_path));
+        }
+
+        // Case 3: User selected root repo (check backend subdirectory)
+        let backend_db = path.join("backend").join("meeting_minutes.db");
+        if backend_db.exists() && backend_db.is_file() {
+            let db_path = backend_db.to_string_lossy().to_string();
+            info!("Found database in backend subdirectory: {}", db_path);
+            return Ok(Some(db_path));
+        }
+    }
+
+    info!("No legacy database found at path: {}", selected_path);
+    Ok(None)
+}
+
+/// Check for legacy database in the default app data directory
+#[tauri::command]
+pub async fn check_default_legacy_database(app: AppHandle) -> Result<Option<String>, String> {
+    let app_data_dir = crate::storage_safety::branch_app_data_dir(&app)?;
+
+    let legacy_db = app_data_dir.join("meeting_minutes.db");
+    Ok(legacy_db
+        .is_file()
+        .then(|| legacy_db.to_string_lossy().into_owned()))
+}
+
+/// Check if the Homebrew database exists and return its size
+/// This is specifically for detecting old Python backend installations
 #[tauri::command]
 pub async fn check_homebrew_database(path: String) -> Result<Option<DatabaseCheckResult>, String> {
-    let exists = std::fs::metadata(&path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
-    info!("Homebrew database at {}: found={}", path, exists);
-    Ok(exists.then_some(DatabaseCheckResult { exists }))
+    Ok(std::fs::metadata(path)
+        .ok()
+        .filter(|file| file.is_file() && file.len() > 0)
+        .map(|file| DatabaseCheckResult {
+            exists: true,
+            size: file.len(),
+        }))
+}
+
+async fn install_state(
+    app: &AppHandle,
+    db_manager: DatabaseManager,
+    context: &str,
+) -> Result<(), String> {
+    let speaker_store = SpeakerFeatureStore::new_from_app_handle(app)
+        .await
+        .map_err(|e| format!("Failed to initialize speaker feature store: {e}"))?;
+    crate::diarization::finalize::reconcile_interrupted_runs(
+        db_manager.pool(),
+        speaker_store.pool(),
+    )
+    .await
+    .map_err(|e| format!("{context}: {e}"))?;
+    app.manage(AppState {
+        db_manager,
+        speaker_store,
+    });
+    Ok(())
 }
 
 /// Import legacy database and initialize the database manager
@@ -51,63 +136,51 @@ pub async fn import_and_initialize_database(
     app: AppHandle,
     legacy_db_path: String,
 ) -> Result<(), String> {
-    info!(
-        "Starting import of legacy database from: {}",
-        legacy_db_path
-    );
-
     let db_manager = DatabaseManager::import_legacy_database(&app, &legacy_db_path)
         .await
-        .map_err(|e| {
-            error!("Failed to import legacy database: {}", e);
-            format!("Failed to import database: {}", e)
-        })?;
-    manage_databases(&app, db_manager).await?;
-
-    info!("Legacy database imported and initialized successfully");
-    Ok(())
+        .map_err(|e| format!("Failed to import database: {e}"))?;
+    install_state(&app, db_manager, "Could not recover imported speaker data").await?;
+    app.emit("database-initialized", ())
+        .map_err(|e| format!("Failed to emit database-initialized event: {e}"))
 }
 
 /// Initialize a fresh database (for users who don't want to import)
 #[tauri::command]
 pub async fn initialize_fresh_database(app: AppHandle) -> Result<(), String> {
-    info!("Initializing fresh database");
-
     let db_manager = DatabaseManager::new_from_app_handle(&app)
         .await
-        .map_err(|e| {
-            error!("Failed to initialize fresh database: {}", e);
-            format!("Failed to initialize database: {}", e)
-        })?;
-    manage_databases(&app, db_manager.clone()).await?;
-
-    // Set default model configuration for fresh installs
+        .map_err(|e| format!("Failed to initialize database: {e}"))?;
+    install_state(
+        &app,
+        db_manager.clone(),
+        "Could not recover speaker data during initialization",
+    )
+    .await?;
     let pool = db_manager.pool();
-    
-    let default_summary_model = crate::summary::summary_engine::commands::get_recommended_summary_model_for_current_system()
-        .unwrap_or("qwen3.5:2b");
 
-    // Default Summary Model: Built-in AI (Qwen recommendation for this system)
-    if let Err(e) = crate::database::repositories::setting::SettingsRepository::save_model_config(
-        pool,
-        "builtin-ai",
-        default_summary_model,
-        "large-v3", // Default whisper model (unused for builtin but required)
-        None,
-    ).await {
-        error!("Failed to set default summary model config: {}", e);
+    let model = get_recommended_summary_model_for_current_system().unwrap_or("qwen3.5:2b");
+    if let Err(e) =
+        SettingsRepository::save_model_config(pool, "builtin-ai", model, "large-v3", None).await
+    {
+        error!("Failed to set default summary model config: {e}");
     }
 
-    // Default Transcription Model: Parakeet
-    if let Err(e) = crate::database::repositories::setting::SettingsRepository::save_transcript_config(
+    if let Err(e) = SettingsRepository::save_transcript_config(
         pool,
         "parakeet",
         crate::config::DEFAULT_PARAKEET_MODEL,
-    ).await {
-        error!("Failed to set default transcription model config: {}", e);
+    )
+    .await
+    {
+        error!("Failed to set default transcription model config: {e}");
     }
 
     info!("Fresh database initialized successfully with default models");
+
+    // Emit event to notify frontend that database is ready
+    app.emit("database-initialized", ())
+        .map_err(|e| format!("Failed to emit database-initialized event: {}", e))?;
+
     Ok(())
 }
 
@@ -123,7 +196,7 @@ pub async fn get_database_directory(app: AppHandle) -> Result<String, String> {
 #[tauri::command]
 pub async fn open_database_folder(app: AppHandle) -> Result<(), String> {
     let app_data_dir = crate::storage_safety::branch_app_data_dir(&app)?;
-    std::fs::create_dir_all(&app_data_dir)
-        .map_err(|e| format!("Failed to create directory: {}", e))?;
-    open::that_detached(&app_data_dir).map_err(|e| format!("Failed to open folder: {}", e))
+    crate::utils::open_folder_in_file_manager(&app_data_dir, true)?;
+    info!("Opened database folder: {}", app_data_dir.display());
+    Ok(())
 }

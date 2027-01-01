@@ -1,8 +1,7 @@
 import { languagesForProvider } from '@/lib/funasr';
-import React from 'react';
+import { TRANSCRIPTION_LANGUAGES as LANGUAGES } from '@/constants/languages';
 import { Globe } from 'lucide-react';
 import { toast } from 'sonner';
-import { LANGUAGES } from '@/constants/languages';
 
 interface LanguageSelectionProps {
   selectedLanguage: string;
@@ -27,7 +26,6 @@ export function LanguageSelection({
   const handleLanguageChange = (languageCode: string) => {
     try {
       onLanguageChange(languageCode);
-
       const selectedLang = availableLanguages.find(lang => lang.code === languageCode);
       const languageName = selectedLang?.name || languageCode;
       toast.success("Language preference saved", {
@@ -41,6 +39,7 @@ export function LanguageSelection({
     }
   };
 
+  // Find the selected language name for display
   const selectedLanguageName = availableLanguages.find(
     lang => lang.code === selectedLanguage
   )?.name || 'Auto Detect (Original Language)';
@@ -69,6 +68,7 @@ export function LanguageSelection({
           ))}
         </select>
 
+        {/* Parakeet language limitation warning */}
         {isParakeet && (
           <div className="p-2 bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 rounded text-amber-800 dark:text-amber-200">
             <p className="font-medium">ℹ️ Parakeet Language Support</p>
@@ -76,6 +76,7 @@ export function LanguageSelection({
           </div>
         )}
 
+        {/* Info text */}
         <div className="text-xs space-y-2 pt-2">
           <p className="text-gray-600 dark:text-ink-300">
             <strong>Current:</strong> {selectedLanguageName}

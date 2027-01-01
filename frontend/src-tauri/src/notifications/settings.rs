@@ -1,62 +1,31 @@
-use serde::{Deserialize, Serialize};
 use anyhow::{anyhow, Result};
-use log::info;
+use log::info as log_info;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use tauri::{AppHandle, Runtime};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationSettings {
-    /// Enable recording lifecycle notifications (start/stop/pause/resume)
     pub recording_notifications: bool,
-
-    /// Enable time-based meeting reminders
     pub time_based_reminders: bool,
-
-    /// Enable meeting reminders based on calendar events
     pub meeting_reminders: bool,
-
-    /// Respect system Do Not Disturb settings
     pub respect_do_not_disturb: bool,
-
-    /// Enable notification sounds
     pub notification_sound: bool,
-
-    /// System notification permission has been granted
     pub system_permission_granted: bool,
-
-    /// User has completed the initial notification setup
     pub consent_given: bool,
-
-    /// Manual DND mode (user-controlled)
     pub manual_dnd_mode: bool,
-
-    /// Notification preferences for different types
     pub notification_preferences: NotificationPreferences,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationPreferences {
-    /// Show recording started notifications
     pub show_recording_started: bool,
-
-    /// Show recording stopped notifications
     pub show_recording_stopped: bool,
-
-    /// Show recording paused notifications
     pub show_recording_paused: bool,
-
-    /// Show recording resumed notifications
     pub show_recording_resumed: bool,
-
-    /// Show transcription complete notifications
     pub show_transcription_complete: bool,
-
-    /// Show meeting reminder notifications
     pub show_meeting_reminders: bool,
-
-    /// Show system error notifications
     pub show_system_errors: bool,
-
-    /// Minutes before meeting to show reminder (0 = disabled)
     pub meeting_reminder_minutes: Vec<u64>,
 }
 
@@ -86,41 +55,81 @@ impl Default for NotificationPreferences {
             show_transcription_complete: true,
             show_meeting_reminders: true,
             show_system_errors: true,
-            meeting_reminder_minutes: vec![15, 5], // 15 minutes and 5 minutes before
+            meeting_reminder_minutes: vec![15, 5],
         }
     }
 }
 
-/// The settings file. Official Meetily uses the same file, so keep every field
-/// in it, including those that this app does not read.
-pub struct SettingsStore {
-    path: PathBuf,
+pub struct ConsentManager<R: Runtime> {
+    _app_handle: AppHandle<R>,
+    settings_path: PathBuf,
 }
 
-impl SettingsStore {
-    pub fn open() -> Result<Self> {
-        let folder = dirs::config_dir()
-            .ok_or_else(|| anyhow!("Could not find config directory"))?
-            .join("meetily");
-        std::fs::create_dir_all(&folder)?;
-        Ok(Self {
-            path: folder.join("notifications.json"),
-        })
+impl<R: Runtime> ConsentManager<R> {
+    pub fn new(app_handle: AppHandle<R>) -> Result<Self> {
+        let mut path = dirs::config_dir().ok_or_else(|| anyhow!("Could not find config directory"))?;
+        path.push("meetily");
+        path.push("notifications.json");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Ok(Self { _app_handle: app_handle, settings_path: path })
     }
 
-    pub async fn load(&self) -> Result<NotificationSettings> {
-        if !self.path.exists() {
-            info!("No notification settings file found, using defaults");
+    pub async fn load_settings(&self) -> Result<NotificationSettings> {
+        if !self.settings_path.exists() {
             return Ok(NotificationSettings::default());
         }
-        let content = tokio::fs::read_to_string(&self.path).await?;
+        let content = tokio::fs::read_to_string(&self.settings_path).await?;
         Ok(serde_json::from_str(&content)?)
     }
 
-    pub async fn save(&self, settings: &NotificationSettings) -> Result<()> {
-        let content = serde_json::to_string_pretty(settings)?;
-        tokio::fs::write(&self.path, content).await?;
-        info!("Saved notification settings to disk");
+    pub async fn save_settings(&self, settings: &NotificationSettings) -> Result<()> {
+        tokio::fs::write(&self.settings_path, serde_json::to_string_pretty(settings)?).await?;
+        log_info!("Saved notification settings to disk");
         Ok(())
     }
+
+    async fn modify(&self, f: impl FnOnce(&mut NotificationSettings)) -> Result<()> {
+        let mut settings = self.load_settings().await.unwrap_or_default();
+        f(&mut settings);
+        self.save_settings(&settings).await
+    }
+
+    pub async fn has_consent(&self) -> bool {
+        self.load_settings().await.map(|s| s.consent_given).unwrap_or(false)
+    }
+
+    pub async fn has_system_permission(&self) -> bool {
+        self.load_settings().await.map(|s| s.system_permission_granted).unwrap_or(false)
+    }
+
+    pub async fn set_consent(&self, consent: bool) -> Result<()> {
+        self.modify(|s| s.consent_given = consent).await
+    }
+
+    pub async fn set_system_permission(&self, granted: bool) -> Result<()> {
+        self.modify(|s| s.system_permission_granted = granted).await
+    }
+
+    pub async fn set_dnd_mode(&self, enabled: bool) -> Result<()> {
+        self.modify(|s| s.manual_dnd_mode = enabled).await
+    }
+
+    pub async fn get_settings_with_migration(&self) -> Result<NotificationSettings> {
+        let settings = self.load_settings().await.unwrap_or_default();
+        self.save_settings(&settings).await?;
+        Ok(settings)
+    }
+}
+
+pub fn get_default_settings() -> NotificationSettings {
+    NotificationSettings::default()
+}
+
+pub fn validate_settings(settings: &NotificationSettings) -> Result<()> {
+    if settings.notification_preferences.meeting_reminder_minutes.iter().any(|&m| m > 1440) {
+        return Err(anyhow!("Meeting reminder cannot be more than 24 hours (1440 minutes)"));
+    }
+    Ok(())
 }

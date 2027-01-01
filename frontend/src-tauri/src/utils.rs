@@ -53,35 +53,16 @@ pub(crate) fn log_snippet(value: &str, max_chars: usize) -> String {
     snippet.finish()
 }
 
-pub(crate) fn url_origin_for_log(raw: &str) -> String {
-    let Ok(url) = url::Url::parse(raw) else {
-        return "<invalid-url>".to_string();
-    };
-    let Some(host) = url.host_str() else {
-        return "<invalid-url>".to_string();
-    };
-
-    match url.port() {
-        Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
-        None => format!("{}://{}", url.scheme(), host),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{bounded_log_line, log_snippet, url_origin_for_log, MAX_LOG_RECORD_CHARS};
+    use super::{bounded_log_line, log_snippet, MAX_LOG_RECORD_CHARS};
 
     #[test]
-    fn logging_helpers_bound_content_and_strip_url_secrets() {
+    fn logging_helpers_bound_content() {
         assert_eq!(log_snippet("short", 10), "short");
         assert_eq!(log_snippet("résumé", 3), "rés…");
         assert_eq!(log_snippet("a\r\nb\u{7f}", 5), "a  b ");
         assert_eq!(log_snippet("nonempty", 0), "…");
-        assert_eq!(
-            url_origin_for_log("https://user:secret@example.com:8443/path?token=secret#fragment"),
-            "https://example.com:8443"
-        );
-        assert_eq!(url_origin_for_log("mailto:person@example.com"), "<invalid-url>");
         assert_eq!(bounded_log_line(format_args!("a\r\nb")), "a  b");
 
         let oversized = "x".repeat(10_000_001);
@@ -89,6 +70,29 @@ mod tests {
         assert_eq!(line.chars().count(), MAX_LOG_RECORD_CHARS + 1);
         assert!(line.ends_with('…'));
     }
+}
+
+/// Open a folder in the OS file manager, optionally creating it first.
+pub fn open_folder_in_file_manager(
+    path: &std::path::Path,
+    create_if_missing: bool,
+) -> Result<(), String> {
+    if create_if_missing && !path.exists() {
+        std::fs::create_dir_all(path)
+            .map_err(|e| format!("Failed to create directory: {}", e))?;
+    }
+    #[cfg(target_os = "windows")]
+    let cmd = "explorer";
+    #[cfg(target_os = "macos")]
+    let cmd = "open";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let cmd = "xdg-open";
+
+    std::process::Command::new(cmd)
+        .arg(path)
+        .spawn()
+        .map_err(|e| format!("Failed to open folder: {}", e))?;
+    Ok(())
 }
 
 /// Opens macOS System Settings to a specific privacy preference pane
@@ -107,4 +111,4 @@ pub async fn open_system_settings(preference_pane: String) -> Result<(), String>
         .map_err(|e| format!("Failed to open system settings: {}", e))?;
 
     Ok(())
-} 
+}

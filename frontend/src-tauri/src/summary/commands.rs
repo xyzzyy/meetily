@@ -1,4 +1,3 @@
-use crate::database::models::SummaryProcess;
 use crate::database::repositories::{
     meeting::MeetingsRepository,
     summary::SummaryProcessesRepository, transcript_chunk::TranscriptChunksRepository,
@@ -320,40 +319,6 @@ fn redact_flagged_reasoning(mut result: serde_json::Value) -> serde_json::Value 
     result
 }
 
-/// Loads the summary row. A pending run that this process is not running was cut off,
-/// for example by an app exit, so it is marked as failed first.
-async fn load_summary_process(
-    pool: &SqlitePool,
-    meeting_id: &str,
-) -> Result<Option<SummaryProcess>, sqlx::Error> {
-    let process = SummaryProcessesRepository::get_summary_data(pool, meeting_id).await?;
-    let Some(started_at) = process
-        .as_ref()
-        .filter(|process| process.status.eq_ignore_ascii_case("pending"))
-        .and_then(|process| process.start_time)
-        .filter(|started_at| !SummaryService::is_active(meeting_id, *started_at))
-    else {
-        return Ok(process);
-    };
-
-    // A run that is just starting holds this lock until it is registered.
-    let _start_guard = SUMMARY_START_LOCK.lock().await;
-    if SummaryService::is_active(meeting_id, started_at) {
-        return Ok(process);
-    }
-    if SummaryProcessesRepository::update_process_failed(
-        pool,
-        meeting_id,
-        started_at,
-        "Summary generation was interrupted. Generate the summary again.",
-    )
-    .await?
-    {
-        log_warn!("Marked interrupted summary as failed for meeting_id: {}", meeting_id);
-    }
-    SummaryProcessesRepository::get_summary_data(pool, meeting_id).await
-}
-
 /// Gets summary status and parsed result data
 #[tauri::command]
 pub async fn api_get_summary(
@@ -361,7 +326,7 @@ pub async fn api_get_summary(
     meeting_id: String,
 ) -> Result<SummaryResponse, String> {
     let pool = state.db_manager.pool();
-    let process = load_summary_process(pool, &meeting_id).await.map_err(|e| {
+    let process = SummaryProcessesRepository::get_summary_data(pool, &meeting_id).await.map_err(|e| {
         log_error!("Error retrieving summary for {}: {}", meeting_id, e);
         format!("Failed to retrieve summary: {}", e)
     })?;
@@ -514,17 +479,17 @@ pub async fn api_cancel_summary(
         .map_err(|_| "Invalid summary process ID".to_string())?
         .with_timezone(&Utc);
     let cancellation_requested = SummaryService::cancel_summary(&meeting_id, started_at);
-    // Without an active run the row can still be pending, from a run the app exit cut off.
-    let cancelled = SummaryProcessesRepository::update_process_cancelled(
-        state.db_manager.pool(),
-        &meeting_id,
-        started_at,
-    )
-    .await
-    .map_err(|error| {
-        log_error!("Failed to update cancellation status for {}: {}", meeting_id, error);
-        format!("Failed to update cancellation status: {}", error)
-    })?;
+    let cancelled = cancellation_requested
+        && SummaryProcessesRepository::update_process_cancelled(
+            state.db_manager.pool(),
+            &meeting_id,
+            started_at,
+        )
+        .await
+        .map_err(|error| {
+            log_error!("Failed to update cancellation status for {}: {}", meeting_id, error);
+            format!("Failed to update cancellation status: {}", error)
+        })?;
 
     Ok(serde_json::json!({
         "cancelled": cancelled,
@@ -568,45 +533,6 @@ mod tests {
             next_summary_start(first),
             first + Duration::nanoseconds(1)
         );
-    }
-
-    #[tokio::test]
-    async fn only_a_pending_summary_that_is_not_running_is_marked_failed() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::query(
-            "CREATE TABLE summary_processes (
-                meeting_id TEXT PRIMARY KEY,
-                status TEXT NOT NULL,
-                created_at TEXT,
-                updated_at TEXT,
-                error TEXT,
-                result TEXT,
-                start_time TEXT,
-                end_time TEXT,
-                metadata TEXT,
-                result_backup TEXT,
-                result_backup_timestamp TEXT
-            )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        let started_at = Utc::now();
-        let running = format!("running-{}", uuid::Uuid::new_v4());
-        let interrupted = format!("interrupted-{}", uuid::Uuid::new_v4());
-        for meeting_id in [&running, &interrupted] {
-            SummaryProcessesRepository::create_or_reset_process(&pool, meeting_id, started_at)
-                .await
-                .unwrap();
-        }
-        let _token = SummaryService::register_cancellation_token(&running, started_at);
-
-        let process = load_summary_process(&pool, &running).await.unwrap().unwrap();
-        assert_eq!(process.status, "PENDING");
-        let process = load_summary_process(&pool, &interrupted).await.unwrap().unwrap();
-        assert_eq!(process.status, "failed");
-        assert!(process.error.unwrap().contains("interrupted"));
     }
 
     #[test]

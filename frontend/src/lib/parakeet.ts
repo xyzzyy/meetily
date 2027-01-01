@@ -1,8 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
+export { formatFileSize, getModelIcon, type CancelDownloadOutcome, type ModelAccuracy, type ModelStatus } from './whisper';
 import type { CancelDownloadOutcome, ModelAccuracy, ModelStatus } from './whisper';
-
-export { formatFileSize } from './whisper';
-export type { CancelDownloadOutcome, ModelAccuracy, ModelStatus };
 
 export interface ParakeetModelInfo {
   name: string;
@@ -34,6 +32,8 @@ export interface ModelDisplayInfo {
   friendlyName: string;
   icon: string;
   tagline: string;
+  recommended?: boolean;
+  tier: 'fastest' | 'balanced' | 'precise';
 }
 
 export const MODEL_DISPLAY_CONFIG: Record<string, ModelDisplayInfo> = {
@@ -41,46 +41,34 @@ export const MODEL_DISPLAY_CONFIG: Record<string, ModelDisplayInfo> = {
     friendlyName: 'Lightning',
     icon: '⚡',
     tagline: 'Real time • Best for speed, great accuracy',
+    recommended: true,
+    tier: 'fastest',
   },
   'parakeet-tdt-0.6b-v2-int8': {
     friendlyName: 'Compact',
     icon: '📦',
     tagline: 'Real time • Smaller size',
+    tier: 'balanced',
   },
   'parakeet-tdt-0.6b-v3-fp32': {
     friendlyName: 'Precise',
     icon: '🎯',
     tagline: '20x real-time • Higher accuracy',
-  }
+    tier: 'precise',
+  },
 };
 
-export function getModelDisplayName(modelName: string): string {
-  const displayInfo = MODEL_DISPLAY_CONFIG[modelName];
-  return displayInfo?.friendlyName || modelName;
-}
+export const getModelDisplayName = (modelName: string): string =>
+  MODEL_DISPLAY_CONFIG[modelName]?.friendlyName || modelName;
 
-export function getModelDisplayInfo(modelName: string): ModelDisplayInfo | null {
-  return MODEL_DISPLAY_CONFIG[modelName] || null;
-}
+export const getModelDisplayInfo = (modelName: string): ModelDisplayInfo | null =>
+  MODEL_DISPLAY_CONFIG[modelName] || null;
 
 export class ParakeetAPI {
-  static async init(): Promise<void> {
-    await invoke('parakeet_init');
-  }
-
-  static async getAvailableModels(): Promise<ParakeetModelInfo[]> {
-    return await invoke('parakeet_get_available_models');
-  }
-
-  static async downloadModel(modelName: string): Promise<void> {
-    await invoke('parakeet_download_model', { modelName });
-  }
-
-  static async cancelDownload(modelName: string): Promise<CancelDownloadOutcome> {
-    return await invoke('parakeet_cancel_download', { modelName });
-  }
-
-  static async deleteCorruptedModel(modelName: string): Promise<string> {
-    return await invoke('parakeet_delete_corrupted_model', { modelName });
-  }
+  static init = (): Promise<void> => invoke('parakeet_init');
+  static getAvailableModels = (): Promise<ParakeetModelInfo[]> => invoke('parakeet_get_available_models');
+  static downloadModel = (modelName: string): Promise<void> => invoke('parakeet_download_model', { modelName });
+  static cancelDownload = (modelName: string): Promise<CancelDownloadOutcome> => invoke('parakeet_cancel_download', { modelName });
+  static deleteCorruptedModel = (modelName: string): Promise<string> => invoke('parakeet_delete_corrupted_model', { modelName });
+  static hasAvailableModels = (): Promise<boolean> => invoke('parakeet_has_available_models');
 }

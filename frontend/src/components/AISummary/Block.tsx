@@ -11,6 +11,7 @@ interface BlockProps {
   onMouseDown: (e: React.MouseEvent<HTMLDivElement>) => void;
   onMouseEnter: () => void;
   onMouseUp: (e: React.MouseEvent<HTMLDivElement>) => void;
+  onKeyDown: (e: React.KeyboardEvent) => void;
   onDelete?: () => void;
   onContextMenu: (e: React.MouseEvent) => void;
   onNavigate?: (direction: 'up' | 'down', cursorPosition: number) => void;
@@ -64,6 +65,7 @@ export const BlockComponent: React.FC<BlockProps> = ({
   onMouseDown,
   onMouseEnter,
   onMouseUp,
+  onKeyDown,
   onDelete,
   onContextMenu,
   onNavigate,
@@ -169,6 +171,9 @@ export const BlockComponent: React.FC<BlockProps> = ({
         e.preventDefault();
         onNavigate(e.key === 'ArrowUp' ? 'up' : 'down', cursorPosition);
       }
+    } else if (e.key !== 'Delete' && e.key !== 'Backspace') {
+      // Only forward non-deletion events to parent
+      onKeyDown(e);
     }
   };
 

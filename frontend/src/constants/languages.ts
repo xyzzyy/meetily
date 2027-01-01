@@ -1,5 +1,5 @@
 // ISO 639-1 language codes supported by Whisper
-export const LANGUAGES = [
+export const TRANSCRIPTION_LANGUAGES = [
   { code: 'auto', name: 'Auto Detect (Original Language)' },
   { code: 'auto-translate', name: 'Auto Detect (Translate to English)' },
   { code: 'en', name: 'English' },
@@ -102,3 +102,14 @@ export const LANGUAGES = [
   { code: 'jw', name: 'Javanese' },
   { code: 'su', name: 'Sundanese' },
 ];
+
+// Import and enhancement offer a smaller set than live transcription.
+const importCodes = new Set([
+  'auto', 'auto-translate', 'en', 'zh', 'de', 'es', 'ru', 'ko', 'fr', 'ja',
+  'pt', 'tr', 'pl', 'ca', 'nl', 'ar', 'sv', 'it', 'id', 'hi',
+  'fi', 'vi', 'he', 'uk', 'el', 'ms', 'cs', 'ro', 'da', 'hu',
+  'ta', 'no', 'th', 'ur', 'hr', 'bg', 'lt', 'sk', 'lv', 'bn',
+  'sl', 'et', 'hy', 'nn', 'mt', 'tl',
+]);
+
+export const LANGUAGES = TRANSCRIPTION_LANGUAGES.filter(language => importCodes.has(language.code));

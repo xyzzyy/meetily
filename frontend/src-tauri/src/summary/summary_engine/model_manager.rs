@@ -14,6 +14,8 @@ use crate::http::{fetch_verified_artifact, partial, Artifact};
 
 const MIB: f64 = 1024.0 * 1024.0;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
+/// Also bounds a slow stream that never stalls.
+const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(3600);
 
 /// Detailed download progress info (MB-based with speed)
 #[derive(Debug, Clone)]
@@ -283,6 +285,7 @@ impl ModelManager {
                 sha256: model.sha256,
             },
             cancel,
+            Some(DOWNLOAD_DEADLINE),
             on_progress,
         )
         .await

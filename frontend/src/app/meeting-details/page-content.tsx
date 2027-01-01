@@ -1,14 +1,15 @@
 "use client";
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion } from 'framer-motion';
-import { MeetingSummary, SummaryProcessResponse } from '@/types';
+import { MeetingMetadata, Transcript, MeetingSummary, SummaryProcessResponse, TranscriptSegmentData } from '@/types';
+import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { TranscriptPanel } from '@/components/MeetingDetails/TranscriptPanel';
 import { SummaryPanel } from '@/components/MeetingDetails/SummaryPanel';
 import { MeetingDetailsSplitView, type MeetingDetailsTab } from '@/components/MeetingDetails/MeetingDetailsSplitView';
 import { ModelConfig } from '@/components/ModelSettingsModal';
-import { configService } from '@/services/configService';
 
+// Custom hooks
 import { useMeetingData } from '@/hooks/meeting-details/useMeetingData';
 import { useSummaryGeneration } from '@/hooks/meeting-details/useSummaryGeneration';
 import { useTemplates } from '@/hooks/meeting-details/useTemplates';
@@ -24,6 +25,7 @@ export default function PageContent({
   onAutoGenerateComplete,
   onMeetingUpdated,
   onRefetchTranscripts,
+  // Pagination props for efficient transcript loading
   segments,
   hasMore,
   isLoadingMore,
@@ -31,14 +33,15 @@ export default function PageContent({
   loadedCount,
   onLoadMore,
 }: {
-  meeting: any;
+  meeting: MeetingMetadata & { transcripts: Transcript[] };
   summaryData: MeetingSummary | null;
   initialSummary: SummaryProcessResponse | null;
   shouldAutoGenerate?: boolean;
   onAutoGenerateComplete?: () => void;
   onMeetingUpdated?: () => Promise<void>;
   onRefetchTranscripts?: () => Promise<void>;
-  segments?: any[];
+  // Pagination props
+  segments: TranscriptSegmentData[];
   hasMore?: boolean;
   isLoadingMore?: boolean;
   totalCount?: number;
@@ -64,32 +67,38 @@ export default function PageContent({
   const manuallySelectedTabMeetingIdsRef = useRef(new Set<string>());
   const autoGenerationStartedMeetingIdRef = useRef<string | null>(null);
 
+  // Get model config from ConfigContext
   const { modelConfig, setModelConfig, isModelConfigLoading } = useConfig();
 
+  // Custom hooks
   const meetingData = useMeetingData({ meeting, summaryData });
   const templates = useTemplates();
 
-  const handleRegisterModalOpen = (openFn: () => void) => {
+  const handleRegisterModalOpen = useCallback((openFn: () => void) => {
     openModelSettingsRef.current = openFn;
-  };
+  }, []);
+  const handleOpenModelSettings = useCallback(() => openModelSettingsRef.current?.(), []);
 
-  const handleOpenModelSettings = () => {
-    if (openModelSettingsRef.current) {
-      openModelSettingsRef.current();
-    } else {
-      console.warn('⚠️ Modal open function not yet registered');
-    }
-  };
-
+  // Save model config to backend database and sync via event
   const handleSaveModelConfig = async (config?: ModelConfig) => {
     if (!config) return;
     try {
-      await configService.saveModelConfig(config);
+      await invoke('api_save_model_config', {
+        provider: config.provider,
+        model: config.model,
+        whisperModel: config.whisperModel,
+        apiKey: config.apiKey ?? null,
+        ollamaEndpoint: config.ollamaEndpoint ?? null,
+      });
+
+      // Emit event so ConfigContext and other listeners stay in sync
+      const { emit } = await import('@tauri-apps/api/event');
+      await emit('model-config-updated', config);
+
       toast.success('Model settings saved successfully');
     } catch (error) {
       console.error('Failed to save model config:', error);
       toast.error('Failed to save model settings');
-      throw error;
     }
   };
 
@@ -109,7 +118,6 @@ export default function PageContent({
 
   const copyOperations = useCopyOperations({
     meeting,
-    transcripts: meetingData.transcripts,
     meetingTitle: meetingData.meetingTitle,
     aiSummary: meetingData.aiSummary,
     blockNoteSummaryRef: meetingData.blockNoteSummaryRef,
@@ -143,6 +151,7 @@ export default function PageContent({
     }
 
     autoGenerationStartedMeetingIdRef.current = meeting.id;
+    console.log(`🤖 Auto-generating summary with ${modelConfig.provider}/${modelConfig.model}...`);
     onAutoGenerateComplete?.();
     void summaryGeneration.handleGenerateSummary('');
   }, [
@@ -209,7 +218,7 @@ export default function PageContent({
               customPrompt={customPrompt}
               onSaveSummary={meetingData.handleSaveSummary}
               onSummaryChange={meetingData.handleSummaryChange}
-              onDirtyChange={meetingData.handleEditorDirtyChange}
+              onDirtyChange={meetingData.setIsSummaryDirty}
               summaryError={summaryGeneration.summaryError}
               getSummaryStatusMessage={summaryGeneration.getSummaryStatusMessage}
               availableTemplates={templates.availableTemplates}

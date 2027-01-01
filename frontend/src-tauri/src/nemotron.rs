@@ -117,7 +117,7 @@ async fn fetch(
     artifact: &Artifact,
     on_progress: impl Fn(u64),
 ) -> Result<(), String> {
-    crate::http::fetch_verified_artifact(url, dest, artifact, &STATE.cancel, on_progress).await
+    crate::http::fetch_verified_artifact(url, dest, artifact, &STATE.cancel, None, on_progress).await
 }
 
 fn model_url(artifact: &Artifact) -> String {

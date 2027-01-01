@@ -1,59 +1,29 @@
 import { useState, useEffect } from 'react';
 import { fetchAudioDevices } from '@/lib/audioDevices';
 
-export interface PermissionStatus {
-  hasMicrophone: boolean;
-  hasSystemAudio: boolean;
-  isChecking: boolean;
-  error: string | null;
-}
+const unavailable = { hasMicrophone: false, hasSystemAudio: false };
 
 export function usePermissionCheck() {
-  const [status, setStatus] = useState<PermissionStatus>({
-    hasMicrophone: false,
-    hasSystemAudio: false,
-    isChecking: true,
-    error: null,
-  });
+  const [status, setStatus] = useState({ ...unavailable, isChecking: true });
 
   const checkPermissions = async () => {
-    setStatus(prev => ({ ...prev, isChecking: true, error: null }));
+    setStatus(prev => ({ ...prev, isChecking: true }));
 
     try {
       const devices = await fetchAudioDevices();
-      const inputDevices = devices.filter(d => d.device_type === 'Input');
-      const hasMicrophone = inputDevices.length > 0;
-
-      // On macOS, we need ScreenCaptureKit devices for system audio
-      const outputDevices = devices.filter(d => d.device_type === 'Output');
-      const hasSystemAudio = outputDevices.length > 0;
-
-      setStatus({
-        hasMicrophone,
-        hasSystemAudio,
-        isChecking: false,
-        error: null,
-      });
-
-      return { hasMicrophone, hasSystemAudio };
+      const hasMicrophone = devices.some(d => d.device_type === 'Input');
+      const hasSystemAudio = devices.some(d => d.device_type === 'Output');
+      setStatus({ hasMicrophone, hasSystemAudio, isChecking: false });
     } catch (error) {
       console.error('Failed to check audio permissions:', error);
-      setStatus({
-        hasMicrophone: false,
-        hasSystemAudio: false,
-        isChecking: false,
-        error: error instanceof Error ? error.message : 'Failed to check permissions',
-      });
-      return { hasMicrophone: false, hasSystemAudio: false };
+      setStatus({ ...unavailable, isChecking: false });
     }
   };
 
+  // Check permissions on mount
   useEffect(() => {
     checkPermissions();
   }, []);
 
-  return {
-    ...status,
-    checkPermissions,
-  };
+  return { ...status, checkPermissions };
 }

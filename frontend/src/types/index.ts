@@ -1,6 +1,4 @@
-import type { DiarizationStatus } from './diarization';
-
-interface SpeakerMetadata {
+interface SpeakerAttribution {
   speaker_id?: string | null;
   speaker_label?: string | null;
   speaker_profile_id?: string | null;
@@ -8,35 +6,35 @@ interface SpeakerMetadata {
   speaker_color?: string | null;
   is_overlap?: boolean | null;
   candidate_speaker_ids?: string[] | null;
-  diarization_status?: DiarizationStatus | null;
+  diarization_status?: 'none' | 'provisional' | 'final' | 'fallback_to_live' | 'failed' | 'needs_review' | null;
   diarization_method?: string | null;
   diarization_confidence?: number | null;
 }
 
-export interface Transcript extends SpeakerMetadata {
+export interface Transcript extends SpeakerAttribution {
   id: string;
   text: string;
   timestamp: string; // Wall-clock time (e.g., "14:30:05")
   sequence_id?: number;
-  chunk_start_time?: number;
+  chunk_start_time?: number; // Legacy field
   is_partial?: boolean;
   confidence?: number;
-  // Recording-relative timestamps for playback sync
+  // NEW: Recording-relative timestamps for playback sync
   audio_start_time?: number; // Seconds from recording start (e.g., 125.3)
   audio_end_time?: number;   // Seconds from recording start (e.g., 128.6)
   duration?: number;          // Segment duration in seconds (e.g., 3.3)
 }
 
-export interface TranscriptUpdate extends SpeakerMetadata {
+export interface TranscriptUpdate extends SpeakerAttribution {
   meeting_id: string; // The recording that this segment belongs to
   text: string;
   timestamp: string; // Wall-clock time for reference
   source: string;
   sequence_id: number;
-  chunk_start_time: number;
+  chunk_start_time: number; // Legacy field
   is_partial: boolean;
-  confidence?: number;
-  // Recording-relative timestamps for playback sync
+  confidence: number;
+  // NEW: Recording-relative timestamps for playback sync
   audio_start_time: number; // Seconds from recording start
   audio_end_time: number;   // Seconds from recording start
   duration: number;          // Segment duration in seconds
@@ -128,7 +126,7 @@ export interface PaginatedTranscriptsResponse {
 }
 
 // Transcript segment data for virtualized display
-export interface TranscriptSegmentData extends SpeakerMetadata {
+export interface TranscriptSegmentData extends SpeakerAttribution {
   id: string;
   timestamp: number; // audio_start_time in seconds
   endTime?: number; // audio_end_time in seconds
@@ -163,6 +161,8 @@ export interface SpeakerProfileSample {
 export interface SpeakerProfile {
   id: string;
   name: string;
+  modelVersion: string;
+  sampleCount: number;
   speechSeconds: number;
   /** How many meeting speakers make up this voice. */
   recordingCount: number;

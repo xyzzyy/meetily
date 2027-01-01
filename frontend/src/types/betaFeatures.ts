@@ -2,8 +2,8 @@ export interface BetaFeatures {
   importAndRetranscribe: boolean;
 }
 
-export const DEFAULT_BETA_FEATURES: BetaFeatures = {
-  importAndRetranscribe: true,
+const DEFAULT_BETA_FEATURES: BetaFeatures = {
+  importAndRetranscribe: true, // Default: enabled
 };
 
 export const BETA_FEATURE_NAMES: Record<keyof BetaFeatures, string> = {

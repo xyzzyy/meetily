@@ -5,11 +5,8 @@
 
 use anyhow::Result;
 use log::{error, info, warn};
-use serde::Serialize;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
+use serde::{Deserialize, Serialize};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::task::JoinHandle;
 
@@ -32,7 +29,7 @@ use super::stream::LinuxStreamKind;
 #[cfg(target_os = "linux")]
 use super::devices::discovery::linux_device_query;
 
-use super::common::{unload_shared_engine, BatchEngine};
+// Import transcription modules
 use super::transcription::{self, reset_speech_detected_flag};
 
 // Re-export TranscriptUpdate for backward compatibility
@@ -108,10 +105,21 @@ const TRANSCRIPTION_RUNTIME_START_ERROR_CODE: &str =
     "TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED";
 const TRANSCRIPTION_RUNTIME_USER_MESSAGE: &str = "Speech recognition could not initialize. Restart Meetily. If the problem continues, repair or reinstall the app.";
 
+// ============================================================================
+// PUBLIC TYPES
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct RecordingArgs {
+    pub save_path: String,
+}
+
 fn map_recording_start_error<R: Runtime>(
     app: &AppHandle<R>,
     error: RecordingStartError,
 ) -> String {
+    crate::tray::update_tray_menu(app);
+
     match error {
         RecordingStartError::TranscriptionRuntime(source) => {
             error!("Failed to initialize speech recognition: {source:#}");
@@ -369,12 +377,26 @@ async fn prepare_audio_for_recording(
 // RECORDING COMMANDS
 // ============================================================================
 
-/// Start recording with the saved devices and an optional meeting name
+/// Start recording with default devices
+pub async fn start_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    start_recording_impl(app, None, None).await
+}
+
+/// Start recording with default devices and optional meeting name
 pub async fn start_recording_with_meeting_name<R: Runtime>(
     app: AppHandle<R>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
-    start_recording_and_refresh_tray(app, None, meeting_name).await
+    start_recording_impl(app, None, meeting_name).await
+}
+
+/// Start recording with specific devices
+pub async fn start_recording_with_devices<R: Runtime>(
+    app: AppHandle<R>,
+    mic_device_name: Option<String>,
+    system_device_name: Option<String>,
+) -> Result<(), String> {
+    start_recording_impl(app, Some((mic_device_name, system_device_name)), None).await
 }
 
 /// Start recording with specific devices and optional meeting name
@@ -384,32 +406,19 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     system_device_name: Option<String>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
-    start_recording_and_refresh_tray(app, Some((mic_device_name, system_device_name)), meeting_name).await
+    start_recording_impl(app, Some((mic_device_name, system_device_name)), meeting_name).await
 }
 
-/// The tray shows "Starting Recording..." before a start, so every failure must refresh it.
-async fn start_recording_and_refresh_tray<R: Runtime>(
+/// Shared recording startup path used by both default-device and custom-device commands.
+async fn start_recording_impl<R: Runtime>(
     app: AppHandle<R>,
-    requested_devices: Option<(Option<String>, Option<String>)>,
+    explicit_devices: Option<(Option<String>, Option<String>)>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
-    let result = start_recording_session(app.clone(), requested_devices, meeting_name).await;
-    if result.is_err() {
-        crate::tray::update_tray_menu(&app);
-    }
-    result
-}
-
-/// `requested_devices` holds the microphone and system audio IDs from the picker, where
-/// `None` means the system default. Without a request, use the saved devices.
-async fn start_recording_session<R: Runtime>(
-    app: AppHandle<R>,
-    requested_devices: Option<(Option<String>, Option<String>)>,
-    meeting_name: Option<String>,
-) -> Result<(), String> {
+    let is_custom = explicit_devices.is_some();
     info!(
-        "Starting recording; devices_requested={}, meeting_name_configured={}",
-        requested_devices.is_some(),
+        "Starting recording (custom_devices={}, meeting_name_configured={})",
+        is_custom,
         meeting_name.is_some()
     );
 
@@ -420,8 +429,11 @@ async fn start_recording_session<R: Runtime>(
         return Err("Wait for audio processing to finish or cancel it before starting a recording.".into());
     }
     #[cfg(target_os = "linux")]
-    if START_GENERATION.load(Ordering::SeqCst) != start_generation { return Err("Recording startup cancelled".into()); }
+    if START_GENERATION.load(Ordering::SeqCst) != start_generation {
+        return Err("Recording startup cancelled".into());
+    }
 
+    // Check if already recording
     if LIFECYCLE.is_busy() {
         return Err("Recording already in progress".to_string());
     }
@@ -435,30 +447,26 @@ async fn start_recording_session<R: Runtime>(
 
     if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
         error!("Model validation failed: {}", validation_error);
-
-        // Emit error event for frontend - actionable: false to show toast instead of modal
-        // (download progress is already shown in top-right toast)
         let _ = app.emit("transcription-error", serde_json::json!({
             "error": validation_error,
             "userMessage": format!("Recording cannot start: {}", validation_error),
             "actionable": false,
             "phase": "startup"
         }));
-
         return Err(validation_error);
     }
 
-    // Notify frontend that startup has begun (surfaces STARTING state)
     app.emit("recording-starting", serde_json::json!({
         "message": "Recording initialization started"
     })).map_err(|e| e.to_string())?;
 
-    let prefs = super::recording_preferences::load_recording_preferences(&app).await
+    let prefs = super::recording_preferences::load_recording_preferences(&app)
+        .await
         .map_err(|e| format!("Failed to load recording preferences: {}", e))?;
     let auto_save = prefs.auto_save;
-    let (mic_name, system_name) = match requested_devices {
-        Some((mic, system)) => {
-            super::recording_preferences::resolve_start_devices(&prefs, mic, system).await?
+    let (mic_device_name, system_device_name) = match explicit_devices {
+        Some((mic, sys)) => {
+            super::recording_preferences::resolve_start_devices(&prefs, mic, sys).await?
         }
         None => prefs.start_device_selection(
             prefs.preferred_mic_device.clone(),
@@ -468,26 +476,29 @@ async fn start_recording_session<R: Runtime>(
     };
 
     #[cfg(target_os = "linux")]
-    let (microphone_device, system_device) = resolve_linux_devices_for_start(&app, mic_name.as_deref(), system_name.as_deref()).await?;
+    let (mic_device, system_device) = resolve_linux_devices_for_start(
+        &app,
+        mic_device_name.as_deref(),
+        system_device_name.as_deref(),
+    )
+    .await?;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let microphone_device = resolve_mic_or_default(&app, mic_name.as_deref());
+    let mic_device = resolve_mic_or_default(&app, mic_device_name.as_deref());
 
     #[cfg(not(target_os = "linux"))]
-    let system_device = resolve_system_for_start(&app, system_name.as_deref());
+    let system_device = resolve_system_for_start(&app, system_device_name.as_deref());
 
     #[cfg(target_os = "macos")]
     prepare_audio_for_recording(system_device.as_deref()).await?;
 
     #[cfg(target_os = "macos")]
-    let microphone_device = resolve_mic_or_default(&app, mic_name.as_deref());
+    let mic_device = resolve_mic_or_default(&app, mic_device_name.as_deref());
 
     let mut manager = RecordingManager::new();
     let diarization_enabled = crate::diarization::commands::diarization_enabled_for_app(&app).await;
     manager.set_diarization_enabled(diarization_enabled);
 
-    // Always ensure a meeting name is set so incremental saver initializes
     let effective_meeting_name = meeting_name.unwrap_or_else(|| {
-        // Example: Meeting 2025-10-03_08-25-23
         format!("Meeting {}", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"))
     });
     manager.set_meeting_name(Some(effective_meeting_name));
@@ -498,10 +509,11 @@ async fn start_recording_session<R: Runtime>(
         *START_CANCEL.lock().unwrap() = Some(cancel.clone());
         *manager.get_state().capture_cancel.lock().unwrap() = cancel;
     }
+
     install_error_callback(&app, &manager);
 
     let transcription_receiver = manager
-        .start_recording(microphone_device, system_device, auto_save)
+        .start_recording(mic_device, system_device, auto_save)
         .await
         .map_err(|error| map_recording_start_error(&app, error))?;
 
@@ -511,19 +523,18 @@ async fn start_recording_session<R: Runtime>(
         return Err("Recording startup cancelled".into());
     }
     #[cfg(target_os = "linux")]
-    if let (Some(requested), Some(active)) = (system_name.as_deref(), manager.get_state().get_system_device()) {
+    if let (Some(requested), Some(active)) = (system_device_name.as_deref(), manager.get_state().get_system_device()) {
         if requested != active.name {
             let _ = app.emit("linux-audio-notice", serde_json::json!({"error": false, "message": format!("System audio switched to {} for this meeting.", super::devices::device_label(&active.name))}));
         }
     }
     #[cfg(target_os = "linux")]
-    if let (Some(requested), Some(active)) = (mic_name.as_deref(), manager.get_state().get_microphone_device()) {
+    if let (Some(requested), Some(active)) = (mic_device_name.as_deref(), manager.get_state().get_microphone_device()) {
         if requested != active.name {
             let _ = app.emit("mic-device-switched", serde_json::json!({"device_name": active.name, "device_label": super::devices::device_label(&active.name)}));
         }
     }
-    // Take the device event receiver BEFORE storing manager globally.
-    // A background task will process device events (hot-swap) without frontend polling.
+
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
     let transcript = manager.transcript();
@@ -536,13 +547,34 @@ async fn start_recording_session<R: Runtime>(
         *global_manager = Some(manager);
     }
 
-    // Spawn background device event processor (mic-disconnect fallback).
     if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session.clone(), (mic_name.is_none(), system_name.is_none()));
+        spawn_device_event_processor(
+            app.clone(),
+            receiver,
+            session.clone(),
+            (mic_device_name.is_none(), system_device_name.is_none()),
+        );
     }
 
+    let (started_msg, device_labels) = if is_custom {
+        (
+            "Recording started with custom devices and parallel processing",
+            [
+                mic_device_name.unwrap_or_else(|| "Default Microphone".to_string()),
+                system_device_name.unwrap_or_else(|| "Default System Audio".to_string()),
+            ],
+        )
+    } else {
+        (
+            "Recording started successfully with parallel processing",
+            ["Default Microphone".to_string(), "Default System Audio".to_string()],
+        )
+    };
     let start_event_result = app
-        .emit("recording-started", recording_started_payload(&RECORDING_MANAGER))
+        .emit(
+            "recording-started",
+            recording_started_payload(&RECORDING_MANAGER, started_msg, device_labels),
+        )
         .map_err(|e| e.to_string());
 
     crate::tray::update_tray_menu(&app);
@@ -552,10 +584,12 @@ async fn start_recording_session<R: Runtime>(
     drop(engine_lifecycle_guard);
     complete_recording_start(start_event_result, || {
         stop_recording_session(app, Some(session), None, false, false)
-    }).await
+    })
+    .await?;
+
+    Ok(())
 }
 
-/// Why a recording stops without a user request. Only the stop owner reports it.
 enum StopFailure {
     Transcription(String),
     /// User message about lost audio capture.
@@ -725,8 +759,16 @@ fn recording_stop_errors(outcome: RecordingStopOutcome) -> (Option<String>, bool
 /// Stop and save one recording.
 pub async fn stop_recording<R: Runtime>(
     app: AppHandle<R>,
+    _args: RecordingArgs,
 ) -> Result<StopOutcome, String> {
     stop_recording_session(app, None, None, true, false).await
+}
+
+fn emit_shutdown_progress<R: Runtime>(app: &AppHandle<R>, stage: &str, message: &str, progress: u8) {
+    let _ = app.emit(
+        "recording-shutdown-progress",
+        serde_json::json!({ "stage": stage, "message": message, "progress": progress }),
+    );
 }
 
 /// Act on a confirmed Quit dialog, which names the recording it asked about.
@@ -769,18 +811,11 @@ async fn run_stop<R: Runtime>(
     save_to_database: bool,
     quit: bool,
 ) -> Result<StopOutcome, String> {
-    info!(
-        "🛑 Starting optimized recording shutdown - ensuring ALL transcript chunks are preserved"
-    );
-
-    // A manual Stop also cancels a Linux startup that is still waiting on
-    // native capture. Start holds the lifecycle lock until it finishes.
     #[cfg(target_os = "linux")]
     if expected_session.is_none() {
         cancel_linux_start();
     }
 
-    // Wait for start to store the manager, worker, and listener together.
     let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
 
     // An early return below drops the ticket, which abandons a deferred Quit.
@@ -797,8 +832,6 @@ async fn run_stop<R: Runtime>(
         }
     }
 
-    // Only the owner may report the failure. A delayed one must not open the
-    // model selector after its recording stopped or a new one started.
     match failure {
         Some(StopFailure::Transcription(error)) => {
             let _ = app.emit("transcription-error", serde_json::json!({
@@ -813,70 +846,36 @@ async fn run_stop<R: Runtime>(
         }
         None => {}
     }
-    // Model unload below can acquire this lock. Release it before waiting for
-    // worker completion or doing any engine cleanup.
     drop(engine_lifecycle_guard);
 
-    // Emit shutdown progress to frontend
-    let _ = app.emit(
-        "recording-shutdown-progress",
-        serde_json::json!({
-            "stage": "stopping_audio",
-            "message": "Stopping audio capture...",
-            "progress": 20
-        }),
-    );
+    emit_shutdown_progress(&app, "stopping_audio", "Stopping audio capture...", 20);
 
-    // Step 1: Stop audio capture immediately (no more new chunks) with proper error handling
-    let stop_result = if let Some(mut manager) = manager_for_cleanup {
-        // Use FORCE FLUSH to immediately process all accumulated audio - eliminates 30s delay!
-        info!("🚀 Using FORCE FLUSH to eliminate pipeline accumulation delays");
+    let (mut stop_result, manager_for_cleanup) = if let Some(mut manager) = manager_for_cleanup {
         let result = manager.stop_streams_and_force_flush().await;
-        // Store manager back for later cleanup
-        let manager_for_cleanup = Some(manager);
-        (result, manager_for_cleanup)
+        (result, Some(manager))
     } else {
         warn!("No recording manager found to stop");
         (RecordingStopOutcome::default(), None)
     };
 
-    let (mut stop_result, manager_for_cleanup) = stop_result;
-
     if let Some(error) = stop_result.capture_warning.take() {
-        let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true,
-            "message": format!("Some queued audio could not be preserved: {error:#}. Saving the available recording.")}));
+        let _ = app.emit("linux-audio-notice", serde_json::json!({
+            "error": true,
+            "message": format!("Some queued audio could not be preserved: {error:#}. Saving the available recording.")
+        }));
     }
     let (shutdown_error, mut transcript_incomplete) = recording_stop_errors(stop_result);
 
-    // Step 2: Signal transcription workers to finish processing ALL queued chunks
-    let _ = app.emit(
-        "recording-shutdown-progress",
-        serde_json::json!({
-            "stage": "processing_transcripts",
-            "message": "Processing remaining transcript chunks...",
-            "progress": 40
-        }),
-    );
+    emit_shutdown_progress(&app, "processing_transcripts", "Processing remaining transcript chunks...", 40);
 
-    // Wait for transcription task with enhanced progress monitoring (NO TIMEOUT - we must process all chunks)
-    let transcription_task = {
-        let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
-        global_task.take()
-    };
-
+    let transcription_task = TRANSCRIPTION_TASK.lock().unwrap().take();
     if let Some(task_handle) = transcription_task {
-        info!("⏳ Waiting for ALL transcription chunks to be processed (no timeout - preserving every chunk)");
-
-        // Enhanced progress monitoring during shutdown
         let progress_app = app.clone();
         let progress_task = tokio::spawn(async move {
-            let last_update = std::time::Instant::now();
-
+            let started = std::time::Instant::now();
             loop {
-                tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
-                // Emit periodic progress updates during shutdown
-                let elapsed = last_update.elapsed().as_secs();
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let elapsed = started.elapsed().as_secs();
                 let _ = progress_app.emit(
                     "recording-shutdown-progress",
                     serde_json::json!({
@@ -889,94 +888,55 @@ async fn run_stop<R: Runtime>(
                 );
             }
         });
-
-        // Wait up to 10 minutes for transcription completion to prevent indefinite hangs
-        let wait_result = tokio::time::timeout(
-            tokio::time::Duration::from_secs(600), // 10 minutes max
-            task_handle,
-        )
-        .await;
+        let wait_result = tokio::time::timeout(std::time::Duration::from_secs(600), task_handle).await;
         if transcription_wait_lost_chunks(wait_result) {
             transcript_incomplete = true;
         }
-
-        // Stop progress monitoring
         progress_task.abort();
-    } else {
-        info!("ℹ️ No transcription task found to wait for");
     }
 
-    // Step 3: Now safely unload Whisper model after ALL chunks are processed
-    let _ = app.emit(
-        "recording-shutdown-progress",
-        serde_json::json!({
-            "stage": "unloading_model",
-            "message": "Unloading speech recognition model...",
-            "progress": 70
-        }),
-    );
+    emit_shutdown_progress(&app, "unloading_model", "Unloading speech recognition model...", 70);
 
-    info!("🧠 All transcript chunks processed. Now safely unloading transcription model...");
-
-    // Determine which provider was used and unload the appropriate model (with timeout)
-    let config = match tokio::time::timeout(
-        tokio::time::Duration::from_secs(30), // 30 seconds max for DB operation
-        crate::api::api::api_get_transcript_config(app.state()),
+    let config = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        crate::api::api::api_get_transcript_config(app.clone().state()),
     )
     .await
-    {
-        Ok(Ok(Some(config))) => Some(config.provider),
-        Ok(Ok(None)) => None,
-        Ok(Err(e)) => {
-            warn!("⚠️ Failed to get transcript config: {:?}", e);
-            None
-        }
-        Err(_) => {
-            warn!("⏱️ Transcript config timeout (30s), continuing shutdown");
-            None
-        }
-    };
+    .ok()
+    .and_then(|r| r.ok())
+    .flatten()
+    .map(|c| c.provider);
 
     match model_to_unload(config.as_deref()) {
-        ModelUnload::Parakeet => unload_shared_engine(BatchEngine::Parakeet).await,
+        ModelUnload::Parakeet => {
+            let engine = crate::parakeet_engine::commands::PARAKEET_ENGINE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(engine) = engine {
+                engine.unload_model().await;
+            }
+        }
         ModelUnload::FunAsr => {
-            info!("Unloading FUN-ASR model...");
-            // The helper owns the ~1.45 GB encoder/decoder/KV cache; leave
-            // Whisper alone or FUN-ASR stays resident until app exit.
-            //
-            // A transcription can hold the sidecar for up to its 120 s
-            // request timeout. Bound the unload so a shutdown that already
-            // timed out waiting for chunks does not block for two more
-            // minutes; the helper exits with the app if it is still busy.
-            match tokio::time::timeout(
+            let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 crate::funasr_engine::commands::funasr_unload_model(),
             )
-            .await
-            {
-                Ok(Ok(true)) => info!("✅ FUN-ASR model unloaded successfully"),
-                Ok(Ok(false)) => info!("ℹ️ No FUN-ASR model was loaded"),
-                Ok(Err(e)) => warn!("⚠️ Failed to unload FUN-ASR model: {}", e),
-                Err(_) => warn!(
-                    "⏱️ FUN-ASR unload timed out; the helper will exit when the app closes"
-                ),
+            .await;
+        }
+        ModelUnload::Whisper => {
+            let engine = crate::whisper_engine::commands::WHISPER_ENGINE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(engine) = engine {
+                engine.unload_model().await;
             }
         }
-        ModelUnload::Whisper => unload_shared_engine(BatchEngine::Whisper).await,
-        ModelUnload::None => {
-            warn!("⚠️ Unrecognized transcription provider; leaving local models loaded");
-        }
+        ModelUnload::None => {}
     }
 
-    // Step 4: Finalize recording state and cleanup resources safely
-    let _ = app.emit(
-        "recording-shutdown-progress",
-        serde_json::json!({
-            "stage": "finalizing",
-            "message": "Finalizing recording and cleaning up resources...",
-            "progress": 90
-        }),
-    );
+    emit_shutdown_progress(&app, "finalizing", "Finalizing recording and cleaning up resources...", 90);
 
     // The wait for transcription ended. Close the transcript, so that a worker
     // that still runs cannot change it or its file during the save.
@@ -997,15 +957,18 @@ async fn run_stop<R: Runtime>(
         );
 
         let save_error = match tokio::time::timeout(
-            tokio::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(300),
             manager.save_recording_only(),
-        ).await {
+        )
+        .await
+        {
             Ok(Ok(())) => None,
             Ok(Err(error)) => Some(format!("{error:#}")),
             Err(_) => Some("Recording save timed out after 5 minutes".to_string()),
-        };
-        let save_error = save_error.map(|error| {
-            let location = meeting_folder.as_ref()
+        }
+        .map(|error| {
+            let location = meeting_folder
+                .as_ref()
                 .map(|folder| format!(" Files kept in: {}.", folder.display()))
                 .unwrap_or_default();
             format!("Recording save failed: {error}.{location} Audio may be incomplete.")
@@ -1021,12 +984,11 @@ async fn run_stop<R: Runtime>(
     };
 
     let transcript_warning = transcript_incomplete.then(|| {
-        let location = meeting_folder.as_ref()
+        let location = meeting_folder
+            .as_ref()
             .map(|folder| format!(" Recording folder: {}.", folder.display()))
             .unwrap_or_default();
-        format!(
-            "The final transcript may be incomplete. If saved audio is available, use Enhance in the meeting to transcribe it again.{location}"
-        )
+        format!("The final transcript may be incomplete. If saved audio is available, use Enhance in the meeting to transcribe it again.{location}")
     });
 
     // Save the meeting before the stop ends, so that no save is pending after it.
@@ -1052,14 +1014,18 @@ async fn run_stop<R: Runtime>(
     };
 
     // Step 5: Complete shutdown
-    let _ = app.emit(
-        "recording-shutdown-progress",
-        serde_json::json!({
-            "stage": if save_error.is_some() { "error" } else if transcript_warning.is_some() { "warning" } else { "complete" },
-            "message": save_error.as_deref().or(transcript_warning.as_deref())
-                .unwrap_or("Recording stopped successfully"),
-            "progress": 100
-        }),
+    let final_stage = if save_error.is_some() {
+        "error"
+    } else if transcript_warning.is_some() {
+        "warning"
+    } else {
+        "complete"
+    };
+    emit_shutdown_progress(
+        &app,
+        final_stage,
+        save_error.as_deref().or(transcript_warning.as_deref()).unwrap_or("Recording stopped successfully"),
+        100,
     );
 
     let exit = ticket.finish(saved);
@@ -1096,128 +1062,119 @@ async fn run_stop<R: Runtime>(
     Ok(StopOutcome::Stopped)
 }
 
-/// Check if recording is active
 pub async fn is_recording() -> bool {
     LIFECYCLE.is_busy()
 }
 
-/// Pause or resume through the active manager, then tell the frontend and the tray.
-fn change_pause_state<R: Runtime>(
-    app: &AppHandle<R>,
-    change: fn(&RecordingManager) -> Result<()>,
-    event: &str,
-    message: &str,
-) -> Result<(), String> {
+fn set_recording_paused<R: Runtime>(app: &AppHandle<R>, pause: bool) -> Result<(), String> {
     if !LIFECYCLE.is_busy() {
         return Err("No recording is currently active".to_string());
     }
-
-    let manager_guard = RECORDING_MANAGER.lock().unwrap();
-    let manager = manager_guard
-        .as_ref()
-        .ok_or_else(|| "No recording manager found".to_string())?;
-    change(manager).map_err(|e| e.to_string())?;
-    app.emit(event, serde_json::json!({ "message": message }))
-        .map_err(|e| e.to_string())?;
+    let guard = RECORDING_MANAGER.lock().unwrap();
+    let manager = guard.as_ref().ok_or_else(|| "No recording manager found".to_string())?;
+    if pause {
+        manager.pause_recording().map_err(|e| e.to_string())?;
+        app.emit("recording-paused", serde_json::json!({ "message": "Recording paused" }))
+            .map_err(|e| e.to_string())?;
+    } else {
+        manager.resume_recording().map_err(|e| e.to_string())?;
+        app.emit("recording-resumed", serde_json::json!({ "message": "Recording resumed" }))
+            .map_err(|e| e.to_string())?;
+    }
     crate::tray::update_tray_menu(app);
     Ok(())
 }
 
 #[tauri::command]
 pub async fn pause_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    change_pause_state(&app, RecordingManager::pause_recording, "recording-paused", "Recording paused")
+    set_recording_paused(&app, true)
 }
 
 #[tauri::command]
 pub async fn resume_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    change_pause_state(&app, RecordingManager::resume_recording, "recording-resumed", "Recording resumed")
+    set_recording_paused(&app, false)
 }
 
-/// Check if recording is currently paused
 #[tauri::command]
 pub async fn is_recording_paused() -> bool {
-    let manager_guard = RECORDING_MANAGER.lock().unwrap();
-    if let Some(manager) = manager_guard.as_ref() {
-        manager.is_paused()
-    } else {
-        false
-    }
+    RECORDING_MANAGER.lock().unwrap().as_ref().is_some_and(RecordingManager::is_paused)
 }
 
-/// Get detailed recording state
 #[tauri::command]
 pub async fn get_recording_state() -> serde_json::Value {
     // This stays set while a stopped recording is saved.
     let meeting_id = LIFECYCLE.meeting_id();
     let is_recording = meeting_id.is_some();
-    let manager_guard = RECORDING_MANAGER.lock().unwrap();
-
-    if let Some(manager) = manager_guard.as_ref() {
-        serde_json::json!({
+    let guard = RECORDING_MANAGER.lock().unwrap();
+    match guard.as_ref() {
+        Some(manager) => serde_json::json!({
             "is_recording": is_recording,
             "meeting_id": meeting_id,
             "is_paused": manager.is_paused(),
             "is_active": manager.is_active(),
             "recording_duration": manager.get_recording_duration(),
             "active_duration": manager.get_active_recording_duration()
-        })
-    } else {
-        serde_json::json!({
+        }),
+        None => serde_json::json!({
             "is_recording": is_recording,
             "meeting_id": meeting_id,
             "is_paused": false,
             "is_active": false,
             "recording_duration": null,
             "active_duration": null
-        })
+        }),
     }
 }
 
-/// Folder of the recording held by `manager`, if any.
-fn meeting_folder_of(manager: &Mutex<Option<RecordingManager>>) -> Option<String> {
-    let manager_guard = manager.lock().unwrap();
-    manager_guard
-        .as_ref()
-        .and_then(|manager| manager.get_meeting_folder())
-        .map(|path| path.to_string_lossy().to_string())
+#[tauri::command]
+pub async fn get_meeting_folder_path() -> Result<Option<String>, String> {
+    Ok(meeting_folder_of(&RECORDING_MANAGER))
 }
 
-/// Payload of `recording-started`. It carries the folder so the frontend can
-/// save it with the crash-recovery record from the start.
-fn recording_started_payload(manager: &Mutex<Option<RecordingManager>>) -> serde_json::Value {
+fn meeting_folder_of(manager: &Mutex<Option<RecordingManager>>) -> Option<String> {
+    manager
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get_meeting_folder())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+fn recording_started_payload(
+    manager: &Mutex<Option<RecordingManager>>,
+    message: &str,
+    devices: [String; 2],
+) -> serde_json::Value {
     let meeting_id = manager
         .lock()
         .unwrap()
         .as_ref()
         .map(|manager| manager.get_state().meeting_id().to_string());
-    serde_json::json!({ "meeting_id": meeting_id, "folder_path": meeting_folder_of(manager) })
+    serde_json::json!({
+        "message": message,
+        "meeting_id": meeting_id,
+        "devices": devices,
+        "workers": 3,
+        "folder_path": meeting_folder_of(manager)
+    })
 }
 
-/// Get accumulated transcript segments from current recording session
-/// Used for syncing frontend state after page reload during active recording
 #[tauri::command]
-pub async fn get_transcript_history(
-) -> Result<Vec<crate::audio::recording_saver::TranscriptSegment>, String> {
-    let manager_guard = RECORDING_MANAGER.lock().unwrap();
-
-    if let Some(manager) = manager_guard.as_ref() {
-        Ok(manager.transcript().segments())
-    } else {
-        Ok(Vec::new()) // No recording active, return empty
-    }
+pub async fn get_transcript_history() -> Result<Vec<crate::audio::recording_saver::TranscriptSegment>, String> {
+    Ok(RECORDING_MANAGER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or_else(Vec::new, |manager| manager.transcript().segments()))
 }
 
-/// Get meeting name from current recording session
-/// Used for syncing frontend state after page reload during active recording
 #[tauri::command]
 pub async fn get_recording_meeting_name() -> Result<Option<String>, String> {
-    let manager_guard = RECORDING_MANAGER.lock().unwrap();
-
-    if let Some(manager) = manager_guard.as_ref() {
-        Ok(manager.get_meeting_name())
-    } else {
-        Ok(None)
-    }
+    Ok(RECORDING_MANAGER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(RecordingManager::get_meeting_name))
 }
 
 // ============================================================================
@@ -1227,78 +1184,51 @@ pub async fn get_recording_meeting_name() -> Result<Option<String>, String> {
 // Guard against concurrent mic hot-swap tasks. Only used by the disconnect
 // fallback path (trigger_mic_fallback_to_default) — the "chase the new
 // default" auto-swap has been removed.
-static MIC_SWAP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static MIC_SWAP_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // Bounded retry budget for the disconnect fallback (P1 #2). Counts COMPLETED
 // failed attempts; MIC_SWAP_IN_PROGRESS still prevents overlapping swaps.
 static MIC_FALLBACK_FAILED_ATTEMPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const MAX_MIC_FALLBACK_ATTEMPTS: u32 = 3;
 
-/// Count one failed microphone recovery and announce when the budget is used up. Pass
-/// the error to report it too; the swap task has already reported its own.
-fn report_mic_fallback_failure<R: Runtime>(
-    app: &AppHandle<R>,
-    device_name: &str,
-    error: Option<String>,
-) {
-    let device_label = super::devices::device_label(device_name);
-    if let Some(error) = error {
-        let _ = app.emit("mic-swap-failed", serde_json::json!({
-            "error": error,
-            "device_name": device_name,
-            "device_label": device_label,
-        }));
-    }
-    if MIC_FALLBACK_FAILED_ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1 == MAX_MIC_FALLBACK_ATTEMPTS {
-        let _ = app.emit("mic-recovery-exhausted", serde_json::json!({
-            "device_name": device_name,
-            "device_label": device_label,
-        }));
-    }
-}
-
-/// Perform mic hot-swap using phased locking — never holds RECORDING_MANAGER during I/O
-/// except the brief mic-stream stop in Phase 1.
-/// If CPAL hangs during stream creation, only this task blocks; stop flow stays unblocked.
 async fn perform_mic_hot_swap_task<R: Runtime>(
     new_device_name: String,
     expected_device_name: &str,
     session: &Arc<super::RecordingState>,
     app: AppHandle<R>,
 ) -> Result<bool, String> {
-    info!("[HOT_SWAP] Starting mic hot-swap to '{}'", new_device_name);
-
-    let mut result = do_mic_swap(&new_device_name, expected_device_name, session).await;
-    if let Err(e) = &result {
-        if !session_live(session) {
-            return result;
+    info!("[HOT_SWAP] Starting mic hot-swap to '{new_device_name}'");
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            if !session_live(session) {
+                return Err(last_err);
+            }
+            warn!("[HOT_SWAP] First attempt failed: {last_err} — retrying in 500ms");
+            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
         }
-        warn!("[HOT_SWAP] First attempt failed: {} — retrying in 500ms", e);
-        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-        result = do_mic_swap(&new_device_name, expected_device_name, session).await;
-    }
-
-    match &result {
-        Ok(false) => {}
-        Ok(true) => {
-            info!("[HOT_SWAP] Mic switched to '{}'", new_device_name);
-            let _ = app.emit("mic-device-switched", serde_json::json!({
-                "device_name": new_device_name,
-                "device_label": super::devices::device_label(&new_device_name),
-            }));
-        }
-        Err(e) => {
-            error!("[HOT_SWAP] Mic swap failed after retry: {}", e);
-            if session_live(session) {
-                let _ = app.emit("mic-swap-failed", serde_json::json!({
-                    "error": e,
+        match do_mic_swap(&new_device_name, expected_device_name, session).await {
+            Ok(false) => return Ok(false),
+            Ok(true) => {
+                info!("[HOT_SWAP] Mic switched to '{new_device_name}'");
+                let _ = app.emit("mic-device-switched", serde_json::json!({
                     "device_name": new_device_name,
                     "device_label": super::devices::device_label(&new_device_name),
                 }));
+                return Ok(true);
             }
+            Err(e) => last_err = e,
         }
     }
-    result
+    error!("[HOT_SWAP] Mic swap failed after retry: {last_err}");
+    if session_live(session) {
+        let _ = app.emit("mic-swap-failed", serde_json::json!({
+            "error": last_err,
+            "device_name": new_device_name,
+            "device_label": super::devices::device_label(&new_device_name),
+        }));
+    }
+    Err(last_err)
 }
 
 /// Phased mic swap — lock is never held during async I/O.
@@ -1407,10 +1337,11 @@ async fn do_mic_swap(device_name: &str, expected_device_name: &str, session: &Ar
 
 /// Background processor for device monitor events during a recording session.
 ///
-/// The ONLY mid-recording switch that is allowed is the fallback from a dead
-/// device to the system default, triggered by the device monitor's
-/// DeviceDisconnected event. The fallback is sticky: recording does not go back
-/// when the old device returns.
+/// The ONLY mid-recording mic switch that is allowed is the fallback from a
+/// dead device to the system default, triggered by the device monitor's
+/// DeviceDisconnected event. Any other device event is explicitly ignored —
+/// recording stays on whatever device was picked at start time until the
+/// meeting ends.
 ///
 /// Rationale: auto-swapping to a freshly-connected BT device during recording
 /// triggers a reliable hang inside cpal's stream creation on macOS. Locking
@@ -1844,43 +1775,53 @@ async fn repair_linux_stream<R: Runtime>(
     }
 }
 
-/// Disconnect fallback: swap the active mic to the system default input
-/// device. Triggered from the background device event processor after the
-/// device monitor's polling threshold (3 × 2s) fires `DeviceDisconnected`
-/// for the active microphone.
-///
-/// `disconnected_name` is the device that just died. We keep it to detect
-/// the edge case where macOS hasn't yet updated the system default input
-/// away from the dead device — we wait and retry in that case rather than
-/// swapping back to the same broken device.
-///
-/// This function takes the MIC_SWAP_IN_PROGRESS guard itself; the caller
-/// must NOT already hold it. If a swap is somehow already running this
-/// returns immediately.
+fn record_mic_fallback_failure<R: Runtime>(
+    app: &AppHandle<R>,
+    disconnected_name: &str,
+    swap_failed_error: Option<String>,
+) {
+    let label = super::devices::device_label(disconnected_name);
+    if let Some(error) = swap_failed_error {
+        let _ = app.emit("mic-swap-failed", serde_json::json!({
+            "error": error,
+            "device_name": disconnected_name,
+            "device_label": label,
+        }));
+    }
+    let n = MIC_FALLBACK_FAILED_ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1;
+    if n == MAX_MIC_FALLBACK_ATTEMPTS {
+        let _ = app.emit("mic-recovery-exhausted", serde_json::json!({
+            "device_name": disconnected_name,
+            "device_label": label,
+        }));
+    }
+}
+
+async fn query_default_input_device() -> Result<super::AudioDevice> {
+    #[cfg(target_os = "linux")]
+    { linux_default_device(true).await }
+    #[cfg(not(target_os = "linux"))]
+    { default_input_device() }
+}
+
 async fn trigger_mic_fallback_to_default<R: Runtime>(
     app: AppHandle<R>,
     disconnected_name: String,
     session: Arc<super::RecordingState>,
 ) {
     if !session_live(&session) {
-        info!(
-            "[MIC_FALLBACK] Not recording — skipping fallback for '{}'",
-            disconnected_name
-        );
         return;
     }
 
     #[cfg(target_os = "linux")]
-    if session.get_microphone_device().as_ref().map(|d| d.name.as_str()) != Some(disconnected_name.as_str()) {
-        return;
-    }
-    #[cfg(target_os = "linux")]
     {
+        if session.get_microphone_device().as_ref().map(|d| d.name.as_str()) != Some(disconnected_name.as_str()) {
+            return;
+        }
         let working = {
             let guard = RECORDING_MANAGER.lock().unwrap();
             guard.as_ref().is_some_and(|m| Arc::ptr_eq(m.get_state(), &session) && m.has_working_stream(true))
         };
-        // Preserve the legacy CPAL inventory check on Linux.
         if working {
             match linux_device_query(super::capture::list_pulse_sources).await {
                 Ok(sources) if sources.iter().any(|s| s.source_name == disconnected_name) => return,
@@ -1894,159 +1835,94 @@ async fn trigger_mic_fallback_to_default<R: Runtime>(
     }
 
     if MIC_FALLBACK_FAILED_ATTEMPTS.load(Ordering::SeqCst) >= MAX_MIC_FALLBACK_ATTEMPTS {
-        warn!(
-            "[MIC_FALLBACK] {} failed attempts reached — giving up on '{}' (terminal event already announced)",
-            MAX_MIC_FALLBACK_ATTEMPTS, disconnected_name
-        );
         return;
     }
-
-    let Some(_guard) = FlagGuard::try_acquire(&MIC_SWAP_IN_PROGRESS) else {
-        info!(
-            "[MIC_FALLBACK] Swap already in progress — skipping fallback for '{}'",
-            disconnected_name
-        );
-        return;
-    };
-
-    info!(
-        "[MIC_FALLBACK] Starting fallback from disconnected device '{}'",
-        disconnected_name
-    );
-
-    // Let macOS finish swapping the system default input away from the dead
-    // device. 150ms is enough in practice for the built-in mic to become the
-    // default when an explicitly-selected BT device disconnects.
-    tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
-
-    // A Stop-A/Start-B during the sleep swapped our session out. Bail silently —
-    // emitting or spending the recovery budget here would fire against B with
-    // A's device. Covers the default_input_device() error branch below.
-    if !session_live(&session) {
-        info!("[MIC_FALLBACK] Session no longer live after wait — aborting fallback for '{}'", disconnected_name);
-        return;
-    }
-
-    // Query the current system default input. If it still reports the
-    // disconnected device, back off once more and re-query — this handles
-    // the edge case where the OS hasn't propagated the change yet.
-    #[cfg(target_os = "linux")]
-    let fallback = linux_default_device(true).await;
-    #[cfg(not(target_os = "linux"))]
-    let fallback = default_input_device();
-    #[cfg(target_os = "linux")]
-    if !session_live(&session) { return; }
-    let fallback_name = match fallback {
-        Ok(dev) => dev.name,
-        Err(e) => {
-            error!("[MIC_FALLBACK] Failed to query default input device: {}", e);
-            report_mic_fallback_failure(&app, &disconnected_name, Some(format!("Failed to query default input: {}", e)));
-            return;
-        }
-    };
-
-    let fallback_name = if fallback_name == disconnected_name {
-        warn!(
-            "[MIC_FALLBACK] Default input still reports disconnected device '{}' — retrying after 300ms",
-            disconnected_name
-        );
-        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
-        if !session_live(&session) {
-            info!("[MIC_FALLBACK] Session no longer live after retry wait — aborting fallback for '{}'", disconnected_name);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        let fallback = linux_default_device(true).await;
-        #[cfg(not(target_os = "linux"))]
-        let fallback = default_input_device();
-        #[cfg(target_os = "linux")]
-        if !session_live(&session) { return; }
-        match fallback {
-            Ok(dev) if dev.name != disconnected_name => dev.name,
-            Ok(dev) => {
-                error!(
-                    "[MIC_FALLBACK] Default input still '{}' after retry — aborting fallback",
-                    dev.name
-                );
-                report_mic_fallback_failure(&app, &disconnected_name, Some("System default input still reports disconnected device after retry".to_string()));
-                return;
-            }
-            Err(e) => {
-                error!("[MIC_FALLBACK] Failed to re-query default input device: {}", e);
-                report_mic_fallback_failure(&app, &disconnected_name, Some(format!("Failed to re-query default input: {}", e)));
-                return;
-            }
-        }
-    } else {
-        fallback_name
-    };
-
-    info!(
-        "[MIC_FALLBACK] Falling back '{}' → '{}'",
-        disconnected_name, fallback_name
-    );
-
-    // macOS Core Audio pre-wake for the hot-swap path — before we call the
-    // rebuild path (which internally calls `AudioDeviceStart` on the new
-    // mic), play 150ms of digital silence through the current system
-    // output device to force the Core Audio hardware unit out of its idle
-    // power state. Without this, `AudioDeviceStart` can return `noErr` but
-    // the IO proc will not fire for 10-30 seconds until some other audio
-    // nudges the hardware awake — the "backend idle until you play YouTube"
-    // symptom from earlier testing.
-    //
-    // `wake_audio_connection_for_swap` has a built-in fallback: if the
-    // current system device name doesn't enumerate (e.g. the BT output just
-    // disappeared), it plays through `default_output_device()` instead,
-    // which on macOS will now be the built-in speakers — exactly the
-    // hardware unit we want to wake for the fallback mic.
-    //
-    // Non-fatal: on error we log and proceed to the swap anyway. A failed
-    // wake is strictly better than no wake.
-    #[cfg(target_os = "macos")]
+    if MIC_SWAP_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
     {
-        // Read from the captured session directly (no manager lock) — this
-        // stays correct even if the global manager has since been swapped by
-        // a Stop/Start of a different session.
-        let sys_device_name = session.get_system_device().map(|d| d.name.clone());
-        if let Some(name) = sys_device_name {
-            match super::recording_manager::wake_audio_connection_for_swap(&name).await {
-                Ok(()) => info!("[MIC_FALLBACK] Pre-swap audio wake completed"),
-                Err(e) => warn!(
-                    "[MIC_FALLBACK] Pre-swap audio wake failed: {} — proceeding anyway",
-                    e
-                ),
-            }
-        } else {
-            log::debug!("[MIC_FALLBACK] No system device recorded — skipping pre-swap wake");
-        }
-    }
-
-    // Stop may have started during the sleeps above — bail before touching
-    // the (possibly already taken) manager.
-    if !session_live(&session) {
-        info!("[MIC_FALLBACK] Recording stopping — aborting fallback for '{}'", disconnected_name);
         return;
     }
 
-    // perform_mic_hot_swap_task performs its own retry-once logic on failure
-    // and emits the mic-device-switched / mic-swap-failed events, so we can
-    // just delegate here. It does NOT touch MIC_SWAP_IN_PROGRESS internally.
-    match perform_mic_hot_swap_task(fallback_name.clone(), &disconnected_name, &session, app.clone()).await {
-        Ok(false) => {},
-        Ok(true) => {
-            info!(
-                "[MIC_FALLBACK] Fallback complete: now recording via '{}'",
-                fallback_name
-            );
-            MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst);
+    struct SwapGuard;
+    impl Drop for SwapGuard {
+        fn drop(&mut self) {
+            MIC_SWAP_IN_PROGRESS.store(false, Ordering::SeqCst);
         }
-        Err(e) => {
-            error!("[MIC_FALLBACK] Fallback swap failed: {}", e);
+    }
+    let _guard = SwapGuard;
+
+    info!("[MIC_FALLBACK] Starting fallback from disconnected device '{disconnected_name}'");
+    tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+    if !session_live(&session) {
+        return;
+    }
+
+    let first = query_default_input_device().await;
+    if !session_live(&session) {
+        return;
+    }
+    let fallback_name = match first {
+        Ok(dev) if dev.name != disconnected_name => dev.name,
+        Ok(_) => {
+            warn!("[MIC_FALLBACK] Default input still reports '{disconnected_name}' — retrying after 300ms");
+            tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
             if !session_live(&session) {
                 return;
             }
-            report_mic_fallback_failure(&app, &disconnected_name, None);
+            let second = query_default_input_device().await;
+            if !session_live(&session) {
+                return;
+            }
+            match second {
+                Ok(dev) if dev.name != disconnected_name => dev.name,
+                Ok(dev) => {
+                    error!("[MIC_FALLBACK] Default input still '{}' after retry — aborting", dev.name);
+                    record_mic_fallback_failure(
+                        &app,
+                        &disconnected_name,
+                        Some("System default input still reports disconnected device after retry".to_string()),
+                    );
+                    return;
+                }
+                Err(e) => {
+                    error!("[MIC_FALLBACK] Failed to re-query default input device: {e}");
+                    record_mic_fallback_failure(&app, &disconnected_name, Some(format!("Failed to re-query default input: {e}")));
+                    return;
+                }
+            }
+        }
+        Err(e) => {
+            error!("[MIC_FALLBACK] Failed to query default input device: {e}");
+            record_mic_fallback_failure(&app, &disconnected_name, Some(format!("Failed to query default input: {e}")));
+            return;
+        }
+    };
+
+    info!("[MIC_FALLBACK] Falling back '{disconnected_name}' → '{fallback_name}'");
+
+    #[cfg(target_os = "macos")]
+    if let Some(name) = session.get_system_device().map(|d| d.name.clone()) {
+        if let Err(e) = super::recording_manager::wake_audio_connection_for_swap(&name).await {
+            warn!("[MIC_FALLBACK] Pre-swap audio wake failed: {e} — proceeding anyway");
+        }
+    }
+
+    if !session_live(&session) {
+        return;
+    }
+
+    match perform_mic_hot_swap_task(fallback_name.clone(), &disconnected_name, &session, app.clone()).await {
+        Ok(false) => {}
+        Ok(true) => {
+            info!("[MIC_FALLBACK] Fallback complete: now recording via '{fallback_name}'");
+            MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst);
+        }
+        Err(e) => {
+            error!("[MIC_FALLBACK] Fallback swap failed: {e}");
+            if session_live(&session) {
+                record_mic_fallback_failure(&app, &disconnected_name, None);
+            }
         }
     }
 }
@@ -2078,6 +1954,10 @@ mod recording_started_tests {
     use super::{recording_started_payload, RecordingManager};
     use std::sync::Mutex;
 
+    fn devices() -> [String; 2] {
+        ["Microphone".to_string(), "System audio".to_string()]
+    }
+
     #[test]
     fn start_event_carries_the_started_recording_folder_and_meeting_id() {
         let base = tempfile::tempdir().unwrap();
@@ -2089,14 +1969,15 @@ mod recording_started_tests {
         assert!(folder.starts_with(base.path()));
         let meeting_id = started.get_state().meeting_id().to_string();
 
-        let payload = recording_started_payload(&Mutex::new(Some(started)));
+        let payload = recording_started_payload(&Mutex::new(Some(started)), "Started", devices());
         assert_eq!(payload["folder_path"], folder.to_string_lossy().as_ref());
         assert_eq!(payload["meeting_id"], meeting_id);
+        assert_eq!(payload["devices"], serde_json::json!(["Microphone", "System audio"]));
     }
 
     #[test]
     fn start_event_has_no_folder_without_a_recording() {
-        let payload = recording_started_payload(&Mutex::new(None));
+        let payload = recording_started_payload(&Mutex::new(None), "Started", devices());
         assert!(payload["folder_path"].is_null());
     }
 }
@@ -2181,6 +2062,13 @@ mod stopping_tests {
         }).await.unwrap_err();
         assert!(error.contains("Event send failed"));
         assert!(error.contains("Recording save failed"));
+    }
+
+    #[tokio::test]
+    async fn successful_worker_init_does_not_request_shutdown() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        sender.send(Ok(())).unwrap();
+        assert_eq!(wait_for_transcription_init(receiver).await, Ok(()));
     }
 
     #[tokio::test]

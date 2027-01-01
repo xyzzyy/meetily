@@ -22,11 +22,11 @@ export function PermissionWarning({
 
   const isMacOS = navigator.userAgent.includes('Mac');
 
-  const openSystemSettings = async (preferencePane: 'Privacy_Microphone' | 'Privacy_ScreenCapture') => {
+  const openSettings = async (preferencePane: 'Privacy_Microphone' | 'Privacy_ScreenCapture') => {
     try {
       await invoke('open_system_settings', { preferencePane });
     } catch (error) {
-      console.error(`Failed to open ${preferencePane} settings:`, error);
+      console.error('Failed to open system settings:', error);
     }
   };
 
@@ -41,10 +41,11 @@ export function PermissionWarning({
             {!hasMicrophone && !hasSystemAudio ? 'Permissions Required' : !hasMicrophone ? 'Microphone Permission Required' : 'System Audio Permission Required'}
           </div>
         </AlertTitle>
+        {/* Action Buttons */}
         <div className="mt-4 flex flex-wrap gap-2">
           {isMacOS && !hasMicrophone && (
             <button
-              onClick={() => openSystemSettings('Privacy_Microphone')}
+              onClick={() => openSettings('Privacy_Microphone')}
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-amber-600 hover:bg-amber-700 rounded-md transition-colors"
             >
               <Mic className="h-4 w-4" />
@@ -53,7 +54,7 @@ export function PermissionWarning({
           )}
           {isMacOS && !hasSystemAudio && (
             <button
-              onClick={() => openSystemSettings('Privacy_ScreenCapture')}
+              onClick={() => openSettings('Privacy_ScreenCapture')}
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md transition-colors"
             >
               <Speaker className="h-4 w-4" />
@@ -70,6 +71,7 @@ export function PermissionWarning({
           </button>
         </div>
         <AlertDescription className="text-amber-800 dark:text-amber-200 mt-2">
+          {/* Microphone Warning */}
           {!hasMicrophone && (
             <>
               <p className="mb-3">
@@ -85,7 +87,7 @@ export function PermissionWarning({
               </div>
             </>
           )}
-
+          {/* System Audio Warning */}
           {!hasSystemAudio && (
             <>
               <p className="mb-3">

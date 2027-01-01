@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -87,10 +87,7 @@ pub async fn generate_with_builtin(
         )
         .await?;
 
-    let response: Response =
-        serde_json::from_str(&response_json).context("Failed to parse sidecar response")?;
-
-    match response {
+    match parse_response(&response_json)? {
         Response::Response { text, error } => {
             if let Some(err_msg) = error {
                 Err(anyhow!("Generation failed: {}", err_msg))
@@ -101,6 +98,14 @@ pub async fn generate_with_builtin(
         }
         Response::Error { message } => Err(anyhow!("Sidecar error: {}", message)),
     }
+}
+
+/// The error is stored with the meeting. It must not quote the response, which can
+/// hold meeting content, and `serde_json` error messages quote their input.
+fn parse_response(response_json: &str) -> Result<Response> {
+    serde_json::from_str(response_json).map_err(|e| {
+        anyhow!("Failed to parse the helper response (line {}, column {})", e.line(), e.column())
+    })
 }
 
 /// Shutdown the global sidecar (graceful cleanup)
@@ -182,6 +187,17 @@ mod tests {
         assert!(json.contains("\"repeat_penalty\":1.05"));
         assert!(json.contains("\"penalty_last_n\":256"));
         assert!(json.contains("\"stop_tokens\":[\"<end_of_turn>\"]"));
+    }
+
+    #[test]
+    fn response_parse_error_does_not_quote_the_response() {
+        for json in [
+            r#""SYNTHETIC-SECRET""#,
+            r#"{"type":"SYNTHETIC-SECRET"}"#,
+        ] {
+            let error = parse_response(json).unwrap_err();
+            assert!(!format!("{error:#}").contains("SYNTHETIC-SECRET"));
+        }
     }
 
     #[test]

@@ -1,19 +1,10 @@
 'use client';
 
-import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { invoke } from '@tauri-apps/api/core';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import type { SummaryProcessResponse } from '@/types';
-
-
-
-interface SidebarItem {
-  id: string;
-  title: string;
-  type: 'folder' | 'file';
-  children?: SidebarItem[];
-}
 
 export interface CurrentMeeting {
   id: string;
@@ -37,7 +28,6 @@ interface SummaryPoll {
 interface SidebarContextType {
   currentMeeting: CurrentMeeting | null;
   setCurrentMeeting: (meeting: CurrentMeeting | null) => void;
-  sidebarItems: SidebarItem[];
   isCollapsed: boolean;
   doodlePath: string | null;
   doodleDate: string | null;
@@ -83,12 +73,11 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   const [doodleDate, setDoodleDate] = useState<string | null>(null);
   const [meetings, setMeetings] = useState<CurrentMeeting[]>([]);
   const [isMeetingActive, setIsMeetingActive] = useState(false);
-  const [searchResults, setSearchResults] = useState<TranscriptSearchResult[]>([]);
+  const [searchResults, setSearchResults] = useState<any[]>([]);
   const [isSearching, setIsSearching] = useState(false);
-  const [serverAddress, setServerAddress] = useState('');
-  const [transcriptServerAddress, setTranscriptServerAddress] = useState('');
+  const [serverAddress, setServerAddress] = useState('http://localhost:5167');
+  const [transcriptServerAddress, setTranscriptServerAddress] = useState('http://127.0.0.1:8178/stream');
   const summaryPollsRef = React.useRef(new Map<string, SummaryPoll>());
-  const searchRequestIdRef = React.useRef(0);
 
   // Use recording state from RecordingStateContext (single source of truth)
   const { isRecording } = useRecordingState();
@@ -109,44 +98,40 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
+  // Extract fetchMeetings as a reusable function
   const fetchMeetings = React.useCallback(async () => {
-    try {
-      const meetingsList = await invoke('api_get_meetings') as CurrentMeeting[];
-      setMeetings(meetingsList);
-    } catch (error) {
-      console.error('Error fetching meetings:', error);
+    if (serverAddress) {
+      try {
+        const meetings = await invoke('api_get_meetings') as Array<{ id: string, title: string }>;
+        const transformedMeetings = meetings.map((meeting: any) => ({
+          id: meeting.id,
+          title: meeting.title
+        }));
+        setMeetings(transformedMeetings);
+      } catch (error) {
+        console.error('Error fetching meetings:', error);
+        setMeetings([]);
+      }
     }
-  }, []);
+  }, [serverAddress]);
 
   useEffect(() => {
     fetchMeetings();
   }, [fetchMeetings]);
 
-  useEffect(() => {
-    setServerAddress('http://localhost:5167');
-    setTranscriptServerAddress('http://127.0.0.1:8178/stream');
+  const toggleCollapse = useCallback(() => {
+    setIsCollapsed(prev => !prev);
   }, []);
 
-  const sidebarItems = useMemo<SidebarItem[]>(() => [
-    {
-      id: 'meetings',
-      title: 'Meeting Notes',
-      type: 'folder' as const,
-      children: meetings.map(meeting => ({ id: meeting.id, title: meeting.title, type: 'file' as const })),
-    },
-  ], [meetings]);
-
-  const toggleCollapse = () => {
-    setIsCollapsed(!isCollapsed);
-  };
-
+  // Update current meeting when on home page
   useEffect(() => {
     if (pathname === '/') {
       setCurrentMeeting({ id: 'intro-call', title: '+ New Call' });
     }
   }, [pathname]);
 
-  const handleRecordingToggle = () => {
+  // Function to handle recording toggle from sidebar
+  const handleRecordingToggle = useCallback(() => {
     if (!isRecording) {
       if (pathname === '/') {
         window.dispatchEvent(new CustomEvent('start-recording-from-sidebar'));
@@ -155,32 +140,24 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
         router.push('/');
       }
     }
-    // The actual recording start/stop is handled in the Home component
-  };
+  }, [isRecording, pathname, router]);
 
-  const searchTranscripts = React.useCallback(async (query: string) => {
-    const requestId = ++searchRequestIdRef.current;
+  // Function to search through meeting transcripts
+  const searchTranscripts = useCallback(async (query: string) => {
     if (!query.trim()) {
       setSearchResults([]);
-      setIsSearching(false);
       return;
     }
 
     try {
       setIsSearching(true);
       const results = await invoke('api_search_transcripts', { query }) as TranscriptSearchResult[];
-      if (requestId === searchRequestIdRef.current) {
-        setSearchResults(results);
-      }
+      setSearchResults(results);
     } catch (error) {
       console.error('Error searching transcripts:', error);
-      if (requestId === searchRequestIdRef.current) {
-        setSearchResults([]);
-      }
+      setSearchResults([]);
     } finally {
-      if (requestId === searchRequestIdRef.current) {
-        setIsSearching(false);
-      }
+      setIsSearching(false);
     }
   }, []);
 
@@ -218,7 +195,7 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
             start: processId,
             end: null,
             data: null,
-            error: 'Summary generation timed out after 16 minutes. It may still be finishing in the background; reopen the meeting later or try again.',
+            error: 'Summary generation timed out after 15 minutes. Please try again or check your model configuration.',
           });
           if (summaryPollsRef.current.get(meetingId) === entry) {
             stopSummaryPolling(meetingId, processId);
@@ -283,32 +260,49 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 
 
 
-  return (
-    <SidebarContext.Provider value={{
-      currentMeeting,
-      setCurrentMeeting,
-      sidebarItems,
-      isCollapsed,
-      doodlePath,
-      doodleDate,
-      toggleCollapse,
-      meetings,
-      setMeetings,
-      isMeetingActive,
-      setIsMeetingActive,
-      handleRecordingToggle,
-      searchTranscripts,
-      searchResults,
-      isSearching,
-      setServerAddress,
-      serverAddress,
-      transcriptServerAddress,
-      setTranscriptServerAddress,
-      startSummaryPolling,
-      stopSummaryPolling,
-      refetchMeetings: fetchMeetings,
+  const contextValue = useMemo<SidebarContextType>(() => ({
+    currentMeeting,
+    setCurrentMeeting,
+    isCollapsed,
+    doodlePath,
+    doodleDate,
+    toggleCollapse,
+    meetings,
+    setMeetings,
+    isMeetingActive,
+    setIsMeetingActive,
+    handleRecordingToggle,
+    searchTranscripts,
+    searchResults,
+    isSearching,
+    setServerAddress,
+    serverAddress,
+    transcriptServerAddress,
+    setTranscriptServerAddress,
+    startSummaryPolling,
+    stopSummaryPolling,
+    refetchMeetings: fetchMeetings,
+  }), [
+    currentMeeting,
+    isCollapsed,
+    doodlePath,
+    doodleDate,
+    toggleCollapse,
+    meetings,
+    isMeetingActive,
+    handleRecordingToggle,
+    searchTranscripts,
+    searchResults,
+    isSearching,
+    serverAddress,
+    transcriptServerAddress,
+    startSummaryPolling,
+    stopSummaryPolling,
+    fetchMeetings,
+  ]);
 
-    }}>
+  return (
+    <SidebarContext.Provider value={contextValue}>
       {children}
     </SidebarContext.Provider>
   );

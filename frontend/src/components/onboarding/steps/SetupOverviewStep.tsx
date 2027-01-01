@@ -1,9 +1,8 @@
-import React from 'react';
+import { useIsMac } from '@/hooks/usePlatform';
 import { Info } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { OnboardingContainer } from '../OnboardingContainer';
 import { useOnboarding } from '@/contexts/OnboardingContext';
-import { usePlatform } from '@/hooks/usePlatform';
 import {
   Tooltip,
   TooltipContent,
@@ -13,7 +12,7 @@ import {
 
 export function SetupOverviewStep() {
   const { goNext } = useOnboarding();
-  const isMac = usePlatform() === 'macos';
+  const isMac = useIsMac();
 
   const steps = [
     {
@@ -36,36 +35,44 @@ export function SetupOverviewStep() {
       totalSteps={isMac ? 4 : 3}
     >
       <div className="flex flex-col items-center space-y-10">
+        {/* Steps Card */}
         <div className="w-full max-w-md bg-white dark:bg-ink-900 rounded-lg border border-gray-200 dark:border-ink-800 p-4">
           <div className="space-y-4">
-            {steps.map((step) => (
-              <div key={step.number} className="flex items-start gap-4 p-1">
-                <div className="flex-1 ml-1">
-                  <h3 className="font-medium text-gray-900 dark:text-ink-100 flex items-center gap-2">
-                    Step {step.number} :  {step.title}
+            {steps.map((step) => {
+              return (
+                <div
+                  key={step.number}
+                  className={`flex items-start gap-4 p-1`}
+                >
+                  <div className="flex-1 ml-1">
+                    <h3 className="font-medium text-gray-900 dark:text-ink-100 flex items-center gap-2">
+                        Step {step.number} :  {step.title}
 
-                    {step.type === "summarization" && (
-                      <TooltipProvider>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <button className="text-gray-400 hover:text-gray-600 dark:hover:text-ink-300">
-                              <Info className="w-4 h-4" />
-                            </button>
-                          </TooltipTrigger>
-                          <TooltipContent className="max-w-xs text-sm">
-                            You can also select external AI providers like OpenAI, Claude, or
-                            Ollama for summary generation in settings.
-                          </TooltipContent>
-                        </Tooltip>
-                      </TooltipProvider>
-                    )}
-                  </h3>
+                        {step.type === "summarization" && (
+                            <TooltipProvider>
+                            <Tooltip>
+                                <TooltipTrigger asChild>
+                                <button className="text-gray-400 hover:text-gray-600 dark:hover:text-ink-300">
+                                    <Info className="w-4 h-4" />
+                                </button>
+                                </TooltipTrigger>
+                                <TooltipContent className="max-w-xs text-sm">
+                                You can also select external AI providers like OpenAI, Claude, or
+                                Ollama for summary generation in settings.
+                                </TooltipContent>
+                            </Tooltip>
+                            </TooltipProvider>
+                        )}
+                        </h3>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
 
+
+        {/* CTA Section */}
         <div className="w-full max-w-xs space-y-4">
           <Button
             onClick={goNext}
@@ -75,7 +82,7 @@ export function SetupOverviewStep() {
           </Button>
           <div className="text-center">
             <a
-              href="https://github.com/xyzzyy/meetily"
+              href="https://github.com/Zackriya-Solutions/meeting-minutes"
               target="_blank"
               rel="noopener noreferrer"
               className="text-xs text-gray-600 dark:text-ink-300 hover:underline"

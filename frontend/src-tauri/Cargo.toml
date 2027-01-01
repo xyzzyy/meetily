@@ -15,26 +15,47 @@ name = "app_lib"
 crate-type = ["rlib"]
 
 
-# Hardware acceleration features for whisper-rs.
-# See docs/GPU_ACCELERATION.md and docs/BUILDING.md for platform options.
-# Defaults are CPU-only on Windows/Linux and Metal + CoreML on macOS.
+# Hardware acceleration features for whisper-rs
+# Cross-platform GPU acceleration with smart defaults
+#
+# BUILD INSTRUCTIONS:
+# ===================
+# macOS:     cargo build --release              (Metal GPU auto-enabledon)
+#
+# Windows:   cargo build --release              (CPU with OpenBLAS)
+#            cargo build --release --features cuda    (NVIDIA GPU)
+#            cargo build --release --features vulkan  (AMD/Intel GPU)
+#
+# Linux:     cargo build --release              (CPU with OpenBLAS)
+#            cargo build --release --features cuda    (NVIDIA GPU)
+#            cargo build --release --features hipblas (AMD GPU with ROCm)
+#            cargo build --release --features vulkan  (Other GPUs)
+#
+# QUICK START: Use the helper scripts!
+#   ./build-gpu.sh (Unix/macOS)
+#   .\build-gpu.ps1 (Windows PowerShell)
+#
 [features]
-default = []
+default = ["platform-default"]  # Automatically enables best backend per platform
 
-# Manual GPU acceleration options
-metal = ["whisper-rs/metal"]       # macOS: Apple Metal GPU (enabled by macOS target dep)
-coreml = ["whisper-rs/coreml"]     # macOS: Apple CoreML acceleration (enabled by macOS target dep)
+# Platform-appropriate defaults - see target-specific dependencies below
+platform-default = []
+
+# Manual GPU acceleration options (for power users to override defaults)
+metal = ["whisper-rs/metal"]       # macOS: Apple Metal GPU (Auto-enabled on macOS)
+coreml = ["whisper-rs/coreml"]     # macOS: Apple CoreML acceleration
 cuda = ["whisper-rs/cuda"]         # Windows/Linux: NVIDIA CUDA GPU
 vulkan = ["whisper-rs/vulkan"]     # Windows/Linux: AMD/Intel Vulkan GPU
 hipblas = ["whisper-rs/hipblas"]   # Linux: AMD ROCm HIP
 
 # CPU optimizations (fallback for systems without GPU)
-openblas = ["whisper-rs/openblas"] # Optimized BLAS (requires BLAS libraries)
+openblas = ["whisper-rs/openblas"] # Optimized BLAS (Auto-enabled on Windows/Linux)
 openmp = ["whisper-rs/openmp"]     # OpenMP parallel processing
 
 [build-dependencies]
 tauri-build = { version = "2.3.0", features = [] }
 reqwest = { version = "0.11", features = ["blocking", "multipart", "json", "stream"] }
+which = "6.0.1"
 zip = "2.2"           # ZIP extraction (Windows, macOS)
 tar = "0.4"           # TAR extraction (Linux)
 xz2 = "0.1"           # XZ decompression (Linux)
@@ -53,9 +74,6 @@ uuid = { version = "1.0", features = ["v4", "serde"] }
 
 # Cross-platform audio capture
 cpal = "0.15.3"
-
-# Cli ! shouldn't be required if using as lib
-clap = { version = "4.3", features = ["derive"] }
 
 # Dates
 chrono = { version = "0.4.31", features = ["serde"] }
@@ -93,7 +111,6 @@ reqwest = { version = "0.11", features = ["blocking", "multipart", "json", "stre
 
 # crossbeam
 crossbeam = "0.8.4"
-dashmap = "6.1.0"
 
 # Directories
 dirs = "5.0.1"
@@ -110,7 +127,6 @@ lazy_static = { version = "1.4.0" }
 realfft = "3.4.0"
 regex = "1.11.0"
 ndarray = "0.16"
-bytes = { version = "1.9.0", features = ["serde"] }
 
 esaxx-rs = "0.1.10"
 symphonia = { version = "0.5.4", features = ["aac", "isomp4", "mp3", "flac", "ogg", "vorbis", "pcm", "wav", "opt-simd"] }
@@ -127,21 +143,20 @@ sqlx = { version = "0.8", features = [ "runtime-tokio", "sqlite", "chrono"] }
 
 # Common Tauri configuration
 tauri = { version = "2.6.2", features = [ "macos-private-api", "protocol-asset", "tray-icon"] }
-tauri-plugin-fs = "2.4.0"
 tauri-plugin-dialog = "2.3.0"
 tauri-plugin-store = "2.4.0"
 tauri-plugin-notification = "2.3.1"
 tauri-plugin-process = "2.3.0"
+futures-channel = "0.3.31"
+
+# Desktop-only single instance guard
+[target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = "=2.3.7"
 
 # macOS-specific dependencies with Metal GPU acceleration
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2.7"
-time = { version = "0.3", features = ["formatting"] }
-core-graphics = "0.23"
 cidre = { git = "https://github.com/yury/cidre", rev = "a9587fa", features = ["av"] }
-dasp = "0.11.0"
-futures-channel = "0.3.31"
 
 # PERFORMANCE: Enable Metal GPU + CoreML acceleration automatically on macOS
 # CoreML provides additional acceleration for Apple Silicon chips
@@ -156,7 +171,6 @@ whisper-rs = { version = "0.13.2", features = ["raw-api", "metal", "coreml"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 whisper-rs = { version = "0.13.2", features = ["raw-api"] }
 ort = { version = "2.0.0-rc.10", features = ["load-dynamic"] }
-futures-channel = "0.3.31"
 
 # Linux-specific dependencies
 # Default: CPU-only build (no BLAS)
@@ -167,7 +181,6 @@ futures-channel = "0.3.31"
 #   --features openblas (OpenBLAS optimization, requires BLAS_INCLUDE_DIRS)
 [target.'cfg(target_os = "linux")'.dependencies]
 whisper-rs = { version = "0.13.2", features = ["raw-api"] }
-futures-channel = "0.3.31"
 
 # Native PipeWire/PulseAudio client for system-audio capture (bypasses cpal's
 # ALSA-only host on Linux, no ~/.asoundrc setup required)
@@ -175,8 +188,7 @@ libpulse-binding = "2.30.1"
 
 [dev-dependencies]
 tauri = { version = "2.6.2", features = ["test"] }
-infer = "0.15"
-criterion = { version = "0.5.1", features = ["async_tokio"] }
-memory-stats = "1.0"
-strsim = "0.10.0"
-futures = "0.3.31"
+
+[patch.crates-io]
+cpal = { git = "https://github.com/RustAudio/cpal", rev = "51c3b43" }
+esaxx-rs = { git = "https://github.com/thewh1teagle/esaxx-rs.git", branch = "feat/dynamic-msvc-link" }

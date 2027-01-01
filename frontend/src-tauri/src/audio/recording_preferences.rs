@@ -371,39 +371,32 @@ pub async fn open_recordings_folder<R: Runtime>(app: AppHandle<R>) -> Result<(),
     ensure_recordings_directory(&preferences.save_folder)
         .map_err(|e| format!("Failed to create directory: {}", e))?;
 
-    let folder_path = preferences.save_folder.to_string_lossy().to_string();
-
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .arg(&folder_path)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&folder_path)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&folder_path)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
-    }
-
-    info!("Opened recordings folder: {}", folder_path);
+    crate::utils::open_folder_in_file_manager(&preferences.save_folder, false)?;
+    info!("Opened recordings folder: {}", preferences.save_folder.display());
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `start_recording` passes its device arguments here, including two
+    /// missing ones. Saved devices must not replace the system defaults.
+    #[tokio::test]
+    async fn missing_start_devices_ignore_saved_preferences() {
+        for unresolved in [false, true] {
+            let prefs = RecordingPreferences {
+                preferred_mic_device: Some("Synthetic microphone".into()),
+                preferred_system_device: Some("Synthetic system".into()),
+                unresolved_devices: [unresolved; 2],
+                ..RecordingPreferences::default()
+            };
+            assert_eq!(
+                resolve_start_devices(&prefs, None, None).await,
+                Ok((None, None))
+            );
+        }
+    }
 
     #[test]
     fn default_recordings_folder_is_branch_owned() {

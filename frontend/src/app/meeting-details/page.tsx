@@ -1,7 +1,7 @@
 "use client"
 import { useSidebar } from "@/components/Sidebar/SidebarProvider";
 import { useState, useEffect, useCallback, useRef, Suspense } from "react";
-import { MeetingSummary, SummaryProcessResponse, Transcript } from "@/types";
+import { MeetingMetadata, MeetingSummary, SummaryProcessResponse, Transcript } from "@/types";
 import PageContent from "./page-content";
 import { useRouter, useSearchParams } from "next/navigation";
 import { invoke } from "@tauri-apps/api/core";
@@ -12,13 +12,14 @@ import { waitForAutoEnhancement } from "@/lib/enhancement-preferences";
 import { toast } from "sonner";
 import { parseSummaryContent } from "@/lib/summary-content";
 
-interface MeetingDetailsResponse {
-  id: string;
-  title: string;
-  created_at: string;
-  updated_at: string;
-  transcripts: Transcript[];
-  folder_path?: string;
+type MeetingDetailsResponse = MeetingMetadata & { transcripts: Transcript[] };
+
+function LoadingMeeting() {
+  return (
+    <div className="flex items-center justify-center h-screen">
+      <LoaderIcon className="animate-spin size-6" />
+    </div>
+  );
 }
 
 function MeetingDetailsContent() {
@@ -59,15 +60,11 @@ function MeetingDetailsContent() {
 
   const setupAutoGeneration = useCallback(async () => {
     if (hasCheckedAutoGen) return;
-
-    if (source !== 'recording' || !isAutoSummary) {
-      setHasCheckedAutoGen(true);
-      return;
-    }
+    setHasCheckedAutoGen(true);
+    if (source !== 'recording' || !isAutoSummary) return;
 
     const session = autoGenerationSessionRef.current;
     const isCurrent = () => autoGenerationSessionRef.current === session;
-    setHasCheckedAutoGen(true);
     try {
       if (meetingId) {
         await waitForAutoEnhancement(meetingId);
@@ -75,16 +72,24 @@ function MeetingDetailsContent() {
         await refetch();
         if (!isCurrent()) return;
       }
-      const currentConfig = await invoke<{ model?: string | null } | null>('api_get_model_config');
+      const config = await invoke<{ model?: string } | null>('api_get_model_config');
       if (!isCurrent()) return;
-
-      if (currentConfig?.model) {
-        setShouldAutoGenerate(true);
-      } else {
-        toast.info('Choose a summary model to generate a summary', {
-          description: 'Open Summary settings to select a model for this meeting.',
+      if (!config?.model) {
+        const models = await invoke<{ name: string }[]>('get_ollama_models', { endpoint: null })
+          .catch(error => {
+            console.error('Failed to check Ollama models:', error);
+            return [];
+          });
+        if (!isCurrent() || !models.some(model => model.name === 'gemma3:1b')) return;
+        await invoke('api_save_model_config', {
+          provider: 'ollama',
+          model: 'gemma3:1b',
+          whisperModel: 'large-v3',
+          apiKey: null,
+          ollamaEndpoint: null,
         });
       }
+      if (isCurrent()) setShouldAutoGenerate(true);
     } catch (error) {
       console.error('❌ Failed to setup auto-generation:', error);
       if (isCurrent()) toast.error('Auto summary could not start', {
@@ -94,24 +99,15 @@ function MeetingDetailsContent() {
     }
   }, [hasCheckedAutoGen, source, isAutoSummary, meetingId, refetch]);
 
+  // Sync meeting metadata from pagination hook to meeting details state
   useEffect(() => {
     if (isLoadingTranscripts || !meetingId || meetingId === 'intro-call' || metadata?.id !== meetingId) {
       // Keep the current view until the selected meeting's first transcript page is ready.
       return;
     }
 
-    if (metadata) {
-      setMeetingDetails({
-        id: metadata.id,
-        title: metadata.title,
-        created_at: metadata.created_at,
-        updated_at: metadata.updated_at,
-        transcripts,
-        folder_path: metadata.folder_path,
-      });
-
-      setCurrentMeeting({ id: metadata.id, title: metadata.title });
-    }
+    setMeetingDetails({ ...metadata, transcripts });
+    setCurrentMeeting({ id: metadata.id, title: metadata.title });
   }, [metadata, transcripts, meetingId, isLoadingTranscripts, setCurrentMeeting]);
 
   useEffect(() => {
@@ -120,12 +116,12 @@ function MeetingDetailsContent() {
     setSummaryResponse(null);
     setError(null);
     setIsLoading(true);
+    // Reset auto-generation state to allow new meeting to be checked
     setHasCheckedAutoGen(false);
     setShouldAutoGenerate(false);
-  }, [meetingId]);
 
-  useEffect(() => {
     if (!meetingId || meetingId === 'intro-call') {
+      console.warn('No valid meeting ID in URL - meetingId:', meetingId);
       setError("No meeting selected");
       setIsLoading(false);
       return;
@@ -145,25 +141,19 @@ function MeetingDetailsContent() {
         if (cancelled) return;
         console.error('FETCH SUMMARY: Error fetching meeting summary:', error);
         setMeetingSummary(null);
-      } finally {
-        if (!cancelled) setIsLoading(false);
       }
     };
 
-    void fetchMeetingSummary();
+    void fetchMeetingSummary().finally(() => {
+      if (!cancelled) setIsLoading(false);
+    });
     return () => { cancelled = true; };
   }, [meetingId]);
 
+  // Auto-generation check: runs when meeting is loaded with no summary
   useEffect(() => {
-    if (
-      meetingDetails &&
-      !isLoading &&
-      summaryResponse?.status === 'idle' &&
-      meetingSummary === null &&
-      meetingDetails.transcripts &&
-      meetingDetails.transcripts.length > 0 &&
-      !hasCheckedAutoGen
-    ) {
+    if (meetingDetails?.transcripts.length && !isLoading && summaryResponse?.status === 'idle'
+        && meetingSummary === null && !hasCheckedAutoGen) {
       void setupAutoGeneration();
     }
   }, [meetingDetails, meetingSummary, summaryResponse, isLoading, hasCheckedAutoGen, setupAutoGeneration]);
@@ -187,9 +177,7 @@ function MeetingDetailsContent() {
 
   // Show loading spinner while initial data loads
   if (isLoading || !meetingDetails || meetingDetails.id !== meetingId) {
-    return <div className="flex items-center justify-center h-screen">
-      <LoaderIcon className="animate-spin size-6 " />
-    </div>;
+    return <LoadingMeeting />;
   }
 
   return (
@@ -225,11 +213,7 @@ function MeetingDetailsContent() {
 
 export default function MeetingDetails() {
   return (
-    <Suspense fallback={
-      <div className="flex items-center justify-center h-screen">
-        <LoaderIcon className="animate-spin size-6" />
-      </div>
-    }>
+    <Suspense fallback={<LoadingMeeting />}>
       <MeetingDetailsContent />
     </Suspense>
   );

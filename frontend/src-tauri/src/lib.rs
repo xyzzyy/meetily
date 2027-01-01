@@ -1,22 +1,43 @@
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex as StdMutex;
+// Removed unused import
 
 // Performance optimization: Conditional logging macros for hot paths
+#[allow(unused_macros)]
 #[cfg(debug_assertions)]
 macro_rules! perf_debug {
-    ($($arg:tt)*) => {
-        log::debug!($($arg)*)
-    };
+    ($($arg:tt)*) => { log::debug!($($arg)*) };
 }
 
+#[allow(unused_macros)]
 #[cfg(not(debug_assertions))]
 macro_rules! perf_debug {
     ($($arg:tt)*) => {};
 }
 
-pub(crate) use perf_debug;
+#[allow(unused_macros)]
+#[cfg(debug_assertions)]
+macro_rules! perf_trace {
+    ($($arg:tt)*) => { log::trace!($($arg)*) };
+}
 
+#[allow(unused_macros)]
+#[cfg(not(debug_assertions))]
+macro_rules! perf_trace {
+    ($($arg:tt)*) => {};
+}
+
+// Make these macros available to other modules
+#[allow(unused_imports)]
+pub(crate) use perf_debug;
+#[allow(unused_imports)]
+pub(crate) use perf_trace;
+
+// Re-export async logging macros for external use (removed due to macro conflicts)
+
+// Declare audio module
 pub mod api;
 pub mod audio;
 pub mod cloud_models;
@@ -59,11 +80,15 @@ enum StartupLogDestination {
 }
 
 fn startup_log_directory(app_data_dir: &Path) -> PathBuf {
-    app_data_dir.join(if cfg!(debug_assertions) {
-        "logs-dev"
-    } else {
-        "logs"
-    })
+    #[cfg(debug_assertions)]
+    {
+        app_data_dir.join("logs-dev")
+    }
+
+    #[cfg(not(debug_assertions))]
+    {
+        app_data_dir.join("logs")
+    }
 }
 
 fn acquire_startup_logger<T, E>(
@@ -87,9 +112,16 @@ fn meetily_log_builder(
 ) -> tauri_plugin_log::Builder {
     let builder = tauri_plugin_log::Builder::new()
         .targets(targets)
-        .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(
-            if cfg!(debug_assertions) { 10 } else { 5 },
-        ))
+        .rotation_strategy({
+            #[cfg(debug_assertions)]
+            {
+                tauri_plugin_log::RotationStrategy::KeepSome(10)
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                tauri_plugin_log::RotationStrategy::KeepSome(5)
+            }
+        })
         .max_file_size(10_000_000)
         .timezone_strategy(tauri_plugin_log::TimezoneStrategy::UseLocal)
         .format(|out, message, record| {
@@ -124,27 +156,39 @@ fn split_startup_logger<R: Runtime>(
     acquire_startup_logger(app_data_dir, |destination| {
         let targets = match destination {
             StartupLogDestination::Persistent(path) => {
-                let mut targets = vec![tauri_plugin_log::Target::new(
-                    tauri_plugin_log::TargetKind::Folder {
-                        path,
-                        file_name: None,
-                    },
-                )];
-                if cfg!(debug_assertions) {
-                    targets.insert(
-                        0,
+                #[cfg(debug_assertions)]
+                {
+                    vec![
                         tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
-                    );
+                        tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Folder {
+                            path,
+                            file_name: None,
+                        }),
+                    ]
                 }
-                targets
+                #[cfg(not(debug_assertions))]
+                {
+                    vec![tauri_plugin_log::Target::new(
+                        tauri_plugin_log::TargetKind::Folder {
+                            path,
+                            file_name: None,
+                        },
+                    )]
+                }
             }
             StartupLogDestination::Stream => {
-                let kind = if cfg!(debug_assertions) {
-                    tauri_plugin_log::TargetKind::Stdout
-                } else {
-                    tauri_plugin_log::TargetKind::Stderr
-                };
-                vec![tauri_plugin_log::Target::new(kind)]
+                #[cfg(debug_assertions)]
+                {
+                    vec![tauri_plugin_log::Target::new(
+                        tauri_plugin_log::TargetKind::Stdout,
+                    )]
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    vec![tauri_plugin_log::Target::new(
+                        tauri_plugin_log::TargetKind::Stderr,
+                    )]
+                }
             }
         };
         let (_, level, logger) = meetily_log_builder(targets, verbose).split(app)?;
@@ -222,26 +266,76 @@ fn show_startup_error<R: Runtime>(app: &AppHandle<R>, title: &str, message: &str
 static LANGUAGE_PREFERENCE: std::sync::LazyLock<StdMutex<String>> =
     std::sync::LazyLock::new(|| StdMutex::new("auto-translate".to_string()));
 
+#[derive(Debug, Deserialize)]
+struct RecordingArgs {
+    save_path: String,
+}
+
+#[tauri::command]
+async fn start_recording<R: Runtime>(
+    app: AppHandle<R>,
+    mic_device_name: Option<String>,
+    system_device_name: Option<String>,
+    meeting_name: Option<String>,
+) -> Result<(), String> {
+    if is_recording().await {
+        return Err("Recording already in progress".to_string());
+    }
+    // A missing device selects the system default here. Do not use
+    // `start_recording_with_devices_and_meeting`, which reads saved devices.
+    let recording_result = audio::recording_commands::start_recording_with_devices_and_meeting(
+        app.clone(),
+        mic_device_name,
+        system_device_name,
+        meeting_name.clone(),
+    )
+    .await
+    .map_err(|e| format!("Failed to start recording: {e}"));
+    report_recording_start(app, recording_result, meeting_name).await
+}
+
 /// Stop one recording. Only the `Stopped` outcome owns the stop; callers must
 /// not repeat notifications or post-processing for the other outcomes.
 #[tauri::command]
-async fn stop_recording<R: Runtime>(
-    app: AppHandle<R>,
-) -> Result<audio::recording_commands::StopOutcome, String> {
+async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> Result<audio::recording_commands::StopOutcome, String> {
     log_info!("Attempting to stop recording...");
 
     // Call the actual audio recording system to stop
-    match audio::recording_commands::stop_recording(app.clone()).await {
+    match audio::recording_commands::stop_recording(
+        app.clone(),
+        audio::recording_commands::RecordingArgs {
+            save_path: args.save_path.clone(),
+        },
+    )
+    .await
+    {
         Ok(audio::recording_commands::StopOutcome::Stopped) => {
             tray::update_tray_menu(&app);
-            notifications::commands::show_recording_stopped_notification(&app).await;
+
+            if let Some(parent) = std::path::Path::new(&args.save_path).parent() {
+                if !parent.exists() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create save directory: {e}"))?;
+                }
+            }
+
+            let notification_manager_state = app.state::<NotificationManagerState<R>>();
+            if let Err(e) = notifications::commands::show_recording_stopped_notification(
+                &app,
+                &notification_manager_state,
+            )
+            .await
+            {
+                log_error!("Failed to show recording stopped notification: {e}");
+            }
+
             Ok(audio::recording_commands::StopOutcome::Stopped)
         }
         Ok(outcome) => Ok(outcome),
         Err(e) => {
-            log_error!("Failed to stop audio recording: {}", e);
+            log_error!("Failed to stop audio recording: {e}");
             tray::update_tray_menu(&app);
-            Err(format!("Failed to stop recording: {}", e))
+            Err(format!("Failed to stop recording: {e}"))
         }
     }
 }
@@ -250,6 +344,28 @@ async fn stop_recording<R: Runtime>(
 async fn is_recording() -> bool {
     audio::recording_commands::is_recording().await
 }
+
+#[tauri::command]
+async fn save_transcript(file_path: String, content: String) -> Result<(), String> {
+    log_info!("Saving transcript");
+
+    if let Some(parent) = std::path::Path::new(&file_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("Failed to create directory: {}", e))?;
+        }
+    }
+
+    tokio::fs::write(&file_path, content)
+        .await
+        .map_err(|e| format!("Failed to write transcript: {}", e))?;
+
+    log_info!("Transcript saved successfully");
+    Ok(())
+}
+
+// Whisper commands are now handled by whisper_engine::commands module
 
 #[tauri::command]
 async fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
@@ -280,6 +396,15 @@ async fn trigger_microphone_permission() -> Result<bool, String> {
 }
 
 #[tauri::command]
+async fn start_recording_with_devices<R: Runtime>(
+    app: AppHandle<R>,
+    mic_device_name: Option<String>,
+    system_device_name: Option<String>,
+) -> Result<(), String> {
+    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None).await
+}
+
+#[tauri::command]
 async fn start_recording_with_devices_and_meeting<R: Runtime>(
     app: AppHandle<R>,
     mic_device_name: Option<String>,
@@ -306,18 +431,33 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
         .await
     };
 
+    report_recording_start(app, recording_result, meeting_name_for_notification).await
+}
+
+/// Update the tray and notify the user after a recording start command.
+async fn report_recording_start<R: Runtime>(
+    app: AppHandle<R>,
+    recording_result: Result<(), String>,
+    meeting_name: Option<String>,
+) -> Result<(), String> {
     match recording_result {
         Ok(_) => {
+            tray::update_tray_menu(&app);
             log_info!("Recording started successfully via tauri command");
-            notifications::commands::show_recording_started_notification(
+            let notification_manager_state = app.state::<NotificationManagerState<R>>();
+            if let Err(e) = notifications::commands::show_recording_started_notification(
                 &app,
-                meeting_name_for_notification,
+                &notification_manager_state,
+                meeting_name,
             )
-            .await;
+            .await
+            {
+                log_error!("Failed to show recording started notification: {e}");
+            }
             Ok(())
         }
         Err(e) => {
-            log_error!("Failed to start recording via tauri command: {}", e);
+            log_error!("Failed to start recording via tauri command: {e}");
             Err(e)
         }
     }
@@ -339,8 +479,11 @@ pub fn get_language_preference_internal() -> Option<String> {
 }
 
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+    let mut builder = tauri::Builder::default();
+
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             log_info!(
                 "Second app instance requested; argument_count={}, cwd_present={}",
                 args.len(),
@@ -348,7 +491,10 @@ pub fn run() {
             );
 
             tray::focus_main_window(app);
-        }))
+        }));
+    }
+
+    builder
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_log::Builder::new().skip_logger().build())
@@ -413,8 +559,14 @@ pub fn run() {
             let app_for_notif = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let notif_state = app_for_notif.state::<NotificationManagerState<tauri::Wry>>();
-                match notifications::manager::NotificationManager::new(app_for_notif.clone()).await {
+                match notifications::commands::initialize_notification_manager(app_for_notif.clone()).await {
                     Ok(manager) => {
+                        if let Err(e) = manager.set_consent(true).await {
+                            log::error!("Failed to set initial notification consent: {e}");
+                        }
+                        if let Err(e) = manager.request_permission().await {
+                            log::error!("Failed to request initial notification permission: {e}");
+                        }
                         *notif_state.write().await = Some(manager);
                     }
                     Err(e) => log::error!("Failed to initialize notification manager: {e}"),
@@ -479,8 +631,10 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            start_recording,
             stop_recording,
             is_recording,
+            save_transcript,
             doodle::doodle_sync,
             whisper_engine::commands::whisper_init,
             whisper_engine::commands::whisper_get_available_models,
@@ -519,11 +673,14 @@ pub fn run() {
             funasr_engine::commands::funasr_delete_model,
             get_audio_devices,
             trigger_microphone_permission,
+            start_recording_with_devices,
             start_recording_with_devices_and_meeting,
             // Recording pause/resume commands
             audio::recording_commands::pause_recording,
             audio::recording_commands::resume_recording,
+            audio::recording_commands::is_recording_paused,
             audio::recording_commands::get_recording_state,
+            audio::recording_commands::get_meeting_folder_path,
             // Reload sync commands (retrieve transcript history and meeting name)
             audio::recording_commands::get_transcript_history,
             audio::recording_commands::get_recording_meeting_name,
@@ -544,6 +701,8 @@ pub fn run() {
             api::api_save_model_config,
             api::api_get_api_key,
             api::api_delete_api_key,
+            // api::api_get_auto_generate_setting,
+            // api::api_save_auto_generate_setting,
             api::api_get_transcript_config,
             api::api_save_transcript_config,
             api::api_get_transcript_api_key,
@@ -608,10 +767,24 @@ pub fn run() {
             // Notification system commands
             notifications::commands::get_notification_settings,
             notifications::commands::set_notification_settings,
-            // System audio permission command
+            notifications::commands::request_notification_permission,
+            notifications::commands::show_notification,
+            notifications::commands::show_test_notification,
+            notifications::commands::is_dnd_active,
+            notifications::commands::get_system_dnd_status,
+            notifications::commands::set_manual_dnd,
+            notifications::commands::set_notification_consent,
+            notifications::commands::clear_notifications,
+            notifications::commands::is_notification_system_ready,
+            notifications::commands::initialize_notification_manager_manual,
+            notifications::commands::test_notification_with_auto_consent,
+            notifications::commands::get_notification_stats,
+            // Screen Recording permission commands
             audio::permissions::trigger_system_audio_permission_command,
             // Database import commands
             database::commands::check_first_launch,
+            database::commands::select_legacy_database_path,
+            database::commands::detect_legacy_database,
             database::commands::check_default_legacy_database,
             database::commands::check_homebrew_database,
             database::commands::import_and_initialize_database,
@@ -623,6 +796,7 @@ pub fn run() {
             // Onboarding commands
             onboarding::get_onboarding_status,
             onboarding::save_onboarding_status_cmd,
+            onboarding::reset_onboarding_status_cmd,
             onboarding::complete_onboarding,
             // System settings commands
             #[cfg(target_os = "macos")]

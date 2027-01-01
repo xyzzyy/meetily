@@ -44,29 +44,32 @@ export function BuiltInModelManager({
   layout = 'inline',
 }: BuiltInModelManagerProps) {
   const [models, setModels] = useState<ModelInfo[]>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [hasFetched, setHasFetched] = useState<boolean>(false);
+  const [isLoading, setIsLoading] = useState(false);
+  const [hasFetched, setHasFetched] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<Record<string, number>>({});
   const [downloadProgressInfo, setDownloadProgressInfo] = useState<Record<string, DownloadProgressInfo>>({});
   const [downloadingModels, setDownloadingModels] = useState<Set<string>>(new Set());
-
+  const deletionPendingRef = useRef(false);
+  // The download listener keeps the first `fetchModels`, so it reads these through refs.
   const selectedModelRef = useRef(selectedModel);
   selectedModelRef.current = selectedModel;
   const onModelSelectRef = useRef(onModelSelect);
   onModelSelectRef.current = onModelSelect;
+
+  const removeDownloadState = (model: string) => {
+    setDownloadingModels(prev => { const next = new Set(prev); next.delete(model); return next; });
+    setDownloadProgress(({ [model]: _, ...rest }) => rest);
+    setDownloadProgressInfo(({ [model]: _, ...rest }) => rest);
+  };
 
   const fetchModels = async () => {
     try {
       setIsLoading(true);
       const data = (await invoke('builtin_ai_list_models')) as ModelInfo[];
       setModels(data);
-
-      // Auto-select first available model only if nothing is currently selected
       if (data.length > 0 && !selectedModelRef.current) {
-        const firstAvailable = data.find((m) => m.status.type === 'available');
-        if (firstAvailable) {
-          onModelSelectRef.current(firstAvailable.name);
-        }
+        const firstAvailable = data.find(m => m.status.type === 'available');
+        if (firstAvailable) onModelSelectRef.current(firstAvailable.name);
       }
     } catch (error) {
       console.error('Failed to fetch built-in AI models:', error);
@@ -77,92 +80,48 @@ export function BuiltInModelManager({
     }
   };
 
-  useEffect(() => {
-    fetchModels();
-  }, []);
+  useEffect(() => { fetchModels(); }, []);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
 
-    const setupListener = async () => {
-      unlisten = await listen('builtin-ai-download-progress', (event: any) => {
-        const { model, progress, downloaded_mb, total_mb, speed_mbps, status } = event.payload;
+    listen('builtin-ai-download-progress', (event: any) => {
+      const { model, progress, downloaded_mb, total_mb, speed_mbps, status } = event.payload;
+      setDownloadProgress(prev => ({ ...prev, [model]: progress }));
+      setDownloadProgressInfo(prev => ({
+        ...prev,
+        [model]: { downloadedMb: downloaded_mb ?? 0, totalMb: total_mb ?? 0, speedMbps: speed_mbps ?? 0 },
+      }));
 
-        setDownloadProgress((prev) => ({
-          ...prev,
-          [model]: progress,
-        }));
-
-        setDownloadProgressInfo((prev) => ({
-          ...prev,
-          [model]: {
-            downloadedMb: downloaded_mb ?? 0,
-            totalMb: total_mb ?? 0,
-            speedMbps: speed_mbps ?? 0,
-          },
-        }));
-
-        // Restore downloadingModels state on modal reopen
-        if (status === 'downloading') {
-          setDownloadingModels((prev) => {
-            if (!prev.has(model)) {
-              const newSet = new Set(prev);
-              newSet.add(model);
-              return newSet;
-            }
-            return prev;
-          });
-        }
-
-        if (status === 'completed' || status === 'cancelled' || status === 'error') {
-          setDownloadingModels((prev) => {
-            const newSet = new Set(prev);
-            newSet.delete(model);
-            return newSet;
-          });
-          setDownloadProgress((prev) => {
-            const { [model]: _, ...rest } = prev;
-            return rest;
-          });
-          setDownloadProgressInfo((prev) => {
-            const { [model]: _, ...rest } = prev;
-            return rest;
-          });
-          // Backend persists final status (including Error) before emitting the event.
-          // Completion, cancellation, and error toasts are shown by DownloadProgressToastProvider.
-          fetchModels();
-        }
-      });
-    };
-
-    setupListener();
+      if (status === 'downloading') {
+        setDownloadingModels(prev => (prev.has(model) ? prev : new Set([...prev, model])));
+      } else if (status === 'completed' || status === 'cancelled') {
+        removeDownloadState(model);
+        fetchModels();
+      } else if (status === 'error') {
+        removeDownloadState(model);
+        setModels(prev => prev.map(m => (m.name === model ? { ...m, status: { type: 'error', progress: 0 } as any } : m)));
+      }
+    }).then(fn => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
 
     return () => {
-      if (unlisten) {
-        unlisten();
-      }
+      disposed = true;
+      unlisten?.();
     };
   }, []);
 
   const downloadModel = async (modelName: string) => {
     try {
-      setDownloadingModels((prev) => new Set([...prev, modelName]));
-
+      setDownloadingModels(prev => new Set([...prev, modelName]));
       await invoke('builtin_ai_download_model', { modelName });
     } catch (error) {
       console.error('Failed to download model:', error);
-
-      const errorMsg = String(error);
-      if (errorMsg.startsWith('CANCELLED:')) {
-        return;
-      }
-
-      setDownloadingModels((prev) => {
-        const newSet = new Set(prev);
-        newSet.delete(modelName);
-        return newSet;
-      });
-
+      if (String(error).startsWith('CANCELLED:')) return;
+      setDownloadingModels(prev => { const next = new Set(prev); next.delete(modelName); return next; });
       fetchModels();
     }
   };
@@ -170,17 +129,11 @@ export function BuiltInModelManager({
   const cancelDownload = async (modelName: string) => {
     try {
       await invoke('builtin_ai_cancel_download', { modelName });
-      setDownloadingModels((prev) => {
-        const newSet = new Set(prev);
-        newSet.delete(modelName);
-        return newSet;
-      });
+      setDownloadingModels(prev => { const next = new Set(prev); next.delete(modelName); return next; });
     } catch (error) {
       console.error('Failed to cancel download:', error);
     }
   };
-
-  const deletionPendingRef = useRef(false);
 
   const deleteModel = async ({ name: modelName, has_partial_download: isPartial }: ModelInfo) => {
     if (deletionPendingRef.current) return;
@@ -192,15 +145,11 @@ export function BuiltInModelManager({
           : `Delete downloaded model ${modelName}? This will remove it from disk.`,
         { title: isPartial ? 'Delete partial download?' : 'Delete model?', kind: 'warning', okLabel: 'Delete', cancelLabel: 'Cancel' }
       );
-      if (!confirmed) {
-        return;
-      }
+      if (!confirmed) return;
       await invoke('builtin_ai_delete_model', { modelName });
       toast.success(isPartial ? `Partial download of ${modelName} deleted` : `Model ${modelName} deleted`);
       // Deleting a partial download does not change whether the model is usable.
-      if (!isPartial && selectedModel === modelName) {
-        onModelSelect('');
-      }
+      if (!isPartial && selectedModel === modelName) onModelSelect('');
       fetchModels();
     } catch (error) {
       console.error('Failed to delete model:', error);
@@ -210,7 +159,6 @@ export function BuiltInModelManager({
     }
   };
 
-  // Don't show loading spinner if we have downloads in progress - show the model list instead
   if (isLoading && downloadingModels.size === 0) {
     return (
       <div className="text-center py-8 text-muted-foreground">
@@ -220,13 +168,10 @@ export function BuiltInModelManager({
     );
   }
 
-  // Only show "no models" message after fetch has completed
   if (hasFetched && models.length === 0) {
     return (
       <Alert>
-        <AlertDescription>
-          No models found. Download a model to get started with Built-in AI.
-        </AlertDescription>
+        <AlertDescription>No models found. Download a model to get started with Built-in AI.</AlertDescription>
       </Alert>
     );
   }
@@ -236,14 +181,8 @@ export function BuiltInModelManager({
       <div className="flex items-center justify-between mb-4">
         <h4 className="text-sm font-bold">Built-in AI Models</h4>
       </div>
-
-      <div
-        className={cn(
-          'grid gap-4',
-          layout === 'dialog' && 'max-h-[50vh] overflow-y-auto pr-2 pb-2'
-        )}
-      >
-        {models.map((model) => {
+      <div className={cn('grid gap-4', layout === 'dialog' && 'max-h-[50vh] overflow-y-auto pr-2 pb-2')}>
+        {models.map(model => {
           const progress = downloadProgress[model.name];
           const progressInfo = downloadProgressInfo[model.name];
           const modelIsDownloading = downloadingModels.has(model.name);
@@ -251,171 +190,109 @@ export function BuiltInModelManager({
           const isNotDownloaded = model.status.type === 'not_downloaded';
           const isCorrupted = model.status.type === 'corrupted';
           const isError = model.status.type === 'error';
-          const hasPartial = model.has_partial_download;
-          const deleteTitle = `Delete ${hasPartial ? 'partial download of ' : ''}${model.display_name || model.name}`;
 
           return (
             <div
               key={model.name}
               className={cn(
                 'p-4 rounded-lg border transition-colors',
-                modelIsDownloading
-                  ? 'bg-white dark:bg-ink-900 border-gray-200 dark:border-ink-800'
-                  : 'bg-card',
+                modelIsDownloading ? 'bg-white dark:bg-ink-900 border-gray-200 dark:border-ink-800' : 'bg-card',
                 selectedModel === model.name
                   ? 'ring-2 ring-gray-800 dark:ring-ink-300 border-gray-800 dark:border-ink-300'
                   : 'border-gray-200 dark:border-ink-800 hover:border-gray-300 dark:hover:border-ink-700',
                 isAvailable && !modelIsDownloading && 'cursor-pointer'
               )}
-              onClick={() => {
-                if (isAvailable && !modelIsDownloading) {
-                  onModelSelect(model.name);
-                }
-              }}
+              onClick={() => { if (isAvailable && !modelIsDownloading) onModelSelect(model.name); }}
             >
-            <div className="space-y-3">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                <div className="min-w-0 flex-1">
-                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="min-w-0 break-words text-base font-bold leading-snug text-gray-900 dark:text-ink-100">{model.display_name || model.name}</span>
-                    {isAvailable && (
-                      <>
-                        <span className="flex shrink-0 items-center gap-1 text-xs font-medium text-green-600 dark:text-green-400">
-                          <span className="h-2 w-2 rounded-full bg-green-600"></span>
-                          Ready
-                        </span>
-                        {selectedModel === model.name && (
-                          <span className="shrink-0 rounded bg-blue-100 dark:bg-blue-500/15 px-2 py-0.5 text-xs font-medium text-blue-700 dark:text-blue-300">
-                            Selected
+              <div className="space-y-3">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                      <span className="min-w-0 break-words text-base font-bold leading-snug text-gray-900 dark:text-ink-100">
+                        {model.display_name || model.name}
+                      </span>
+                      {isAvailable && (
+                        <>
+                          <span className="flex shrink-0 items-center gap-1 text-xs font-medium text-green-600 dark:text-green-400">
+                            <span className="h-2 w-2 rounded-full bg-green-600" />
+                            Ready
                           </span>
-                        )}
+                          {selectedModel === model.name && (
+                            <span className="shrink-0 rounded bg-blue-100 dark:bg-blue-500/15 px-2 py-0.5 text-xs font-medium text-blue-700 dark:text-blue-300">
+                              Selected
+                            </span>
+                          )}
+                        </>
+                      )}
+                      {isCorrupted && (
+                        <span className="flex shrink-0 items-center gap-1 rounded bg-red-100 dark:bg-red-500/15 px-2 py-0.5 text-xs font-medium text-red-700 dark:text-red-300">
+                          <BadgeAlert className="h-3 w-3" />Corrupted
+                        </span>
+                      )}
+                      {isError && (
+                        <span className="shrink-0 rounded bg-red-100 dark:bg-red-500/15 px-2 py-0.5 text-xs font-medium text-red-700 dark:text-red-300">
+                          Error
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:ml-4 sm:w-auto sm:justify-end">
+                    {modelIsDownloading ? (
+                      <Button variant="outline" size="sm" className="min-w-[100px]" onClick={e => { e.stopPropagation(); cancelDownload(model.name); }}>
+                        Cancel
+                      </Button>
+                    ) : isNotDownloaded ? (
+                      <Button variant="outline" size="sm" className="min-w-[100px]" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
+                        <Download className="mr-2 h-4 w-4" />{model.has_partial_download ? 'Resume' : 'Download'}
+                      </Button>
+                    ) : isError ? (
+                      <Button variant="outline" size="sm" className="min-w-[100px]" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
+                        <RefreshCw className="mr-2 h-4 w-4" />Retry
+                      </Button>
+                    ) : isCorrupted ? (
+                      <>
+                        <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
+                          <RefreshCw className="mr-2 h-4 w-4" />Retry
+                        </Button>
+                        <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); deleteModel(model); }}>
+                          <Trash2 className="mr-2 h-4 w-4" />Delete
+                        </Button>
                       </>
+                    ) : isAvailable && (
+                      <button
+                        className="p-2 rounded hover:bg-gray-100 dark:hover:bg-ink-800 transition-colors text-gray-500 dark:text-ink-400 hover:text-red-600 dark:hover:text-red-400"
+                        onClick={e => { e.stopPropagation(); deleteModel(model); }}
+                        title={`Delete ${model.has_partial_download ? 'partial download of ' : ''}${model.display_name || model.name}`}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
                     )}
-                    {isCorrupted && (
-                      <span className="flex shrink-0 items-center gap-1 rounded bg-red-100 dark:bg-red-500/15 px-2 py-0.5 text-xs font-medium text-red-700 dark:text-red-300">
-                        <BadgeAlert className="h-3 w-3" />
-                        Corrupted
-                      </span>
-                    )}
-                    {isError && (
-                      <span className="shrink-0 rounded bg-red-100 dark:bg-red-500/15 px-2 py-0.5 text-xs font-medium text-red-700 dark:text-red-300">
-                        Error
-                      </span>
+                    {model.has_partial_download && (isNotDownloaded || isError) && !modelIsDownloading && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        title={`Delete partial download of ${model.display_name || model.name}`}
+                        onClick={e => { e.stopPropagation(); deleteModel(model); }}
+                      >
+                        <Trash2 className="mr-2 h-4 w-4" />Delete
+                      </Button>
                     )}
                   </div>
                 </div>
-                <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:ml-4 sm:w-auto sm:justify-end">
-                  {isNotDownloaded && !modelIsDownloading && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="min-w-[100px]"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        downloadModel(model.name);
-                      }}
-                    >
-                      <Download className="mr-2 h-4 w-4" />
-                      {hasPartial ? 'Resume' : 'Download'}
-                    </Button>
+
+                <div className="text-sm text-gray-600 dark:text-ink-300">
+                  {model.description && <p className="mb-1">{model.description}</p>}
+                  {(isError || isCorrupted) && (
+                    <p className="mb-1 text-xs text-red-600 dark:text-red-400">
+                      {isError && typeof model.status === 'object' && 'Error' in model.status
+                        ? (model.status as any).Error
+                        : isCorrupted ? 'File is corrupted. Retry download or delete.' : 'An error occurred'}
+                    </p>
                   )}
-                  {modelIsDownloading && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="min-w-[100px]"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        cancelDownload(model.name);
-                      }}
-                    >
-                      Cancel
-                    </Button>
-                  )}
-                  {isError && !modelIsDownloading && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="min-w-[100px]"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        downloadModel(model.name);
-                      }}
-                    >
-                      <RefreshCw className="mr-2 h-4 w-4" />
-                      Retry
-                    </Button>
-                  )}
-                  {hasPartial && (isNotDownloaded || isError) && !modelIsDownloading && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      title={deleteTitle}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        deleteModel(model);
-                      }}
-                    >
-                      <Trash2 className="mr-2 h-4 w-4" />
-                      Delete
-                    </Button>
-                  )}
-                  {isCorrupted && !modelIsDownloading && (
-                    <>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          downloadModel(model.name);
-                        }}
-                      >
-                        <RefreshCw className="mr-2 h-4 w-4" />
-                        Retry
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          deleteModel(model);
-                        }}
-                      >
-                        <Trash2 className="mr-2 h-4 w-4" />
-                        Delete
-                      </Button>
-                    </>
-                  )}
-                  {isAvailable && !modelIsDownloading && (
-                    <button
-                      className="p-2 rounded hover:bg-gray-100 dark:hover:bg-ink-800 transition-colors text-gray-500 dark:text-ink-400 hover:text-red-600 dark:hover:text-red-400"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        deleteModel(model);
-                      }}
-                      title={deleteTitle}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  )}
-                </div>
-              </div>
-              <div className="text-sm text-gray-600 dark:text-ink-300">
-                {model.description && (
-                  <p className="mb-1">{model.description}</p>
-                )}
-                {(isError || isCorrupted) && (
-                  <p className="mb-1 text-xs text-red-600 dark:text-red-400">
-                    {isError && typeof model.status === 'object' && 'Error' in model.status
-                      ? (model.status as any).Error
-                      : isCorrupted
-                      ? 'File is corrupted. Retry download or delete.'
-                      : 'An error occurred'}
-                  </p>
-                )}
-                <div className="text-xs text-gray-500 dark:text-ink-400">
-                  <span>{formatSummaryModelSizeLabelFromMb(model.size_mb)} • {model.context_size} tokens</span>
-                </div>
+                  <div className="text-xs text-gray-500 dark:text-ink-400">
+                    <span>{formatSummaryModelSizeLabelFromMb(model.size_mb)} • {model.context_size} tokens</span>
+                  </div>
                 </div>
               </div>
 
@@ -423,18 +300,14 @@ export function BuiltInModelManager({
                 <div className="mt-3 pt-3 border-t border-gray-200 dark:border-ink-800">
                   <div className="flex items-center justify-between mb-1">
                     <span className="text-sm font-medium text-gray-900 dark:text-ink-100">Downloading...</span>
-                    <span className="text-sm font-semibold text-gray-900 dark:text-ink-100">
-                      {Math.round(progress)}%
-                    </span>
+                    <span className="text-sm font-semibold text-gray-900 dark:text-ink-100">{Math.round(progress)}%</span>
                   </div>
                   <div className="text-sm text-gray-600 dark:text-ink-300 mb-2">
                     {progressInfo?.totalMb > 0 ? (
                       <>
                         {progressInfo.downloadedMb.toFixed(1)} MiB / {progressInfo.totalMb.toFixed(1)} MiB
                         {progressInfo.speedMbps > 0 && (
-                          <span className="ml-2 text-gray-500 dark:text-ink-400">
-                            ({progressInfo.speedMbps.toFixed(1)} MiB/s)
-                          </span>
+                          <span className="ml-2 text-gray-500 dark:text-ink-400">({progressInfo.speedMbps.toFixed(1)} MiB/s)</span>
                         )}
                       </>
                     ) : (
@@ -442,10 +315,7 @@ export function BuiltInModelManager({
                     )}
                   </div>
                   <div className="w-full h-2.5 bg-gray-200 dark:bg-ink-800 rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-gradient-to-r from-gray-800 to-gray-900 dark:from-ink-300 dark:to-ink-100 rounded-full transition-all duration-300"
-                      style={{ width: `${progress}%` }}
-                    />
+                    <div className="h-full bg-gradient-to-r from-gray-800 to-gray-900 dark:from-ink-300 dark:to-ink-100 rounded-full transition-all duration-300" style={{ width: `${progress}%` }} />
                   </div>
                 </div>
               )}

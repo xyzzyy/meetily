@@ -230,15 +230,6 @@ impl SummaryService {
         token
     }
 
-    /// True while the generation identified by `started_at` runs in this process.
-    pub(crate) fn is_active(meeting_id: &str, started_at: DateTime<Utc>) -> bool {
-        CANCELLATION_REGISTRY
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(meeting_id)
-            .is_some_and(|entry| entry.started_at == started_at)
-    }
-
     /// Cancels only the active generation identified by `started_at`.
     pub fn cancel_summary(meeting_id: &str, started_at: DateTime<Utc>) -> bool {
         let registry = CANCELLATION_REGISTRY
@@ -645,13 +636,12 @@ mod tests {
         let second = SummaryService::register_cancellation_token(&meeting_id, second_started_at);
 
         assert!(first.is_cancelled());
-        assert!(!SummaryService::is_active(&meeting_id, first_started_at));
-        assert!(SummaryService::is_active(&meeting_id, second_started_at));
+        assert!(!SummaryService::cancel_summary(&meeting_id, first_started_at));
         SummaryService::cleanup_cancellation_token(&meeting_id, first_started_at);
         assert!(SummaryService::cancel_summary(&meeting_id, second_started_at));
         assert!(second.is_cancelled());
         SummaryService::cleanup_cancellation_token(&meeting_id, second_started_at);
-        assert!(!SummaryService::is_active(&meeting_id, second_started_at));
+        assert!(!SummaryService::cancel_summary(&meeting_id, second_started_at));
     }
 
     #[test]

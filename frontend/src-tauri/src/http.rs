@@ -68,11 +68,16 @@ pub(crate) fn partial(dest: &std::path::Path) -> std::path::PathBuf {
 
 /// Download an artifact with HTTP Range resume, 4 MiB buffered async disk writes,
 /// off-executor resume hashing, inline streaming SHA-256, stall timeout, and cancellation.
+///
+/// With `total_deadline`, that deadline alone bounds the wait for the response
+/// headers, and also a slow stream that never stalls. Without it, the headers
+/// must arrive within the stall timeout.
 pub(crate) async fn fetch_verified_artifact<F>(
     url: &str,
     dest: &std::path::Path,
     artifact: &Artifact,
     cancel: &std::sync::atomic::AtomicBool,
+    total_deadline: Option<Duration>,
     mut on_progress: F,
 ) -> Result<(), String>
 where
@@ -140,9 +145,13 @@ where
         if have > 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
         }
-        let response = tokio::time::timeout(stall_timeout, request.send())
-            .await
-            .map_err(|_| "The download server stopped responding.".to_string())?
+        let response = match total_deadline {
+            Some(deadline) => request.timeout(deadline).send().await,
+            None => tokio::time::timeout(stall_timeout, request.send())
+                .await
+                .map_err(|_| "The download server stopped responding.".to_string())?,
+        };
+        let response = response
             .and_then(|response| response.error_for_status())
             .map_err(|e| e.to_string())?;
         if have > 0 && response.status() != reqwest::StatusCode::PARTIAL_CONTENT {

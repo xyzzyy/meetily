@@ -4,15 +4,8 @@ use sqlx::SqlitePool;
 
 pub struct SettingsRepository;
 
-// NOTE: Handle data exclusion in the higher layer as this is database abstraction layer(using SELECT *)
-
-fn invalid_provider(provider: &str) -> sqlx::Error {
-    sqlx::Error::Protocol(format!("Invalid provider: {}", provider))
-}
-
-/// The `settings` column holding a summary provider's API key, or None for a
-/// provider that needs no key.
-fn summary_key_column(provider: &str) -> Result<Option<&'static str>, sqlx::Error> {
+// Only these fixed column names may appear in generated SQL.
+fn summary_key(provider: &str) -> Result<Option<&'static str>, sqlx::Error> {
     Ok(Some(match provider {
         "openai" => "openaiApiKey",
         "claude" => "anthropicApiKey",
@@ -20,30 +13,35 @@ fn summary_key_column(provider: &str) -> Result<Option<&'static str>, sqlx::Erro
         "groq" => "groqApiKey",
         "openrouter" => "openRouterApiKey",
         "builtin-ai" => return Ok(None),
-        _ => return Err(invalid_provider(provider)),
+        _ => {
+            return Err(sqlx::Error::Protocol(format!(
+                "Invalid provider: {provider}"
+            )))
+        }
     }))
 }
 
-/// The `transcript_settings` column holding a transcription provider's API key,
-/// or None for a provider that needs no key.
-fn transcript_key_column(provider: &str) -> Result<Option<&'static str>, sqlx::Error> {
+fn transcript_key(provider: &str) -> Result<Option<&'static str>, sqlx::Error> {
     Ok(Some(match provider {
         "localWhisper" => "whisperApiKey",
-        // Local models do not use an API key. They must not fall through to the
-        // error arm: api_get_transcript_config looks up a key for every provider.
+        // Local models do not use an API key. FUN-ASR used to fall through
+        // to the error arm, which made api_get_transcript_config fail for
+        // every saved FUN-ASR configuration.
         "parakeet" | "funasr" | "nemotron" | "cohere" => return Ok(None),
         "deepgram" => "deepgramApiKey",
         "elevenLabs" => "elevenLabsApiKey",
         "groq" => "groqApiKey",
         "openai" => "openaiApiKey",
-        _ => return Err(invalid_provider(provider)),
+        _ => {
+            return Err(sqlx::Error::Protocol(format!(
+                "Invalid provider: {provider}"
+            )))
+        }
     }))
 }
 
 impl SettingsRepository {
-    pub async fn get_model_config(
-        pool: &SqlitePool,
-    ) -> std::result::Result<Option<Setting>, sqlx::Error> {
+    pub async fn get_model_config(pool: &SqlitePool) -> Result<Option<Setting>, sqlx::Error> {
         let setting = sqlx::query_as::<_, Setting>("SELECT * FROM settings LIMIT 1")
             .fetch_optional(pool)
             .await?;
@@ -56,7 +54,7 @@ impl SettingsRepository {
         model: &str,
         whisper_model: &str,
         ollama_endpoint: Option<&str>,
-    ) -> std::result::Result<(), sqlx::Error> {
+    ) -> Result<(), sqlx::Error> {
         // Using id '1' for backward compatibility
         sqlx::query(
             r#"
@@ -83,7 +81,7 @@ impl SettingsRepository {
         pool: &SqlitePool,
         provider: &str,
         api_key: &str,
-    ) -> std::result::Result<(), sqlx::Error> {
+    ) -> Result<(), sqlx::Error> {
         // Custom OpenAI uses JSON config (customOpenAIConfig) instead of a separate API key column
         if provider == "custom-openai" {
             return Err(sqlx::Error::Protocol(
@@ -91,10 +89,9 @@ impl SettingsRepository {
             ));
         }
 
-        let Some(api_key_column) = summary_key_column(provider)? else {
+        let Some(api_key_column) = summary_key(provider)? else {
             return Ok(());
         };
-
         let query = format!(
             r#"
             INSERT INTO settings (id, provider, model, whisperModel, "{}")
@@ -112,28 +109,28 @@ impl SettingsRepository {
     pub async fn get_api_key(
         pool: &SqlitePool,
         provider: &str,
-    ) -> std::result::Result<Option<String>, sqlx::Error> {
+    ) -> Result<Option<String>, sqlx::Error> {
         // Custom OpenAI uses JSON config - extract API key from there
         if provider == "custom-openai" {
             let config = Self::get_custom_openai_config(pool).await?;
             return Ok(config.and_then(|c| c.api_key));
         }
 
-        let Some(api_key_column) = summary_key_column(provider)? else {
+        let Some(api_key_column) = summary_key(provider)? else {
             return Ok(None);
         };
-
         let query = format!(
             "SELECT {} FROM settings WHERE id = '1' LIMIT 1",
             api_key_column
         );
-        let api_key: Option<Option<String>> = sqlx::query_scalar(&query).fetch_optional(pool).await?;
+        let api_key: Option<Option<String>> =
+            sqlx::query_scalar(&query).fetch_optional(pool).await?;
         Ok(api_key.flatten())
     }
 
     pub async fn get_transcript_config(
         pool: &SqlitePool,
-    ) -> std::result::Result<Option<TranscriptSetting>, sqlx::Error> {
+    ) -> Result<Option<TranscriptSetting>, sqlx::Error> {
         let mut setting =
             sqlx::query_as::<_, TranscriptSetting>("SELECT * FROM transcript_settings LIMIT 1")
                 .fetch_optional(pool)
@@ -146,14 +143,13 @@ impl SettingsRepository {
             }
         }
         Ok(setting)
-
     }
 
     pub async fn save_transcript_config(
         pool: &SqlitePool,
         provider: &str,
         model: &str,
-    ) -> std::result::Result<(), sqlx::Error> {
+    ) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"
             INSERT INTO transcript_settings (id, provider, model)
@@ -175,11 +171,10 @@ impl SettingsRepository {
         pool: &SqlitePool,
         provider: &str,
         api_key: &str,
-    ) -> std::result::Result<(), sqlx::Error> {
-        let Some(api_key_column) = transcript_key_column(provider)? else {
+    ) -> Result<(), sqlx::Error> {
+        let Some(api_key_column) = transcript_key(provider)? else {
             return Ok(());
         };
-
         let query = format!(
             r#"
             INSERT INTO transcript_settings (id, provider, model, "{}")
@@ -187,7 +182,9 @@ impl SettingsRepository {
             ON CONFLICT(id) DO UPDATE SET
                 "{}" = $1
             "#,
-            api_key_column, crate::config::DEFAULT_PARAKEET_MODEL, api_key_column
+            api_key_column,
+            crate::config::DEFAULT_PARAKEET_MODEL,
+            api_key_column
         );
         sqlx::query(&query).bind(api_key).execute(pool).await?;
 
@@ -197,11 +194,10 @@ impl SettingsRepository {
     pub async fn get_transcript_api_key(
         pool: &SqlitePool,
         provider: &str,
-    ) -> std::result::Result<Option<String>, sqlx::Error> {
-        let Some(api_key_column) = transcript_key_column(provider)? else {
+    ) -> Result<Option<String>, sqlx::Error> {
+        let Some(api_key_column) = transcript_key(provider)? else {
             return Ok(None);
         };
-
         let query = format!(
             "SELECT {} FROM transcript_settings WHERE id = '1' LIMIT 1",
             api_key_column
@@ -210,14 +206,10 @@ impl SettingsRepository {
         Ok(api_key)
     }
 
-    pub async fn delete_api_key(
-        pool: &SqlitePool,
-        provider: &str,
-    ) -> std::result::Result<(), sqlx::Error> {
-        let Some(api_key_column) = summary_key_column(provider)? else {
+    pub async fn delete_api_key(pool: &SqlitePool, provider: &str) -> Result<(), sqlx::Error> {
+        let Some(api_key_column) = summary_key(provider)? else {
             return Ok(());
         };
-
         let query = format!(
             "UPDATE settings SET {} = NULL WHERE id = '1'",
             api_key_column
@@ -227,52 +219,29 @@ impl SettingsRepository {
         Ok(())
     }
 
-    /// The custom OpenAI configuration, or None when none is stored. Stored JSON
-    /// that cannot be read is an error.
     pub async fn get_custom_openai_config(
         pool: &SqlitePool,
-    ) -> std::result::Result<Option<CustomOpenAIConfig>, sqlx::Error> {
-        use sqlx::Row;
-
-        let row = sqlx::query(
-            r#"
-            SELECT customOpenAIConfig
-            FROM settings
-            WHERE id = '1'
-            LIMIT 1
-            "#
-        )
-        .fetch_optional(pool)
-        .await?;
-
-        match row {
-            Some(record) => {
-                let config_json: Option<String> = record.get("customOpenAIConfig");
-
-                if let Some(json) = config_json {
-                    let config: CustomOpenAIConfig = serde_json::from_str(&json)
-                        .map_err(|e| sqlx::Error::Protocol(
-                            format!("Invalid JSON in customOpenAIConfig: {}", e).into()
-                        ))?;
-
-                    Ok(Some(config))
-                } else {
-                    Ok(None)
-                }
-            }
-            None => Ok(None),
-        }
+    ) -> Result<Option<CustomOpenAIConfig>, sqlx::Error> {
+        let json: Option<Option<String>> =
+            sqlx::query_scalar("SELECT customOpenAIConfig FROM settings WHERE id = '1' LIMIT 1")
+                .fetch_optional(pool)
+                .await?;
+        json.flatten()
+            .map(|value| serde_json::from_str(&value))
+            .transpose()
+            .map_err(|e| sqlx::Error::Protocol(format!("Invalid JSON in customOpenAIConfig: {e}")))
     }
 
     pub async fn save_custom_openai_config(
         pool: &SqlitePool,
         config: &CustomOpenAIConfig,
-    ) -> std::result::Result<(), sqlx::Error> {
-        let config_json = serde_json::to_string(config)
-            .map_err(|e| sqlx::Error::Protocol(
-                format!("Failed to serialize config to JSON: {}", e).into()
-            ))?;
+    ) -> Result<(), sqlx::Error> {
+        // Serialize config to JSON
+        let config_json = serde_json::to_string(config).map_err(|e| {
+            sqlx::Error::Protocol(format!("Failed to serialize config to JSON: {}", e).into())
+        })?;
 
+        // Upsert into settings table
         sqlx::query(
             r#"
             INSERT INTO settings (id, provider, model, whisperModel, customOpenAIConfig)

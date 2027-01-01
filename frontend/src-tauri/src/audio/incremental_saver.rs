@@ -1,61 +1,59 @@
-use super::encode::encode_single_audio;
+use super::encode::encode_single_audio_with_options;
 use super::recording_state::AudioChunk;
 use anyhow::{anyhow, Context, Result};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::ffmpeg::find_ffmpeg_path;
 
-/// One `file` line for ffmpeg's concat list. A single quote in the path (for
-/// example a meeting called "John's Standup") must be escaped or ffmpeg cannot
-/// parse the list and the recording never merges.
-fn concat_list_line(path: &Path) -> String {
+/// One `file` line for ffmpeg's concat list (escapes single quotes).
+fn concat_list_line(path: &std::path::Path) -> String {
     format!("file '{}'\n", path.display().to_string().replace('\'', "'\\''"))
 }
 
-/// Merge checkpoint files into `output` without re-encoding them.
-fn concat_checkpoints(files: &[PathBuf], list_file: &Path, output: &Path) -> Result<()> {
+async fn run_ffmpeg_concat(
+    checkpoints_dir: &std::path::Path,
+    files: &[PathBuf],
+    output: &std::path::Path,
+) -> Result<()> {
+    let list_file = checkpoints_dir.join("concat_list.txt");
     let mut list_content = String::new();
-    for file in files {
-        // Use absolute path for FFmpeg (required for safe mode)
-        let path = file
-            .canonicalize()
-            .with_context(|| format!("Checkpoint file missing: {}", file.display()))?;
-        list_content.push_str(&concat_list_line(&path));
+    for path in files {
+        let abs = path.canonicalize()?;
+        list_content.push_str(&concat_list_line(&abs));
     }
-    std::fs::write(list_file, list_content).context("Failed to write concat file")?;
+    std::fs::write(&list_file, list_content)?;
 
     let ffmpeg_path = find_ffmpeg_path()
-        .ok_or_else(|| anyhow!("FFmpeg not found. Please install FFmpeg to save recordings."))?;
-    let mut command = std::process::Command::new(ffmpeg_path);
-    // "-safe 0" allows absolute paths, "-y" overwrites an earlier output file.
-    command
-        .args(["-f", "concat", "-safe", "0", "-i"])
-        .arg(list_file)
-        .args(["-c", "copy", "-y"])
-        .arg(output);
+        .ok_or_else(|| anyhow!("FFmpeg not found. Please install FFmpeg to finalize recordings."))?;
+    let list_str = list_file.to_str().ok_or_else(|| anyhow!("Invalid concat list path"))?.to_string();
+    let output_str = output.to_str().ok_or_else(|| anyhow!("Invalid output path"))?.to_string();
 
-    // Hide console window on Windows to prevent CMD popup during finalization
+    let mut command = std::process::Command::new(ffmpeg_path);
+    command.args(["-f", "concat", "-safe", "0", "-i", &list_str, "-c", "copy"]);
+    command.args(["-y", &output_str]);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(0x08000000);
     }
 
-    let result = command.output().context("Failed to run FFmpeg")?;
-    if !result.status.success() {
-        return Err(anyhow!("FFmpeg failed: {}", String::from_utf8_lossy(&result.stderr)));
+    let ffmpeg_output = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .context("FFmpeg merge task failed")??;
+    if !ffmpeg_output.status.success() {
+        let stderr = String::from_utf8_lossy(&ffmpeg_output.stderr);
+        error!("FFmpeg merge failed");
+        return Err(anyhow!("FFmpeg concat failed: {}", stderr));
     }
+    let _ = std::fs::remove_file(&list_file);
     Ok(())
 }
 
-/// Incremental audio saver that writes checkpoints every 30 seconds
-/// to minimize memory usage and enable crash recovery
 pub struct IncrementalAudioSaver {
     checkpoint_buffer: Vec<Vec<f32>>,
-    checkpoint_interval_samples: usize, // 30s at 48kHz = 1,440,000 samples
+    checkpoint_interval_samples: usize,
     samples_since_checkpoint_attempt: usize,
     checkpoint_count: u32,
     checkpoints_dir: PathBuf,
@@ -64,24 +62,14 @@ pub struct IncrementalAudioSaver {
 }
 
 impl IncrementalAudioSaver {
-    /// Create a new incremental saver
-    ///
-    /// # Arguments
-    /// * `meeting_folder` - Path to the meeting folder (contains .checkpoints/)
-    /// * `sample_rate` - Sample rate of audio (typically 48000)
     pub fn new(meeting_folder: PathBuf, sample_rate: u32) -> Result<Self> {
         let checkpoints_dir = meeting_folder.join(".checkpoints");
-
         if !checkpoints_dir.exists() {
-            return Err(anyhow!(
-                "Checkpoints directory does not exist: {}",
-                checkpoints_dir.display()
-            ));
+            return Err(anyhow!("Checkpoints directory does not exist: {}", checkpoints_dir.display()));
         }
-
         Ok(Self {
             checkpoint_buffer: Vec::new(),
-            checkpoint_interval_samples: sample_rate as usize * 30, // 30 seconds
+            checkpoint_interval_samples: sample_rate as usize * 30,
             samples_since_checkpoint_attempt: 0,
             checkpoint_count: 0,
             checkpoints_dir,
@@ -90,140 +78,115 @@ impl IncrementalAudioSaver {
         })
     }
 
-    /// Add an audio chunk to the buffer
     /// Attempt a checkpoint after each 30 seconds of new audio. Keep buffered
     /// samples after a failed write, and wait for another interval before retry.
-    pub fn add_chunk(&mut self, chunk: AudioChunk) -> Result<()> {
+    pub async fn add_chunk(&mut self, chunk: AudioChunk) -> Result<()> {
         self.samples_since_checkpoint_attempt += chunk.data.len();
         self.checkpoint_buffer.push(chunk.data);
-
         if self.samples_since_checkpoint_attempt >= self.checkpoint_interval_samples {
-            // Reset before writing so a failure cannot cause a retry on every chunk.
             self.samples_since_checkpoint_attempt = 0;
-            self.save_checkpoint()?;
+            self.save_checkpoint().await?;
             self.checkpoint_buffer.clear();
         }
-
         Ok(())
     }
 
-    /// Save current buffer as a checkpoint file
-    fn save_checkpoint(&mut self) -> Result<()> {
-        let audio_data: Vec<f32> = self.checkpoint_buffer.concat();
-
-        if audio_data.is_empty() {
-            warn!("Attempted to save empty checkpoint, skipping");
-            return Ok(());
+    fn collect_buffered_samples(&self) -> Vec<f32> {
+        let total_samples: usize = self.checkpoint_buffer.iter().map(Vec::len).sum();
+        let mut audio_data = Vec::with_capacity(total_samples);
+        for chunk in &self.checkpoint_buffer {
+            audio_data.extend_from_slice(chunk);
         }
+        audio_data
+    }
 
-        let checkpoint_path = self
-            .checkpoints_dir
-            .join(format!("audio_chunk_{:03}.mp4", self.checkpoint_count));
-
-        // Encode to a new path. A failed attempt must not leave a partial
-        // checkpoint that prevents the next retry or replaces a complete file.
+    fn encode_checkpoint_blocking(
+        checkpoints_dir: &std::path::Path,
+        checkpoint_count: u32,
+        sample_rate: u32,
+        audio_data: &[f32],
+    ) -> Result<()> {
+        let checkpoint_path = checkpoints_dir.join(format!("audio_chunk_{:03}.mp4", checkpoint_count));
         let temporary_path = tempfile::Builder::new()
             .prefix(".audio_chunk_")
             .suffix(".tmp")
-            .tempfile_in(&self.checkpoints_dir)?
+            .tempfile_in(checkpoints_dir)?
             .into_temp_path();
-        // FFmpeg expects an unused output path. TempPath still owns cleanup.
         std::fs::remove_file(&temporary_path)?;
-        encode_single_audio(
-            bytemuck::cast_slice(&audio_data),
-            self.sample_rate,
-            1, // mono
-            &temporary_path.to_path_buf(),
-        )?;
-        temporary_path.persist(&checkpoint_path)
+        encode_single_audio_with_options(bytemuck::cast_slice(audio_data), sample_rate, 1, &temporary_path.to_path_buf(), false)?;
+        temporary_path
+            .persist(&checkpoint_path)
             .with_context(|| format!("Failed to save checkpoint at {}", checkpoint_path.display()))?;
-
-        let duration_seconds = audio_data.len() as f32 / self.sample_rate as f32;
-        self.checkpoint_count += 1;
-
-        info!(
-            "Saved checkpoint {}: {:.2}s of audio ({} samples)",
-            self.checkpoint_count,
-            duration_seconds,
-            audio_data.len()
-        );
-
         Ok(())
     }
 
-    /// Save the final checkpoint and merge the audio. Keep checkpoints until
-    /// the caller finishes saving all recording files.
-    ///
-    /// Returns the path to the final merged audio.mp4 file
-    pub async fn finalize(&mut self) -> Result<PathBuf> {
-        info!("Finalizing incremental recording...");
+    async fn save_checkpoint(&mut self) -> Result<()> {
+        let audio_data = self.collect_buffered_samples();
+        if audio_data.is_empty() {
+            return Ok(());
+        }
+        let checkpoints_dir = self.checkpoints_dir.clone();
+        let checkpoint_count = self.checkpoint_count;
+        let sample_rate = self.sample_rate;
+        tokio::task::spawn_blocking(move || {
+            Self::encode_checkpoint_blocking(&checkpoints_dir, checkpoint_count, sample_rate, &audio_data)
+        })
+        .await
+        .context("Checkpoint encoder task failed")??;
+        self.checkpoint_count += 1;
+        Ok(())
+    }
 
+    pub async fn finalize(&mut self) -> Result<PathBuf> {
         if !self.checkpoint_buffer.is_empty() {
-            info!(
-                "Saving final checkpoint with remaining {} chunks",
-                self.checkpoint_buffer.len()
-            );
-            self.save_checkpoint()?;
+            self.save_checkpoint().await?;
             self.checkpoint_buffer.clear();
             self.samples_since_checkpoint_attempt = 0;
         }
-
         if self.checkpoint_count == 0 {
-            return Err(anyhow!(
-                "No audio checkpoints to merge - recording may have failed"
-            ));
+            return Err(anyhow!("No audio checkpoints to merge - recording may have failed"));
         }
-
-        // Merge all checkpoints using FFmpeg concat
+        let mut files = Vec::with_capacity(self.checkpoint_count as usize);
+        for i in 0..self.checkpoint_count {
+            let path = self.checkpoints_dir.join(format!("audio_chunk_{:03}.mp4", i));
+            if !path.exists() {
+                return Err(anyhow!("Checkpoint file missing: {}", path.display()));
+            }
+            files.push(path);
+        }
         let final_audio_path = self.meeting_folder.join("audio.mp4");
-        self.merge_checkpoints(&final_audio_path).await?;
-
-        info!("Finalized recording");
+        run_ffmpeg_concat(&self.checkpoints_dir, &files, &final_audio_path).await?;
+        if !final_audio_path.exists() {
+            return Err(anyhow!("Merged audio file was not created: {}", final_audio_path.display()));
+        }
+        info!("Finalized recording ({} checkpoints)", self.checkpoint_count);
         Ok(final_audio_path)
     }
 
-    /// Remove checkpoints after all recording files have been saved.
     pub fn cleanup_checkpoints(&self) {
         if let Err(error) = std::fs::remove_dir_all(&self.checkpoints_dir) {
             warn!("Failed to clean up checkpoints directory: {error}");
         }
     }
 
-    /// Merge all checkpoint files into final audio.mp4 using FFmpeg concat
-    /// Uses concat demuxer for fast merging without re-encoding
-    async fn merge_checkpoints(&self, output: &PathBuf) -> Result<()> {
-        info!(
-            "Merging {} checkpoints into final audio file...",
-            self.checkpoint_count
-        );
-
-        let files: Vec<PathBuf> = (0..self.checkpoint_count)
-            .map(|i| self.checkpoints_dir.join(format!("audio_chunk_{:03}.mp4", i)))
-            .collect();
-        concat_checkpoints(&files, &self.checkpoints_dir.join("concat_list.txt"), output)?;
-
-        info!("Successfully merged {} checkpoints", self.checkpoint_count);
-
-        Ok(())
-    }
-
-    /// Return buffered samples in order for loss and retry tests.
     #[cfg(test)]
     pub(super) fn buffered_audio(&self) -> Vec<f32> {
-        self.checkpoint_buffer.concat()
+        self.checkpoint_buffer.iter().flat_map(|chunk| chunk.iter().copied()).collect()
     }
+
+    pub fn get_meeting_folder(&self) -> &PathBuf { &self.meeting_folder }
+    pub fn get_checkpoint_count(&self) -> u32 { self.checkpoint_count }
 }
 
-/// Audio recovery status for transcript recovery feature
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioRecoveryStatus {
-    pub status: String, // "success" | "failed" | "none"
+    pub status: String,
     pub chunk_count: u32,
+    pub estimated_duration_seconds: f64,
+    pub audio_file_path: Option<String>,
     pub message: String,
 }
 
-/// List published checkpoint files in recording order. Ignore scratch files
-/// and directories left by an interrupted write.
 fn audio_checkpoint_files(directory: &PathBuf) -> Result<Vec<PathBuf>> {
     let mut checkpoints = Vec::new();
     for entry in std::fs::read_dir(directory)?.filter_map(|entry| entry.ok()) {
@@ -231,11 +194,12 @@ fn audio_checkpoint_files(directory: &PathBuf) -> Result<Vec<PathBuf>> {
             continue;
         }
         let name = entry.file_name();
-        let Some(index) = name.to_str()
-            .and_then(|name| name.strip_prefix("audio_chunk_"))
-            .and_then(|name| name.strip_suffix(".mp4"))
-            .filter(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
-            .and_then(|index| index.parse::<u32>().ok())
+        let Some(index) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("audio_chunk_"))
+            .and_then(|n| n.strip_suffix(".mp4"))
+            .filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|i| i.parse::<u32>().ok())
         else {
             continue;
         };
@@ -245,94 +209,72 @@ fn audio_checkpoint_files(directory: &PathBuf) -> Result<Vec<PathBuf>> {
     Ok(checkpoints.into_iter().map(|(_, path)| path).collect())
 }
 
-/// Recover audio from checkpoint files
-/// This is called by the transcript recovery system to merge audio chunks after a crash
 #[tauri::command]
 pub async fn recover_audio_from_checkpoints(
     meeting_folder: String,
+    _sample_rate: u32,
 ) -> Result<AudioRecoveryStatus, String> {
-    info!("Starting audio recovery");
-
     let folder_path = PathBuf::from(&meeting_folder);
     let checkpoints_dir = folder_path.join(".checkpoints");
-
     if !checkpoints_dir.exists() {
-        info!("No checkpoints directory found");
         return Ok(AudioRecoveryStatus {
-            status: "none".to_string(),
+            status: "none".into(),
             chunk_count: 0,
-            message: "No audio checkpoints found".to_string(),
+            estimated_duration_seconds: 0.0,
+            audio_file_path: None,
+            message: "No audio checkpoints found".into(),
         });
     }
-
     let checkpoint_files = audio_checkpoint_files(&checkpoints_dir)
         .map_err(|e| format!("Failed to read checkpoints directory: {}", e))?;
-
     if checkpoint_files.is_empty() {
-        info!("No checkpoint files found");
         return Ok(AudioRecoveryStatus {
-            status: "none".to_string(),
+            status: "none".into(),
             chunk_count: 0,
-            message: "No audio checkpoint files found".to_string(),
+            estimated_duration_seconds: 0.0,
+            audio_file_path: None,
+            message: "No audio checkpoint files found".into(),
         });
     }
-
     let chunk_count = checkpoint_files.len() as u32;
-    info!("Found {} checkpoint files", chunk_count);
+    let estimated_duration_seconds = (chunk_count as f64) * 30.0;
+    let output_path = folder_path.join("audio.mp4");
+    let output_path_str = output_path.to_str().ok_or("Invalid output path")?.to_string();
 
-    let list_file = checkpoints_dir.join("concat_list.txt");
-    let result = concat_checkpoints(&checkpoint_files, &list_file, &folder_path.join("audio.mp4"));
-    let _ = std::fs::remove_file(list_file);
-
-    Ok(match result {
-        Ok(()) => {
-            info!("Successfully recovered audio from {} checkpoints", chunk_count);
-            AudioRecoveryStatus {
-                status: "success".to_string(),
-                chunk_count,
-                message: format!("Successfully recovered {} audio chunks", chunk_count),
-            }
-        }
-        Err(e) => {
-            error!("Audio recovery failed");
-            AudioRecoveryStatus {
-                status: "failed".to_string(),
-                chunk_count,
-                message: format!("{e:#}"),
-            }
-        }
-    })
+    match run_ffmpeg_concat(&checkpoints_dir, &checkpoint_files, &output_path).await {
+        Ok(()) => Ok(AudioRecoveryStatus {
+            status: "success".into(),
+            chunk_count,
+            estimated_duration_seconds,
+            audio_file_path: Some(output_path_str),
+            message: format!("Successfully recovered {} audio chunks", chunk_count),
+        }),
+        Err(e) => Ok(AudioRecoveryStatus {
+            status: "failed".into(),
+            chunk_count,
+            estimated_duration_seconds,
+            audio_file_path: None,
+            message: format!("FFmpeg failed: {}", e),
+        }),
+    }
 }
 
-/// Clean up checkpoint files after successful recording or recovery
 #[tauri::command]
 pub async fn cleanup_checkpoints(meeting_folder: String) -> Result<(), String> {
-    info!("Cleaning up checkpoints");
-
-    let folder_path = PathBuf::from(&meeting_folder);
-    let checkpoints_dir = folder_path.join(".checkpoints");
-
+    let checkpoints_dir = PathBuf::from(&meeting_folder).join(".checkpoints");
     if checkpoints_dir.exists() {
         std::fs::remove_dir_all(&checkpoints_dir)
             .map_err(|e| format!("Failed to remove checkpoints directory: {}", e))?;
-        info!("Successfully cleaned up checkpoints directory");
-    } else {
-        info!("No checkpoints directory to clean up");
     }
-
     Ok(())
 }
 
-/// Return true if the checkpoint directory contains published audio chunks.
 #[tauri::command]
 pub async fn has_audio_checkpoints(meeting_folder: String) -> Result<bool, String> {
-    let folder_path = PathBuf::from(&meeting_folder);
-    let checkpoints_dir = folder_path.join(".checkpoints");
-
+    let checkpoints_dir = PathBuf::from(&meeting_folder).join(".checkpoints");
     if !checkpoints_dir.exists() {
         return Ok(false);
     }
-
     audio_checkpoint_files(&checkpoints_dir)
         .map(|files| !files.is_empty())
         .map_err(|e| format!("Failed to read checkpoints directory: {}", e))
@@ -340,6 +282,7 @@ pub async fn has_audio_checkpoints(meeting_folder: String) -> Result<bool, Strin
 
 #[cfg(test)]
 mod tests {
+    use super::super::encode::encode_single_audio;
     use super::super::recording_state::DeviceType;
     use super::*;
     use tempfile::tempdir;
@@ -368,7 +311,7 @@ mod tests {
         }
 
         let folder = meeting.to_string_lossy().to_string();
-        let recovered = recover_audio_from_checkpoints(folder).await.unwrap();
+        let recovered = recover_audio_from_checkpoints(folder, 48000).await.unwrap();
         assert_eq!(recovered.status, "success", "{}", recovered.message);
         assert_eq!(recovered.chunk_count, 2);
         let merged = super::super::decoder::decode_audio_file(&meeting.join("audio.mp4")).unwrap();
@@ -400,14 +343,14 @@ mod tests {
         std::fs::create_dir(checkpoints.join("audio_chunk_001.mp4")).unwrap();
         let folder = directory.path().to_string_lossy().to_string();
         assert!(!has_audio_checkpoints(folder.clone()).await.unwrap());
-        let empty = recover_audio_from_checkpoints(folder.clone()).await.unwrap();
+        let empty = recover_audio_from_checkpoints(folder.clone(), 48000).await.unwrap();
         assert_eq!(empty.status, "none");
         assert_eq!(empty.chunk_count, 0);
 
         encode_single_audio(bytemuck::cast_slice(&vec![0.25f32; 4800]), 48000, 1,
             &checkpoints.join("audio_chunk_000.mp4")).unwrap();
         assert!(has_audio_checkpoints(folder.clone()).await.unwrap());
-        let recovered = recover_audio_from_checkpoints(folder).await.unwrap();
+        let recovered = recover_audio_from_checkpoints(folder, 48000).await.unwrap();
         assert_eq!(recovered.status, "success", "{}", recovered.message);
         assert_eq!(recovered.chunk_count, 1);
         assert!(directory.path().join("audio.mp4").is_file());
@@ -416,6 +359,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_checkpoint_creation() {
+        // Create temp meeting folder
         let temp_dir = tempdir().unwrap();
         let meeting_folder = temp_dir.path().join("Test_Meeting");
         std::fs::create_dir_all(&meeting_folder).unwrap();
@@ -435,7 +379,7 @@ mod tests {
                 device_type: DeviceType::Microphone,
                 source_activity: None,
             };
-            saver.add_chunk(chunk).unwrap();
+            saver.add_chunk(chunk).await.unwrap();
         }
 
         // Verify 2 checkpoints created
@@ -472,24 +416,24 @@ mod tests {
         let blocked = checkpoints.join("audio_chunk_000.mp4");
         std::fs::create_dir(&blocked).unwrap();
         let mut expected = chunk(1, 4800).data;
-        assert!(saver.add_chunk(chunk(1, 4800)).is_err());
+        assert!(saver.add_chunk(chunk(1, 4800)).await.is_err());
         for id in 2..10 {
             let audio = chunk(id, 500);
             expected.extend_from_slice(&audio.data);
             // An error here would mean an early retry against the blocked path.
-            assert!(saver.add_chunk(audio).is_ok());
+            assert!(saver.add_chunk(audio).await.is_ok());
         }
         let audio = chunk(1, 800);
         expected.extend_from_slice(&audio.data);
-        assert!(saver.add_chunk(audio).is_err());
+        assert!(saver.add_chunk(audio).await.is_err());
         assert_eq!(saver.buffered_audio(), expected);
         assert_eq!(saver.checkpoint_count, 0);
         std::fs::remove_dir(blocked).unwrap();
-        assert!(saver.add_chunk(chunk(1, 4800)).is_ok());
+        assert!(saver.add_chunk(chunk(1, 4800)).await.is_ok());
         assert_eq!(saver.checkpoint_count, 1);
         assert!(saver.checkpoint_buffer.is_empty());
         assert_eq!(saver.samples_since_checkpoint_attempt, 0);
-        assert!(saver.add_chunk(chunk(2, 1)).is_ok());
+        assert!(saver.add_chunk(chunk(2, 1)).await.is_ok());
         assert_eq!(saver.checkpoint_count, 1);
         // Finalization must save even less than one interval of new audio.
         assert!(saver.finalize().await.unwrap().is_file());
@@ -505,6 +449,7 @@ mod tests {
 
         let mut saver = IncrementalAudioSaver::new(meeting_folder.clone(), 48000).unwrap();
 
+        // Try to finalize without adding any chunks
         let result = saver.finalize().await;
         assert!(result.is_err());
         assert!(result

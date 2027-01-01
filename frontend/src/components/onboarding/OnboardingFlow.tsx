@@ -1,6 +1,5 @@
-import React from 'react';
+import { useIsMac } from '@/hooks/usePlatform';
 import { useOnboarding } from '@/contexts/OnboardingContext';
-import { usePlatform } from '@/hooks/usePlatform';
 import {
   WelcomeStep,
   PermissionsStep,
@@ -8,19 +7,9 @@ import {
   SetupOverviewStep,
 } from './steps';
 
-interface OnboardingFlowProps {
-  onComplete?: () => void;
-}
-
-export function OnboardingFlow(_props: OnboardingFlowProps) {
+export function OnboardingFlow() {
   const { currentStep } = useOnboarding();
-  const isMac = usePlatform() === 'macos';
-
-  // 4-Step Onboarding Flow (System-Recommended Models):
-  // Step 1: Welcome - Introduce Meetily features
-  // Step 2: Setup Overview - Database initialization + show recommended downloads
-  // Step 3: Download Progress - Download Parakeet + Summary Model (auto-selected based on platform/RAM)
-  // Step 4: Permissions - Request mic + system audio (macOS only)
+  const isMac = useIsMac();
 
   return (
     <div className="onboarding-flow">

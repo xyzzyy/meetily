@@ -1,12 +1,10 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Upload,
-  Globe,
   Loader2,
   AlertCircle,
   CheckCircle2,
   X,
-  Cpu,
   FileAudio,
   Clock,
   HardDrive,
@@ -23,27 +21,25 @@ import {
 } from '../ui/dialog';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '../ui/select';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useImportAudio, ImportResult } from '@/hooks/useImportAudio';
 import { useRouter } from 'next/navigation';
 import { useSidebar } from '../Sidebar/SidebarProvider';
-import { LANGUAGES } from '@/constants/languages';
-import { getAudioFormatsDisplayList } from '@/constants/audioFormats';
-import { languagesForProvider } from '@/lib/funasr';
-import { useTranscriptionModels, ModelOption } from '@/hooks/useTranscriptionModels';
+import { useTranscriptionModels } from '@/hooks/useTranscriptionModels';
+import {
+  BatchProgressBar,
+  TranscriptionOptionsFields,
+  findSelectedModelOption,
+  useSupportedLanguage,
+} from '../TranscriptionOptionsFields';
+
 
 interface ImportAudioDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   preselectedFile?: string | null;
+  onComplete?: () => void;
 }
 
 function formatDuration(seconds: number): string {
@@ -68,6 +64,7 @@ export function ImportAudioDialog({
   open,
   onOpenChange,
   preselectedFile,
+  onComplete,
 }: ImportAudioDialogProps) {
   const router = useRouter();
   const { refetchMeetings } = useSidebar();
@@ -76,12 +73,14 @@ export function ImportAudioDialog({
   const [title, setTitle] = useState('');
   const [selectedLang, setSelectedLang] = useState(selectedLanguage || 'auto');
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [titleModifiedByUser, setTitleModifiedByUser] = useState(false);
 
   // Always start as false — represents "dialog has not yet been opened".
   // Do NOT initialize from the `open` prop: if the component mounts with open=true
   // (e.g. drag-drop path), we still need the initialization effect to run.
   const prevOpenRef = useRef(false);
 
+  // Use centralized model fetching hook
   const {
     availableModels,
     selectedModelKey,
@@ -94,10 +93,13 @@ export function ImportAudioDialog({
 
   const handleImportComplete = useCallback((result: ImportResult) => {
     toast.success(`Import complete! ${result.segments_count} segments created.`);
+
+    // Refresh meetings list then navigate to the imported meeting
     refetchMeetings();
+    onComplete?.();
     onOpenChange(false);
     router.push(`/meeting-details?id=${result.meeting_id}`);
-  }, [router, refetchMeetings, onOpenChange]);
+  }, [router, refetchMeetings, onComplete, onOpenChange]);
 
   const handleImportError = useCallback((error: string) => {
     toast.error('Import failed', { description: error });
@@ -119,19 +121,22 @@ export function ImportAudioDialog({
     onError: handleImportError,
   });
 
-  // Reset state only when dialog transitions from closed to open so config
-  // changes while the dialog is already open do not re-initialize it.
+  // Reset state only when dialog transitions from closed to open
+  // This prevents re-initialization when config changes while dialog is already open (Bug #4 & #5)
   useEffect(() => {
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = open;
 
+    // Only initialize when transitioning from closed (false) to open (true)
     if (open && !wasOpen) {
       reset();
       resetSelection();
       setTitle('');
+      setTitleModifiedByUser(false);
       setSelectedLang(selectedLanguage || 'auto');
       setShowAdvanced(false);
 
+      // Validate preselected file if provided
       if (preselectedFile) {
         validateFile(preselectedFile).then((info) => {
           if (info) {
@@ -140,36 +145,24 @@ export function ImportAudioDialog({
         });
       }
 
+      // Fetch available models using centralized hook
       fetchModels();
     }
   }, [open, preselectedFile, selectedLanguage, transcriptModelConfig, reset, resetSelection, validateFile, fetchModels]);
 
-  const selectedModel = useMemo((): ModelOption | undefined => {
-    if (!selectedModelKey) return undefined;
-    const colonIndex = selectedModelKey.indexOf(':');
-    if (colonIndex === -1) return undefined;
-    const provider = selectedModelKey.slice(0, colonIndex);
-    const name = selectedModelKey.slice(colonIndex + 1);
-    return availableModels.find((m) => m.provider === provider && m.name === name);
-  }, [selectedModelKey, availableModels]);
-  const isParakeetModel = selectedModel?.provider === 'parakeet';
-  const languageOptions = useMemo(
-    () => languagesForProvider(selectedModel?.provider, LANGUAGES),
-    [selectedModel?.provider],
+  // Update title when fileInfo changes
+  useEffect(() => {
+    if (fileInfo && !title && !titleModifiedByUser) {
+      setTitle(fileInfo.filename);
+    }
+  }, [fileInfo, title, titleModifiedByUser]);
+
+  const selectedModel = useMemo(
+    () => findSelectedModelOption(selectedModelKey, availableModels),
+    [selectedModelKey, availableModels]
   );
-
-  // FUN-ASR supports fewer languages; fall back to auto-detect for any other.
-  useEffect(() => {
-    if (!languageOptions.some((language) => language.code === selectedLang)) {
-      setSelectedLang('auto');
-    }
-  }, [languageOptions, selectedLang]);
-
-  useEffect(() => {
-    if (isParakeetModel && selectedLang !== 'auto') {
-      setSelectedLang('auto');
-    }
-  }, [isParakeetModel, selectedLang]);
+  const isParakeetModel = selectedModel?.provider === 'parakeet';
+  useSupportedLanguage(selectedModel, selectedLang, setSelectedLang);
 
   const handleSelectFile = async () => {
     const info = await selectFile();
@@ -198,6 +191,7 @@ export function ImportAudioDialog({
     onOpenChange(false);
   };
 
+  // Prevent closing during processing
   const handleOpenChange = (newOpen: boolean) => {
     if (!newOpen && isProcessing) {
       return;
@@ -205,9 +199,25 @@ export function ImportAudioDialog({
     onOpenChange(newOpen);
   };
 
+  const handleEscapeKeyDown = (event: KeyboardEvent) => {
+    if (isProcessing) {
+      event.preventDefault();
+    }
+  };
+
+  const handleInteractOutside = (event: Event) => {
+    if (isProcessing) {
+      event.preventDefault();
+    }
+  };
+
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="sm:max-w-[500px]">
+      <DialogContent
+        className="sm:max-w-[500px]"
+        onEscapeKeyDown={handleEscapeKeyDown}
+        onInteractOutside={handleInteractOutside}
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             {isProcessing ? (
@@ -242,6 +252,7 @@ export function ImportAudioDialog({
         </DialogHeader>
 
         <div className="space-y-4 py-4">
+          {/* File selection / info */}
           {!isProcessing && !error && (
             <>
               {fileInfo ? (
@@ -264,11 +275,15 @@ export function ImportAudioDialog({
                     </div>
                   </div>
 
+                  {/* Editable title */}
                   <div className="space-y-1">
                     <label className="text-sm font-medium text-gray-700 dark:text-ink-200">Meeting Title</label>
                     <Input
                       value={title}
-                      onChange={(e) => setTitle(e.target.value)}
+                      onChange={(e) => {
+                        setTitle(e.target.value);
+                        setTitleModifiedByUser(true);
+                      }}
                       placeholder="Enter meeting title"
                     />
                   </div>
@@ -293,14 +308,11 @@ export function ImportAudioDialog({
                       </>
                     )}
                   </Button>
-                  <p className="text-sm text-gray-500 dark:text-ink-400 mt-2">{getAudioFormatsDisplayList()}</p>
+                  <p className="text-sm text-gray-500 dark:text-ink-400 mt-2">MP4, WAV, MP3, FLAC, OGG, MKV, WebM, WMA</p>
                 </div>
               )}
 
-              {fileInfo && modelNotice && (
-                <p className="text-sm text-amber-700 dark:text-amber-300" role="status">{modelNotice}</p>
-              )}
-
+              {/* Advanced options (collapsible) */}
               {fileInfo && (
                 <div className="border rounded-lg">
                   <button
@@ -317,67 +329,16 @@ export function ImportAudioDialog({
 
                   {showAdvanced && (
                     <div className="p-3 pt-0 space-y-4 border-t">
-                      {!isParakeetModel ? (
-                        <div className="space-y-2">
-                          <div className="flex items-center gap-2">
-                            <Globe className="h-4 w-4 text-muted-foreground" />
-                            <span className="text-sm font-medium">Language</span>
-                          </div>
-                          <Select value={selectedLang} onValueChange={setSelectedLang}>
-                            <SelectTrigger className="w-full">
-                              <SelectValue placeholder="Select language" />
-                            </SelectTrigger>
-                            <SelectContent className="max-h-60">
-                              {languageOptions.map((lang) => (
-                                <SelectItem key={lang.code} value={lang.code}>
-                                  {lang.name}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                          {selectedModel?.provider === 'nemotron' && (
-                            <p className="text-xs text-muted-foreground">Auto sends no language hint. Select the meeting language when you know it.</p>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="space-y-2">
-                          <div className="flex items-center gap-2">
-                            <Globe className="h-4 w-4 text-muted-foreground" />
-                            <span className="text-sm font-medium">Language</span>
-                          </div>
-                          <p className="text-xs text-muted-foreground">
-                            Language selection isn't supported for Parakeet. It always uses automatic detection.
-                          </p>
-                        </div>
-                      )}
-
-                      {availableModels.length > 0 && (
-                        <div className="space-y-2">
-                          <div className="flex items-center gap-2">
-                            <Cpu className="h-4 w-4 text-muted-foreground" />
-                            <span className="text-sm font-medium">Model</span>
-                          </div>
-                          <Select
-                            value={selectedModelKey}
-                            onValueChange={setSelectedModelKey}
-                            disabled={loadingModels}
-                          >
-                            <SelectTrigger className="w-full">
-                              <SelectValue placeholder={loadingModels ? 'Loading models...' : 'Select model'} />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {availableModels.map((model) => (
-                                <SelectItem
-                                  key={`${model.provider}:${model.name}`}
-                                  value={`${model.provider}:${model.name}`}
-                                >
-                                  {model.displayName} ({Math.round(model.size_mb)} MB)
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      )}
+                      <TranscriptionOptionsFields
+                        selectedModel={selectedModel}
+                        selectedLang={selectedLang}
+                        onLangChange={setSelectedLang}
+                        availableModels={availableModels}
+                        selectedModelKey={selectedModelKey}
+                        onModelKeyChange={setSelectedModelKey}
+                        loadingModels={loadingModels}
+                        modelNotice={modelNotice}
+                      />
                     </div>
                   )}
                 </div>
@@ -386,23 +347,14 @@ export function ImportAudioDialog({
           )}
 
           {isProcessing && progress && (
-            <div className="space-y-2">
-              <div className="relative">
-                <div className="w-full bg-gray-200 dark:bg-ink-800 rounded-full h-3">
-                  <div
-                    className="bg-blue-600 h-3 rounded-full transition-all duration-300 ease-out"
-                    style={{ width: `${Math.min(progress.progress_percentage, 100)}%` }}
-                  />
-                </div>
-                <div className="flex justify-between text-xs text-gray-600 dark:text-ink-300 mt-1">
-                  <span>{progress.stage}</span>
-                  <span>{Math.round(progress.progress_percentage)}%</span>
-                </div>
-              </div>
-              <p className="text-sm text-muted-foreground text-center">{progress.message}</p>
-            </div>
+            <BatchProgressBar
+              stage={progress.stage}
+              progressPercentage={progress.progress_percentage}
+              message={progress.message}
+            />
           )}
 
+          {/* Error display */}
           {error && (
             <div className="bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/30 rounded-lg p-3">
               <p className="text-sm text-red-800 dark:text-red-200">{error}</p>
