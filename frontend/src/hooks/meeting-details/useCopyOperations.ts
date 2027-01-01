@@ -4,6 +4,7 @@ import { BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummary
 import { toast } from 'sonner';
 import { transcriptService } from '@/services/transcriptService';
 import { hasVisibleSummaryContent } from '@/lib/summary-content';
+import { formatMmSs } from './useSummaryGeneration';
 
 interface UseCopyOperationsProps {
   meeting: MeetingMetadata;
@@ -30,18 +31,6 @@ export function useCopyOperations({
       return;
     }
 
-    // Format timestamps as recording-relative [MM:SS] instead of wall-clock time
-    const formatTime = (seconds: number | undefined, fallbackTimestamp: string): string => {
-      if (seconds === undefined) {
-        // For old transcripts without audio_start_time, use wall-clock time
-        return fallbackTimestamp;
-      }
-      const totalSecs = Math.floor(seconds);
-      const mins = Math.floor(totalSecs / 60);
-      const secs = totalSecs % 60;
-      return `[${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}]`;
-    };
-
     const header = `# Transcript of the Meeting: ${meeting.id} - ${meetingTitle ?? meeting.title}\n\n`;
     const date = `## Date: ${new Date(meeting.created_at).toLocaleDateString()}\n\n`;
     const formatSpeakerPrefix = (transcript: Transcript): string => {
@@ -54,7 +43,8 @@ export function useCopyOperations({
     };
 
     const fullTranscript = allTranscripts
-      .map(t => `${formatTime(t.audio_start_time, t.timestamp)} ${formatSpeakerPrefix(t)}${t.text}  `)
+      // Legacy rows omit audio_start_time when serialized; fall back to wall-clock timestamp.
+      .map(t => `${t.audio_start_time === undefined ? t.timestamp : `[${formatMmSs(t.audio_start_time)}]`} ${formatSpeakerPrefix(t)}${t.text}  `)
       .join('\n');
 
     await navigator.clipboard.writeText(header + date + fullTranscript);
