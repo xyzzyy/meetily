@@ -128,6 +128,24 @@ fn context_params(n_ctx: u32) -> LlamaContextParams {
         .with_n_threads_batch(threads)
 }
 
+/// Parameters that use no GPU. Zero layers is not sufficient, because llama.cpp
+/// still starts the GPU and can send work to it.
+fn cpu_only_params() -> Result<LlamaModelParams> {
+    Ok(LlamaModelParams::default()
+        .with_devices(&[])?
+        .with_n_gpu_layers(0))
+}
+
+/// Rejects a prompt that leaves no space in the context for output.
+fn ensure_prompt_fits(prompt_tokens: usize, context_size: u32) -> Result<()> {
+    if prompt_tokens >= context_size as usize {
+        anyhow::bail!(
+            "Prompt is too long: {prompt_tokens} tokens, and the context holds {context_size}"
+        );
+    }
+    Ok(())
+}
+
 /// Context size for one request: the next power of two, at least 2048 and not
 /// more than the configured size.
 fn request_context_size(prompt_tokens: usize, max_tokens: i32, configured: u32) -> u32 {
@@ -220,7 +238,7 @@ impl ModelState {
         );
         if let Err(e) = fit {
             eprintln!("⚠️ Could not fit the model on the GPU ({e}), using CPU only");
-            model_params.set(LlamaModelParams::default().with_n_gpu_layers(0));
+            model_params.set(cpu_only_params()?);
         }
 
         let model = LlamaModel::load_from_file(&self.backend, model_path.clone(), &model_params)
@@ -254,15 +272,8 @@ impl ModelState {
 
         eprintln!("📝 Tokenized prompt: {} tokens", tokens_list.len());
 
-        // Reject before any decoding. No token can be generated for a prompt
-        // that fills the whole context.
-        if tokens_list.len() >= self.context_size as usize {
-            anyhow::bail!(
-                "Prompt is too long: {} tokens, and the context holds {}",
-                tokens_list.len(),
-                self.context_size
-            );
-        }
+        // Reject before any decoding.
+        ensure_prompt_fits(tokens_list.len(), self.context_size)?;
 
         // Size the context to this request, so a short transcript does not
         // allocate the largest cache.
@@ -380,6 +391,12 @@ impl ModelState {
             output.push_str(&token_text);
 
             if truncate_at_stop(&mut output, token_text.len(), &stop_tokens) {
+                break;
+            }
+
+            // Keep the output when the context is full. One more decode fails.
+            if n_cur as u32 >= ctx.n_ctx() {
+                eprintln!("✓ Reached the context limit");
                 break;
             }
 
@@ -533,6 +550,20 @@ mod tests {
         assert_eq!(request_context_size(1983, 1, 32768), 2048);
         assert_eq!(request_context_size(30_000, 4096, 32768), 32768);
         assert_eq!(request_context_size(10, 512, 1024), 1024);
+    }
+
+    #[test]
+    fn prompt_must_leave_space_for_output() {
+        assert!(ensure_prompt_fits(32767, 32768).is_ok());
+        let error = ensure_prompt_fits(32768, 32768).unwrap_err();
+        assert!(error.to_string().starts_with("Prompt is too long"));
+    }
+
+    #[test]
+    fn cpu_fallback_selects_no_gpu() {
+        let params = cpu_only_params().unwrap();
+        assert_eq!(params.n_gpu_layers(), 0);
+        assert!(params.devices().is_empty());
     }
 
     #[test]
