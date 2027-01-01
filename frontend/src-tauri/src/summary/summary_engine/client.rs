@@ -45,6 +45,25 @@ fn existing_model_path(app_data_dir: &std::path::Path, model: &models::ModelDef)
     Ok(model_path)
 }
 
+async fn send_request_with_cancellation(
+    manager: &Arc<SidecarManager>,
+    request_json: String,
+    timeout: Duration,
+    cancellation_token: Option<&CancellationToken>,
+) -> Result<String> {
+    if let Some(token) = cancellation_token {
+        tokio::select! {
+            result = manager.send_request(request_json, timeout) => result,
+            _ = token.cancelled() => {
+                log::warn!("Generation cancelled by user");
+                Err(anyhow!("Generation cancelled by user"))
+            }
+        }
+    } else {
+        manager.send_request(request_json, timeout).await
+    }
+}
+
 pub async fn generate_with_builtin(
     app_data_dir: &PathBuf,
     model_name: &str,
@@ -95,23 +114,8 @@ pub async fn generate_with_builtin(
 
     log::info!("Sending generation request to sidecar");
 
-    let response_json = if let Some(token) = cancellation_token {
-        tokio::select! {
-            result = manager.send_request(request_json, timeout) => {
-                result?
-            }
-            _ = token.cancelled() => {
-                log::warn!("Generation cancelled by user, shutting down sidecar");
-                // Shutdown sidecar to stop generation immediately
-                if let Err(e) = manager.shutdown().await {
-                    log::error!("Failed to shutdown sidecar during cancellation: {}", e);
-                }
-                return Err(anyhow!("Generation cancelled by user"));
-            }
-        }
-    } else {
-        manager.send_request(request_json, timeout).await?
-    };
+    let response_json =
+        send_request_with_cancellation(&manager, request_json, timeout, cancellation_token).await?;
 
     if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
         return Err(anyhow!("Generation cancelled"));
@@ -260,6 +264,60 @@ mod tests {
             }
             _ => panic!("Wrong response type"),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_waiting_request_leaves_the_running_request_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let helper = directory.path().join("fake-helper");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\nwhile read -r line; do\n  case \"$line\" in\n    *slow*) sleep 4; echo '{\"type\":\"response\",\"text\":\"first\",\"error\":null}' ;;\n    *) echo '{\"type\":\"response\",\"text\":\"second\",\"error\":null}' ;;\n  esac\ndone\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = Arc::new(SidecarManager::new_with_helper(helper, 300));
+        let model = directory.path().join("model");
+        manager.ensure_running(model).await.unwrap();
+
+        let running = tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                send_request_with_cancellation(&manager, "slow".into(), Duration::from_secs(20), None)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let token = CancellationToken::new();
+        let waiting = tokio::spawn({
+            let manager = manager.clone();
+            let token = token.clone();
+            async move {
+                send_request_with_cancellation(
+                    &manager,
+                    "fast".into(),
+                    Duration::from_secs(20),
+                    Some(&token),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        token.cancel();
+
+        let cancelled = waiting.await.unwrap();
+        let response = running.await.unwrap();
+        manager.shutdown().await.unwrap();
+
+        assert!(cancelled.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(
+            response.unwrap(),
+            "{\"type\":\"response\",\"text\":\"first\",\"error\":null}"
+        );
     }
 
     #[test]

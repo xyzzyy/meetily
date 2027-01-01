@@ -147,7 +147,7 @@ impl SidecarManager {
         Ok(Self::new_with_helper(helper_binary_path, idle_timeout_secs))
     }
 
-    fn new_with_helper(helper_binary_path: PathBuf, idle_timeout_secs: u64) -> Self {
+    pub(super) fn new_with_helper(helper_binary_path: PathBuf, idle_timeout_secs: u64) -> Self {
         Self {
             child_process: Arc::new(Mutex::new(None)),
             stdin_writer: Arc::new(Mutex::new(None)),
