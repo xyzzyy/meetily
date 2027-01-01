@@ -85,3 +85,10 @@ Describe the problem, why it matters, and the result you want. Keep solution cho
 Keep the issue brief. Include only evidence and links that help explain or investigate this problem. Give each useful source a short note about its relevance. Omit search diaries, unrelated results, and repeated details. Distinguish observed behavior, source findings, and untested ideas. Agents must check the current code and merged work before calling a bug unresolved. Check a checklist item only when it is true. Put later progress updates and resolution details in comments. Keep the original problem or request in the issue body.
 
 Before rewriting an issue, read its original intent and current state. Preserve the requester's explicit constraints. Do not expand the task.
+
+## Writing PR Descriptions
+
+Use `.github/pull_request_template.md`. Start the description with what goes
+wrong and why it matters. Then explain the change and the new behavior. Keep it
+brief. Do not include commit lists, rebase logs or search notes. Update the
+description when the diff changes.
