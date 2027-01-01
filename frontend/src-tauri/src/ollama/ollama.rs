@@ -7,17 +7,11 @@ use tokio::time::{timeout, Duration, sleep};
 use tokio::sync::RwLock;
 use futures_util::StreamExt;
 use once_cell::sync::Lazy;
-use crate::ollama::metadata::ModelMetadataCache;
 use crate::http_error::{request_error, status_error};
 
 // Global set to track models currently being downloaded
 static DOWNLOADING_MODELS: Lazy<Arc<RwLock<HashSet<String>>>> = Lazy::new(|| {
     Arc::new(RwLock::new(HashSet::new()))
-});
-
-// Global cache for model metadata (5 minute TTL)
-static METADATA_CACHE: Lazy<ModelMetadataCache> = Lazy::new(|| {
-    ModelMetadataCache::new(Duration::from_secs(300))
 });
 
 // Error categorization for better error handling and user feedback
@@ -241,13 +235,6 @@ fn format_size(size: i64) -> String {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DownloadProgress {
-    pub status: String,
-    pub completed: u64,
-    pub total: u64,
-}
-
 // The notice checks the same server as the active pull, after the worker stops.
 #[command]
 pub async fn get_ollama_download_status(
@@ -404,17 +391,6 @@ pub async fn delete_ollama_model(model_name: String, endpoint: Option<String>) -
         return Err(format!("Failed to delete model: {}", status_error(response.status())));
     }
     Ok(())
-}
-
-#[command]
-pub async fn get_ollama_model_context(model_name: String, endpoint: Option<String>) -> Result<usize, String> {
-    match METADATA_CACHE.get_or_fetch(&model_name, endpoint.as_deref()).await {
-        Ok(metadata) => Ok(metadata.context_size),
-        Err(e) => {
-            log::warn!("Failed to fetch context for {}: {}. Returning default 4000", model_name, e);
-            Ok(4000)
-        }
-    }
 }
 
 #[cfg(test)]
