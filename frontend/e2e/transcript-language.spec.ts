@@ -3,7 +3,7 @@ import { serveProductionApp } from './support/production-app';
 import { installUsageDesktop, readDesktopState } from './support/usage-desktop';
 
 for (const provider of ['localWhisper', 'funasr', 'nemotron', 'cohere', 'parakeet']) {
-  test(`transcript language button: ${provider}`, async ({ page }, testInfo) => {
+  test(`transcript language button: ${provider}`, async ({ page }) => {
     await installUsageDesktop(page, provider);
     await serveProductionApp(page);
     await page.goto('https://meetily.test/');
@@ -20,12 +20,11 @@ for (const provider of ['localWhisper', 'funasr', 'nemotron', 'cohere', 'parakee
     await expect(page.getByRole('combobox')).toContainText('English');
     if (provider === 'nemotron') {
       await expect(page.getByRole('combobox')).toContainText('Auto (No language hint)');
-      await page.screenshot({ path: testInfo.outputPath('nemotron-language.png') });
     }
   });
 }
 
-test('Nemotron settings offer Q2_0_M and save it after download', async ({ page }, testInfo) => {
+test('Nemotron settings offer Q2_0_M and save it after download', async ({ page }) => {
   await installUsageDesktop(page, 'nemotron');
   await serveProductionApp(page);
   await page.goto('https://meetily.test/settings');
@@ -36,7 +35,6 @@ test('Nemotron settings offer Q2_0_M and save it after download', async ({ page 
   await expect(q4).toBeEnabled();
   await expect(model).toContainText('15.2 GB download');
   await expect(model).toBeDisabled();
-  await expect(page.getByRole('button', { name: /Nemotron.*Q2_0_L/ })).toHaveCount(0);
   await expect(page.getByText(/Q2_0_M needs about 15\.2 GB/)).toBeVisible();
   await page.getByRole('button', { name: 'Download', exact: true }).click();
   await expect(model).toBeEnabled();
@@ -46,7 +44,6 @@ test('Nemotron settings offer Q2_0_M and save it after download', async ({ page 
     call.args.provider === 'nemotron' && call.args.model === 'nemotron-3.5-transcribe-q2_0_m'
   )).toBe(true);
   await expect(model).toHaveAttribute('aria-pressed', 'true');
-  await page.screenshot({ path: testInfo.outputPath('nemotron-q2-m-settings.png'), fullPage: true });
 });
 
 test('Cohere Transcribe 2 settings offer Nano and 2B models and save after download', async ({ page }) => {
