@@ -196,21 +196,20 @@ pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegmen
     let transcript_path = folder.join("transcripts.json");
     let temp_path = folder.join(".transcripts.json.tmp");
 
+    let rows = segments
+        .iter()
+        .enumerate()
+        .map(|(i, segment)| -> Result<serde_json::Value> {
+            let mut row = serde_json::to_value(segment)?;
+            row["sequence_id"] = i.into();
+            Ok(row)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let json = serde_json::json!({
         "version": "1.0",
         "last_updated": chrono::Utc::now().to_rfc3339(),
         "total_segments": segments.len(),
-        "segments": segments.iter().enumerate().map(|(i, s)| {
-            serde_json::json!({
-                "id": s.id,
-                "text": s.text,
-                "timestamp": s.timestamp,
-                "audio_start_time": s.audio_start_time,
-                "audio_end_time": s.audio_end_time,
-                "duration": s.duration,
-                "sequence_id": i
-            })
-        }).collect::<Vec<_>>()
+        "segments": rows
     });
 
     let json_string = serde_json::to_string_pretty(&json)?;
@@ -355,5 +354,25 @@ mod tests {
 
         acquired_rx.await.unwrap();
         waiter.await.unwrap();
+    }
+
+    #[test]
+    fn exported_transcripts_keep_speaker_labels() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut segments = create_transcript_segments(&[("Hello".to_string(), 0.0, 1000.0)]);
+        segments[0].speaker_label = Some("Alice".to_string());
+        segments[0].candidate_speaker_ids = Some(vec!["alice".to_string()]);
+
+        write_transcripts_json(directory.path(), &segments).unwrap();
+
+        let saved: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(directory.path().join("transcripts.json")).unwrap(),
+        )
+        .unwrap();
+        let row = &saved["segments"][0];
+        assert_eq!(row["speaker_label"], "Alice");
+        assert_eq!(row["candidate_speaker_ids"], serde_json::json!(["alice"]));
+        assert_eq!(row["diarization_status"], "none");
+        assert_eq!(row["sequence_id"], 0);
     }
 }
