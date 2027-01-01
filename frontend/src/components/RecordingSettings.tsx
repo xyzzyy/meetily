@@ -202,7 +202,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
               <strong>File Format:</strong> {preferences.file_format.toUpperCase()} files
             </div>
             <div className="text-xs text-blue-600 dark:text-blue-400 mt-1">
-              Recordings are saved with timestamp: recording_YYYYMMDD_HHMMSS.{preferences.file_format}
+              Recordings are saved in a meeting folder: &lt;meeting name&gt;_&lt;date&gt;/audio.{preferences.file_format}
             </div>
           </div>
         </div>
