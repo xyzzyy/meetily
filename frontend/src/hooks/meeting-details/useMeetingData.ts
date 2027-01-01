@@ -84,6 +84,15 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
   }, [aiSummary, handleSaveSummary]);
 
   // Update meeting title from external source (e.g., AI summary)
+  // Follow a rename made in the sidebar. The list can be older than this meeting's
+  // own record when the page opens, so only a later change replaces the title.
+  const sidebarTitle = sidebarMeetings.find((m: CurrentMeeting) => m.id === meeting.id)?.title;
+  const lastSidebarTitleRef = useRef(sidebarTitle);
+  useEffect(() => {
+    if (sidebarTitle && sidebarTitle !== lastSidebarTitleRef.current) setMeetingTitle(sidebarTitle);
+    lastSidebarTitleRef.current = sidebarTitle;
+  }, [sidebarTitle]);
+
   const updateMeetingTitle = useCallback((newTitle: string) => {
     setMeetingTitle(newTitle);
     const updatedMeetings = sidebarMeetings.map((m: CurrentMeeting) =>
