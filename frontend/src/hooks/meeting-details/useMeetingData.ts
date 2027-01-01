@@ -66,7 +66,9 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
       if (blockNoteSummaryRef.current?.isDirty) {
         console.log('💾 Saving BlockNote editor changes...');
         await blockNoteSummaryRef.current.saveSummary();
-      } else if (aiSummary) {
+      } else if (isSummaryDirty && aiSummary) {
+        // Legacy edits are in aiSummary. An editor save does not update it,
+        // so do not write it back when there are no edits.
         await handleSaveSummary(aiSummary);
       }
 
@@ -81,7 +83,7 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
     } finally {
       setIsSaving(false);
     }
-  }, [aiSummary, handleSaveSummary]);
+  }, [aiSummary, isSummaryDirty, handleSaveSummary]);
 
   // Update meeting title from external source (e.g., AI summary)
   const updateMeetingTitle = useCallback((newTitle: string) => {
