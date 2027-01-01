@@ -30,6 +30,8 @@ mock.module('../../src/components/ui/progress', () => ({ ...progressModule,
 }));
 const { ModelManager } = await import('../../src/components/WhisperModelManager');
 const { ParakeetModelManager } = await import('../../src/components/ParakeetModelManager');
+const { FunAsrModelManager } = await import('../../src/components/FunAsrModelManager');
+import type { FunAsrModelInfo } from '../../src/lib/funasr';
 afterAll(() => {
   mock.module('@tauri-apps/api/core', () => core);
   mock.module('@tauri-apps/api/event', () => events);
@@ -39,17 +41,31 @@ afterAll(() => {
   mock.module('../../src/components/ui/progress', () => progressModule);
 });
 
+const funAsrModel: FunAsrModelInfo = {
+  name: 'nano-q4', display_name: 'Nano Q4',
+  encoder_available: true, has_partial_download: false, has_orphaned_encoder: false, size_mb: 950,
+  decoder_size_mb: 484, description: 'Test model',
+  recommended: false, status: 'Available',
+};
+
 const engines = [
   {
     label: 'Whisper', Manager: ModelManager, prefix: 'whisper', provider: 'localWhisper',
-    complete: 'model-download-complete', model: { name: 'small', path: '/fixture/small', size_mb: 466,
+    complete: 'model-download-complete', hasCorrupted: true, refreshOnComplete: false,
+    model: { name: 'small', path: '/fixture/small', size_mb: 466,
       accuracy: 'Good', speed: 'Fast', status: 'Available' as any },
   },
   {
     label: 'Parakeet', Manager: ParakeetModelManager, prefix: 'parakeet', provider: 'parakeet',
-    complete: 'parakeet-model-download-complete', model: { name: 'parakeet-tdt-0.6b-v3-int8',
+    complete: 'parakeet-model-download-complete', hasCorrupted: true, refreshOnComplete: false,
+    model: { name: 'parakeet-tdt-0.6b-v3-int8',
       path: '/fixture/parakeet', size_mb: 670, accuracy: 'High', speed: 'Ultra Fast',
       quantization: 'Int8', status: 'Available' as any },
+  },
+  {
+    label: 'FUN-ASR', Manager: FunAsrModelManager, prefix: 'funasr', provider: 'funasr',
+    complete: 'funasr-model-download-complete', hasCorrupted: false, refreshOnComplete: true,
+    model: funAsrModel,
   },
 ];
 
@@ -113,28 +129,31 @@ for (const engine of engines) {
     available = [{ ...engine.model, status: 'Missing' }];
     reply = respond;
     await show();
+    if (engine.refreshOnComplete) available = [{ ...engine.model, status: 'Available' }];
     await act(async () => { await handlers.get(engine.complete)!({ payload: { modelName: engine.model.name } }); });
     expect(selected).not.toHaveBeenCalled();
     expect(invoke.mock.calls.some(([command]) => command === 'api_save_transcript_config')).toBe(false);
     expect(selectButton().props.disabled).toBe(false);
   });
 
-  test(`${engine.label}: damaged files of the selected model can be removed and the note says it is not ready`, async () => {
-    available = [{ ...engine.model, status: { Corrupted: { file_size: 1, expected_min_size: 2 } } }];
-    reply = command => {
-      if (command === `${engine.prefix}_delete_corrupted_model`) available = [{ ...engine.model, status: 'Missing' }];
-      return respond(command);
-    };
-    await show(engine.model.name);
-    expect(JSON.stringify(renderer!.toJSON())).toContain('is selected but not ready');
-    const remove = renderer!.root.findAllByProps({ title: 'Delete damaged files' }).find(node => node.type === 'button')!;
-    await act(async () => { await remove.props.onClick(); });
-    expect(confirm).toHaveBeenCalled();
-    expect(invoke).toHaveBeenCalledWith(`${engine.prefix}_delete_corrupted_model`, { modelName: engine.model.name });
-    const text = JSON.stringify(renderer!.toJSON());
-    expect(text).toContain('is selected but not ready');
-    expect(text).not.toContain('for transcription');
-  });
+  if (engine.hasCorrupted) {
+    test(`${engine.label}: damaged files of the selected model can be removed and the note says it is not ready`, async () => {
+      available = [{ ...engine.model, status: { Corrupted: { file_size: 1, expected_min_size: 2 } } }];
+      reply = command => {
+        if (command === `${engine.prefix}_delete_corrupted_model`) available = [{ ...engine.model, status: 'Missing' }];
+        return respond(command);
+      };
+      await show(engine.model.name);
+      expect(JSON.stringify(renderer!.toJSON())).toContain('is selected but not ready');
+      const remove = renderer!.root.findAllByProps({ title: 'Delete damaged files' }).find(node => node.type === 'button')!;
+      await act(async () => { await remove.props.onClick(); });
+      expect(confirm).toHaveBeenCalled();
+      expect(invoke).toHaveBeenCalledWith(`${engine.prefix}_delete_corrupted_model`, { modelName: engine.model.name });
+      const text = JSON.stringify(renderer!.toJSON());
+      expect(text).toContain('is selected but not ready');
+      expect(text).not.toContain('for transcription');
+    });
+  }
 
   test(`${engine.label}: the selected model must be changed before deletion`, async () => {
     available = [{ ...engine.model }];
@@ -168,4 +187,186 @@ test('Parakeet: a cancel with nothing to cancel refreshes the card instead of wa
   expect(text).not.toContain('Cancellation requested');
   expect(text).toContain('Ready');
   expect(renderer!.root.findAllByType('progress')).toHaveLength(0);
+});
+
+async function showFunAsr() {
+  await act(async () => { renderer = create(<FunAsrModelManager selectedModel="previous" onModelSelect={selected} autoSave />); });
+}
+function funAsrSelectButton() {
+  return renderer!.root.findAllByType('button').find(button => button.props.className?.includes('min-w-0'))!;
+}
+async function clickTitle(title: string) {
+  const button = renderer!.root.findAllByType('button').find(button => button.props.title === title)!;
+  expect(button).toBeDefined();
+  await act(async () => { await button.props.onClick(); });
+}
+
+test('FUN-ASR: updates the selection only after saving succeeds and blocks competing selections', async () => {
+  available = [{ ...funAsrModel }];
+  let finish: () => void = () => {};
+  const saved = new Promise<void>(resolve => { finish = resolve; });
+  reply = command => command === 'api_save_transcript_config' ? saved
+    : command === 'funasr_get_available_models' ? available : undefined;
+  await showFunAsr();
+  let saving: Promise<void>;
+  await act(async () => { saving = funAsrSelectButton().props.onClick(); });
+  expect(selected).not.toHaveBeenCalled();
+  expect(funAsrSelectButton().props.disabled).toBe(true);
+  await act(async () => { finish(); await saving!; });
+  expect(selected).toHaveBeenCalledWith('nano-q4');
+});
+
+test('FUN-ASR: shows Cancel and saved progress when reopened during a download', async () => {
+  available = [{ ...funAsrModel, status: { Downloading: { progress: 42 } } }];
+  reply = command => command === 'funasr_get_available_models' ? available
+    : command === 'funasr_cancel_download' ? true : undefined;
+  await showFunAsr();
+  expect(renderer!.root.findByType('progress').props.value).toBe(42);
+  await clickTitle('Cancel download');
+  expect(invoke).toHaveBeenCalledWith('funasr_cancel_download', { modelName: 'nano-q4' });
+});
+
+test('FUN-ASR: shows a command error and clears the optimistic download state without an event', async () => {
+  available = [{ ...funAsrModel, status: 'Missing' }];
+  reply = command => {
+    if (command === 'funasr_download_model') throw new Error('engine unavailable');
+    return command === 'funasr_get_available_models' ? available : undefined;
+  };
+  await showFunAsr();
+  const download = renderer!.root.findAllByType('button').find(button => button.props.children?.[1] === 'Download')!;
+  await act(async () => { await download.props.onClick(); });
+  expect(errorToast.mock.calls.length).toBe(1);
+  expect(renderer!.root.findAllByType('progress')).toHaveLength(0);
+  expect(renderer!.root.findAllByType('button').some(button => button.props.title === 'Cancel download')).toBe(false);
+});
+
+test('FUN-ASR: provides deletion for a partial download', async () => {
+  available = [{ ...funAsrModel, status: 'Missing', has_partial_download: true }];
+  reply = command => command === 'funasr_get_available_models' ? available : undefined;
+  await showFunAsr();
+  await clickTitle('Delete partial download');
+  expect(confirm).toHaveBeenCalled();
+  expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: 'nano-q4' });
+});
+
+test('FUN-ASR: offers cleanup for a completed encoder with no decoder or partial file', async () => {
+  available = [{ ...funAsrModel, status: 'Missing', has_orphaned_encoder: true }];
+  reply = command => {
+    if (command === 'funasr_delete_model') available = [{ ...funAsrModel, status: 'Missing', encoder_available: false }];
+    return command === 'funasr_get_available_models' ? available : undefined;
+  };
+  await showFunAsr();
+  expect(renderer!.root.findAllByProps({ title: 'Delete partial download' })).toHaveLength(0);
+  await clickTitle('Delete unused encoder');
+  expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: 'nano-q4' });
+  expect(confirm.mock.calls[0]?.[0]).toContain('unused shared FUN-ASR encoder');
+  expect(renderer!.root.findAllByProps({ title: 'Delete unused encoder' })).toHaveLength(0);
+});
+
+test('FUN-ASR: a cancellation rejection without an event is not shown as a failure', async () => {
+  available = [{ ...funAsrModel, status: 'Missing' }];
+  reply = command => {
+    if (command === 'funasr_download_model') {
+      available = [{ ...funAsrModel, status: 'Missing', has_partial_download: true }];
+      return Promise.reject('FUN-ASR model download cancelled');
+    }
+    return command === 'funasr_get_available_models' ? available : undefined;
+  };
+  await showFunAsr();
+  const download = renderer!.root.findAllByType('button').find(button => button.props.children?.[1] === 'Download')!;
+  await act(async () => { await download.props.onClick(); });
+  expect(errorToast).not.toHaveBeenCalled();
+  expect(renderer!.root.findAllByType('progress')).toHaveLength(0);
+  expect(renderer!.root.findAllByProps({ title: 'Delete partial download' }).length).toBeGreaterThan(0);
+});
+
+for (const eventFirst of [true, false]) {
+  test(`FUN-ASR: a cancelled event and rejection do not show a failure (event first: ${eventFirst})`, async () => {
+    available = [{ ...funAsrModel, status: 'Missing' }];
+    let rejectDownload: (error: unknown) => void = () => {};
+    const pending = new Promise<void>((_resolve, reject) => { rejectDownload = reject; });
+    reply = command => command === 'funasr_download_model' ? pending
+      : command === 'funasr_get_available_models' ? available : undefined;
+    await showFunAsr();
+    const button = renderer!.root.findAllByType('button').find(button => button.props.children?.[1] === 'Download')!;
+    let download: Promise<void>;
+    await act(async () => { download = button.props.onClick(); });
+    available = [{ ...funAsrModel, status: 'Missing', has_partial_download: true }];
+    const event = () => handlers.get('funasr-model-download-error')!({ payload: {
+      modelName: funAsrModel.name, error: 'FUN-ASR model download cancelled', status: 'cancelled',
+    } });
+    await act(async () => {
+      if (eventFirst) event();
+      rejectDownload(new Error('FUN-ASR model download cancelled'));
+      await download!;
+      if (!eventFirst) event();
+    });
+    expect(errorToast).not.toHaveBeenCalled();
+    expect(renderer!.root.findAllByType('progress')).toHaveLength(0);
+  });
+}
+
+test('FUN-ASR: a no-op cancel refreshes the finished transfer instead of claiming cancellation', async () => {
+  available = [{ ...funAsrModel, status: { Downloading: { progress: 99 } } }];
+  reply = command => {
+    if (command === 'funasr_cancel_download') {
+      available = [{ ...funAsrModel }];
+      return false;
+    }
+    return command === 'funasr_get_available_models' ? available : undefined;
+  };
+  await showFunAsr();
+  await clickTitle('Cancel download');
+  expect(errorToast).not.toHaveBeenCalled();
+  expect(renderer!.root.findAllByType('progress')).toHaveLength(0);
+  expect(renderer!.root.findAllByProps({ title: 'Delete model' }).length).toBeGreaterThan(0);
+});
+
+test('FUN-ASR: an actual failure after requesting Cancel is still reported', async () => {
+  available = [{ ...funAsrModel, status: 'Missing' }];
+  let rejectDownload: (error: unknown) => void = () => {};
+  const pending = new Promise<void>((_resolve, reject) => { rejectDownload = reject; });
+  reply = command => command === 'funasr_download_model' ? pending
+    : command === 'funasr_get_available_models' ? available
+      : command === 'funasr_cancel_download' ? true : undefined;
+  await showFunAsr();
+  const button = renderer!.root.findAllByType('button').find(button => button.props.children?.[1] === 'Download')!;
+  let download: Promise<void>;
+  await act(async () => { download = button.props.onClick(); });
+  await clickTitle('Cancel download');
+  expect(renderer!.root.findAllByType('progress')).toHaveLength(1);
+  await act(async () => { rejectDownload('Checksum mismatch'); await download!; });
+  expect(errorToast.mock.calls.length).toBe(1);
+});
+
+test('FUN-ASR: a cancelled event that arrives before the cancel response leaves Cancel available on retry', async () => {
+  available = [{ ...funAsrModel, status: { Downloading: { progress: 30 } } }];
+  let answer: (requested: boolean) => void = () => {};
+  reply = command => command === 'funasr_cancel_download' ? new Promise<boolean>(resolve => { answer = resolve; })
+    : command === 'funasr_download_model' ? new Promise<void>(() => {})
+      : command === 'funasr_get_available_models' ? available : undefined;
+  await showFunAsr();
+  let cancel: Promise<void>;
+  await act(async () => { cancel = renderer!.root.findAllByProps({ title: 'Cancel download' })
+    .find(node => node.type === 'button')!.props.onClick(); });
+  expect(JSON.stringify(renderer!.toJSON())).toContain('Cancellation requested');
+  available = [{ ...funAsrModel, status: 'Missing', has_partial_download: true }];
+  await act(async () => {
+    await handlers.get('funasr-model-download-error')!({ payload: {
+      modelName: funAsrModel.name, error: 'FUN-ASR model download cancelled', status: 'cancelled',
+    } });
+  });
+  await act(async () => { answer(true); await cancel!; });
+  const resume = renderer!.root.findAllByType('button').find(button => button.props.children?.[1] === 'Resume')!;
+  await act(async () => { resume.props.onClick(); });
+  expect(renderer!.root.findAllByProps({ title: 'Cancel download' }).length).toBeGreaterThan(0);
+  expect(JSON.stringify(renderer!.toJSON())).not.toContain('Cancellation requested');
+});
+
+test('FUN-ASR: the note says a selected model that is not installed is not ready', async () => {
+  available = [{ ...funAsrModel, status: 'Missing', has_partial_download: true }];
+  await act(async () => { renderer = create(<FunAsrModelManager selectedModel="nano-q4" onModelSelect={selected} autoSave />); });
+  const text = JSON.stringify(renderer!.toJSON());
+  expect(text).toContain('is selected but not ready');
+  expect(text).not.toContain('for transcription');
 });
