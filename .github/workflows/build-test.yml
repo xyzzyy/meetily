@@ -1,6 +1,13 @@
 name: "Build Test"
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      sign-build:
+        description: 'Sign the macOS and Windows builds (needs the Apple and DigiCert secrets)'
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   build-test:
@@ -25,7 +32,7 @@ jobs:
       platform: ${{ matrix.platform }}
       target: ${{ matrix.target }}
       build-args: ${{ matrix.args }}
-      sign-binaries: true
+      sign-binaries: ${{ inputs.sign-build }}
       asset-prefix: "meetily-test"
       upload-artifacts: true
       is-debug-build: ${{ contains(matrix.args, '--debug') }}
