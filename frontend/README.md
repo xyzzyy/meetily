@@ -1,30 +1,11 @@
 # Meetily - Frontend
 
-A modern desktop application for recording, transcribing, and analyzing meetings with AI assistance. Built with Next.js and Tauri for a native desktop experience.
+The Meetily desktop app: a Next.js interface and a Rust/Tauri core that handles audio capture, transcription, storage and native integrations.
 
-## Features
-
-- Real-time audio recording from both microphone and system audio
-- Live transcription using Whisper ASR (locally running)
-- Native desktop integration using Tauri
-- Rich text editor for note-taking
-- Privacy-focused: All processing happens locally
-
-## Prerequisites
-
-### For macOS:
-- Node.js (v18 or later)
-- Rust (latest stable)
-- pnpm (v9.15.9)
-- [Xcode Command Line Tools](https://developer.apple.com/download/all/?q=xcode)
-
-### For Windows:
-- Node.js (v18 or later)
-- Rust (latest stable)
-- pnpm (v9.15.9)
-- Visual Studio Build Tools with C++ development tools
-- Windows 10 or later
-
+- [Building from Source](../docs/BUILDING.md): prerequisites, installation and platform setup
+- [GPU Acceleration](../docs/GPU_ACCELERATION.md)
+- [Architecture](../docs/architecture.md)
+- [Contributing](../CONTRIBUTING.md)
 
 ## Project Structure
 
@@ -36,114 +17,18 @@ A modern desktop application for recording, transcribing, and analyzing meetings
 └── package.json           # Project dependencies
 ```
 
-## Installation
+## Commands
 
-Use `pnpm install --frozen-lockfile` to install the committed dependency set. When intentionally changing dependencies, update and commit `pnpm-lock.yaml`; frozen installation fails when it is out of sync.
-
-### For macOS:
-
-1. Install prerequisites:
-   ```bash
-   # Install Homebrew if not already installed
-   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-   
-   # Install Node.js
-   brew install node
-   
-   # Install Rust
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-   
-   # Install pnpm
-   npm install -g pnpm@9.15.9
-   
-   # Install Xcode Command Line Tools
-   xcode-select --install
-   ```
-
-2. Clone the repository and navigate to the frontend directory:
-   ```bash
-   git clone https://github.com/Zackriya-Solutions/meeting-minutes
-   cd meeting-minutes/frontend
-   ```
-  
-
-3. Install dependencies:
-   ```bash
-   pnpm install --frozen-lockfile
-   ```
-
-### For Windows:
-
-1. Install prerequisites:
-   - Install [Node.js](https://nodejs.org/) (v18 or later)
-   - Install [Rust](https://www.rust-lang.org/tools/install)
-   - Install pnpm: `npm install -g pnpm@9.15.9`
-   - Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with C++ development tools
-
-2. Clone the repository and navigate to the frontend directory:
-   ```cmd
-   git clone https://github.com/Zackriya-Solutions/meeting-minutes
-   cd meeting-minutes/frontend
-   ```
-
-3. Install dependencies:
-   ```cmd
-   pnpm install --frozen-lockfile
-   ```
-
-## Running the App
-
-### For macOS:
-
-Use the provided script to run the app in development mode:
 ```bash
-./clean_run.sh
+pnpm install --frozen-lockfile   # Install the committed dependency set
+pnpm run tauri:dev               # Run the desktop app in development mode
+pnpm run tauri:build             # Build the desktop app for production
+pnpm run dev                     # Run only the interface, without native features
 ```
 
-To build a production version:
-```bash
-./clean_build.sh
-```
+The desktop app does the transcription itself. It needs no separate FastAPI service, Docker backend or whisper-server process.
 
-You can specify the log level (info, debug, trace):
-```bash
-./clean_run.sh debug
-```
-
-### For Windows:
-
-Use the provided script to run the app in development mode:
-```cmd
-clean_run_windows.bat
-```
-
-To build a production version:
-```cmd
-clean_build_windows.bat
-```
-
-You can also use the package scripts directly:
-```bash
-pnpm run tauri:dev
-pnpm run tauri:build
-```
-
-## Local Transcription
-
-Current Meetily does not require a separate FastAPI service, Docker backend, or manually started whisper-server process. Local transcription is handled by the Rust/Tauri desktop app.
-
-For build and acceleration details, see:
-
-- [Building from Source](../docs/BUILDING.md)
-- [GPU Acceleration](../docs/GPU_ACCELERATION.md)
-- [Architecture](../docs/architecture.md)
-
-## Development
-
-### Frontend (Next.js)
-- The frontend is built with Next.js and Tailwind CSS
-- Source code is in the `src/` directory
-- To run only the frontend: `pnpm run dev`
+## Release Tests and Benchmarks
 
 The PR build checks also open saved meetings in the production frontend with Chromium and WebKit. These tests use test data at the desktop command boundary. They use the real meeting page, summary editor, and timestamp extension. They check that highlights keep visible rows in place and that later-page references scroll only the transcript pane. They fail on page errors and console errors.
 
@@ -163,36 +48,4 @@ bun scripts/benchmark-download-notices.tsx --base=origin/main --out=/tmp/downloa
 
 The benchmark runs the real React hooks with a test clock and a mocked desktop boundary. It records notice update counts, idle polling, and recovery when a completion event is lost. Its timings exclude browser layout, native IPC, model transfers, and transcription. Add `--prior=<commit>` to compare another revision. The release tests check real notice rendering in Chromium and WebKit, with desktop replies replaced by test data.
 
-
 On Linux, add `--with-deps` to the browser installation command. CI saves screenshots and traces when a release test fails.
-
-### Backend (Tauri)
-- The Rust backend is in the `src-tauri/` directory
-- Handles audio capture, file system access, transcription, storage, and native integrations
-- To run only the Tauri development server: `pnpm run tauri:dev`
-
-## Troubleshooting
-
-### Common Issues on macOS
-- If you encounter permission issues with scripts, make them executable:
-  ```bash
-  chmod +x clean_run.sh clean_build.sh
-  ```
-- For microphone access issues, ensure the app has microphone permissions in System Preferences
-
-### Common Issues on Windows
-- If you encounter build errors, ensure Visual Studio Build Tools are properly installed
-- For audio capture issues, check Windows privacy settings for microphone access
-- If the app fails to start, try running Command Prompt as administrator
-
-## Contributing
-
-1. Fork the repository
-2. Create your feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add some amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
-
-## License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
