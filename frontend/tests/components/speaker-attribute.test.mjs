@@ -1,94 +1,83 @@
-// Run with: bun test frontend/tests/components/speaker-attribute.test.mjs
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import vm from 'node:vm';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import React from 'react';
+import * as jsxRuntime from 'react/jsx-runtime';
+import { act, create } from 'react-test-renderer';
+import { loadTsModule } from '../helpers/load-ts-module.mjs';
 
-const require = createRequire(import.meta.url);
-const ts = require(process.env.TYPESCRIPT_PATH || 'typescript');
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const sourcePath = path.join(root, 'src/components/MeetingDetails/SpeakerAttributeButton.tsx');
-const compiled = ts.transpileModule(fs.readFileSync(sourcePath, 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX },
+const sourcePath = new URL('../../src/components/MeetingDetails/SpeakerAttributeButton.tsx', import.meta.url);
+const { SpeakerAttributeButton } = loadTsModule(sourcePath, name => {
+  if (name === 'react') return React;
+  if (name === 'react/jsx-runtime') return jsxRuntime;
+  return new Proxy({}, { get: (_, key) => String(key) });
 });
 
-function makeButton(profiles) {
-  const states = [];
-  let cursor = 0;
-  const jsx = (type, props) => ({ type, props: props || {} });
-  const mockRequire = name => {
-    if (name === 'react') return {
-      useState(initial) {
-        const index = cursor++;
-        if (states.length <= index) states.push(initial);
-        return [states[index], value => { states[index] = value; }];
-      },
-    };
-    if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
-    return new Proxy({}, { get: (_, key) => String(key) });
-  };
-  const module = { exports: {} };
-  vm.runInNewContext(compiled.outputText, { exports: module.exports, module, require: mockRequire });
-  const attributed = [];
-  const speaker = { speakerId: 'speaker-1', speakerLabel: 'Speaker 1', segmentCount: 4 };
-  const render = () => {
-    cursor = 0;
-    return module.exports.SpeakerAttributeButton({
-      speaker, profiles, disabled: false, busy: false,
-      onAttribute: (target, attribution) => attributed.push({ target, attribution }),
-    });
-  };
-  const type = query => { render(); states[1] = query; };
-  return { render, type, attributed, states };
-}
-
-function nodes(node) {
-  if (!node || typeof node !== 'object') return [];
-  if (Array.isArray(node)) return node.flatMap(nodes);
-  return [node, ...nodes(node.props?.children)];
-}
-function text(node) {
+const text = node => {
   if (Array.isArray(node)) return node.map(text).join('');
   if (node === null || node === undefined || typeof node === 'boolean') return '';
   if (typeof node !== 'object') return String(node);
-  return text(node.props?.children);
+  return text(node.children ?? node.props?.children);
+};
+
+async function mountButton(profiles) {
+  const attributed = [];
+  const speaker = { speakerId: 'speaker-1', speakerLabel: 'Speaker 1', segmentCount: 4 };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(SpeakerAttributeButton, {
+      speaker,
+      profiles,
+      disabled: false,
+      busy: false,
+      onAttribute: (target, attribution) => attributed.push({ target, attribution }),
+    }));
+  });
+  const items = () => renderer.root.findAllByType('CommandItem');
+  const type = query => act(() => {
+    renderer.root.findByType('CommandInput').props.onValueChange(query);
+  });
+  return {
+    attributed,
+    items,
+    type,
+    root: renderer.root,
+    unmount: () => act(async () => renderer.unmount()),
+  };
 }
-const items = tree => nodes(tree).filter(node => node.type === 'CommandItem');
 
-const madior = { id: 'profile-1', name: 'Scrum Master Madior', modelVersion: 'v1', sampleCount: 3, speechSeconds: 30 };
+const madior = { id: 'profile-1', name: 'Scrum Master Madior', speechSeconds: 30, recordingCount: 1 };
 
-// Remembered voices are listed, and choosing one attributes by id.
-{
-  const button = makeButton([madior]);
-  const [voice] = items(button.render());
+test('remembered voices are listed and choosing one attributes by id', async t => {
+  const button = await mountButton([madior]);
+  t.after(button.unmount);
+  const [voice] = button.items();
   assert.ok(text(voice).includes('Scrum Master Madior'));
-  voice.props.onSelect();
+  await act(async () => voice.props.onSelect());
   assert.equal(JSON.stringify(button.attributed[0].attribution), JSON.stringify({ profileId: 'profile-1' }));
   assert.equal(button.attributed[0].target.speakerId, 'speaker-1');
-}
-// A new name offers to remember a new person, and attributes by name.
-{
-  const button = makeButton([madior]);
+});
+
+test('a new name offers to remember a new person and attributes by name', async t => {
+  const button = await mountButton([madior]);
+  t.after(button.unmount);
   button.type('  Alice ');
-  const offer = items(button.render()).find(item => text(item).includes('as a new person'));
+  const offer = button.items().find(item => text(item).includes('as a new person'));
   assert.ok(offer, 'A new name must offer to remember a new person');
   assert.ok(text(offer).includes('Alice'));
-  offer.props.onSelect();
+  await act(async () => offer.props.onSelect());
   assert.equal(JSON.stringify(button.attributed[0].attribution), JSON.stringify({ name: 'Alice' }));
-}
-// Typing an existing name, in any case, never offers a duplicate person.
-{
-  const button = makeButton([madior]);
+});
+
+test('typing an existing name in any case never offers a duplicate person', async t => {
+  const button = await mountButton([madior]);
+  t.after(button.unmount);
   button.type('scrum master MADIOR');
-  assert.equal(items(button.render()).some(item => text(item).includes('as a new person')), false);
-}
-// With no remembered voices and nothing typed, the list explains what to do.
-{
-  const button = makeButton([]);
-  const tree = button.render();
-  assert.equal(items(tree).length, 0);
-  assert.ok(text(tree).includes('Type a name to remember this speaker'));
-}
-console.log('Speaker attribution picker: all checks passed');
+  assert.equal(button.items().some(item => text(item).includes('as a new person')), false);
+});
+
+test('with no remembered voices and nothing typed, the list explains what to do', async t => {
+  const button = await mountButton([]);
+  t.after(button.unmount);
+  assert.equal(button.items().length, 0);
+  assert.ok(text(button.root).includes('Type a name to remember this speaker'));
+});

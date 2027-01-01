@@ -23,7 +23,8 @@ if ! command -v cmake &> /dev/null; then
     brew install cmake
 else
     CMAKE_VERSION=$(cmake --version | head -n1 | cut -d" " -f3)
-    if [[ "$CMAKE_VERSION" < "3.5" ]]; then
+    IFS=. read -r CMAKE_MAJOR CMAKE_MINOR _ <<< "$CMAKE_VERSION"
+    if (( CMAKE_MAJOR < 3 || (CMAKE_MAJOR == 3 && CMAKE_MINOR < 5) )); then
         echo "CMake version $CMAKE_VERSION is too old. Updating via Homebrew..."
         brew upgrade cmake
     fi
@@ -53,5 +54,3 @@ pnpm run build
 
 echo "Building Tauri app..."
 pnpm run tauri build
-sleep
-

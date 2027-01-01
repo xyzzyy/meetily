@@ -33,10 +33,6 @@ export function getSummaryModelSizeMb(model: string): number {
   return SUMMARY_MODEL_SIZES_MB[model] ?? 0;
 }
 
-export function getDownloadTotalMb(totalMb: number | null | undefined, model: string): number {
-  return totalMb || getSummaryModelSizeMb(model);
-}
-
 export function formatSummaryModelSizeLabelFromMb(sizeMb: number): string {
   if (sizeMb === 0) {
     return '';

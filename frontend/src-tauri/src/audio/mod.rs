@@ -10,20 +10,13 @@ pub mod capture;
 pub mod devices;
 pub mod permissions;
 
-// Device detection for adaptive buffering
-pub mod device_detection;
-pub mod ffmpeg_mixer; // NEW: FFmpeg-style adaptive audio mixer
-
-// New simplified audio system
-pub mod buffer_pool;
-pub mod device_monitor; // NEW: Device disconnect/reconnect monitoring
+pub mod device_monitor; // Device disconnect/reconnect monitoring
 pub mod diarization_stems;
 pub mod hardware_detector;
-pub mod incremental_saver; // NEW: Incremental audio saving with checkpoints
+pub mod incremental_saver; // Incremental audio saving with checkpoints
 pub(crate) mod lifecycle;
 mod capture_resampler;
 pub mod pipeline;
-pub mod playback_monitor;
 pub mod recording_commands;
 pub mod recording_manager;
 pub mod recording_preferences;
@@ -50,39 +43,9 @@ pub mod retranscription;
 pub mod import;
 
 pub use devices::{
-    default_input_device, default_output_device, device_from_id, get_device_and_config,
-    list_audio_devices, parse_audio_device, trigger_audio_permission, AudioDevice,
-    AudioTranscriptionEngine, DeviceControl, DeviceType, LAST_AUDIO_CAPTURE,
+    default_input_device, default_output_device, device_from_id, list_audio_devices,
+    trigger_audio_permission, AudioDevice, DeviceType,
 };
-
-// Export new simplified components
-pub use buffer_pool::{AudioBufferPool, PooledBuffer};
-pub use device_monitor::{AudioDeviceMonitor, DeviceEvent, DeviceMonitorType};
-pub use encode::encode_single_audio;
-pub use hardware_detector::{AdaptiveWhisperConfig, GpuType, HardwareProfile, PerformanceTier};
-pub use pipeline::AudioPipelineManager;
-pub use recording_commands::{
-    is_recording, start_recording, start_recording_with_devices,
-    stop_recording, RecordingArgs, TranscriptUpdate,
-};
+pub use hardware_detector::{GpuType, HardwareProfile, PerformanceTier};
 pub use recording_manager::RecordingManager;
-pub use recording_preferences::{get_default_recordings_folder, RecordingPreferences};
-pub use recording_saver::RecordingSaver;
-pub use recording_state::{
-    AudioChunk, AudioError, DeviceType as RecordingDeviceType, ProcessedAudioChunk, RecordingState,
-};
-pub use stream::AudioStreamManager;
-
-// Export device detection
-pub use device_detection::{calculate_buffer_timeout, InputDeviceKind};
-
-// Microphone processing configuration
-pub use ffmpeg_mixer::RNNOISE_APPLY_ENABLED;
-
-pub use vad::extract_speech_16k;
-
-// Export decoder for retranscription
-pub use decoder::{decode_audio_file, DecodedAudio};
-
-// Export audio constants
-pub use constants::AUDIO_EXTENSIONS;
+pub use recording_state::{AudioChunk, RecordingState};

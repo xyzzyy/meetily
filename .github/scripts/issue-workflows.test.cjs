@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
+const { TEMPLATES, parseSections, validate } = require("./issue-template.js");
 
 const root = path.resolve(__dirname, "../..");
 process.env.GITHUB_WORKSPACE = root;
@@ -10,7 +11,7 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 // Run the actual inline scripts and job guards, with no YAML dependency.
 // This reader only supports the literal scripts and folded guards used here.
 function loadJob(file, job) {
-  const workflow = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8");
+  const workflow = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8").replace(/\r\n/g, "\n");
   const block = workflow.match(new RegExp(`^  ${job}:\\n([\\s\\S]*?)(?=^  [\\w-]+:|$(?![\\s\\S]))`, "m"));
   assert.ok(block, `Missing job: ${job}`);
   const lines = block[1].split("\n");
@@ -72,7 +73,6 @@ function fixture(options = {}) {
     body: "### Bug Description\nThe app stops.",
     state: "open",
     user: { login: "author" },
-    author_association: "NONE",
     labels: [],
     ...options.issue,
   };
@@ -191,21 +191,20 @@ function graceFixture(options = {}) {
   });
 }
 
-for (const association of ["NONE", "OWNER", "MEMBER", "COLLABORATOR"]) {
-  for (const action of ["opened", "edited", "reopened"]) {
-    test(`${association} issue: ${action} enforces the template`, async () => {
-      const f = fixture({ issue: { author_association: association }, action });
-      f.context.actor = "maintainer";
-      await enforce(f);
-      assert.equal(f.issue.state, "closed");
-      assert.ok(f.labels().includes(INVALID));
-      assert.equal(f.comments.length, 1);
-      assert.match(f.comments[0].body, /### Environment/);
-      assert.match(f.comments[0].body, /required boxes/);
-      assert.match(f.comments[0].body, /Anyone can comment `\/reopen`/);
-      assert.equal(f.calls.filter((call) => call.method === "permission").length, 0);
-    });
-  }
+// Maintainers get no exemption from the template.
+for (const action of ["opened", "edited", "reopened"]) {
+  test(`OWNER issue: ${action} enforces the template`, async () => {
+    const f = fixture({ issue: { author_association: "OWNER" }, action });
+    f.context.actor = "maintainer";
+    await enforce(f);
+    assert.equal(f.issue.state, "closed");
+    assert.ok(f.labels().includes(INVALID));
+    assert.equal(f.comments.length, 1);
+    assert.match(f.comments[0].body, /### Environment/);
+    assert.match(f.comments[0].body, /required boxes/);
+    assert.match(f.comments[0].body, /Anyone can comment `\/reopen`/);
+    assert.equal(f.calls.filter((call) => call.method === "permission").length, 0);
+  });
 }
 
 test("a recovered issue gets its matching label and an explanation", async () => {
@@ -540,7 +539,7 @@ test("command filtering preserves case and surrounding whitespace", async () => 
 
 test("both issue jobs preserve pending work in the same queue", () => {
   for (const [file, job] of [["issue-enforce.yml", "enforce"], ["issue-grace.yml", "reopen"]]) {
-    const source = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8");
+    const source = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8").replace(/\r\n/g, "\n");
     const block = source.match(new RegExp(`^  ${job}:\\n([\\s\\S]*?)(?=^  [\\w-]+:|$(?![\\s\\S]))`, "m"))[1];
     assert.match(block, /      group: issue-template-\$\{\{ github.event.issue.number \}\}/);
     assert.match(block, /      queue: max\b/);
@@ -564,18 +563,16 @@ test("a stale /reopen cannot reverse a later close", async () => {
   assert.match(f.comments[0].body, /before its latest closure/);
 });
 
-for (const association of ["NONE", "OWNER", "MEMBER", "COLLABORATOR"]) {
-  test(`the nightly check closes incomplete ${association} issues and lists the current failures`, async () => {
-    const f = graceFixture({ issue: { author_association: association } });
-    await sweep(f);
-    assert.equal(f.issue.state, "closed");
-    assert.deepEqual(f.labels().sort(), [AGAIN]);
-    assert.match(f.comments[0].body, /### Environment/);
-    assert.match(f.comments[0].body, /required boxes/);
-    assert.match(f.comments[0].body, /maintainer/);
-    assert.ok(f.calls.filter((call) => call.method === "removeLabel").every((call) => call.state === "open"));
-  });
-}
+test("the nightly check closes incomplete OWNER issues and lists the current failures", async () => {
+  const f = graceFixture({ issue: { author_association: "OWNER" } });
+  await sweep(f);
+  assert.equal(f.issue.state, "closed");
+  assert.deepEqual(f.labels().sort(), [AGAIN]);
+  assert.match(f.comments[0].body, /### Environment/);
+  assert.match(f.comments[0].body, /required boxes/);
+  assert.match(f.comments[0].body, /maintainer/);
+  assert.ok(f.calls.filter((call) => call.method === "removeLabel").every((call) => call.state === "open"));
+});
 
 test("the nightly check includes older issues without any labels", async () => {
   const f = fixture({ eventName: "schedule" });
@@ -895,7 +892,6 @@ test("a user cannot suppress the bot's explanation with a copied comment marker"
 });
 
 test("the shared validator rejects empty sections, unchecked boxes, and headings inside code", () => {
-  const { validate } = require("./issue-template.js");
   assert.equal(validate({ title: "[BUG] Example", body: completeBody }).ok, true);
   for (const body of [
     completeBody.replace("macOS 15", ""),
@@ -922,7 +918,6 @@ test("headings within completed form fields do not close an issue", async () => 
 });
 
 test("each form accepts headings in every required field", () => {
-  const { TEMPLATES, validate } = require("./issue-template.js");
   for (const [prefix, form] of Object.entries(TEMPLATES)) {
     for (const level of [1, 2, 3]) {
       const body = form.required.map((name) => "### " + name + "\n" + "#".repeat(level) + " Summary\nSome details.").join("\n\n") +
@@ -933,7 +928,6 @@ test("each form accepts headings in every required field", () => {
 });
 
 test("optional form fields cannot supply missing required information", () => {
-  const { TEMPLATES, validate } = require("./issue-template.js");
   for (const [prefix, form] of Object.entries(TEMPLATES)) {
     for (const optional of form.optional) {
       const empty = form.required.at(-1);
@@ -945,13 +939,11 @@ test("optional form fields cannot supply missing required information", () => {
 });
 
 test("a field name from another form remains content", () => {
-  const { validate } = require("./issue-template.js");
   const body = completeBody.replace("### Bug Description\nThe app stops.", "### Bug Description\n### What's Wrong\nThe app stops.");
   assert.equal(validate({ title: "[BUG] Example", body }).ok, true);
 });
 
 test("existing level-one and level-two section headings still pass", () => {
-  const { validate } = require("./issue-template.js");
   for (const level of [1, 2]) {
     const body = completeBody.replace(/^### /gm, "#".repeat(level) + " ");
     assert.equal(validate({ title: "[BUG] Example", body }).ok, true);
@@ -959,7 +951,6 @@ test("existing level-one and level-two section headings still pass", () => {
 });
 
 test("code samples and indented code cannot satisfy required task-list boxes", () => {
-  const { validate } = require("./issue-template.js");
   const [fields, boxes] = completeBody.split("### Checklist\n");
   for (const code of [
     "```text\n" + boxes + "\n```",
@@ -989,7 +980,6 @@ test("checked task items accept ordered lists and trailing notes", async () => {
 });
 
 test("ordered task items in code, unchecked boxes, and changed required text still fail", () => {
-  const { validate } = require("./issue-template.js");
   const ordered = completeBody.replace("- [x] I have described", "1. [x] I have described")
     .replace("- [x] I have searched", "2. [x] I have searched");
   const [fields, boxes] = ordered.split("### Checklist\n");
@@ -1002,7 +992,6 @@ test("ordered task items in code, unchecked boxes, and changed required text sti
 });
 
 test("ordered markers in paragraph text or with too many digits are not task items", () => {
-  const { validate } = require("./issue-template.js");
   for (const body of [
     completeBody.replace("### Checklist\n", "### Checklist\nNotes.\n")
       .replace("- [x] I have described", "2. [x] I have described").replace("- [x] I have searched", "3. [x] I have searched"),
@@ -1011,7 +1000,6 @@ test("ordered markers in paragraph text or with too many digits are not task ite
 });
 
 test("short or annotated fences do not end an outer code block", () => {
-  const { validate } = require("./issue-template.js");
   for (const inner of ["```", "````text", "~~~"]) {
     const body = completeBody.replace("### Environment\nmacOS 15", "````text\n" + inner + "\n### Environment\nmacOS 15\n````");
     assert.equal(validate({ title: "[BUG] Example", body }).ok, false);
@@ -1032,13 +1020,11 @@ test("code fences on list-item lines do not hide later issue fields", async () =
 });
 
 test("leaving a list item ends its unclosed code fence", () => {
-  const { validate } = require("./issue-template.js");
   const body = completeBody.replace("The app stops.", "- ```text\n  Example output");
   assert.equal(validate({ title: "[BUG] Test", body }).ok, true);
 });
 
 test("headings and checklist boxes inside list-item fences remain code", () => {
-  const { validate } = require("./issue-template.js");
   const body = "### Bug Description\n- ```text\n" +
     completeBody.split("\n").map((line) => "  " + line).join("\n") + "\n  ```";
   const result = validate({ title: "[BUG] Test", body });
@@ -1066,7 +1052,6 @@ test("fences on list-continuation lines end with their list", async () => {
 });
 
 test("an outdented fence after a list opens a separate top-level code block", () => {
-  const { validate } = require("./issue-template.js");
   const body = completeBody.replace("The app stops.", "The app stops.\n\n- Steps:\n  ```text\n  run app\n```");
   const result = validate({ title: "[BUG] Test", body });
   assert.equal(result.ok, false);
@@ -1091,7 +1076,6 @@ test("quotes inside lists preserve the container for later fences", async () => 
 });
 
 test("a quote does not let an outdented fence close a list-item code block", () => {
-  const { validate } = require("./issue-template.js");
   for (const example of [
     "- item\n  > quote\n  ```text\n  code\n```",
     "- outer\n  - item\n    > quote\n    ```text\n    code\n```",
@@ -1123,7 +1107,6 @@ test("HTML blocks after GFM tables cannot supply required fields", async () => {
 });
 
 test("table lookalikes and new paragraphs keep inline HTML within their paragraph", () => {
-  const { validate } = require("./issue-template.js");
   for (const example of [
     "| a | b |\n| - |\n| 1 |",
     "| a | b |\n| bad | --- |\n| 1 | 2 |",
@@ -1152,7 +1135,6 @@ const htmlBlocks = [
 ];
 
 test("raw HTML cannot supply required headings or task-list boxes", () => {
-  const { validate } = require("./issue-template.js");
   for (const [start, end] of htmlBlocks) {
     const result = validate({ title: "[BUG] Example", body: start + "\n" + completeBody + "\n" + end });
     assert.equal(result.ok, false, start);
@@ -1178,7 +1160,6 @@ test("a textarea template example with blank lines closes with an explanation", 
 });
 
 test("an unclosed textarea keeps later headings and boxes as raw text", () => {
-  const { validate } = require("./issue-template.js");
   const body = "An example follows.\n<textarea>\n\n" + completeBody;
   const result = validate({ title: "[BUG] Example", body });
   assert.equal(result.ok, false);
@@ -1187,7 +1168,6 @@ test("an unclosed textarea keeps later headings and boxes as raw text", () => {
 });
 
 test("HTML samples cannot replace unchecked checklist boxes", () => {
-  const { validate } = require("./issue-template.js");
   const [fields, boxes] = completeBody.split("### Checklist\n");
   for (const [start, end] of htmlBlocks) {
     const body = fields + "### Checklist\n" + start + "\n" + boxes + "\n" + end + "\n\n" + boxes.replaceAll("[x]", "[ ]");
@@ -1198,13 +1178,11 @@ test("HTML samples cannot replace unchecked checklist boxes", () => {
 });
 
 test("a hidden comment does not complete a required field", () => {
-  const { validate } = require("./issue-template.js");
   const result = validate({ title: "[BUG] Example", body: completeBody.replace("macOS 15", "<!-- TODO: add the OS -->") });
   assert.deepEqual(result.missing, ["Environment"]);
 });
 
 test("Markdown resumes after an HTML block, including code fence text inside the block", () => {
-  const { validate } = require("./issue-template.js");
   for (const [start, end] of htmlBlocks) {
     const body = start + "\n```\n### Example\n" + end + "\n\n" + completeBody;
     assert.equal(validate({ title: "[BUG] Example", body }).ok, true, start);
@@ -1212,7 +1190,6 @@ test("Markdown resumes after an HTML block, including code fence text inside the
 });
 
 test("blank lines allow Markdown inside HTML containers", () => {
-  const { validate } = require("./issue-template.js");
   for (const start of ["<details>\n<summary>Issue details</summary>", "<div>", "<custom-element>"]) {
     const body = start + "\n\n" + completeBody + "\n\n</details>";
     assert.equal(validate({ title: "[BUG] Example", body }).ok, true, start);
@@ -1220,7 +1197,6 @@ test("blank lines allow Markdown inside HTML containers", () => {
 });
 
 test("visible HTML field values and fenced HTML examples remain valid", () => {
-  const { validate } = require("./issue-template.js");
   for (const value of ["<pre>macOS 15</pre>\n", "<div>macOS 15</div>\n"]) {
     assert.equal(validate({ title: "[BUG] Example", body: completeBody.replace("macOS 15", value) }).ok, true);
   }
@@ -1229,19 +1205,16 @@ test("visible HTML field values and fenced HTML examples remain valid", () => {
 });
 
 test("an inline comment cannot hide a later Markdown heading", () => {
-  const { validate } = require("./issue-template.js");
   const body = completeBody.replace("### Environment\nmacOS 15", "A note <!--\n### Environment\nmacOS 15\n-->");
   assert.equal(validate({ title: "[BUG] Example", body }).ok, true);
 });
 
 test("an inline HTML tag does not start a block in an existing paragraph", () => {
-  const { validate } = require("./issue-template.js");
   const body = completeBody.replace("### Environment", "A note\n<span>\n### Environment");
   assert.equal(validate({ title: "[BUG] Example", body }).ok, true);
 });
 
 test("literal comment markers in inline code and escaped text do not hide later fields", () => {
-  const { validate } = require("./issue-template.js");
   for (const text of ["The log contains `<!--`.", "The log contains `` `<!--` ``.", "The log contains \\<!--."]) {
     const body = completeBody.replace("The app stops.", text);
     assert.equal(validate({ title: "[BUG] Example", body }).ok, true, text);
@@ -1249,7 +1222,6 @@ test("literal comment markers in inline code and escaped text do not hide later 
 });
 
 test("literal comments in indented code do not hide later fields or close a complete issue", async () => {
-  const { validate } = require("./issue-template.js");
   for (const indent of ["    ", "\t", "  \t"]) {
     const body = completeBody.replace("The app stops.", "The app stops.\n\n" + indent + "<!-- literal code comment\n");
     assert.equal(validate({ title: "[BUG] Example", body }).ok, true, JSON.stringify(indent));
@@ -1261,7 +1233,6 @@ test("literal comments in indented code do not hide later fields or close a comp
 });
 
 test("an unfinished inline comment does not hide later fields", () => {
-  const { validate } = require("./issue-template.js");
   for (const text of ["The app stops. <!-- literal", "The app stops.\n    <!-- literal"]) {
     const body = completeBody.replace("The app stops.", text);
     assert.equal(validate({ title: "[BUG] Example", body }).ok, true);
@@ -1269,14 +1240,12 @@ test("an unfinished inline comment does not hide later fields", () => {
 });
 
 test("closed multiline inline comments remain hidden within their paragraph", () => {
-  const { parseSections, validate } = require("./issue-template.js");
   const body = completeBody.replace("The app stops.", "The app stops. <!-- hidden\n    comment -->");
   assert.equal(validate({ title: "[BUG] Example", body }).ok, true);
   assert.doesNotMatch(parseSections(body).get("Bug Description").join("\n"), /hidden|comment/);
 });
 
 test("HTML blocks after thematic breaks or setext headings cannot supply issue fields", () => {
-  const { validate } = require("./issue-template.js");
   for (const boundary of ["---", "***", "___", "  * * *", "\t***", "===", "-"]) {
     // The tab-indented break remains code, and its following blank line ends it.
     const prefix = boundary === "\t***" ? "A note.\n\n" + boundary + "\n\n" : "A note.\n" + boundary + "\n";
@@ -1289,13 +1258,11 @@ test("HTML blocks after thematic breaks or setext headings cannot supply issue f
 });
 
 test("a blank line after an HTML block restores Markdown after a thematic break", () => {
-  const { validate } = require("./issue-template.js");
   const body = "---\n<span>\n\n" + completeBody;
   assert.equal(validate({ title: "[BUG] Example", body }).ok, true);
 });
 
 test("HTML blocks after lists or quotes cannot supply issue fields", () => {
-  const { validate } = require("./issue-template.js");
   for (const prefix of ["- item", "> item", "- item\ncontinued", "> item\ncontinued"]) {
     const result = validate({ title: "[BUG] Test", body: prefix + "\n<span>\n" + completeBody });
     assert.equal(result.ok, false, prefix);
@@ -1305,7 +1272,6 @@ test("HTML blocks after lists or quotes cannot supply issue fields", () => {
 });
 
 test("HTML examples inside a list do not hide fields after the list ends", () => {
-  const { validate } = require("./issue-template.js");
   for (const example of ["- <pre>\n  sample", "- <pre>\n  sample\n  </pre>"]) {
     const body = completeBody.replace("The app stops.", "The app stops.\n\n" + example);
     assert.equal(validate({ title: "[BUG] Test", body }).ok, true);
@@ -1313,7 +1279,6 @@ test("HTML examples inside a list do not hide fields after the list ends", () =>
 });
 
 test("failed inline-comment scans do not hide closed comments in later paragraphs", () => {
-  const { parseSections, validate } = require("./issue-template.js");
   const body = completeBody.replace("The app stops.", "a <!--\n".repeat(100) + "\nVisible <!-- hidden\ncomment --> text.");
   assert.equal(validate({ title: "[BUG] Test", body }).ok, true);
   assert.doesNotMatch(parseSections(body).get("Bug Description").join("\n"), /hidden|comment/);

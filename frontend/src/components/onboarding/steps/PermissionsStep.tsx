@@ -40,7 +40,7 @@ const permissionDescription = (permission: AudioPermission, status: PermissionSt
   permissionCopy[permission][status] ?? permissionCopy[permission].default;
 
 export function PermissionsStep() {
-  const { setPermissionStatus, setPermissionsSkipped, permissions, completeOnboarding } = useOnboarding();
+  const { setPermissionStatus, permissions, completeOnboarding } = useOnboarding();
   const [pendingPermission, setPendingPermission] = useState<AudioPermission | null>(null);
 
   const checkPermission = async (permission: AudioPermission) => {
@@ -78,12 +78,8 @@ export function PermissionsStep() {
       window.location.reload();
     } catch (error) {
       console.error('Failed to complete onboarding:', error);
+      alert('Failed to complete setup. Please try again.');
     }
-  };
-
-  const handleSkip = async () => {
-    setPermissionsSkipped(true);
-    await handleFinish();
   };
 
   const allPermissionsGranted =
@@ -96,13 +92,9 @@ export function PermissionsStep() {
       description="Meetily needs access to your microphone and system audio to record meetings"
       step={4}
       hideProgress={true}
-      showNavigation={allPermissionsGranted}
-      canGoNext={allPermissionsGranted}
     >
       <div className="max-w-lg mx-auto space-y-6">
-        {/* Permission Rows */}
         <div className="space-y-3">
-          {/* Microphone */}
           <PermissionRow
             icon={<Mic className="w-5 h-5" />}
             title="Microphone"
@@ -114,7 +106,6 @@ export function PermissionsStep() {
             onRetry={() => checkPermission('microphone')}
           />
 
-          {/* System Audio */}
           <PermissionRow
             icon={<Volume2 className="w-5 h-5" />}
             title="System Audio"
@@ -127,14 +118,13 @@ export function PermissionsStep() {
           />
         </div>
 
-        {/* Action Buttons */}
         <div className="flex flex-col gap-3 pt-4">
           <Button onClick={handleFinish} disabled={!allPermissionsGranted} className="w-full h-11">
             Finish Setup
           </Button>
 
           <button
-            onClick={handleSkip}
+            onClick={handleFinish}
             className="text-sm text-neutral-500 dark:text-ink-400 hover:text-neutral-700 dark:hover:text-ink-200 transition-colors"
           >
             I'll do this later

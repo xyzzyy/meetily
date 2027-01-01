@@ -13,6 +13,7 @@ export interface RemoteRuntimeModel {
   size_mb: number;
   memory: string;
   supported: boolean;
+  has_partial_download?: boolean;
   status: 'Available' | 'Missing' | { Downloading: { progress: number } };
 }
 
@@ -24,10 +25,10 @@ interface Progress {
 
 export interface RemoteRuntimeProviderConfig {
   provider: 'cohere' | 'nemotron';
-  prefix: 'cohere' | 'nemotron';
+  prefix?: 'cohere' | 'nemotron';
   label: string;
-  deleteTitle: string;
-  deleteErrorTitle: string;
+  deleteTitle?: string;
+  deleteErrorTitle?: string;
   description: string;
   detailsUrl: string;
   unsupportedMessage: string;
@@ -47,6 +48,10 @@ export function RemoteRuntimeModelManager({
   onModelSelect,
   autoSave = false,
 }: RemoteRuntimeModelManagerProps & { config: RemoteRuntimeProviderConfig }) {
+  const prefix = config.prefix ?? config.provider;
+  const deleteTitle = config.deleteTitle ?? `Delete ${config.label}`;
+  const deleteErrorTitle = config.deleteErrorTitle ?? `Could not delete ${config.label}`;
+
   const [models, setModels] = useState<RemoteRuntimeModel[]>();
   const [error, setError] = useState<string>();
   const [progress, setProgress] = useState<Progress>();
@@ -61,19 +66,19 @@ export function RemoteRuntimeModelManager({
 
   const refresh = useCallback(async () => {
     try {
-      setModels(await invoke<RemoteRuntimeModel[]>(`${config.prefix}_get_available_models`));
+      setModels(await invoke<RemoteRuntimeModel[]>(`${prefix}_get_available_models`));
     } catch (e) {
       setError(String(e));
     }
-  }, [config.prefix]);
+  }, [prefix]);
 
   useEffect(() => {
     let disposed = false;
     const listeners = Promise.all([
-      listen<Progress>(`${config.prefix}-download-progress`, e => {
+      listen<Progress>(`${prefix}-download-progress`, e => {
         if (!disposed) setProgress(e.payload);
       }),
-      listen(`${config.prefix}-download-finished`, () => {
+      listen(`${prefix}-download-finished`, () => {
         if (!disposed) {
           setProgress(undefined);
           setCancelling(false);
@@ -86,15 +91,18 @@ export function RemoteRuntimeModelManager({
       disposed = true;
       void listeners.then(unlisten => unlisten.forEach(fn => fn()));
     };
-  }, [config.prefix, refresh]);
+  }, [prefix, refresh]);
 
   const download = async (model: RemoteRuntimeModel) => {
     setProgress({ model: model.name, phase: 'Preparing download', percent: 0 });
     setError(undefined);
     try {
-      await invoke(`${config.prefix}_download_model`, { model: model.name });
+      await invoke(`${prefix}_download_model`, { model: model.name });
     } catch (e) {
-      setError(String(e));
+      const message = String(e);
+      if (!message.includes('Download cancelled')) {
+        setError(message);
+      }
     } finally {
       setProgress(undefined);
       setCancelling(false);
@@ -109,12 +117,12 @@ export function RemoteRuntimeModelManager({
     }
     const others = !!models?.some(other => other.name !== model.name && other.status === 'Available');
     const message = config.deleteMessage(model, others);
-    if (!(await confirm(message, { title: config.deleteTitle, kind: 'warning' }))) return;
+    if (!(await confirm(message, { title: deleteTitle, kind: 'warning' }))) return;
     try {
-      await invoke(`${config.prefix}_delete_model`, { model: model.name });
+      await invoke(`${prefix}_delete_model`, { model: model.name });
       await refresh();
     } catch (e) {
-      toast.error(config.deleteErrorTitle, { description: String(e) });
+      toast.error(deleteErrorTitle, { description: String(e) });
     }
   };
 
@@ -144,7 +152,7 @@ export function RemoteRuntimeModelManager({
             details={config.formatDetails(model)}
             status={active
               ? { kind: 'downloading', progress: progress.percent, label: progress.phase, cancelling }
-              : modelCardStatus(model.status)}
+              : modelCardStatus(model.status, { partial: model.has_partial_download })}
             onSelect={() => selectModel(model.name)}
             onDownload={() => {
               if (progress) toast.error(`Wait for the current ${config.label} download to finish`);
@@ -152,7 +160,7 @@ export function RemoteRuntimeModelManager({
             }}
             onCancel={async () => {
               setCancelling(true);
-              await invoke(`${config.prefix}_cancel_download`);
+              await invoke(`${prefix}_cancel_download`);
             }}
             onDelete={() => remove(model)}
           />

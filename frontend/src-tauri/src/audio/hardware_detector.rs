@@ -117,11 +117,13 @@ impl HardwareProfile {
     /// Calculate performance tier based on hardware
     fn calculate_performance_tier(cpu_cores: u8, gpu_type: &GpuType, memory_gb: u8) -> PerformanceTier {
         use PerformanceTier::*;
-        let powerful = memory_gb >= 16 && cpu_cores >= 8;
+        // Firmware and the kernel reserve part of the RAM, so a 16 GB machine can
+        // report just under 16 GiB. The limits are one lower for that reason.
+        let powerful = memory_gb >= 15 && cpu_cores >= 8;
         match gpu_type {
             GpuType::Metal | GpuType::Cuda if powerful => Ultra,
             GpuType::Metal | GpuType::Cuda => High,
-            GpuType::Vulkan | GpuType::OpenCL if memory_gb >= 12 && cpu_cores >= 6 => High,
+            GpuType::Vulkan | GpuType::OpenCL if memory_gb >= 11 && cpu_cores >= 6 => High,
             GpuType::Vulkan | GpuType::OpenCL => Medium,
             GpuType::None if powerful => Medium,
             GpuType::None => Low,
@@ -249,6 +251,12 @@ mod tests {
 
         let high_tier = HardwareProfile::calculate_performance_tier(8, &GpuType::Metal, 16);
         assert_eq!(high_tier, PerformanceTier::Ultra);
+
+        // A 16 GB or 12 GB machine reports a little less than that.
+        let tier = |gpu, memory| HardwareProfile::calculate_performance_tier(8, &gpu, memory);
+        assert_eq!(tier(GpuType::None, 15), PerformanceTier::Medium);
+        assert_eq!(tier(GpuType::None, 14), PerformanceTier::Low);
+        assert_eq!(tier(GpuType::Vulkan, 11), PerformanceTier::High);
     }
 
     #[test]

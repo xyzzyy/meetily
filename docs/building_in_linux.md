@@ -10,21 +10,38 @@ If you're new to building on Linux, start here. These simple commands work for m
 
 ### 1. Install Basic Dependencies
 
+Install [Node.js](https://nodejs.org/) 18 or later, then Rust and pnpm:
+
 ```bash
-# Ubuntu/Debian
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+npm install -g pnpm@9.15.9
+```
+
+Install the compilers and the WebKitGTK, audio and X11 development libraries:
+
+```bash
+# Ubuntu 22.04+/Debian 12+
 sudo apt update
-sudo apt install build-essential cmake git
+sudo apt install build-essential cmake git curl pkg-config clang libclang-dev \
+  libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+  libasound2-dev libpulse-dev libx11-dev libxtst-dev libxrandr-dev
 
 # Fedora/RHEL
-sudo dnf install gcc-c++ cmake git
+sudo dnf install gcc-c++ cmake git curl pkgconf-pkg-config clang clang-devel \
+  openssl-devel webkit2gtk4.1-devel libappindicator-gtk3-devel librsvg2-devel patchelf \
+  alsa-lib-devel pulseaudio-libs-devel libX11-devel libXtst-devel libXrandr-devel
 
 # Arch Linux
-sudo pacman -S base-devel cmake git
+sudo pacman -S base-devel cmake git curl clang openssl webkit2gtk-4.1 \
+  libappindicator-gtk3 librsvg patchelf alsa-lib libpulse libx11 libxtst libxrandr
 ```
 
 ### 2. Build and Run
 
 ```bash
+cd frontend
+pnpm install --frozen-lockfile
+
 # Development mode (with hot reload)
 ./dev-gpu.sh
 
@@ -46,7 +63,11 @@ sudo pacman -S base-devel cmake git
 
 ## 🧠 Understanding Auto-Detection
 
-The build scripts (`dev-gpu.sh` and `build-gpu.sh`) orchestrate the entire build process. They first call `scripts/auto-detect-gpu.js` to identify your hardware, then build the `llama-helper` sidecar with the appropriate features, and finally launch the Tauri application.
+`dev-gpu.sh` and `build-gpu.sh` work from any directory. They change to `frontend/` and run `pnpm run tauri:dev` or `pnpm run tauri:build`. That command does the following:
+
+1. **Choose the GPU feature:** Use `TAURI_GPU_FEATURE` if it is set. Otherwise run `scripts/auto-detect-gpu.js`.
+2. **Start Tauri:** Run `tauri dev` or `tauri build` with the matching `--features` flag.
+3. **Build the sidecars:** Before the app itself, Tauri builds `llama-helper` (with CUDA, Vulkan or the CPU) and the other native helpers and copies them to `src-tauri/binaries`.
 
 ### Detection Priority
 
@@ -54,7 +75,7 @@ The build scripts (`dev-gpu.sh` and `build-gpu.sh`) orchestrate the entire build
 | -------- | --------------- | ------------------------------------------------------------ | ----------------------- |
 | 1️⃣       | **NVIDIA CUDA** | `nvidia-smi` exists + (`CUDA_PATH` or `nvcc` found)          | `--features cuda`       |
 | 2️⃣       | **AMD ROCm**    | `rocm-smi` exists + (`ROCM_PATH` or `hipcc` found)           | `--features hipblas`    |
-| 3️⃣       | **Vulkan**      | `vulkaninfo` exists + `VULKAN_SDK` + `BLAS_INCLUDE_DIRS` set | `--features vulkan`     |
+| 3️⃣       | **Vulkan**      | `vulkaninfo` exists + `VULKAN_SDK` set                       | `--features vulkan`     |
 | 4️⃣       | **OpenBLAS**    | `BLAS_INCLUDE_DIRS` set                                      | `--features openblas`   |
 | 5️⃣       | **CPU-only**    | None of the above                                            | (no features, pure CPU) |
 
@@ -66,7 +87,7 @@ The build scripts (`dev-gpu.sh` and `build-gpu.sh`) orchestrate the entire build
 | NVIDIA GPU + drivers only | CPU-only                    | CUDA toolkit not installed   |
 | NVIDIA GPU + CUDA toolkit | **CUDA acceleration** ✅    | Full detection successful    |
 | AMD GPU + ROCm            | **HIPBlas acceleration** ✅ | Full detection successful    |
-| Vulkan drivers only       | CPU-only                    | Vulkan SDK + env vars needed |
+| Vulkan drivers only       | CPU-only                    | Vulkan SDK + env var needed  |
 | Vulkan SDK configured     | **Vulkan acceleration** ✅  | All requirements met         |
 
 > 💡 **Key Insight:** Having GPU drivers alone isn't enough. You need the **development SDK** (CUDA toolkit, ROCm, or Vulkan SDK) for acceleration.
@@ -119,23 +140,25 @@ CMAKE_POSITION_INDEPENDENT_CODE=ON \
 - `CMAKE_CUDA_STANDARD=17`: Ensures C++17 compatibility
 - `CMAKE_POSITION_INDEPENDENT_CODE=ON`: Fixes linking issues on modern systems
 
+The values shown are the defaults for CUDA builds, so you only need to set the ones that differ.
+
 ---
 
 ### 🔵 Vulkan Setup (Cross-Platform Fallback)
 
 Vulkan works on NVIDIA, AMD, and Intel GPUs. Good choice if CUDA/ROCm don't work.
 
-#### Step 1: Install Vulkan SDK and BLAS
+#### Step 1: Install Vulkan SDK
 
 ```bash
-# Ubuntu/Debian
-sudo apt install vulkan-sdk libopenblas-dev
+# Ubuntu/Debian (vulkan-sdk comes from the LunarG repository, https://packages.lunarg.com)
+sudo apt install vulkan-sdk
 
 # Fedora
-sudo dnf install vulkan-devel openblas-devel
+sudo dnf install vulkan-devel vulkan-tools glslc
 
 # Arch Linux
-sudo pacman -S vulkan-devel openblas
+sudo pacman -S vulkan-devel shaderc
 ```
 
 #### Step 2: Configure Environment
@@ -143,7 +166,6 @@ sudo pacman -S vulkan-devel openblas
 ```bash
 # Add to ~/.bashrc or ~/.zshrc
 export VULKAN_SDK=/usr
-export BLAS_INCLUDE_DIRS=/usr/include/x86_64-linux-gnu
 
 # Apply changes
 source ~/.bashrc
@@ -201,8 +223,8 @@ TAURI_GPU_FEATURE=hipblas ./dev-gpu.sh
 TAURI_GPU_FEATURE=hipblas ./build-gpu.sh
 
 # Force CPU-only (for testing)
-TAURI_GPU_FEATURE="" ./dev-gpu.sh
-TAURI_GPU_FEATURE="" ./build-gpu.sh
+TAURI_GPU_FEATURE=none ./dev-gpu.sh
+TAURI_GPU_FEATURE=none ./build-gpu.sh
 
 # Force OpenBLAS (CPU-optimized)
 TAURI_GPU_FEATURE=openblas ./dev-gpu.sh
@@ -211,10 +233,10 @@ TAURI_GPU_FEATURE=openblas ./build-gpu.sh
 
 ### Build Output Location
 
-After successful build:
+After a successful build, the bundles are at the repository root, not under `frontend/`:
 
 ```
-src-tauri/target/release/bundle/appimage/Meetily_<version>_amd64.AppImage
+target/release/bundle/appimage/Meetily Branch_<version>_amd64.AppImage
 ```
 
 ---
@@ -279,14 +301,9 @@ require restarting system-audio capture.
 - **Fix:** Install `nvidia-cuda-toolkit` or set `CUDA_PATH` environment variable
 - **Check:** `nvcc --version` should work
 
-### "Vulkan detected but missing dependencies"
+### "Vulkan detected but the VULKAN_SDK environment variable is not set"
 
-- **Fix:** Set both `VULKAN_SDK` and `BLAS_INCLUDE_DIRS` environment variables
-- **Example:**
-  ```bash
-  export VULKAN_SDK=/usr
-  export BLAS_INCLUDE_DIRS=/usr/include/x86_64-linux-gnu
-  ```
+- **Fix:** Install the Vulkan SDK and set `VULKAN_SDK`, for example `export VULKAN_SDK=/usr`
 
 ### "AppImage build stripping symbols"
 
@@ -309,20 +326,9 @@ require restarting system-audio capture.
 | -------- | --------------------- | ------------------------------------------------- | ------------- | ------------- |
 | CUDA     | `--features cuda`     | `nvidia-smi` + (`CUDA_PATH` or `nvcc`)            | GPU           | 5-10x         |
 | ROCm     | `--features hipblas`  | `rocm-smi` + (`ROCM_PATH` or `hipcc`)             | GPU           | 4-8x          |
-| Vulkan   | `--features vulkan`   | `vulkaninfo` + `VULKAN_SDK` + `BLAS_INCLUDE_DIRS` | GPU           | 3-6x          |
+| Vulkan   | `--features vulkan`   | `vulkaninfo` + `VULKAN_SDK`                       | GPU           | 3-6x          |
 | OpenBLAS | `--features openblas` | `BLAS_INCLUDE_DIRS`                               | CPU-optimized | 1.5-2x        |
 | CPU      | (none)                | (none)                                            | CPU-only      | 1x (baseline) |
-
-### Build Scripts Internals
-
-Both `dev-gpu.sh` and `build-gpu.sh` work the same way:
-
-1. **Detect location:** Find `package.json` (works from project root or `frontend/`)
-2. **Choose package manager:** Prefer `pnpm`, fallback to `npm`
-3. **Call npm script:** Run `tauri:dev` or `tauri:build`
-4. **Auto-detect GPU:** The npm script calls `scripts/tauri-auto.js`
-5. **Feature selection:** `scripts/auto-detect-gpu.js` checks hardware
-6. **Build with features:** Tauri builds with detected `--features` flag
 
 ### Environment Variables Reference
 
@@ -336,58 +342,6 @@ Both `dev-gpu.sh` and `build-gpu.sh` work the same way:
 | `CMAKE_CUDA_STANDARD`             | C++ standard for CUDA               | `17`                            |
 | `CMAKE_POSITION_INDEPENDENT_CODE` | Enable PIC for linking              | `ON`                            |
 | `NO_STRIP`                        | Prevent symbol stripping (AppImage) | `true`                          |
-
----
-
-## ✅ Complete Example Builds
-
-### NVIDIA GPU (CUDA)
-
-```bash
-# Install
-sudo apt install nvidia-driver-550 nvidia-cuda-toolkit
-
-# Verify
-nvidia-smi --query-gpu=compute_cap --format=csv
-
-# Build (adjust architecture for your GPU)
-CMAKE_CUDA_ARCHITECTURES=86 \ # (86 may change in your case)
-CMAKE_CUDA_STANDARD=17 \
-CMAKE_POSITION_INDEPENDENT_CODE=ON \
-./build-gpu.sh
-```
-
-### AMD GPU (ROCm)
-
-```bash
-# Install ROCm (see AMD docs for your distro)
-sudo apt install rocm-smi hipcc
-export ROCM_PATH=/opt/rocm
-
-# Build
-./build-gpu.sh
-```
-
-### Any GPU (Vulkan)
-
-```bash
-# Install
-sudo apt install vulkan-sdk libopenblas-dev
-
-# Configure
-export VULKAN_SDK=/usr
-export BLAS_INCLUDE_DIRS=/usr/include/x86_64-linux-gnu
-
-# Build
-./build-gpu.sh
-```
-
-### No GPU (CPU-only)
-
-```bash
-# Just build - works out of the box
-./build-gpu.sh
-```
 
 ---
 

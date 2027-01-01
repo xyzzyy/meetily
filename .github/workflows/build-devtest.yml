@@ -115,11 +115,23 @@ jobs:
           } | ConvertTo-Json -Depth 4 | Set-Content -Path $configPath -Encoding utf8
           "args=--config `"$configPath`"" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
+      - name: Configure portable Linux native build
+        id: linux-portability
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          echo "CMAKE_PROJECT_INCLUDE=$GITHUB_WORKSPACE/.github/force-portable-ggml.cmake" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C target-cpu=x86-64-v2" >> "$GITHUB_ENV"
+          config="$RUNNER_TEMP/tauri.linux-portable.conf.json"
+          printf '{"build":{"beforeBundleCommand":{"script":"node .github/verify-portable-ggml.cjs %s","cwd":"%s"}}}\n' \
+            "target/x86_64-unknown-linux-gnu/release" "$GITHUB_WORKSPACE" > "$config"
+          echo "args=--config \"$config\"" >> "$GITHUB_OUTPUT"
+
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-          prefix-key: ${{ runner.os == 'Windows' && 'windows-portable-v1' || 'v0-rust' }}
+          prefix-key: ${{ runner.os == 'Windows' && 'windows-portable-v1' || runner.os == 'Linux' && 'linux-portable-v1' || 'v0-rust' }}
           key: ${{ matrix.platform }}-${{ matrix.target }}
 
       # Platform-specific dependencies
@@ -363,8 +375,9 @@ jobs:
         shell: bash
         env:
           TAURI_ENV_TARGET_TRIPLE: ${{ matrix.target }}
-          # Metal on macOS, Vulkan on Windows, CPU on Linux.
-          TAURI_GPU_FEATURE: ${{ contains(matrix.platform, 'macos') && 'metal' || contains(matrix.platform, 'windows') && 'vulkan' || 'none' }}
+          # Metal on macOS, CPU elsewhere: the Vulkan build of llama-cpp-sys-2 has
+          # CMake race condition issues on Windows.
+          TAURI_GPU_FEATURE: ${{ contains(matrix.platform, 'macos') && 'metal' || 'none' }}
         run: node frontend/scripts/build-llama-sidecar.js --release
 
       - name: Build FUN-ASR helper sidecar
@@ -407,7 +420,7 @@ jobs:
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         with:
           projectPath: frontend
-          args: ${{ matrix.args }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }}
+          args: ${{ matrix.args }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }} ${{ steps.linux-portability.outputs.args }}
 
       # Build step (without code signing - updater signing only)
       - name: Build Tauri app (unsigned)
@@ -425,7 +438,7 @@ jobs:
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         with:
           projectPath: frontend
-          args: ${{ matrix.args }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }}
+          args: ${{ matrix.args }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }} ${{ steps.linux-portability.outputs.args }}
 
       # Linux post-build processing
       - name: Remove libwayland-client.so from AppImage

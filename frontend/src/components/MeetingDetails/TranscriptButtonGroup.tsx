@@ -11,16 +11,13 @@ import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useEnhancementRun } from '@/contexts/EnhancementRunContext';
 
-
 interface TranscriptButtonGroupProps {
   transcriptCount: number;
   onCopyTranscript: () => void;
   onOpenMeetingFolder: () => Promise<void>;
   meetingId?: string;
   meetingFolderPath?: string | null;
-  onRefetchTranscripts?: () => Promise<void>;
 }
-
 
 export function TranscriptButtonGroup({
   transcriptCount,
@@ -28,7 +25,6 @@ export function TranscriptButtonGroup({
   onOpenMeetingFolder,
   meetingId,
   meetingFolderPath,
-  onRefetchTranscripts,
 }: TranscriptButtonGroupProps) {
   const { betaFeatures } = useConfig();
   const { run, openEnhancement } = useEnhancementRun();
@@ -64,20 +60,13 @@ export function TranscriptButtonGroup({
     return () => { disposed = true; unlisten?.(); };
   }, [meetingId, refreshUndo]);
 
-  const handleRetranscribeComplete = useCallback(async () => {
-    await refreshUndo().catch(() => setUndoReviewId(null));
-    // Refetch transcripts to show the updated data
-    if (onRefetchTranscripts) {
-      await onRefetchTranscripts();
-    }
-  }, [onRefetchTranscripts, refreshUndo]);
-
   const handleUndo = async () => {
     if (!meetingId || !undoReviewId || undoing) return;
     setUndoing(true);
     try {
       const warning = await invoke<string | null>('undo_enhancement', { meetingId, reviewId: undoReviewId });
-      await handleRetranscribeComplete();
+      // Keep the button on "Undoing..." until the used review id is gone.
+      await refreshUndo().catch(() => setUndoReviewId(null));
       if (warning) toast.warning(warning); else toast.success('Enhancement undone.');
     } catch (error) { toast.error(String(error)); }
     finally { setUndoing(false); }

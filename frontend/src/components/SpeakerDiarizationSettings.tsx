@@ -41,14 +41,28 @@ export function SpeakerDiarizationSettings() {
 
   useEffect(() => {
     let disposed = false;
-    invoke<ModelStatus>('get_diarization_model_status')
-      .then(status => { if (!disposed) setStatus(status); })
-      .catch(error => console.error('[SpeakerDiarizationSettings] Model status failed:', error));
+    const refreshStatus = () => {
+      invoke<ModelStatus>('get_diarization_model_status')
+        .then(status => { if (!disposed) setStatus(status); })
+        .catch(error => console.error('[SpeakerDiarizationSettings] Model status failed:', error));
+    };
+    refreshStatus();
 
-    const unlistenPromise = listen<{ percent: number }>('diarization-model-download-progress', event => {
-      setDownloadPercent(event.payload.percent);
-    });
-    return () => { disposed = true; unlistenPromise.then(unlisten => unlisten()); };
+    const listenersPromise = Promise.all([
+      listen<{ percent: number }>('diarization-model-download-progress', event => {
+        if (!disposed) setDownloadPercent(event.payload.percent);
+      }),
+      listen('diarization-model-download-finished', () => {
+        if (!disposed) {
+          setDownloadPercent(null);
+          refreshStatus();
+        }
+      }),
+    ]);
+    return () => {
+      disposed = true;
+      void listenersPromise.then(unlisteners => unlisteners.forEach(unlisten => unlisten()));
+    };
   }, []);
 
   const downloadModel = async () => {

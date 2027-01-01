@@ -34,11 +34,6 @@ on:
           - rpm
           - all
         default: all
-      sign-build:
-        description: 'Sign the build'
-        required: true
-        type: boolean
-        default: true
       upload-artifacts:
         description: 'Upload build artifacts'
         required: true
@@ -53,8 +48,6 @@ concurrency:
 env:
   RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
-  WHISPER_NO_AVX: ON
-  WHISPER_NO_AVX2: ON
 
 jobs:
   release-clone:
@@ -156,10 +149,22 @@ jobs:
         with:
           targets: x86_64-unknown-linux-gnu
 
+      - name: Configure portable Linux native build
+        id: linux-portability
+        shell: bash
+        run: |
+          echo "CMAKE_PROJECT_INCLUDE=$GITHUB_WORKSPACE/.github/force-portable-ggml.cmake" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C target-cpu=x86-64-v2" >> "$GITHUB_ENV"
+          config="$RUNNER_TEMP/tauri.linux-portable.conf.json"
+          printf '{"build":{"beforeBundleCommand":{"script":"node .github/verify-portable-ggml.cjs %s","cwd":"%s"}}}\n' \
+            "target/x86_64-unknown-linux-gnu/${{ steps.build-profile.outputs.profile }}" "$GITHUB_WORKSPACE" > "$config"
+          echo "args=--config \"$config\"" >> "$GITHUB_OUTPUT"
+
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
+          prefix-key: linux-portable-v1
           key: ${{ github.event.inputs.ubuntu-version || 'ubuntu-22.04' }}-x86_64-unknown-linux-gnu
 
       - name: Install dependencies (Ubuntu 24.04)
@@ -238,7 +243,7 @@ jobs:
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         with:
           projectPath: frontend
-          args: --target x86_64-unknown-linux-gnu --features openblas ${{ steps.build-profile.outputs.args }}
+          args: --target x86_64-unknown-linux-gnu --features openblas ${{ steps.build-profile.outputs.args }} ${{ steps.linux-portability.outputs.args }}
 
       - name: Verify build artifacts
         run: |
@@ -354,7 +359,6 @@ jobs:
           echo "| **Target** | x86_64-unknown-linux-gnu |" >> $GITHUB_STEP_SUMMARY
           echo "| **Ubuntu Version** | ${{ github.event.inputs.ubuntu-version || 'ubuntu-22.04' }} |" >> $GITHUB_STEP_SUMMARY
           echo "| **Bundle Types** | ${{ steps.build-profile.outputs.args }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Signed** | ${{ github.event.inputs.sign-build == 'true' && '✅ Yes' || '❌ No' }} |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### 📦 Build Artifacts" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY

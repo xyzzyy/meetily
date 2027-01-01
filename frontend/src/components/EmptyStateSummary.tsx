@@ -3,12 +3,6 @@
 import { motion } from 'framer-motion';
 import { FileQuestion, Sparkles } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from '@/components/ui/tooltip';
 
 interface EmptyStateSummaryProps {
   onGenerate: () => void;
@@ -44,27 +38,14 @@ export function EmptyStateSummary({
         </p>
       )}
 
-      <TooltipProvider>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <div>
-              <Button
-                onClick={onGenerate}
-                disabled={!hasModel || isGenerating}
-                className="gap-2"
-              >
-                <Sparkles className="w-4 h-4" />
-                {isGenerating ? 'Generating...' : error ? 'Retry summary' : 'Generate Summary'}
-              </Button>
-            </div>
-          </TooltipTrigger>
-          {!hasModel && (
-            <TooltipContent>
-              <p>Please select a model in Settings first</p>
-            </TooltipContent>
-          )}
-        </Tooltip>
-      </TooltipProvider>
+      <Button
+        onClick={onGenerate}
+        disabled={!hasModel || isGenerating}
+        className="gap-2"
+      >
+        <Sparkles className="w-4 h-4" />
+        {isGenerating ? 'Generating...' : error ? 'Retry summary' : 'Generate Summary'}
+      </Button>
 
       {!hasModel && (
         <p className="text-xs text-amber-600 dark:text-amber-400 mt-3">

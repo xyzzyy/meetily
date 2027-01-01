@@ -16,7 +16,6 @@ export function About() {
     const [showUpdateDialog, setShowUpdateDialog] = useState(false);
 
     useEffect(() => {
-        // Get current version on mount
         getVersion().then(setCurrentVersion).catch(console.error);
     }, []);
 
@@ -48,7 +47,6 @@ export function About() {
 
     return (
         <div className="p-4 space-y-4 h-[80vh] overflow-y-auto">
-            {/* Compact Header */}
             <div className="text-center">
                 <div className="mb-3">
                     <Image
@@ -59,7 +57,6 @@ export function About() {
                         className="mx-auto"
                     />
                 </div>
-                {/* <h1 className="text-xl font-bold text-gray-900">Meetily</h1> */}
                 <span className="text-sm text-gray-500 dark:text-ink-400"> v{currentVersion}</span>
                 <p className="text-medium text-gray-600 dark:text-ink-300 mt-1">
                     Real-time notes and summaries that never leave your machine.
@@ -92,7 +89,6 @@ export function About() {
                 </div>
             </div>
 
-            {/* Features Grid - Compact */}
             <div className="space-y-3">
                 <h2 className="text-base font-semibold text-gray-800 dark:text-ink-100">What makes Meetily different</h2>
                 <div className="grid grid-cols-2 gap-2">
@@ -115,14 +111,12 @@ export function About() {
                 </div>
             </div>
 
-            {/* Coming Soon - Compact */}
             <div className="bg-blue-50 dark:bg-blue-500/10 rounded p-3">
                 <p className="text-s text-blue-800 dark:text-blue-200">
                     <span className="font-bold">Coming soon:</span> A library of on-device AI agents-automating follow-ups, action tracking, and more.
                 </p>
             </div>
 
-            {/* CTA Section - Compact */}
             <div className="text-center space-y-2">
                 <h3 className="text-medium font-semibold text-gray-800 dark:text-ink-100">Ready to push your business further?</h3>
                 <p className="text-s text-gray-600 dark:text-ink-300">
@@ -136,14 +130,12 @@ export function About() {
                 </button>
             </div>
 
-            {/* Footer - Compact */}
             <div className="pt-2 border-t border-gray-200 dark:border-ink-800 text-center">
                 <p className="text-xs text-gray-400">
                     Built by Zackriya Solutions
                 </p>
             </div>
 
-            {/* Update Dialog */}
             <UpdateDialog
                 open={showUpdateDialog}
                 onOpenChange={setShowUpdateDialog}

@@ -70,7 +70,7 @@ impl MeetingsRepository {
             return Err(SqlxError::RowNotFound);
         };
         let transcripts =
-            sqlx::query_as::<_, Transcript>("SELECT * FROM transcripts WHERE meeting_id = ?")
+            sqlx::query_as::<_, Transcript>("SELECT * FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time, rowid")
                 .bind(meeting_id)
                 .fetch_all(&mut *transaction)
                 .await?;
@@ -143,7 +143,7 @@ impl MeetingsRepository {
         let transcripts = sqlx::query_as::<_, Transcript>(
             "SELECT * FROM transcripts
              WHERE meeting_id = ?
-             ORDER BY audio_start_time ASC
+             ORDER BY audio_start_time, rowid
              LIMIT ? OFFSET ?",
         )
         .bind(meeting_id)
@@ -239,4 +239,47 @@ async fn delete_meeting_with_transaction(
         .await?;
 
     Ok(result.rows_affected() > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rows_without_audio_times_keep_their_saved_order() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('m1', 'Old', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // IDs sort in the opposite order to how the rows were saved.
+        for (id, text) in [("c", "first"), ("b", "second"), ("a", "third")] {
+            sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp) VALUES (?, 'm1', ?, '09:00')")
+                .bind(id)
+                .bind(text)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let (page, total) =
+            MeetingsRepository::get_meeting_transcripts_paginated(&pool, "m1", 2, 0).await.unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(page.iter().map(|row| row.transcript.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        let meeting = MeetingsRepository::get_meeting(&pool, "m1").await.unwrap().unwrap();
+        assert_eq!(
+            meeting.transcripts.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+            ["first", "second", "third"]
+        );
+
+        assert!(MeetingsRepository::get_meeting(&pool, "missing").await.is_err());
+        assert!(!MeetingsRepository::delete_meeting(&pool, "missing").await.unwrap());
+        assert!(MeetingsRepository::delete_meeting(&pool, "m1").await.unwrap());
+        assert!(MeetingsRepository::get_meetings(&pool).await.unwrap().is_empty());
+    }
 }

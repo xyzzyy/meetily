@@ -1,14 +1,5 @@
 import { toast } from 'sonner';
 
-/**
- * Shows the recording notification toast with compliance message.
- * Checks user preferences and displays a dismissible toast with:
- * - notice to inform participants
- * - "Don't show again" checkbox
- * - Acknowledgment button
- *
- * @returns Promise<void> - Resolves when notification is shown or skipped
- */
 export async function showRecordingNotification(): Promise<void> {
   try {
     const { Store } = await import('@tauri-apps/plugin-store');
@@ -17,6 +8,19 @@ export async function showRecordingNotification(): Promise<void> {
 
     if (showNotification) {
       let dontShowAgain = false;
+      let preferenceSaved = false;
+
+      const persistPreference = async () => {
+        if (!dontShowAgain || preferenceSaved) return;
+        preferenceSaved = true;
+        try {
+          await store.set('show_recording_notification', false);
+          await store.save();
+        } catch (error) {
+          preferenceSaved = false;
+          console.error('Failed to save recording notification preference:', error);
+        }
+      };
 
       const toastId = toast.info('🔴 Recording Started', {
         description: (
@@ -36,12 +40,7 @@ export async function showRecordingNotification(): Promise<void> {
             </label>
             <button
               onClick={async () => {
-                if (dontShowAgain) {
-                  const { Store } = await import('@tauri-apps/plugin-store');
-                  const store = await Store.load('preferences.json');
-                  await store.set('show_recording_notification', false);
-                  await store.save();
-                }
+                await persistPreference();
                 toast.dismiss(toastId);
               }}
               className="w-full px-3 py-1.5 bg-primary text-primary-foreground text-xs rounded hover:bg-primary/90 transition-colors font-medium"
@@ -52,6 +51,8 @@ export async function showRecordingNotification(): Promise<void> {
         ),
         duration: 10000,
         position: 'bottom-right',
+        onDismiss: () => { void persistPreference(); },
+        onAutoClose: () => { void persistPreference(); },
       });
     }
   } catch (notificationError) {

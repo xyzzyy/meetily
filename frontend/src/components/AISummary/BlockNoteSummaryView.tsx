@@ -203,12 +203,15 @@ const ActiveBlockNoteEditor = forwardRef<BlockNoteSummaryViewRef, ActiveBlockNot
       saveData.markdown = markdownResult.markdown;
     }
 
+    // The parent keeps `saveData` as the current summary. It is what this editor
+    // shows, so it must not mount a new editor.
+    contentKeys.set(saveData, getContentKey(data));
     await onSave(saveData);
     // An edit made during the save is not in `saveData`.
     if (editVersionRef.current !== editVersion) return;
     isDirtyRef.current = false;
     setIsDirty(false);
-  }, [onSave, editor]);
+  }, [onSave, editor, data]);
 
   useImperativeHandle(ref, () => ({
     saveSummary: handleSave,

@@ -38,14 +38,13 @@ pub(crate) use perf_trace;
 // Re-export async logging macros for external use (removed due to macro conflicts)
 
 // Declare audio module
-pub mod anthropic;
 pub mod api;
 pub mod audio;
+pub mod cloud_models;
 pub mod config;
 pub mod custom_openai;
 pub mod database;
 pub mod diarization;
-pub mod groq;
 pub(crate) mod http_error;
 pub mod model_storage;
 pub mod doodle;
@@ -54,7 +53,6 @@ pub mod http;
 mod gguf_server;
 pub mod ollama;
 pub mod onboarding;
-pub mod openai;
 pub mod openrouter;
 pub mod parakeet_engine;
 pub mod funasr_engine;
@@ -640,12 +638,7 @@ pub fn run() {
             doodle::doodle_sync,
             whisper_engine::commands::whisper_init,
             whisper_engine::commands::whisper_get_available_models,
-            whisper_engine::commands::whisper_load_model,
-            whisper_engine::commands::whisper_get_current_model,
-            whisper_engine::commands::whisper_is_model_loaded,
             whisper_engine::commands::whisper_has_available_models,
-            whisper_engine::commands::whisper_validate_model_ready,
-            whisper_engine::commands::whisper_transcribe_audio,
             whisper_engine::commands::whisper_get_models_directory,
             whisper_engine::commands::whisper_download_model,
             whisper_engine::commands::whisper_cancel_download,
@@ -653,18 +646,10 @@ pub fn run() {
             // Parakeet engine commands
             parakeet_engine::commands::parakeet_init,
             parakeet_engine::commands::parakeet_get_available_models,
-            parakeet_engine::commands::parakeet_load_model,
-            parakeet_engine::commands::parakeet_get_current_model,
-            parakeet_engine::commands::parakeet_is_model_loaded,
             parakeet_engine::commands::parakeet_has_available_models,
-            parakeet_engine::commands::parakeet_validate_model_ready,
-            parakeet_engine::commands::parakeet_transcribe_audio,
-            parakeet_engine::commands::parakeet_get_models_directory,
             parakeet_engine::commands::parakeet_download_model,
-            parakeet_engine::commands::parakeet_retry_download,
             parakeet_engine::commands::parakeet_cancel_download,
             parakeet_engine::commands::parakeet_delete_corrupted_model,
-            parakeet_engine::commands::open_parakeet_models_folder,
             // Nemotron local runtime commands
             nemotron::nemotron_download_model,
             nemotron::nemotron_cancel_download,
@@ -682,17 +667,10 @@ pub fn run() {
             // FUN-ASR engine commands
             funasr_engine::commands::funasr_init,
             funasr_engine::commands::funasr_get_available_models,
-            funasr_engine::commands::funasr_get_current_model,
-            funasr_engine::commands::funasr_is_model_loaded,
             funasr_engine::commands::funasr_has_available_models,
-            funasr_engine::commands::funasr_load_model,
-            funasr_engine::commands::funasr_unload_model,
-            funasr_engine::commands::funasr_validate_model_ready,
-            funasr_engine::commands::funasr_get_models_directory,
             funasr_engine::commands::funasr_download_model,
             funasr_engine::commands::funasr_cancel_download,
             funasr_engine::commands::funasr_delete_model,
-            funasr_engine::commands::funasr_transcribe_audio,
             get_audio_devices,
             trigger_microphone_permission,
             start_recording_with_devices,
@@ -714,10 +692,9 @@ pub fn run() {
             ollama::get_ollama_download_status,
             ollama::pull_ollama_model,
             ollama::delete_ollama_model,
-            ollama::get_ollama_model_context,
-            openai::openai::get_openai_models,
-            anthropic::anthropic::get_anthropic_models,
-            groq::groq::get_groq_models,
+            cloud_models::get_openai_models,
+            cloud_models::get_anthropic_models,
+            cloud_models::get_groq_models,
             api::api_get_meetings,
             api::api_search_transcripts,
             api::api_get_model_config,
@@ -736,12 +713,9 @@ pub fn run() {
             diarization::commands::download_diarization_model,
             diarization::commands::delete_diarization_model,
             diarization::commands::start_final_diarization,
-            diarization::commands::retry_final_diarization,
             diarization::commands::cancel_final_diarization,
             diarization::commands::get_meeting_diarization_status,
             diarization::commands::get_meeting_speakers,
-            diarization::commands::get_transcript_speaker_metadata,
-            diarization::commands::rename_speaker,
             diarization::commands::set_speaker_color,
             diarization::commands::merge_speakers,
             diarization::commands::reassign_transcripts,
@@ -751,7 +725,6 @@ pub fn run() {
             diarization::commands::list_speaker_profiles,
             diarization::commands::update_speaker_profile,
             diarization::commands::delete_speaker_profile,
-            diarization::commands::apply_diarization_segments,
             api::api_delete_meeting,
             api::api_get_meeting,
             api::api_get_meeting_metadata,
@@ -777,27 +750,18 @@ pub fn run() {
             summary::commands::api_cancel_summary,
             // Template commands
             summary::template_commands::api_list_templates,
-            summary::template_commands::api_get_template_details,
-            summary::template_commands::api_validate_template,
             // Built-in AI commands
             summary::summary_engine::commands::builtin_ai_list_models,
-            summary::summary_engine::commands::builtin_ai_get_model_info,
             summary::summary_engine::commands::builtin_ai_download_model,
             summary::summary_engine::commands::builtin_ai_cancel_download,
             summary::summary_engine::commands::builtin_ai_delete_model,
             summary::summary_engine::commands::builtin_ai_is_model_ready,
-            summary::summary_engine::commands::builtin_ai_get_available_summary_model,
             summary::summary_engine::commands::builtin_ai_get_recommended_model,
             openrouter::get_openrouter_models,
             audio::recording_preferences::get_recording_preferences,
             audio::recording_preferences::set_recording_preferences,
             audio::recording_preferences::get_default_recordings_folder_path,
             audio::recording_preferences::open_recordings_folder,
-            audio::recording_preferences::select_recording_folder,
-            audio::recording_preferences::get_available_audio_backends,
-            audio::recording_preferences::get_current_audio_backend,
-            audio::recording_preferences::set_audio_backend,
-            audio::recording_preferences::get_audio_backend_info,
             // Language preference commands
             set_language_preference,
             // Notification system commands
@@ -816,8 +780,6 @@ pub fn run() {
             notifications::commands::test_notification_with_auto_consent,
             notifications::commands::get_notification_stats,
             // Screen Recording permission commands
-            audio::permissions::check_screen_recording_permission_command,
-            audio::permissions::request_screen_recording_permission_command,
             audio::permissions::trigger_system_audio_permission_command,
             // Database import commands
             database::commands::check_first_launch,
@@ -846,14 +808,12 @@ pub fn run() {
             audio::retranscription::apply_enhancement_review,
             audio::retranscription::undo_enhancement,
             audio::retranscription::discard_enhancement_review,
-            audio::retranscription::is_retranscription_in_progress_command,
             audio::retranscription::get_retranscription_outcome,
             // Import audio commands
             audio::import::select_and_validate_audio_command,
             audio::import::validate_audio_file_command,
             audio::import::start_import_audio_command,
             audio::import::cancel_import_command,
-            audio::import::is_import_in_progress_command,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -876,15 +836,13 @@ pub fn run() {
                 }
                 tauri::RunEvent::Exit => {
                     log::info!("Application exiting, cleaning up resources...");
+                    gguf_server::shutdown_servers();
                     tauri::async_runtime::block_on(async {
                         // Clean up database connection and checkpoint WAL
                         if let Some(app_state) = _app_handle.try_state::<state::AppState>() {
                             log::info!("Starting database cleanup...");
-                            if let Err(e) = app_state.db_manager.cleanup().await {
-                                log::error!("Failed to cleanup database: {}", e);
-                            } else {
-                                log::info!("Database cleanup completed successfully");
-                            }
+                            app_state.db_manager.cleanup().await;
+                            log::info!("Database cleanup completed successfully");
                         } else {
                             log::warn!(
                                 "AppState not available for database cleanup (likely first launch)"
@@ -895,14 +853,19 @@ pub fn run() {
                         // transcription in progress can hold the engine for up to its
                         // 120 s request timeout, so don't let that delay exit. If this
                         // times out, the helper exits by itself once its stdin closes.
-                        if tokio::time::timeout(
+                        match tokio::time::timeout(
                             std::time::Duration::from_secs(5),
-                            funasr_engine::commands::shutdown(),
+                            funasr_engine::commands::funasr_unload_model(),
                         )
                         .await
-                        .is_err()
                         {
-                            log::warn!("FUN-ASR helper shutdown timed out; it will exit when the app closes");
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => {
+                                log::warn!("FUN-ASR helper unload skipped on exit: {e}");
+                            }
+                            Err(_) => {
+                                log::warn!("FUN-ASR helper shutdown timed out; it will exit when the app closes");
+                            }
                         }
 
                         // Clean up sidecar

@@ -396,7 +396,6 @@ function newIssueUrl(owner, repo, template) {
 
 module.exports = {
   TEMPLATES,
-  detectTemplate,
   parseSections,
   validate,
   newIssueUrl,

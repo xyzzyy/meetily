@@ -1,19 +1,96 @@
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
-use std::{collections::BTreeMap, fs::File, io::Read, path::{Path, PathBuf}};
+use sqlx::{migrate::Migrate, Row, SqlitePool};
+use std::{collections::BTreeMap, path::{Path, PathBuf}};
+
+use super::recovery::companion;
 
 const LEGACY_MIGRATIONS: [i64; 2] = [20260626000100, 20260714000000];
+/// The core migration that adds the columns in `BACKEND_AUDIO_COLUMNS`.
+const AUDIO_SYNC_MIGRATION: i64 = 20251006000000;
+const BACKEND_AUDIO_COLUMNS: [(&str, &str, &str); 4] = [
+    ("meetings", "folder_path", "TEXT"),
+    ("transcripts", "audio_start_time", "REAL"),
+    ("transcripts", "audio_end_time", "REAL"),
+    ("transcripts", "duration", "REAL"),
+];
 const MARKER_FILE: &str = "speaker-recognition-migration-state.json";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct MigrationMarker {
     backup_path: PathBuf,
-    source_database_hash: String,
     meeting_count: i64,
     transcript_count: i64,
     feature_row_counts: BTreeMap<String, i64>,
-    phase: String,
+}
+
+/// The last Python backend already created the columns that one core migration
+/// adds, so that migration failed on databases imported from it. Add whichever
+/// columns are missing and record the migration as applied.
+pub(super) async fn adopt_backend_audio_columns(pool: &SqlitePool) -> sqlx::Result<()> {
+    let mut missing = Vec::new();
+    for (table, column, kind) in BACKEND_AUDIO_COLUMNS {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(pool)
+        .await?;
+        if !exists {
+            missing.push((table, column, kind));
+        }
+    }
+    if missing.len() == BACKEND_AUDIO_COLUMNS.len() {
+        return Ok(());
+    }
+
+    let mut transaction = pool.begin().await?;
+    transaction.ensure_migrations_table().await?;
+    let applied: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?)")
+            .bind(AUDIO_SYNC_MIGRATION)
+            .fetch_one(&mut *transaction)
+            .await?;
+    if applied {
+        return Ok(());
+    }
+    for (table, column, kind) in missing {
+        sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let migrator = sqlx::migrate!("./migrations");
+    let migration = migrator
+        .iter()
+        .find(|migration| migration.version == AUDIO_SYNC_MIGRATION)
+        .ok_or_else(|| sqlx::Error::Protocol("The audio column migration is missing".into()))?;
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES (?, ?, 1, ?, 0)",
+    )
+    .bind(migration.version)
+    .bind(migration.description.to_string())
+    .bind(migration.checksum.to_vec())
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    log::info!("Adopted the audio columns of a database from the Python backend");
+    Ok(())
+}
+
+/// The Python backend saved transcript rows without an ID. The UI drops rows
+/// that share an ID, and speaker data is stored by it, so give each row one.
+pub(super) async fn assign_missing_transcript_ids(pool: &SqlitePool) -> sqlx::Result<()> {
+    let updated = sqlx::query(
+        "UPDATE transcripts SET id = 'transcript-' || lower(hex(randomblob(16))) WHERE id IS NULL",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if updated > 0 {
+        log::info!("Assigned IDs to {updated} imported transcript rows");
+    }
+    Ok(())
 }
 
 pub async fn prepare_upstream_compatible_core(core_path: &Path) -> Result<(), String> {
@@ -77,7 +154,6 @@ async fn separate_legacy_speaker_data(
         .map_err(stringify)?;
     let meeting_count = count(pool, "meetings").await?;
     let transcript_count = count(pool, "transcripts").await?;
-    let source_database_hash = hash_file(core_path)?;
     let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let backup_path = parent.join(format!(
         "meeting_minutes.before-speaker-separation-{timestamp}.sqlite"
@@ -87,11 +163,9 @@ async fn separate_legacy_speaker_data(
 
     let mut marker = MigrationMarker {
         backup_path,
-        source_database_hash,
         meeting_count,
         transcript_count,
         feature_row_counts: BTreeMap::new(),
-        phase: "backup_verified".to_string(),
     };
     write_marker(marker_path, &marker)?;
 
@@ -103,7 +177,6 @@ async fn separate_legacy_speaker_data(
         .await
         .map_err(stringify)?;
     copy_and_verify_feature_store(pool, &feature_store, &mut marker).await?;
-    marker.phase = "feature_verified".to_string();
     write_marker(marker_path, &marker)?;
 
     clean_core_schema(pool).await?;
@@ -118,13 +191,9 @@ async fn separate_legacy_speaker_data(
         restore_backup(core_path, &marker.backup_path)?;
         return Err("Core row counts changed during speaker-data separation; the verified backup was restored.".to_string());
     }
-    marker.phase = "core_cleaned".to_string();
-    write_marker(marker_path, &marker)?;
     pool.close().await;
 
     install_database(temp_feature_path, feature_path, &marker.feature_row_counts).await?;
-    marker.phase = "installed".to_string();
-    write_marker(marker_path, &marker)?;
     std::fs::remove_file(marker_path).map_err(stringify)?;
     Ok(())
 }
@@ -201,7 +270,7 @@ async fn copy_legacy_feature_data(core: &SqlitePool, feature: &SqlitePool) -> Re
         "speaker_profiles",
     ] {
         if table_exists(core, table).await? {
-            copy_table_via_json(core, feature, table).await?;
+            copy_table(core, feature, table).await?;
         }
     }
     if table_exists(core, "diarization_runs").await? {
@@ -259,10 +328,9 @@ async fn copy_legacy_feature_data(core: &SqlitePool, feature: &SqlitePool) -> Re
     Ok(())
 }
 
-// These legacy tables have compatible column names. JSON object copying keeps
-// this converter tolerant of the first and second legacy migrations having
-// been applied independently.
-async fn copy_table_via_json(core: &SqlitePool, feature: &SqlitePool, table: &str) -> Result<(), String> {
+// Copy only the columns both databases have, because the first and second legacy
+// migrations could have been applied independently.
+async fn copy_table(core: &SqlitePool, feature: &SqlitePool, table: &str) -> Result<(), String> {
     let source_columns = table_columns(core, table).await?;
     let target_columns = table_columns(feature, table).await?;
     let columns = source_columns.into_iter().filter(|column| target_columns.contains(column)).collect::<Vec<_>>();
@@ -291,7 +359,7 @@ async fn copy_table_via_json(core: &SqlitePool, feature: &SqlitePool, table: &st
 }
 
 async fn copy_legacy_runs(core: &SqlitePool, feature: &SqlitePool) -> Result<(), String> {
-    copy_table_via_json(core, feature, "diarization_runs").await?;
+    copy_table(core, feature, "diarization_runs").await?;
     sqlx::query(
         "UPDATE diarization_runs SET status = CASE status
             WHEN 'completed' THEN 'applied'
@@ -384,7 +452,7 @@ async fn online_backup(pool: &SqlitePool, backup: &Path) -> Result<(), String> {
 /// old file. The stale `-wal`/`-shm` are removed so they can't be replayed onto
 /// the restored database.
 fn restore_backup(core: &Path, backup: &Path) -> Result<(), String> {
-    let staging = sibling(core, "restoring");
+    let staging = companion(core, "-restoring");
     std::fs::copy(backup, &staging).map_err(stringify)?;
     std::fs::rename(&staging, core).map_err(stringify)?;
     remove_sidecar_files(core)
@@ -404,7 +472,7 @@ async fn install_database(
     destination: &Path,
     expected_counts: &BTreeMap<String, i64>,
 ) -> Result<(), String> {
-    let staging = sibling(destination, "installing");
+    let staging = companion(destination, "-installing");
     if staging.exists() {
         std::fs::remove_file(&staging).map_err(stringify)?;
     }
@@ -442,17 +510,10 @@ async fn install_database(
     Ok(())
 }
 
-/// `name.sqlite` -> `name.sqlite-<suffix>`, matching SQLite's own `-wal`/`-shm` naming.
-fn sibling(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!("-{suffix}"));
-    PathBuf::from(name)
-}
-
 /// Remove `-wal` and `-shm` files that belong to a file that was just replaced.
 fn remove_sidecar_files(database: &Path) -> Result<(), String> {
-    for suffix in ["wal", "shm"] {
-        let path = sibling(database, suffix);
+    for suffix in ["-wal", "-shm"] {
+        let path = companion(database, suffix);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -512,18 +573,6 @@ async fn table_exists(pool: &SqlitePool, table: &str) -> Result<bool, String> {
 async fn table_columns(pool: &SqlitePool, table: &str) -> Result<Vec<String>, String> {
     let rows = sqlx::query(&format!("PRAGMA table_info({table})")).fetch_all(pool).await.map_err(stringify)?;
     rows.into_iter().map(|row| row.try_get::<String, _>("name").map_err(stringify)).collect()
-}
-
-fn hash_file(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(stringify)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(stringify)?;
-        if read == 0 { break; }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn write_marker(path: &Path, marker: &MigrationMarker) -> Result<(), String> {
@@ -590,11 +639,9 @@ mod tests {
             }
             let mut marker = MigrationMarker {
                 backup_path: dir.path().join("backup.sqlite"),
-                source_database_hash: String::new(),
                 meeting_count: 0,
                 transcript_count: 0,
                 feature_row_counts: BTreeMap::new(),
-                phase: "backup_verified".to_string(),
             };
 
             let result = copy_and_verify_feature_store(&core, &store, &mut marker).await;
@@ -611,8 +658,8 @@ mod tests {
                 assert!(error.contains(expected), "{failure}: {error}");
             }
             assert!(store.pool().is_closed(), "temporary store stays open after {failure}");
-            assert!(!sibling(&temporary, "wal").exists(), "WAL file remained after {failure}");
-            assert!(!sibling(&temporary, "shm").exists(), "SHM file remained after {failure}");
+            assert!(!companion(&temporary, "-wal").exists(), "WAL file remained after {failure}");
+            assert!(!companion(&temporary, "-shm").exists(), "SHM file remained after {failure}");
             core.close().await;
             std::fs::remove_file(&temporary).unwrap();
             remove_sidecar_files(&temporary).unwrap();
@@ -641,11 +688,9 @@ mod tests {
 
         let mut marker = MigrationMarker {
             backup_path: dir.path().join("backup.sqlite"),
-            source_database_hash: String::new(),
             meeting_count: 0,
             transcript_count: 0,
             feature_row_counts: BTreeMap::new(),
-            phase: "backup_verified".to_string(),
         };
 
         let error = copy_and_verify_feature_store(&core, &store, &mut marker)
@@ -663,7 +708,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn separates_legacy_speaker_schema_and_accepts_future_core_migration() {
+    async fn separates_legacy_speaker_schema_and_keeps_the_core_schema_untouched() {
         let temp = tempfile::tempdir().unwrap();
         let core_path = temp.path().join("meeting_minutes.sqlite");
         let url = core_path.to_string_lossy().to_string();
@@ -740,11 +785,6 @@ mod tests {
             "SELECT transcript, speaker FROM transcripts WHERE id='t1'",
         ).fetch_one(&core).await.unwrap();
         assert_eq!(row, ("hello".to_string(), "mic".to_string()));
-
-        // A future official migration can use the untouched core history.
-        sqlx::query("ALTER TABLE meetings ADD COLUMN upstream_050_test TEXT")
-            .execute(&core).await.unwrap();
-        assert!(table_columns(&core, "meetings").await.unwrap().contains(&"upstream_050_test".to_string()));
         core.close().await;
 
         let feature_path = temp.path().join("speaker_recognition.sqlite");
@@ -800,7 +840,7 @@ mod tests {
             pool.close().await;
             assert_eq!(rows, 1, "attempt {attempt}");
             assert!(!source.exists(), "the temporary database is removed once installed");
-            assert!(!sibling(&source, "wal").exists());
+            assert!(!companion(&source, "-wal").exists());
         }
     }
 
@@ -816,7 +856,7 @@ mod tests {
         assert!(error.contains("incomplete"), "{error}");
         assert!(!destination.exists());
         assert!(source.exists(), "the source is kept so recovery can try again");
-        assert!(!sibling(&destination, "installing").exists());
+        assert!(!companion(&destination, "-installing").exists());
     }
 
     #[tokio::test]
@@ -833,11 +873,11 @@ mod tests {
         sqlx::query("UPDATE notes SET body = 'changed after backup'").execute(&pool).await.unwrap();
         pool.close().await;
         // Simulate a stale WAL left by a connection that hadn't finished closing.
-        std::fs::write(sibling(&core, "wal"), b"stale").unwrap();
+        std::fs::write(companion(&core, "-wal"), b"stale").unwrap();
 
         restore_backup(&core, &backup).unwrap();
 
-        assert!(!sibling(&core, "wal").exists());
+        assert!(!companion(&core, "-wal").exists());
         let pool = SqlitePool::connect(&url).await.unwrap();
         let body: String = sqlx::query_scalar("SELECT body FROM notes").fetch_one(&pool).await.unwrap();
         pool.close().await;

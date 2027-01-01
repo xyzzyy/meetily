@@ -60,15 +60,14 @@ When signing is enabled:
 - Verifies signatures with PowerShell
 
 ### Linux
-- Uses **Tauri updater signing** (Ed25519)
-- Signs update manifests for auto-updater
+- Packages are not signed
 
 ## Build Artifacts
 
 Artifacts are automatically uploaded and retained for **14 days**:
 
-- **macOS**: `*.dmg`, `*.app`, `*.app.tar.gz`, `*.app.tar.gz.sig`
-- **Windows**: `*.msi`, `*.msi.sig`, `*.exe`, `*.exe.sig`
+- **macOS**: `*.dmg`, `*.app`
+- **Windows**: `*.msi`, `*.exe`
 - **Linux**: `*.deb`, `*.AppImage`, `*.rpm`
 
 ### Downloading Artifacts
@@ -78,102 +77,10 @@ Artifacts are automatically uploaded and retained for **14 days**:
 3. Scroll down to **Artifacts** section
 4. Click on the artifact name to download
 
-## Examples
-
-### Example 1: Unsigned Build (Default, Fast)
-
-1. Go to Actions > Build and Test - DevTest
-2. Click "Run workflow"
-3. Leave all options at defaults
-4. Click "Run workflow"
-
-**Result:** Builds without signing in ~25-30 minutes
-
----
-
-### Example 2: Signed Build
-
-1. Go to Actions > Build and Test - DevTest
-2. Click "Run workflow"
-3. Check "Sign the build"
-4. Click "Run workflow"
-
-**Result:** Builds with full code signing in ~35-45 minutes
-
-## Hardware Acceleration
-
-Each platform uses optimal hardware acceleration:
-
-| Platform | Acceleration | Performance |
-|----------|-------------|-------------|
-| macOS | Metal GPU | 10-15x faster than CPU |
-| Windows | Vulkan GPU | 5-10x faster than CPU |
-| Linux | OpenBLAS CPU | 2-3x faster than vanilla CPU |
-
-## Troubleshooting
-
-### Signing Not Working
-
-**Problem:** Signing enabled but builds are still unsigned
-
-**Solutions:**
-1. Verify all required secrets are configured in repository settings
-2. Check the workflow logs for specific error messages
-3. Ensure secrets haven't expired
-
-### Build Failures
-
-**Problem:** Build fails during signing phase
-
-**Solutions:**
-1. Check that all required secrets are configured:
-   - `APPLE_CERTIFICATE`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`
-   - `SM_HOST`, `SM_API_KEY`, `SM_CODE_SIGNING_CERT_SHA1_HASH`
-   - `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
-2. Review workflow logs for specific error messages
-3. Try running without signing first to isolate the issue
-
-### Artifacts Not Available
-
-**Problem:** Can't download build artifacts
-
-**Solutions:**
-1. Check workflow status - artifacts only available after successful build
-2. Artifacts expire after 14 days
-3. Ensure "Upload build artifacts" was checked when running
-
-## Performance Comparison
-
-| Build Type | Duration | When to Use |
-|------------|----------|-------------|
-| **Unsigned** (default) | ~25-30 min | Regular development, quick testing |
-| **Signed** | ~35-45 min | Pre-release testing, production-like testing |
-
-## Best Practices
-
-1. **Use unsigned builds** for routine development and testing
-2. **Enable signing** only when:
-   - Testing production-like scenarios
-   - Preparing for release
-   - Testing installer behavior
-   - Verifying code signing infrastructure
-3. **Always test** locally before triggering workflow to save CI time
-4. **Review** the workflow summary to confirm build status
-
-## Workflow Configuration
-
-Located at: `.github/workflows/build-devtest.yml`
-
-Key configuration:
-- **Default signing:** OFF
-- **Artifact retention:** 14 days
-- **Parallel builds:** All platforms simultaneously
-- **Trigger:** Manual dispatch only
-
 ## Related Workflows
 
 - `build-macos.yml` - macOS-specific builds with signing
 - `build-windows.yml` - Windows-specific builds with signing
-- `build-linux.yml` - Linux-specific builds with signing
+- `build-linux.yml` - Linux-specific builds (unsigned)
 - `build-test.yml` - All platforms with signing (pre-release)
 - `release.yml` - Production release workflow

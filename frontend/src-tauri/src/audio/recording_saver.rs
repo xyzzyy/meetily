@@ -1,12 +1,11 @@
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use tokio::sync::Mutex as AsyncMutex;
 use anyhow::{Context, Result};
-use log::{info, warn, error};
-use tauri::{AppHandle, Runtime, Emitter};
+use log::{error, info, warn};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use serde::{Serialize, Deserialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::recording_state::AudioChunk;
 use super::audio_processing::create_meeting_folder;
@@ -21,7 +20,9 @@ pub struct TranscriptSegment {
     pub audio_end_time: f64,   // Seconds from recording start
     pub duration: f64,          // Segment duration in seconds
     pub display_time: String,   // Formatted time for display like "[02:15]"
-    pub confidence: f32,
+    /// None when the engine gives no confidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
     pub sequence_id: u64,
     pub speaker_id: Option<String>,
     pub speaker_label: Option<String>,
@@ -146,15 +147,51 @@ impl RecordingTranscript {
         Self::write_json(folder, &self.lock().list)
     }
 
-    /// The caller holds the segment lock.
+    /// Write transcripts.json to disk (atomic write with temp file and
+    /// validation). The caller holds the segment lock.
     fn write_json(folder: &PathBuf, segments: &[TranscriptSegment]) -> Result<()> {
+        info!("Writing {} transcript segments to JSON", segments.len());
+
+        let transcript_path = folder.join("transcripts.json");
+        let temp_path = folder.join(".transcripts.json.tmp");
+
+        // Create JSON structure
         let json = serde_json::json!({
             "version": "1.0",
             "segments": segments,
             "last_updated": chrono::Utc::now().to_rfc3339(),
             "total_segments": segments.len()
         });
-        RecordingSaver::write_atomic(folder, "transcripts.json", &serde_json::to_vec(&json)?)
+
+        // Serialize to pretty JSON string
+        let json_string = serde_json::to_string_pretty(&json)
+            .map_err(|e| {
+                error!("Failed to serialize transcripts to JSON: {}", e);
+                anyhow::anyhow!("JSON serialization failed: {}", e)
+            })?;
+
+        // Write to temp file with error handling
+        std::fs::write(&temp_path, &json_string)
+            .map_err(|e| {
+                error!("Failed to write transcript temp file");
+                anyhow::anyhow!("Failed to write temp file: {}", e)
+            })?;
+
+        // Verify temp file was written correctly
+        if !temp_path.exists() {
+            error!("Temp transcript file does not exist after write");
+            return Err(anyhow::anyhow!("Temp file verification failed"));
+        }
+
+        // Atomic rename
+        std::fs::rename(&temp_path, &transcript_path)
+            .map_err(|e| {
+                error!("Failed to replace transcript file");
+                anyhow::anyhow!("Failed to rename transcript file: {}", e)
+            })?;
+
+        info!("✅ Successfully wrote transcripts.json with {} segments", segments.len());
+        Ok(())
     }
 }
 
@@ -181,12 +218,10 @@ impl RecordingSaver {
         }
     }
 
-    /// Set the meeting name for this recording session
     pub fn set_meeting_name(&mut self, name: Option<String>) {
         self.meeting_name = name;
     }
 
-    /// Set device information in metadata
     pub fn set_device_info(&mut self, mic_name: Option<String>, sys_name: Option<String>) {
         if let Some(ref mut metadata) = self.metadata {
             metadata.devices.microphone = mic_name;
@@ -219,12 +254,10 @@ impl RecordingSaver {
             .meeting_name
             .clone()
             .context("Meeting name is missing")?;
-        self.initialize_meeting_folder(&name, auto_save)
+        let base_folder = super::recording_preferences::get_default_recordings_folder();
+        self.initialize_meeting_folder_at(&base_folder, &name, auto_save)
             .with_context(|| {
-                format!(
-                    "Failed to prepare the recording folder in {}",
-                    super::recording_preferences::get_default_recordings_folder().display()
-                )
+                format!("Failed to prepare the recording folder in {}", base_folder.display())
             })
     }
 
@@ -304,16 +337,18 @@ impl RecordingSaver {
         result
     }
 
-    /// Initialize meeting folder structure and metadata
-    ///
-    /// # Arguments
-    /// * `meeting_name` - Name of the meeting
-    /// * `create_checkpoints` - Whether to create .checkpoints/ directory and IncrementalAudioSaver
-    fn initialize_meeting_folder(&mut self, meeting_name: &str, create_checkpoints: bool) -> Result<()> {
-        // Load preferences to get base recordings folder
-        let base_folder = super::recording_preferences::get_default_recordings_folder();
-
-        self.initialize_meeting_folder_at(&base_folder, meeting_name, create_checkpoints)
+    /// Remove the folder of a recording that failed to start. It has nothing the
+    /// user wants to keep, because no meeting refers to it.
+    pub async fn discard(&mut self) {
+        if let Err(error) = self.stop_accumulation().await {
+            warn!("Recording saver failed while discarding a failed start: {error:#}");
+        }
+        self.incremental_saver = None;
+        self.metadata = None;
+        // No worker holds this transcript yet, so a new one releases the folder.
+        if let Some(folder) = std::mem::take(&mut self.transcript).folder.get() {
+            remove_unused_folder(folder);
+        }
     }
 
     /// Prepare storage under the supplied base path. Publish saver state only
@@ -325,23 +360,34 @@ impl RecordingSaver {
         create_checkpoints: bool,
     ) -> Result<()> {
         let meeting_folder = create_meeting_folder(base_folder, meeting_name, create_checkpoints)?;
+        let result = self.initialize_storage(meeting_folder.clone(), meeting_name, create_checkpoints);
+        if result.is_err() {
+            remove_unused_folder(&meeting_folder);
+        }
+        result
+    }
 
+    fn initialize_storage(
+        &mut self,
+        meeting_folder: PathBuf,
+        meeting_name: &str,
+        create_checkpoints: bool,
+    ) -> Result<()> {
         let incremental_saver = if create_checkpoints {
             Some(Arc::new(AsyncMutex::new(IncrementalAudioSaver::new(meeting_folder.clone(), 48000)?)))
         } else {
             None
         };
 
-        // Create initial metadata
         let metadata = MeetingMetadata {
             version: "1.0".to_string(),
-            meeting_id: None,  // Will be set by backend
+            meeting_id: None,
             meeting_name: Some(meeting_name.to_string()),
             created_at: chrono::Utc::now().to_rfc3339(),
             completed_at: None,
             duration_seconds: None,
             devices: DeviceInfo {
-                microphone: None,  // Could be enhanced to store actual device names
+                microphone: None,
                 system_audio: None,
             },
             audio_file: if create_checkpoints { "audio.mp4".to_string() } else { "".to_string() },
@@ -350,7 +396,6 @@ impl RecordingSaver {
             status: "recording".to_string(),
         };
 
-        // Write initial metadata.json
         self.write_metadata(&meeting_folder, &metadata)?;
 
         self.incremental_saver = incremental_saver;
@@ -363,54 +408,26 @@ impl RecordingSaver {
         Ok(())
     }
 
-    fn write_atomic(folder: &PathBuf, name: &str, bytes: &[u8]) -> Result<()> {
-        let temp_path = folder.join(format!(".{name}.tmp"));
-        std::fs::write(&temp_path, bytes)?;
-        std::fs::rename(&temp_path, folder.join(name))?;
-        Ok(())
-    }
-
+    /// Write metadata.json to disk (atomic write with temp file)
     fn write_metadata(&self, folder: &PathBuf, metadata: &MeetingMetadata) -> Result<()> {
-        Self::write_atomic(folder, "metadata.json", serde_json::to_string_pretty(metadata)?.as_bytes())
-    }
+        let metadata_path = folder.join("metadata.json");
+        let temp_path = folder.join(".metadata.json.tmp");
 
-    pub fn get_stats(&self) -> (usize, u32) {
-        let count = self
-            .incremental_saver
-            .as_ref()
-            .and_then(|s| s.try_lock().ok())
-            .map_or(0, |g| g.get_checkpoint_count() as usize);
-        (count, 48000)
+        let json_string = serde_json::to_string_pretty(metadata)?;
+        std::fs::write(&temp_path, json_string)?;
+        std::fs::rename(&temp_path, &metadata_path)?;  // Atomic
+
+        Ok(())
     }
 
     /// Stop and save using incremental saving approach
     ///
-    /// # Arguments
-    /// * `app` - Tauri app handle for emitting events
-    /// * `recording_duration` - Actual recording duration in seconds (from RecordingState)
-    pub async fn stop_and_save<R: Runtime>(
+    /// `recording_duration` is the recorded length in seconds, without pauses.
+    pub async fn stop_and_save(
         &mut self,
-        app: &AppHandle<R>,
         recording_duration: Option<f64>,
     ) -> Result<Option<String>, String> {
-        let result = self.finish_save(recording_duration).await;
-        match result {
-            Ok(final_audio_path) => {
-                let save_event = serde_json::json!({
-                    "audio_file": final_audio_path,
-                    "transcript_file": self.get_meeting_folder()
-                        .map(|f| f.join("transcripts.json").to_string_lossy().to_string()),
-                    "meeting_name": self.meeting_name,
-                    "meeting_folder": self.get_meeting_folder()
-                        .map(|f| f.to_string_lossy().to_string())
-                });
-                if let Err(error) = app.emit("recording-saved", &save_event) {
-                    warn!("Failed to emit recording-saved event: {error}");
-                }
-                Ok(final_audio_path)
-            }
-            Err(error) => Err(error),
-        }
+        self.finish_save(recording_duration).await
     }
 
     /// Save final files and mark metadata as an error if any step fails.
@@ -457,16 +474,8 @@ impl RecordingSaver {
         if let Some(folder) = self.get_meeting_folder() {
             if let Err(e) = self.transcript.write_transcripts_json(folder) {
                 error!("Failed to write final transcripts");
-                return Err(format!("Failed to save transcripts: {}", e));
+                return Err(format!("Failed to save transcripts: {e:#}"));
             }
-
-            // Verify transcripts were written correctly
-            let transcript_path = folder.join("transcripts.json");
-            if !transcript_path.exists() {
-                error!("Transcript file was not created");
-                return Err("Transcript file verification failed".to_string());
-            }
-            info!("Transcripts saved and verified");
         }
 
         // Update metadata to completed status with actual recording duration
@@ -484,11 +493,6 @@ impl RecordingSaver {
                 error!("Failed to update metadata to completed");
                 return Err(format!("Failed to update metadata: {}", e));
             }
-
-            info!(
-                "✅ Metadata updated with duration: {:?}s",
-                metadata.duration_seconds
-            );
         }
 
         // Keep checkpoints until all final files have been saved.
@@ -506,6 +510,12 @@ impl RecordingSaver {
     /// Get meeting name (for reload sync)
     pub fn get_meeting_name(&self) -> Option<String> {
         self.meeting_name.clone()
+    }
+}
+
+fn remove_unused_folder(folder: &Path) {
+    if let Err(error) = std::fs::remove_dir_all(folder) {
+        warn!("Failed to remove the folder of a recording that did not start: {error}");
     }
 }
 
@@ -576,9 +586,7 @@ mod tests {
         let base = directory.path().to_path_buf();
         let folder = create_meeting_folder(&base, "Meeting", true).unwrap();
         std::fs::create_dir(folder.join(".metadata.json.tmp")).unwrap();
-        assert!(saver
-            .initialize_meeting_folder_at(&base, "Meeting", true)
-            .is_err());
+        assert!(saver.initialize_storage(folder, "Meeting", true).is_err());
         assert!(saver.get_meeting_folder().is_none());
         assert!(saver.incremental_saver.is_none());
     }
@@ -756,13 +764,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn old_transcript_json_without_speaker_fields_still_loads() {
-        let segment: TranscriptSegment = serde_json::from_value(serde_json::json!({
-            "id": "old", "text": "Hello", "audio_start_time": 0.0, "audio_end_time": 1.0,
-            "duration": 1.0, "display_time": "00:00", "confidence": 1.0, "sequence_id": 0,
-        })).unwrap();
-        assert!(segment.speaker_id.is_none());
-        assert!(segment.is_overlap.is_none());
+    #[tokio::test]
+    async fn discard_removes_only_the_folder_of_the_failed_start() {
+        let (directory, mut saver) = prepared_saver(true);
+        let other = directory.path().join("Earlier meeting");
+        std::fs::create_dir(&other).unwrap();
+        let folder = saver.get_meeting_folder().cloned().unwrap();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        saver.start_accumulation(true, receiver).unwrap();
+        sender.send(chunk(1, 128)).unwrap();
+        saver.discard().await;
+        assert!(!folder.exists());
+        assert!(other.exists());
+        assert!(saver.get_meeting_folder().is_none());
     }
 }

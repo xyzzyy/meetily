@@ -22,6 +22,8 @@ interface ModelInfo {
   context_size: number;
   description: string;
   gguf_file: string;
+  /** Deletion would remove only an unfinished download, not a model file. */
+  has_partial_download: boolean;
 }
 
 interface DownloadProgressInfo {
@@ -48,6 +50,11 @@ export function BuiltInModelManager({
   const [downloadProgressInfo, setDownloadProgressInfo] = useState<Record<string, DownloadProgressInfo>>({});
   const [downloadingModels, setDownloadingModels] = useState<Set<string>>(new Set());
   const deletionPendingRef = useRef(false);
+  // The download listener keeps the first `fetchModels`, so it reads these through refs.
+  const selectedModelRef = useRef(selectedModel);
+  selectedModelRef.current = selectedModel;
+  const onModelSelectRef = useRef(onModelSelect);
+  onModelSelectRef.current = onModelSelect;
 
   const removeDownloadState = (model: string) => {
     setDownloadingModels(prev => { const next = new Set(prev); next.delete(model); return next; });
@@ -60,9 +67,9 @@ export function BuiltInModelManager({
       setIsLoading(true);
       const data = (await invoke('builtin_ai_list_models')) as ModelInfo[];
       setModels(data);
-      if (data.length > 0 && !selectedModel) {
+      if (data.length > 0 && !selectedModelRef.current) {
         const firstAvailable = data.find(m => m.status.type === 'available');
-        if (firstAvailable) onModelSelect(firstAvailable.name);
+        if (firstAvailable) onModelSelectRef.current(firstAvailable.name);
       }
     } catch (error) {
       console.error('Failed to fetch built-in AI models:', error);
@@ -92,7 +99,6 @@ export function BuiltInModelManager({
       } else if (status === 'completed' || status === 'cancelled') {
         removeDownloadState(model);
         fetchModels();
-        if (status === 'completed') toast.success(`Model ${model} downloaded successfully`);
       } else if (status === 'error') {
         removeDownloadState(model);
         setModels(prev => prev.map(m => (m.name === model ? { ...m, status: { type: 'error', progress: 0 } as any } : m)));
@@ -115,7 +121,6 @@ export function BuiltInModelManager({
     } catch (error) {
       console.error('Failed to download model:', error);
       if (String(error).startsWith('CANCELLED:')) return;
-      toast.error(`Failed to download ${modelName}`);
       setDownloadingModels(prev => { const next = new Set(prev); next.delete(modelName); return next; });
       fetchModels();
     }
@@ -124,25 +129,27 @@ export function BuiltInModelManager({
   const cancelDownload = async (modelName: string) => {
     try {
       await invoke('builtin_ai_cancel_download', { modelName });
-      toast.info(`Download of ${modelName} cancelled`);
       setDownloadingModels(prev => { const next = new Set(prev); next.delete(modelName); return next; });
     } catch (error) {
       console.error('Failed to cancel download:', error);
     }
   };
 
-  const deleteModel = async (modelName: string) => {
+  const deleteModel = async ({ name: modelName, has_partial_download: isPartial }: ModelInfo) => {
     if (deletionPendingRef.current) return;
     deletionPendingRef.current = true;
     try {
       const confirmed = await confirm(
-        `Delete downloaded model ${modelName}? This will remove it from disk.`,
-        { title: 'Delete model?', kind: 'warning', okLabel: 'Delete', cancelLabel: 'Cancel' }
+        isPartial
+          ? `Delete the partial download of ${modelName}? The next download will start from the beginning.`
+          : `Delete downloaded model ${modelName}? This will remove it from disk.`,
+        { title: isPartial ? 'Delete partial download?' : 'Delete model?', kind: 'warning', okLabel: 'Delete', cancelLabel: 'Cancel' }
       );
       if (!confirmed) return;
       await invoke('builtin_ai_delete_model', { modelName });
-      toast.success(`Model ${modelName} deleted`);
-      if (selectedModel === modelName) onModelSelect('');
+      toast.success(isPartial ? `Partial download of ${modelName} deleted` : `Model ${modelName} deleted`);
+      // Deleting a partial download does not change whether the model is usable.
+      if (!isPartial && selectedModel === modelName) onModelSelect('');
       fetchModels();
     } catch (error) {
       console.error('Failed to delete model:', error);
@@ -237,7 +244,7 @@ export function BuiltInModelManager({
                       </Button>
                     ) : isNotDownloaded ? (
                       <Button variant="outline" size="sm" className="min-w-[100px]" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
-                        <Download className="mr-2 h-4 w-4" />Download
+                        <Download className="mr-2 h-4 w-4" />{model.has_partial_download ? 'Resume' : 'Download'}
                       </Button>
                     ) : isError ? (
                       <Button variant="outline" size="sm" className="min-w-[100px]" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
@@ -248,18 +255,28 @@ export function BuiltInModelManager({
                         <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
                           <RefreshCw className="mr-2 h-4 w-4" />Retry
                         </Button>
-                        <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); deleteModel(model.name); }}>
+                        <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); deleteModel(model); }}>
                           <Trash2 className="mr-2 h-4 w-4" />Delete
                         </Button>
                       </>
                     ) : isAvailable && (
                       <button
                         className="p-2 rounded hover:bg-gray-100 dark:hover:bg-ink-800 transition-colors text-gray-500 dark:text-ink-400 hover:text-red-600 dark:hover:text-red-400"
-                        onClick={e => { e.stopPropagation(); deleteModel(model.name); }}
-                        title={`Delete ${model.display_name || model.name}`}
+                        onClick={e => { e.stopPropagation(); deleteModel(model); }}
+                        title={`Delete ${model.has_partial_download ? 'partial download of ' : ''}${model.display_name || model.name}`}
                       >
                         <Trash2 className="h-4 w-4" />
                       </button>
+                    )}
+                    {model.has_partial_download && (isNotDownloaded || isError) && !modelIsDownloading && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        title={`Delete partial download of ${model.display_name || model.name}`}
+                        onClick={e => { e.stopPropagation(); deleteModel(model); }}
+                      >
+                        <Trash2 className="mr-2 h-4 w-4" />Delete
+                      </Button>
                     )}
                   </div>
                 </div>

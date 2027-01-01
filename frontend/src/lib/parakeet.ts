@@ -67,15 +67,8 @@ export const getModelDisplayInfo = (modelName: string): ModelDisplayInfo | null 
 export class ParakeetAPI {
   static init = (): Promise<void> => invoke('parakeet_init');
   static getAvailableModels = (): Promise<ParakeetModelInfo[]> => invoke('parakeet_get_available_models');
-  static loadModel = (modelName: string): Promise<void> => invoke('parakeet_load_model', { modelName });
-  static getCurrentModel = (): Promise<string | null> => invoke('parakeet_get_current_model');
-  static isModelLoaded = (): Promise<boolean> => invoke('parakeet_is_model_loaded');
-  static transcribeAudio = (audioData: number[]): Promise<string> => invoke('parakeet_transcribe_audio', { audioData });
-  static getModelsDirectory = (): Promise<string> => invoke('parakeet_get_models_directory');
   static downloadModel = (modelName: string): Promise<void> => invoke('parakeet_download_model', { modelName });
   static cancelDownload = (modelName: string): Promise<CancelDownloadOutcome> => invoke('parakeet_cancel_download', { modelName });
   static deleteCorruptedModel = (modelName: string): Promise<string> => invoke('parakeet_delete_corrupted_model', { modelName });
   static hasAvailableModels = (): Promise<boolean> => invoke('parakeet_has_available_models');
-  static validateModelReady = (): Promise<string> => invoke('parakeet_validate_model_ready');
-  static openModelsFolder = (): Promise<void> => invoke('open_parakeet_models_folder');
 }

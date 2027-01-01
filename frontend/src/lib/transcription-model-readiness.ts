@@ -42,7 +42,6 @@ export function getProviderCommands(provider: string): ProviderCommands | null {
 
 export function hasDownloadingModel(models: ModelWithStatus[]): boolean {
   return models.some(({ status }) => (
-    status === 'Downloading'
-    || (status !== null && typeof status === 'object' && 'Downloading' in status)
+    status !== null && typeof status === 'object' && 'Downloading' in status
   ));
 }

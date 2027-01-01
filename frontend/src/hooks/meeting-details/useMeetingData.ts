@@ -20,6 +20,7 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
   const [isSaving, setIsSaving] = useState(false);
   const [isSummaryDirty, setIsSummaryDirty] = useState(false);
   const legacyEditVersionRef = useRef(0);
+  const isSavingRef = useRef(false);
 
   // Ref for BlockNoteSummaryView
   const blockNoteSummaryRef = useRef<BlockNoteSummaryViewRef>(null);
@@ -52,13 +53,20 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
     const formattedSummary = 'markdown' in summary || 'summary_json' in summary
       ? summary
       : { MeetingName: meetingTitle, ...summary };
+    const editVersion = legacyEditVersionRef.current;
     await invokeTauri('api_save_meeting_summary', {
       meetingId: meeting.id,
       summary: formattedSummary,
     });
+    // Keep the saved content. Otherwise the next Save writes the summary from
+    // before the edit. A summary or edit that arrived during the save is newer.
+    if (legacyEditVersionRef.current === editVersion) setAiSummaryContent(summary);
   }, [meeting.id, meetingTitle]);
 
   const saveAllChanges = useCallback(async () => {
+    // Overlapping saves could finish out of order and store the older content.
+    if (isSavingRef.current) return;
+    isSavingRef.current = true;
     setIsSaving(true);
     const editVersion = legacyEditVersionRef.current;
     try {
@@ -79,11 +87,21 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
       console.error('Failed to save changes:', error);
       toast.error("Failed to save changes", { description: String(error) });
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   }, [aiSummary, handleSaveSummary]);
 
   // Update meeting title from external source (e.g., AI summary)
+  // Follow a rename made in the sidebar. The list can be older than this meeting's
+  // own record when the page opens, so only a later change replaces the title.
+  const sidebarTitle = sidebarMeetings.find((m: CurrentMeeting) => m.id === meeting.id)?.title;
+  const lastSidebarTitleRef = useRef(sidebarTitle);
+  useEffect(() => {
+    if (sidebarTitle && sidebarTitle !== lastSidebarTitleRef.current) setMeetingTitle(sidebarTitle);
+    lastSidebarTitleRef.current = sidebarTitle;
+  }, [sidebarTitle]);
+
   const updateMeetingTitle = useCallback((newTitle: string) => {
     setMeetingTitle(newTitle);
     const updatedMeetings = sidebarMeetings.map((m: CurrentMeeting) =>

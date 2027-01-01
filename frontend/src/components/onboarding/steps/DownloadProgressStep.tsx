@@ -64,7 +64,7 @@ export function DownloadProgressStep() {
     }));
     try {
       if (kind === 'parakeet') {
-        await invoke('parakeet_retry_download', { modelName: PARAKEET_MODEL });
+        await invoke('parakeet_download_model', { modelName: PARAKEET_MODEL });
       } else {
         if (!selectedSummaryModel) throw new Error('Summary model recommendation is not ready yet');
         await invoke('builtin_ai_download_model', { modelName: selectedSummaryModel });

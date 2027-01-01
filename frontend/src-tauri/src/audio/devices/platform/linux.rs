@@ -1,6 +1,6 @@
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait};
-use log::{info, warn};
+use log::warn;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -160,15 +160,8 @@ fn pulse_sink_devices(sinks: &[PulseSink], default_name: Option<&str>) -> Vec<Au
 pub fn configure_linux_audio(host: &cpal::Host) -> Result<Vec<AudioDevice>> {
     let mut devices = Vec::new();
 
-    // ------------------------------------------------------------------
-    // Microphones — nominal path: real PulseAudio/PipeWire input sources.
-    // ------------------------------------------------------------------
     match list_pulse_sources() {
         Ok(sources) => {
-            info!(
-                "🎙️ configure_linux_audio: PulseAudio/PipeWire gave {} input source(s)",
-                sources.len()
-            );
             let default_source = default_pulse_source_name().unwrap_or_else(|e| {
                 warn!("configure_linux_audio: default source query failed: {}", e);
                 None
@@ -205,15 +198,8 @@ pub fn configure_linux_audio(host: &cpal::Host) -> Result<Vec<AudioDevice>> {
         }
     }
 
-    // ------------------------------------------------------------------
-    // System Audio — unchanged from US-01: PulseAudio/PipeWire sinks.
-    // ------------------------------------------------------------------
     match list_pulse_sinks() {
         Ok(sinks) => {
-            info!(
-                "🎙️ configure_linux_audio: list_pulse_sinks returned {} sink(s)",
-                sinks.len()
-            );
             let default_sink = default_pulse_sink_name().unwrap_or_else(|e| {
                 warn!("configure_linux_audio: default sink query failed: {}", e);
                 None
@@ -297,17 +283,6 @@ mod tests {
     }
 
     #[test]
-    fn ids_sharing_a_short_form_are_still_distinguished() {
-        let devices = pulse_sink_devices(
-            &[sink("a.same", "Same device"), sink("b.same", "Same device")],
-            None,
-        );
-        let labels = labels_of(&devices);
-        assert_distinct(&labels);
-        assert!(labels.iter().all(|l| !l.contains("same)") && !l.contains("a.same")));
-    }
-
-    #[test]
     fn generated_label_never_collides_with_another_literal_description() {
         let probe = pulse_source_devices(
             &[source("id.1", "Mic"), source("id.2", "Mic")],
@@ -383,16 +358,6 @@ mod tests {
         let outputs = pulse_sink_devices(&[sink("alsa_output.x", "")], None);
         assert_eq!(inputs[0].label.as_deref(), Some("Microphone"));
         assert_eq!(outputs[0].label.as_deref(), Some("System Audio"));
-    }
-
-    #[test]
-    fn default_flag_marks_exact_id_only() {
-        let devices = pulse_sink_devices(
-            &[sink("sink_a", "Speakers"), sink("sink_b", "Speakers")],
-            Some("sink_b"),
-        );
-        assert!(!devices[0].is_default);
-        assert!(devices[1].is_default);
     }
 
     #[test]

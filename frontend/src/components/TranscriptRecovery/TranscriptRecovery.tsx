@@ -6,6 +6,7 @@
  */
 
 import React, { useState, useEffect } from 'react';
+import { confirm } from '@tauri-apps/plugin-dialog';
 import { formatDistanceToNow } from 'date-fns';
 import { AlertCircle, CheckCircle2, Clock, FileText, Trash2, XCircle } from 'lucide-react';
 import {
@@ -99,9 +100,14 @@ export function TranscriptRecovery({
 
   const handleDelete = async () => {
     if (!selectedMeetingId) return;
-    if (!confirm('Are you sure you want to delete this meeting? This cannot be undone.')) return;
-    setBusyAction('delete');
     try {
+      // Not window.confirm: Tauri replaces it with an async call, so its result is always truthy.
+      const confirmed = await confirm(
+        'Are you sure you want to delete this meeting? This cannot be undone.',
+        { title: 'Delete interrupted meeting?', kind: 'warning', okLabel: 'Delete', cancelLabel: 'Cancel' }
+      );
+      if (!confirmed) return;
+      setBusyAction('delete');
       await onDelete(selectedMeetingId);
       setSelectedMeetingId(null);
       setPreviewTranscripts([]);

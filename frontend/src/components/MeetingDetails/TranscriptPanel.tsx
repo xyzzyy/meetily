@@ -24,7 +24,7 @@ const ACTIVE_REFINEMENT_STATUSES = new Set([
   'processing', 'preparing_models', 'rebuilding_windows', 'transcribing_windows', 'saving',
 ]);
 const RETRYABLE_STATUSES = new Set(['fallback_to_live', 'needs_review', 'failed', 'cancelled']);
-const ATTENTION_STATUSES = new Set([...RETRYABLE_STATUSES, 'recovery_required']);
+const ATTENTION_STATUSES = new Set(['fallback_to_live', 'needs_review', 'failed', 'recovery_required']);
 
 interface TranscriptPanelProps {
   customPrompt: string;
@@ -101,7 +101,7 @@ export function TranscriptPanel({
   const [newSpeakerLabel, setNewSpeakerLabel] = useState('');
   const [assignmentOverlap, setAssignmentOverlap] = useState(false);
   const [diarizationStatus, setDiarizationStatus] = useState<DiarizationStatus | null>(null);
-  const { diarizationSettings, isLoadingDiarizationSettings, betaFeatures } = useConfig();
+  const { diarizationSettings, isLoadingDiarizationSettings, betaFeatures, showConfidenceIndicator } = useConfig();
   const { supported: refinementSupported, unavailableReason } = useSpeakerRefinementAvailability();
   const canEnhance = Boolean(betaFeatures.importAndRetranscribe && meetingId && meetingFolderPath);
   const { run: enhancementRun, openEnhancement } = useEnhancementRun();
@@ -202,13 +202,12 @@ export function TranscriptPanel({
     return () => { disposed = true; unlisten?.(); };
   }, [loadSpeakers, meetingId]);
 
-  const runDiarization = (retry: boolean) => {
+  const runDiarization = () => {
     if (!meetingId || !diarizationEnabled || !refinementSupported) return;
-    const command = retry ? 'retry_final_diarization' : 'start_final_diarization';
     return runMutation(setIsStartingDiarization, async () => {
       try {
         try {
-          await invoke(command, { request: { meetingId, overwriteManualEdits: false } });
+          await invoke('start_final_diarization', { request: { meetingId, overwriteManualEdits: false } });
         } catch (error) {
           if (!String(error).includes('manual speaker edits')) throw error;
           const overwrite = await confirm(
@@ -216,7 +215,7 @@ export function TranscriptPanel({
             { title: 'Replace manual speaker edits?', kind: 'warning' }
           );
           if (!overwrite) return;
-          await invoke(command, { request: { meetingId, overwriteManualEdits: true } });
+          await invoke('start_final_diarization', { request: { meetingId, overwriteManualEdits: true } });
         }
         await onRefetchTranscripts?.();
         await loadSpeakers();
@@ -227,7 +226,8 @@ export function TranscriptPanel({
             description: 'The saved transcript and labels were kept. Enhance can rebuild the text and timing from the recording.',
             ...(canEnhance ? { action: { label: 'Enhance', onClick: showEnhancement } } : {}),
           });
-        } else {
+        // The command rejects with this text when the user cancels the run.
+        } else if (!String(error).includes('speaker refinement was cancelled')) {
           toast.error('Speaker processing could not finish', { description: String(error) });
         }
       }
@@ -363,7 +363,6 @@ export function TranscriptPanel({
           onOpenMeetingFolder={onOpenMeetingFolder}
           meetingId={meetingId}
           meetingFolderPath={meetingFolderPath}
-          onRefetchTranscripts={onRefetchTranscripts}
         />
       </div>
 
@@ -408,12 +407,16 @@ export function TranscriptPanel({
                   ? 'Transcript recovery is required'
                   : statusNeedsAttention
                     ? 'Speaker processing needs attention'
-                    : 'Refining speakers locally…'}
+                    : diarizationStatus.currentStatus === 'cancelled'
+                      ? 'Speaker processing was cancelled'
+                      : 'Refining speakers locally…'}
               </p>
               <p className="break-words text-xs opacity-80">
                 {timingMismatch
                   ? 'The saved transcript and labels were kept. Enhance can rebuild the text and timing from the recording.'
-                  : diarizationStatus.failureReason || `${diarizationStatus.progress}% complete`}
+                  : diarizationStatus.currentStatus === 'cancelled'
+                    ? 'The saved transcript and labels were kept.'
+                    : diarizationStatus.failureReason || `${diarizationStatus.progress}% complete`}
               </p>
             </div>
             {refinementActive ? (
@@ -431,7 +434,7 @@ export function TranscriptPanel({
             ) : timingMismatch && canEnhance ? (
               <Button size="sm" variant="outline" disabled={editsDisabled} onClick={showEnhancement}>Enhance</Button>
             ) : RETRYABLE_STATUSES.has(diarizationStatus.currentStatus) ? (
-              <Button size="sm" variant="outline" disabled={editsDisabled || !diarizationEnabled || !refinementSupported} title={unavailableReason || undefined} onClick={() => void runDiarization(true)}>
+              <Button size="sm" variant="outline" disabled={editsDisabled || !diarizationEnabled || !refinementSupported} title={unavailableReason || undefined} onClick={() => void runDiarization()}>
                 Retry
               </Button>
             ) : null}
@@ -474,7 +477,7 @@ export function TranscriptPanel({
                 <Button size="sm" variant="ghost" className="h-7 px-2"
                   title={unavailableReason || "Analyze this meeting locally and update speaker labels. Transcript text stays the same."}
                   disabled={editsDisabled || !refinementSupported}
-                  onClick={() => void runDiarization(diarizationStatus?.currentStatus === 'completed')}>
+                  onClick={() => void runDiarization()}>
                   {isStartingDiarization ? 'Starting…' : diarizationStatus?.currentStatus === 'completed' ? 'Run again' : 'Identify speakers'}
                 </Button>
               )}
@@ -639,6 +642,7 @@ export function TranscriptPanel({
         <VirtualizedTranscriptView
           segments={displaySegments}
           disableAutoScroll
+          showConfidence={showConfidenceIndicator}
           scrollToTime={scrollToTime}
           scrollToKey={scrollToKey}
           hasMore={hasMore}

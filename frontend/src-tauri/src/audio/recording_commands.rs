@@ -4,11 +4,9 @@
 // Delegates to transcription and recording modules for actual implementation.
 
 use anyhow::Result;
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicBool;
-use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::task::JoinHandle;
 
@@ -63,6 +61,30 @@ pub enum StopOutcome {
     Stopped,
     AlreadyStopping,
     NotActive,
+}
+
+/// Guard for exclusive ownership of a stop or a device swap. Sets the flag on
+/// acquisition and clears it on Drop, including during unwind. A failed stop cannot
+/// leave the flag set and disable microphone recovery for later recordings.
+///
+/// This unwind-clears behaviour depends on `panic = "unwind"` (the default).
+/// If a release profile ever sets `panic = "abort"`, Drop won't run on panic
+/// and the stuck-flag failure mode returns — add a start-time reset then.
+struct FlagGuard<'a> {
+    flag: &'a AtomicBool,
+}
+impl<'a> FlagGuard<'a> {
+    /// Acquire ownership only if nothing else already owns the flag.
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self { flag })
+    }
+}
+impl Drop for FlagGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Shared start-path finalize. Both start commands MUST call this so a new
@@ -488,12 +510,7 @@ async fn start_recording_impl<R: Runtime>(
         *manager.get_state().capture_cancel.lock().unwrap() = cancel;
     }
 
-    let app_for_error = app.clone();
-    manager.set_error_callback(move |error| {
-        let _ = app_for_error.emit("recording-error", error.user_message());
-        #[cfg(target_os = "linux")]
-        let _ = app_for_error.emit("linux-audio-notice", serde_json::json!({"error": true, "message": error.user_message()}));
-    });
+    install_error_callback(&app, &manager);
 
     let transcription_receiver = manager
         .start_recording(mic_device, system_device, auto_save)
@@ -573,6 +590,51 @@ async fn start_recording_impl<R: Runtime>(
     Ok(())
 }
 
+enum StopFailure {
+    Transcription(String),
+    /// User message about lost audio capture.
+    Capture(String),
+}
+
+/// Forward capture errors to the frontend. After a fatal error the state has already
+/// stopped capture, so end the whole session too: without that the app would keep
+/// showing a running recording that no longer receives audio.
+fn install_error_callback<R: Runtime>(app: &AppHandle<R>, manager: &RecordingManager) {
+    let app = app.clone();
+    // The state owns this callback, so a strong reference would never be released.
+    let session = Arc::downgrade(manager.get_state());
+    let stop_requested = AtomicBool::new(false);
+    manager.set_error_callback(move |error| {
+        let _ = app.emit("recording-error", error.user_message());
+        #[cfg(target_os = "linux")]
+        let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": error.user_message()}));
+
+        let Some(session) = session.upgrade().filter(|session| !session.is_recording()) else {
+            return;
+        };
+        if stop_requested.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let message = format!("{}. Stopping and saving this recording.", error.user_message());
+        // Capture threads call this and must not wait for their own shutdown. During a
+        // normal stop the session has another owner and this request does nothing.
+        tauri::async_runtime::spawn(stop_after_capture_failure(app.clone(), session, message));
+    });
+}
+
+/// Stop, save and report a recording that lost its audio capture.
+async fn stop_after_capture_failure<R: Runtime>(
+    app: AppHandle<R>,
+    session: Arc<super::RecordingState>,
+    message: String,
+) {
+    let failure = StopFailure::Capture(message);
+    if let Err(e) = stop_recording_session(app.clone(), Some(session), Some(failure), true, false).await {
+        error!("Automatic recording shutdown failed: {}", e);
+        let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": format!("Could not finish saving the recording: {}", e)}));
+    }
+}
+
 /// Keep worker failure handling outside the worker: shutdown joins the worker.
 /// Store its handle before starting the failure monitor.
 fn start_managed_transcription<R: Runtime>(
@@ -590,7 +652,7 @@ fn start_managed_transcription<R: Runtime>(
     *TRANSCRIPTION_TASK.lock().unwrap() = Some(worker);
     tokio::spawn(async move {
         if let Err(error) = wait_for_transcription_init(init_result).await {
-            if let Err(error) = stop_recording_session(app, Some(session), Some(error), false, false).await {
+            if let Err(error) = stop_recording_session(app, Some(session), Some(StopFailure::Transcription(error)), false, false).await {
                 error!("Recording shutdown after a transcription failure failed: {error}");
             }
         }
@@ -728,11 +790,11 @@ pub(crate) async fn stop_recording_for_quit<R: Runtime>(
 async fn stop_recording_session<R: Runtime>(
     app: AppHandle<R>,
     expected_session: Option<Arc<super::RecordingState>>,
-    fatal_error: Option<String>,
+    failure: Option<StopFailure>,
     save_to_database: bool,
     quit: bool,
 ) -> Result<StopOutcome, String> {
-    let result = run_stop(app.clone(), expected_session, fatal_error, save_to_database, quit).await;
+    let result = run_stop(app.clone(), expected_session, failure, save_to_database, quit).await;
     // Another stop owns the tray while it runs.
     if !matches!(result, Ok(StopOutcome::AlreadyStopping)) {
         crate::tray::update_tray_menu(&app);
@@ -745,7 +807,7 @@ async fn stop_recording_session<R: Runtime>(
 async fn run_stop<R: Runtime>(
     app: AppHandle<R>,
     expected_session: Option<Arc<super::RecordingState>>,
-    fatal_error: Option<String>,
+    failure: Option<StopFailure>,
     save_to_database: bool,
     quit: bool,
 ) -> Result<StopOutcome, String> {
@@ -770,13 +832,19 @@ async fn run_stop<R: Runtime>(
         }
     }
 
-    if let Some(error) = fatal_error {
-        let _ = app.emit("transcription-error", serde_json::json!({
-            "error": error,
-            "userMessage": "Speech recognition failed. Recording is stopping. Check your model settings.",
-            "actionable": true,
-            "phase": "active"
-        }));
+    match failure {
+        Some(StopFailure::Transcription(error)) => {
+            let _ = app.emit("transcription-error", serde_json::json!({
+                "error": error,
+                "userMessage": "Speech recognition failed. Recording is stopping. Check your model settings.",
+                "actionable": true,
+                "phase": "active"
+            }));
+        }
+        Some(StopFailure::Capture(message)) => {
+            let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": message}));
+        }
+        None => {}
     }
     drop(engine_lifecycle_guard);
 
@@ -831,7 +899,7 @@ async fn run_stop<R: Runtime>(
 
     let config = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        crate::api::api::api_get_transcript_config(app.clone(), app.clone().state(), None),
+        crate::api::api::api_get_transcript_config(app.clone().state()),
     )
     .await
     .ok()
@@ -890,7 +958,7 @@ async fn run_stop<R: Runtime>(
 
         let save_error = match tokio::time::timeout(
             std::time::Duration::from_secs(300),
-            manager.save_recording_only(&app),
+            manager.save_recording_only(),
         )
         .await
         {
@@ -1045,9 +1113,7 @@ pub async fn get_recording_state() -> serde_json::Value {
             "is_paused": manager.is_paused(),
             "is_active": manager.is_active(),
             "recording_duration": manager.get_recording_duration(),
-            "active_duration": manager.get_active_recording_duration(),
-            "total_pause_duration": manager.get_total_pause_duration(),
-            "current_pause_duration": manager.get_current_pause_duration()
+            "active_duration": manager.get_active_recording_duration()
         }),
         None => serde_json::json!({
             "is_recording": is_recording,
@@ -1055,9 +1121,7 @@ pub async fn get_recording_state() -> serde_json::Value {
             "is_paused": false,
             "is_active": false,
             "recording_duration": null,
-            "active_duration": null,
-            "total_pause_duration": 0.0,
-            "current_pause_duration": null
+            "active_duration": null
         }),
     }
 }
@@ -1219,13 +1283,18 @@ async fn do_mic_swap(device_name: &str, expected_device_name: &str, session: &Ar
         device_arc.clone(),
         session.clone(),
         super::recording_state::DeviceType::Microphone,
-        None,
     ).await.map_err(|e| format!("Failed to create mic stream: {}", e))?;
 
-    // Resolve the current default output OUTSIDE the lock — a CoreAudio stall here
-    // must not block stop_recording (which needs RECORDING_MANAGER). (P1 #1)
+    // macOS system capture is not bound to an output device, so the monitor only has to
+    // track the new default. Elsewhere the lost output has its own recovery.
+    // Resolve it OUTSIDE the lock — a CoreAudio stall here must not block
+    // stop_recording (which needs RECORDING_MANAGER). (P1 #1)
     #[cfg(not(target_os = "linux"))]
-    let system_name = default_output_device().ok().map(|d| d.name);
+    let system_name = if cfg!(target_os = "macos") {
+        default_output_device().ok().map(|d| d.name)
+    } else {
+        None
+    };
 
     #[cfg(target_os = "linux")]
     {
@@ -1290,6 +1359,8 @@ fn spawn_device_event_processor<R: Runtime>(
     tokio::spawn(async move {
         #[cfg(not(target_os = "linux"))]
         let _ = follow_defaults;
+        #[cfg(not(target_os = "linux"))]
+        let system_recovery = Arc::new(SystemAudioRecovery::default());
         #[cfg(target_os = "linux")]
         let mut default_attempts = [(String::new(), 0u8), (String::new(), 0u8)];
         #[cfg(target_os = "linux")]
@@ -1312,6 +1383,10 @@ fn spawn_device_event_processor<R: Runtime>(
                     #[cfg(not(target_os = "linux"))]
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 } => {
+                    #[cfg(not(target_os = "linux"))]
+                    if system_recovery.lost.load(Ordering::SeqCst) {
+                        tokio::spawn(recover_system_audio(app.clone(), session.clone(), system_recovery.clone()));
+                    }
                     #[cfg(target_os = "linux")]
                     {
                         let all_ended = {
@@ -1333,12 +1408,8 @@ fn spawn_device_event_processor<R: Runtime>(
                         if linux_audio_loss_expired(&mut audio_loss_since, all_ended, tokio::time::Instant::now())
                             && !MIC_SWAP_IN_PROGRESS.load(Ordering::SeqCst)
                         {
-                            let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": "Audio capture is unavailable. Stopping and saving this recording."}));
-                            let result = stop_recording_session(app.clone(), Some(session.clone()), None, true, false).await;
-                            if let Err(e) = result {
-                                error!("Automatic recording shutdown failed: {}", e);
-                                let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": format!("Could not finish saving the recording: {}", e)}));
-                            }
+                            let message = "Audio capture is unavailable. Stopping and saving this recording.".to_string();
+                            stop_after_capture_failure(app.clone(), session.clone(), message).await;
                             break;
                         }
                     }
@@ -1351,42 +1422,140 @@ fn spawn_device_event_processor<R: Runtime>(
                 continue;
             }
 
-            match event {
-                DeviceEvent::DeviceDisconnected { ref device_name, ref device_type } => {
-                    info!("[DEVICE_EVENTS] Device disconnected: '{}' ({:?})", device_name, device_type);
-                    // The only automatic mid-recording mic change allowed:
-                    // when the active microphone dies, fall back to the
-                    // system default input. Triggered after the device
-                    // monitor's polling threshold fires.
-                    #[cfg(target_os = "linux")]
-                    {
-                        let microphone = matches!(device_type, DeviceMonitorType::Microphone);
-                        let index = if microphone { 0 } else { 1 };
-                        repair_linux_stream(&app, &session, microphone, &mut default_attempts[index], Some(device_name)).await;
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    if matches!(device_type, DeviceMonitorType::Microphone) {
-                        let name = device_name.clone();
-                        let app_clone = app.clone();
-                        let session = session.clone();
-                        tokio::spawn(async move {
-                            trigger_mic_fallback_to_default(app_clone, name, session).await;
-                        });
-                    }
+            let DeviceEvent::DeviceDisconnected { device_name, device_type } = event;
+            info!("[DEVICE_EVENTS] Device disconnected: '{}' ({:?})", device_name, device_type);
+            #[cfg(target_os = "linux")]
+            {
+                let microphone = matches!(device_type, DeviceMonitorType::Microphone);
+                let index = if microphone { 0 } else { 1 };
+                repair_linux_stream(&app, &session, microphone, &mut default_attempts[index], Some(device_name.as_str())).await;
+            }
+            #[cfg(not(target_os = "linux"))]
+            match device_type {
+                DeviceMonitorType::Microphone => {
+                    tokio::spawn(trigger_mic_fallback_to_default(app.clone(), device_name, session.clone()));
                 }
-                DeviceEvent::DeviceReconnected { ref device_name, ref device_type } => {
-                    // Per product decision: once we have fallen back to the
-                    // built-in mic we stay there for the rest of the meeting.
-                    // This is intentional — just log and do nothing.
-                    info!("[DEVICE_EVENTS] Device reconnected: '{}' ({:?}) — staying on current mic (fallback is sticky)", device_name, device_type);
-                }
-                DeviceEvent::DeviceListChanged => {
-                    debug!("[DEVICE_EVENTS] Device list changed");
+                // The macOS process tap captures all output and is not bound to one
+                // device, so only Windows loopback capture ends with its device.
+                DeviceMonitorType::SystemAudio if cfg!(target_os = "macos") => {}
+                DeviceMonitorType::SystemAudio => {
+                    // A late event for a device that was already replaced needs no recovery.
+                    let active = session.get_system_device();
+                    if active.is_some_and(|device| device.name == device_name) {
+                        system_recovery.lost.store(true, Ordering::SeqCst);
+                        tokio::spawn(recover_system_audio(app.clone(), session.clone(), system_recovery.clone()));
+                    }
                 }
             }
         }
         info!("[DEVICE_EVENTS] Background event processor stopped (channel closed)");
     });
+}
+
+/// Recovery of the system audio stream after its output device disappeared. The event
+/// processor retries every 2 seconds while `lost` is set, because an output device may
+/// only become available later in the meeting.
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+struct SystemAudioRecovery {
+    lost: AtomicBool,
+    running: AtomicBool,
+    /// The user was told about this loss. Repeated failures stay silent.
+    reported: AtomicBool,
+}
+
+/// Move system audio to the current default output and tell the user what happened.
+#[cfg(not(target_os = "linux"))]
+async fn recover_system_audio<R: Runtime>(
+    app: AppHandle<R>,
+    session: Arc<super::RecordingState>,
+    recovery: Arc<SystemAudioRecovery>,
+) {
+    let Some(_guard) = FlagGuard::try_acquire(&recovery.running) else { return };
+    if !recovery.lost.load(Ordering::SeqCst) || !session_live(&session) {
+        return;
+    }
+
+    let result = swap_system_stream_to_default(&session).await;
+    if !session_live(&session) {
+        return;
+    }
+    // Despite its name, the frontend shows this event on every platform.
+    match result {
+        Ok(device) => {
+            recovery.lost.store(false, Ordering::SeqCst);
+            recovery.reported.store(false, Ordering::SeqCst);
+            info!("[SYSTEM_FALLBACK] System audio now recorded from '{}'", device.name);
+            let _ = app.emit("linux-audio-notice", serde_json::json!({
+                "error": false,
+                "message": format!(
+                    "Your audio output was disconnected. System audio switched to {} for this meeting.",
+                    super::devices::device_label(&device.name)
+                ),
+            }));
+        }
+        Err(e) => {
+            warn!("[SYSTEM_FALLBACK] Could not recover system audio: {}", e);
+            if !recovery.reported.swap(true, Ordering::SeqCst) {
+                let _ = app.emit("linux-audio-notice", serde_json::json!({
+                    "error": true,
+                    "message": "Your audio output was disconnected, so system audio is not being recorded. Meetily keeps trying to use another output device.",
+                }));
+            }
+        }
+    }
+}
+
+/// Phased like `do_mic_swap`: RECORDING_MANAGER is never held during device I/O.
+#[cfg(not(target_os = "linux"))]
+async fn swap_system_stream_to_default(
+    session: &Arc<super::RecordingState>,
+) -> Result<Arc<super::AudioDevice>, String> {
+    let device = tokio::task::spawn_blocking(default_output_device)
+        .await
+        .map_err(|e| format!("Device lookup failed: {e}"))?
+        .map(Arc::new)
+        .map_err(|e| format!("No output device is available: {e}"))?;
+
+    let old_stream = {
+        let mut guard = RECORDING_MANAGER.lock().unwrap();
+        match guard.as_mut() {
+            Some(manager) if session_live(session) => {
+                manager.take_system_stream_for_swap()
+            }
+            _ => return Err("Recording stopped".into()),
+        }
+    };
+    if let Some(stream) = old_stream {
+        if let Err(e) = stream.stop().await {
+            warn!("[SYSTEM_FALLBACK] Failed to stop the old system stream (proceeding): {}", e);
+        }
+    }
+
+    let mut stream = Some(
+        super::stream::AudioStream::create(
+            device.clone(),
+            session.clone(),
+            super::recording_state::DeviceType::System,
+        )
+        .await
+        .map_err(|e| format!("Failed to create system stream: {e}"))?,
+    );
+    {
+        let mut guard = RECORDING_MANAGER.lock().unwrap();
+        if let Some(manager) = guard.as_mut() {
+            if session_live(session) {
+                if let Some(stream) = stream.take() {
+                    manager.set_system_stream_after_swap(stream, device.clone());
+                }
+            }
+        }
+    }
+    if let Some(stale) = stream {
+        let _ = stale.stop().await;
+        return Err("Recording stopped".into());
+    }
+    Ok(device)
 }
 
 #[cfg(target_os = "linux")]

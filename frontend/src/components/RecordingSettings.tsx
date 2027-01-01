@@ -17,11 +17,7 @@ export interface RecordingPreferences {
   preferred_system_device: string | null;
 }
 
-interface RecordingSettingsProps {
-  onSave?: (preferences: RecordingPreferences) => void;
-}
-
-export function RecordingSettings({ onSave }: RecordingSettingsProps) {
+export function RecordingSettings() {
   const [preferences, setPreferences] = useState<RecordingPreferences>({
     save_folder: '',
     auto_save: true,
@@ -36,7 +32,6 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   const { isRecording } = useRecordingState();
   const { setSelectedDevices } = useConfig();
 
-  // Load recording preferences on component mount
   useEffect(() => {
     const loadPreferences = async () => {
       try {
@@ -45,7 +40,6 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       } catch (error) {
         console.error('Failed to load recording preferences:', error);
         toast.error('Could not load recording preferences', { description: String(error) });
-        // If loading fails, get default folder path
         try {
           const defaultPath = await invoke<string>('get_default_recordings_folder_path');
           setPreferences(prev => ({ ...prev, save_folder: defaultPath }));
@@ -60,7 +54,6 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     loadPreferences();
   }, []);
 
-  // Load recording notification preference
   useEffect(() => {
     const loadNotificationPref = async () => {
       try {
@@ -76,12 +69,17 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   }, []);
 
   const handleAutoSaveToggle = async (enabled: boolean) => {
+    const previousPreferences = preferences;
     const newPreferences = { ...preferences, auto_save: enabled };
     setPreferences(newPreferences);
-    await savePreferences(newPreferences);
+    const saved = await savePreferences(newPreferences, 'auto_save');
+    if (!saved) {
+      setPreferences(previousPreferences);
+    }
   };
 
   const handleDeviceChange = async (devices: SelectedDevices) => {
+    const previousPreferences = preferences;
     const newPreferences: RecordingPreferences = {
       ...preferences,
       device_selection_version: [
@@ -97,7 +95,14 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     // app mount), so a newly-chosen mic isn't honored until the next launch —
     // start keeps sending the stale launch-time device.
     setSelectedDevices(devices);
-    await savePreferences(newPreferences);
+    const saved = await savePreferences(newPreferences, 'devices');
+    if (!saved) {
+      setPreferences(previousPreferences);
+      setSelectedDevices({
+        micDevice: previousPreferences.preferred_mic_device,
+        systemDevice: previousPreferences.preferred_system_device,
+      });
+    }
   };
 
   const handleOpenFolder = async () => {
@@ -109,6 +114,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   };
 
   const handleNotificationToggle = async (enabled: boolean) => {
+    const previous = showRecordingNotification;
     try {
       setShowRecordingNotification(enabled);
       const { Store } = await import('@tauri-apps/plugin-store');
@@ -117,31 +123,42 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       await store.save();
       toast.success('Preference saved');
     } catch (error) {
+      setShowRecordingNotification(previous);
       console.error('Failed to save notification preference:', error);
       toast.error('Failed to save preference');
     }
   };
 
-  const savePreferences = async (prefs: RecordingPreferences) => {
+  const savePreferences = async (
+    prefs: RecordingPreferences,
+    kind: 'auto_save' | 'devices'
+  ): Promise<boolean> => {
     setSaving(true);
     try {
       await invoke('set_recording_preferences', { preferences: prefs });
       const saved = await invoke<RecordingPreferences>('get_recording_preferences');
       setPreferences(saved);
       setSelectedDevices({ micDevice: saved.preferred_mic_device, systemDevice: saved.preferred_system_device });
-      onSave?.(saved);
 
-      // Show success toast with device details
-      const micDevice = prefs.preferred_mic_device ? cachedDeviceLabel(prefs.preferred_mic_device) : 'Default';
-      const systemDevice = prefs.preferred_system_device ? cachedDeviceLabel(prefs.preferred_system_device) : 'Default';
-      toast.success("Device preferences saved", {
-        description: `Microphone: ${micDevice}, System Audio: ${systemDevice}`
-      });
+      if (kind === 'auto_save') {
+        toast.success(saved.auto_save ? 'Audio recording saving enabled' : 'Audio recording saving disabled');
+      } else {
+        const micDevice = prefs.preferred_mic_device ? cachedDeviceLabel(prefs.preferred_mic_device) : 'Default';
+        const systemDevice = prefs.preferred_system_device ? cachedDeviceLabel(prefs.preferred_system_device) : 'Default';
+        toast.success('Device preferences saved', {
+          description: `Microphone: ${micDevice}, System Audio: ${systemDevice}`
+        });
+      }
+      return true;
     } catch (error) {
       console.error('Failed to save recording preferences:', error);
-      toast.error("Failed to save device preferences", {
-        description: error instanceof Error ? error.message : String(error)
-      });
+      toast.error(
+        kind === 'auto_save' ? 'Failed to save audio recording preference' : 'Failed to save device preferences',
+        {
+          description: error instanceof Error ? error.message : String(error)
+        }
+      );
+      return false;
     } finally {
       setSaving(false);
     }
@@ -165,7 +182,6 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         </p>
       </div>
 
-      {/* Auto Save Toggle */}
       <div className="flex items-center justify-between p-4 border rounded-lg">
         <div className="flex-1">
           <div className="font-medium">Save Audio Recordings</div>
@@ -180,7 +196,6 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         />
       </div>
 
-      {/* Folder Location - Only shown when auto_save is enabled */}
       {preferences.auto_save && (
         <div className="space-y-4">
           <div className="p-4 border rounded-lg bg-gray-50 dark:bg-ink-800/50">
@@ -202,13 +217,12 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
               <strong>File Format:</strong> {preferences.file_format.toUpperCase()} files
             </div>
             <div className="text-xs text-blue-600 dark:text-blue-400 mt-1">
-              Recordings are saved with timestamp: recording_YYYYMMDD_HHMMSS.{preferences.file_format}
+              Recordings are saved in a meeting folder: &lt;meeting name&gt;_&lt;date&gt;/audio.{preferences.file_format}
             </div>
           </div>
         </div>
       )}
 
-      {/* Info when auto_save is disabled */}
       {!preferences.auto_save && (
         <div className="p-4 border rounded-lg bg-yellow-50 dark:bg-yellow-500/10">
           <div className="text-sm text-yellow-800 dark:text-yellow-200">
@@ -217,7 +231,6 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         </div>
       )}
 
-      {/* Recording Notification Toggle */}
       <div className="flex items-center justify-between p-4 border rounded-lg">
         <div className="flex-1">
           <div className="font-medium">Recording Start Notification</div>
@@ -231,7 +244,6 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         />
       </div>
 
-      {/* Device Preferences */}
       <div className="space-y-4">
         <div className="border-t pt-6">
           <h4 className="text-base font-medium text-gray-900 dark:text-ink-100 mb-4">Default Audio Devices</h4>

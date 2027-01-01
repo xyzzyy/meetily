@@ -16,7 +16,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       release-id: ${{ steps.create-release.outputs.result }}
-      version: ${{ steps.get-version.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -89,156 +88,30 @@ jobs:
       release-id: ${{ needs.create-release.outputs.release-id }}
     secrets: inherit
 
+  # STEP 3: Check the uploaded installers
   validate-release:
     needs: [create-release, build-all-platforms]
-    # minisign is only packaged for Ubuntu 23.04+ (not 22.04), so this job runs on 24.04.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: write  # needed to read a draft release
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-      - name: Download and verify release assets
+      # The app has no updater, so there is no latest.json to publish. The build
+      # jobs sign the packages; this job checks that every installer arrived.
+      - name: Check that each installer was uploaded once
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.create-release.outputs.version }}
           RELEASE_ID: ${{ needs.create-release.outputs.release-id }}
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y minisign
-          mkdir release-assets
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" \
-            --jq '.[] | [.id, .name] | @tsv' |
-          while IFS=$'\t' read -r asset_id asset_name; do
-            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" \
-              --header "Accept: application/octet-stream" > "release-assets/$(basename -- "$asset_name")"
+          assets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" \
+            --jq '.[] | select(.state == "uploaded" and .size > 0) | .name')
+          printf '%s\n' "$assets"
+          failed=0
+          for pattern in 'aarch64\.dmg' '64_en-US\.msi' '-setup\.exe' '\.deb' '\.AppImage'; do
+            count=$(grep -c -e "${pattern}\$" <<< "$assets" || true)
+            if [ "$count" -ne 1 ]; then
+              echo "::error::Expected exactly one asset ending in $pattern, found $count"
+              failed=1
+            fi
           done
-          python3 -c 'import base64,json; print(base64.b64decode(json.load(open("frontend/src-tauri/tauri.conf.json"))["plugins"]["updater"]["pubkey"]).decode(), end="")' > release-assets/public.key
-          python3 - <<'PYCODE'
-          import base64, json, os, subprocess
-          from datetime import datetime, timezone
-          from pathlib import Path
-
-          root = Path('release-assets')
-          for pattern, signed in [('*aarch64.dmg', False), ('*aarch64.app.tar.gz', True), ('*64_en-US.msi', True), ('*-setup.exe', True), ('*.deb', True), ('*.AppImage', True)]:
-              matches = list(root.glob(pattern))
-              if len(matches) != 1:
-                  raise SystemExit(f'Expected exactly one {pattern}, found {len(matches)}')
-              if signed:
-                  asset = matches[0]
-                  signature = Path(str(asset) + '.sig')
-                  decoded = root / 'signature.minisig'
-                  decoded.write_bytes(base64.b64decode(signature.read_text().strip(), validate=True))
-                  subprocess.run(['minisign', '-Vm', str(asset), '-p', str(root / 'public.key'), '-x', str(decoded)], check=True)
-          from urllib.parse import quote
-          platforms = {}
-          for target, pattern in [
-              ('darwin-aarch64', '*aarch64.app.tar.gz'),
-              ('darwin-aarch64-app', '*aarch64.app.tar.gz'),
-              ('windows-x86_64-nsis', '*-setup.exe'),
-              ('windows-x86_64-msi', '*64_en-US.msi'),
-              ('windows-x86_64', '*-setup.exe'),
-              ('linux-x86_64-deb', '*.deb'),
-              ('linux-x86_64-appimage', '*.AppImage'),
-          ]:
-              asset = next(root.glob(pattern))
-              platforms[target] = {
-                  'url': f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{os.environ['VERSION']}/{quote(asset.name)}",
-                  'signature': Path(str(asset) + '.sig').read_text().strip(),
-              }
-          manifest = {'version': os.environ['VERSION'], 'notes': '', 'pub_date': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'), 'platforms': platforms}
-          (root / 'latest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-          PYCODE
-          upload_url=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '.upload_url | split("{")[0]')
-          gh api --method POST "$upload_url" --header "Content-Type: application/json" \
-            --raw-field "name=latest.json" --input release-assets/latest.json
-
-  # STEP 3: Show release summary
-  release-summary:
-    needs: [create-release, validate-release]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Get release assets and latest.json
-        id: release-info
-        run: |
-          VERSION="${{ needs.create-release.outputs.version }}"
-          RELEASE_ID="${{ needs.create-release.outputs.release-id }}"
-
-          echo "## Release Assets" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-
-          # List all release assets
-          echo "### Files in Release" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          gh api repos/${{ github.repository }}/releases/${RELEASE_ID}/assets --jq '.[] | "\(.name) (\(.size / 1048576 | floor)MB)"' >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-
-          # Download and show latest.json
-          echo "### latest.json content" >> $GITHUB_STEP_SUMMARY
-          LATEST_JSON_ID=$(gh api --paginate "repos/${{ github.repository }}/releases/$RELEASE_ID/assets" --jq '.[] | select(.name == "latest.json") | .id')
-          gh api "repos/${{ github.repository }}/releases/assets/$LATEST_JSON_ID" --header "Accept: application/octet-stream" > latest.json
-          if [ -f latest.json ]; then
-            echo "\`\`\`json" >> $GITHUB_STEP_SUMMARY
-            cat latest.json >> $GITHUB_STEP_SUMMARY
-            echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          fi
-          echo "" >> $GITHUB_STEP_SUMMARY
-
-          # Download links
-          echo "### Download Links" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Release page:** https://github.com/${{ github.repository }}/releases/tag/v${VERSION}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Download all as ZIP:** https://github.com/${{ github.repository }}/archive/refs/tags/v${VERSION}.zip" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Manual S3 upload:** Download latest.json from release and upload to \`s3://meetily-updates/latest.json\`" >> $GITHUB_STEP_SUMMARY
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Release Summary
-        run: |
-          echo "============================================"
-          echo "=== Release Created Successfully ==="
-          echo "============================================"
-          echo "Version: v${{ needs.create-release.outputs.version }}"
-          echo "Release URL: https://github.com/${{ github.repository }}/releases/tag/v${{ needs.create-release.outputs.version }}"
-          echo ""
-          echo "Uploaded assets (via tauri-action):"
-          echo "  - macOS: DMG installer + app.tar.gz (for updater) + .sig"
-          echo "  - Windows: MSI + NSIS installers (SIGNED via signCommand) + .sig files"
-          echo "  - Linux: DEB and AppImage packages + .sig files"
-          echo "  - Updater manifest: latest.json (generated after validation)"
-          echo ""
-          echo "Next steps:"
-          echo "  1. Review the draft release"
-          echo "  2. Edit release notes if needed"
-          echo "  3. Publish the release when ready"
-          echo "============================================"
-
-          # Add to GitHub Step Summary
-          echo "## Release Created Successfully" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Version:** v${{ needs.create-release.outputs.version }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Release URL:** [View Release](https://github.com/${{ github.repository }}/releases/tag/v${{ needs.create-release.outputs.version }})" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Uploaded Assets" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Platform | Assets |" >> $GITHUB_STEP_SUMMARY
-          echo "|----------|--------|" >> $GITHUB_STEP_SUMMARY
-          echo "| **macOS** | DMG installer, app.tar.gz (updater), .sig |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Windows** | MSI installer (SIGNED), NSIS installer (SIGNED), .sig files |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Linux** | DEB, AppImage and signatures |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Updater** | latest.json manifest (generated after validation) |" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Next Steps" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "1. [Review the draft release](https://github.com/${{ github.repository }}/releases/tag/v${{ needs.create-release.outputs.version }})" >> $GITHUB_STEP_SUMMARY
-          echo "2. Edit release notes if needed" >> $GITHUB_STEP_SUMMARY
-          echo "3. Publish the release when ready" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
+          exit "$failed"

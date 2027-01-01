@@ -21,8 +21,6 @@ export function isOllamaNotInstalledError(errorMessage: string): boolean {
     'connection refused',
     'cli not found',
     'not in path',
-    'ollama cli not found',
-    'not found or not in path',
     'please check if the server is running',
     'please check if the ollama server is running',
     'econnrefused',

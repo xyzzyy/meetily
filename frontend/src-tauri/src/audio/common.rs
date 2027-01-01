@@ -96,6 +96,35 @@ impl BatchEngine {
     }
 }
 
+/// Unload the shared engine that recordings and batch jobs use. It takes no lifecycle
+/// lock and ignores active recordings, so the recording stop path can call it.
+pub(crate) async fn unload_shared_engine(engine: BatchEngine) {
+    match engine {
+        BatchEngine::Parakeet => {
+            let engine = crate::parakeet_engine::commands::PARAKEET_ENGINE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(engine) = engine {
+                engine.unload_model().await;
+            }
+        }
+        BatchEngine::Whisper => {
+            let engine = crate::whisper_engine::commands::WHISPER_ENGINE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(engine) = engine {
+                engine.unload_model().await;
+            }
+        }
+        BatchEngine::FunAsr | BatchEngine::Nemotron | BatchEngine::Cohere => {
+            // Batch helpers belong to the job and stop when its provider drops.
+            // Never unload the global recording engine here.
+        }
+    }
+}
+
 /// Unload the transcription engine after a batch job (import or retranscription).
 /// Skips unloading if a live recording is currently in progress, since recording
 /// uses the same global engine instances.
@@ -103,36 +132,10 @@ pub(crate) async fn unload_engine_after_batch(engine: BatchEngine) {
     let _engine_lifecycle_guard = acquire_engine_lifecycle_lock().await;
 
     if crate::audio::recording_commands::is_recording().await {
-        log::info!("Skipping model unload after batch: recording in progress");
+        info!("Skipping model unload after batch: recording in progress");
         return;
     }
-
-    match engine {
-        BatchEngine::Parakeet => {
-            use crate::parakeet_engine::commands::PARAKEET_ENGINE;
-            let engine = {
-                let guard = PARAKEET_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-                guard.as_ref().cloned()
-            };
-            if let Some(e) = engine {
-                e.unload_model().await;
-            }
-        }
-        BatchEngine::FunAsr | BatchEngine::Nemotron | BatchEngine::Cohere => {
-            // Batch helpers belong to the job and stop when its provider drops.
-            // Never unload the global recording engine here.
-        }
-        BatchEngine::Whisper => {
-            use crate::whisper_engine::commands::WHISPER_ENGINE;
-            let engine = {
-                let guard = WHISPER_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-                guard.as_ref().cloned()
-            };
-            if let Some(e) = engine {
-                e.unload_model().await;
-            }
-        }
-    }
+    unload_shared_engine(engine).await;
 }
 
 /// Load the exact requested or saved model in a job-owned FUN-ASR engine.
@@ -148,7 +151,7 @@ pub(crate) async fn get_or_init_funasr<R: tauri::Runtime>(
     let selected = match requested_model {
         Some(model) => model.to_string(),
         None => configured_funasr_model(
-            crate::api::api::api_get_transcript_config(app.clone(), app.state(), None).await,
+            crate::api::api::api_get_transcript_config(app.state()).await,
         )
         .map_err(anyhow::Error::msg)?,
     };
@@ -196,21 +199,20 @@ pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegmen
     let transcript_path = folder.join("transcripts.json");
     let temp_path = folder.join(".transcripts.json.tmp");
 
+    let rows = segments
+        .iter()
+        .enumerate()
+        .map(|(i, segment)| -> Result<serde_json::Value> {
+            let mut row = serde_json::to_value(segment)?;
+            row["sequence_id"] = i.into();
+            Ok(row)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let json = serde_json::json!({
         "version": "1.0",
         "last_updated": chrono::Utc::now().to_rfc3339(),
         "total_segments": segments.len(),
-        "segments": segments.iter().enumerate().map(|(i, s)| {
-            serde_json::json!({
-                "id": s.id,
-                "text": s.text,
-                "timestamp": s.timestamp,
-                "audio_start_time": s.audio_start_time,
-                "audio_end_time": s.audio_end_time,
-                "duration": s.duration,
-                "sequence_id": i
-            })
-        }).collect::<Vec<_>>()
+        "segments": rows
     });
 
     let json_string = serde_json::to_string_pretty(&json)?;
@@ -228,8 +230,7 @@ pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegmen
 /// Split a long speech segment at the lowest-energy (silence) point near the target size.
 ///
 /// Scans for 100ms windows with minimal RMS energy within +/-3 seconds of each target
-/// split point. If no clear silence is found, falls back to a 1-second overlap split
-/// to avoid cutting words at boundaries.
+/// split point, and cuts at the centre of the quietest one. The parts do not overlap.
 pub(crate) fn split_segment_at_silence(
     segment: &crate::audio::vad::SpeechSegment,
     max_samples: usize,
@@ -241,8 +242,6 @@ pub(crate) fn split_segment_at_silence(
     const SEARCH_RADIUS: usize = SAMPLE_RATE * 3;
     // RMS threshold below which we consider a window "silent"
     const SILENCE_RMS_THRESHOLD: f32 = 0.02;
-    // Overlap to use when no silence boundary is found (1 second)
-    const FALLBACK_OVERLAP: usize = SAMPLE_RATE;
 
     let total = segment.samples.len();
     if total <= max_samples {
@@ -265,7 +264,6 @@ pub(crate) fn split_segment_at_silence(
                 samples: chunk_samples,
                 start_timestamp_ms: chunk_start_ms,
                 end_timestamp_ms: chunk_end_ms,
-                confidence: segment.confidence,
             });
             break;
         }
@@ -303,32 +301,22 @@ pub(crate) fn split_segment_at_silence(
             );
         } else {
             debug!(
-                "No silence found near target (best RMS={:.4}), splitting with overlap at sample {}",
+                "No silence found near target (best RMS={:.4}), splitting at the quietest sample {}",
                 best_rms, split_at
             );
         }
 
-        // Determine the actual end of this chunk (with overlap if no silence)
-        let chunk_end = if best_rms > SILENCE_RMS_THRESHOLD {
-            (split_at + FALLBACK_OVERLAP).min(total)
-        } else {
-            split_at
-        };
-
-        let chunk_samples = segment.samples[pos..chunk_end].to_vec();
+        let chunk_samples = segment.samples[pos..split_at].to_vec();
         let chunk_start_ms = segment.start_timestamp_ms + (pos as f64 * ms_per_sample);
-        let chunk_end_ms = segment.start_timestamp_ms + (chunk_end as f64 * ms_per_sample);
+        let chunk_end_ms = segment.start_timestamp_ms + (split_at as f64 * ms_per_sample);
 
         result.push(crate::audio::vad::SpeechSegment {
             samples: chunk_samples,
             start_timestamp_ms: chunk_start_ms,
             end_timestamp_ms: chunk_end_ms,
-            confidence: segment.confidence,
         });
 
-        // Advance position to where the current chunk actually ends
-        // to avoid transcribing the overlap region twice
-        pos = chunk_end;
+        pos = split_at;
     }
 
     result
@@ -355,5 +343,46 @@ mod tests {
 
         acquired_rx.await.unwrap();
         waiter.await.unwrap();
+    }
+
+    #[test]
+    fn noisy_speech_is_cut_at_the_quietest_window() {
+        // Noise above the silence threshold everywhere, with one quieter window at 24 s.
+        let mut samples = vec![0.5f32; 30 * 16000];
+        let quiet = 24 * 16000;
+        samples[quiet..quiet + 1600].fill(0.1);
+        let segment = crate::audio::vad::SpeechSegment {
+            samples: samples.clone(),
+            start_timestamp_ms: 0.0,
+            end_timestamp_ms: 30_000.0,
+        };
+
+        let parts = split_segment_at_silence(&segment, 25 * 16000);
+
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].samples.len(), quiet + 800);
+        assert_eq!(parts[0].end_timestamp_ms, parts[1].start_timestamp_ms);
+        let joined: Vec<f32> = parts.into_iter().flat_map(|part| part.samples).collect();
+        assert_eq!(joined, samples);
+    }
+
+    #[test]
+    fn exported_transcripts_keep_speaker_labels() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut segments = create_transcript_segments(&[("Hello".to_string(), 0.0, 1000.0)]);
+        segments[0].speaker_label = Some("Alice".to_string());
+        segments[0].candidate_speaker_ids = Some(vec!["alice".to_string()]);
+
+        write_transcripts_json(directory.path(), &segments).unwrap();
+
+        let saved: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(directory.path().join("transcripts.json")).unwrap(),
+        )
+        .unwrap();
+        let row = &saved["segments"][0];
+        assert_eq!(row["speaker_label"], "Alice");
+        assert_eq!(row["candidate_speaker_ids"], serde_json::json!(["alice"]));
+        assert_eq!(row["diarization_status"], "none");
+        assert_eq!(row["sequence_id"], 0);
     }
 }

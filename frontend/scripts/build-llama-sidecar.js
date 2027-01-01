@@ -51,7 +51,17 @@ if (process.env.CI && fs.existsSync(destination)) {
   process.exit(0);
 }
 
-const feature = HELPER_FEATURES[gpuFeature()];
+const rawFeature = gpuFeature();
+// Windows uses the CPU for llama-helper: the Vulkan build of llama-cpp-sys-2
+// has CMake race condition issues (matches .github/workflows/build.yml).
+if (target.includes('windows') && rawFeature === 'vulkan') {
+  console.warn(
+    'Skipping Vulkan for llama-helper on Windows due to known llama-cpp-sys-2 CMake race; building for CPU.'
+  );
+}
+const feature = target.includes('windows') && rawFeature === 'vulkan'
+  ? undefined
+  : HELPER_FEATURES[rawFeature];
 
 const args = ['build', '--locked', '-p', 'llama-helper'];
 if (release) args.push('--release');
