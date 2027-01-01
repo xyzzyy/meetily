@@ -228,8 +228,7 @@ pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegmen
 /// Split a long speech segment at the lowest-energy (silence) point near the target size.
 ///
 /// Scans for 100ms windows with minimal RMS energy within +/-3 seconds of each target
-/// split point. If no clear silence is found, falls back to a 1-second overlap split
-/// to avoid cutting words at boundaries.
+/// split point, and cuts at the centre of the quietest one. The parts do not overlap.
 pub(crate) fn split_segment_at_silence(
     segment: &crate::audio::vad::SpeechSegment,
     max_samples: usize,
@@ -241,8 +240,6 @@ pub(crate) fn split_segment_at_silence(
     const SEARCH_RADIUS: usize = SAMPLE_RATE * 3;
     // RMS threshold below which we consider a window "silent"
     const SILENCE_RMS_THRESHOLD: f32 = 0.02;
-    // Overlap to use when no silence boundary is found (1 second)
-    const FALLBACK_OVERLAP: usize = SAMPLE_RATE;
 
     let total = segment.samples.len();
     if total <= max_samples {
@@ -303,21 +300,14 @@ pub(crate) fn split_segment_at_silence(
             );
         } else {
             debug!(
-                "No silence found near target (best RMS={:.4}), splitting with overlap at sample {}",
+                "No silence found near target (best RMS={:.4}), splitting at the quietest sample {}",
                 best_rms, split_at
             );
         }
 
-        // Determine the actual end of this chunk (with overlap if no silence)
-        let chunk_end = if best_rms > SILENCE_RMS_THRESHOLD {
-            (split_at + FALLBACK_OVERLAP).min(total)
-        } else {
-            split_at
-        };
-
-        let chunk_samples = segment.samples[pos..chunk_end].to_vec();
+        let chunk_samples = segment.samples[pos..split_at].to_vec();
         let chunk_start_ms = segment.start_timestamp_ms + (pos as f64 * ms_per_sample);
-        let chunk_end_ms = segment.start_timestamp_ms + (chunk_end as f64 * ms_per_sample);
+        let chunk_end_ms = segment.start_timestamp_ms + (split_at as f64 * ms_per_sample);
 
         result.push(crate::audio::vad::SpeechSegment {
             samples: chunk_samples,
@@ -326,9 +316,7 @@ pub(crate) fn split_segment_at_silence(
             confidence: segment.confidence,
         });
 
-        // Advance position to where the current chunk actually ends
-        // to avoid transcribing the overlap region twice
-        pos = chunk_end;
+        pos = split_at;
     }
 
     result
@@ -355,5 +343,27 @@ mod tests {
 
         acquired_rx.await.unwrap();
         waiter.await.unwrap();
+    }
+
+    #[test]
+    fn noisy_speech_is_cut_at_the_quietest_window() {
+        // Noise above the silence threshold everywhere, with one quieter window at 24 s.
+        let mut samples = vec![0.5f32; 30 * 16000];
+        let quiet = 24 * 16000;
+        samples[quiet..quiet + 1600].fill(0.1);
+        let segment = crate::audio::vad::SpeechSegment {
+            samples: samples.clone(),
+            start_timestamp_ms: 0.0,
+            end_timestamp_ms: 30_000.0,
+            confidence: 0.9,
+        };
+
+        let parts = split_segment_at_silence(&segment, 25 * 16000);
+
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].samples.len(), quiet + 800);
+        assert_eq!(parts[0].end_timestamp_ms, parts[1].start_timestamp_ms);
+        let joined: Vec<f32> = parts.into_iter().flat_map(|part| part.samples).collect();
+        assert_eq!(joined, samples);
     }
 }
