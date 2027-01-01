@@ -6,9 +6,7 @@
 use anyhow::Result;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicBool;
-use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::task::JoinHandle;
 
@@ -488,12 +486,7 @@ async fn start_recording_impl<R: Runtime>(
         *manager.get_state().capture_cancel.lock().unwrap() = cancel;
     }
 
-    let app_for_error = app.clone();
-    manager.set_error_callback(move |error| {
-        let _ = app_for_error.emit("recording-error", error.user_message());
-        #[cfg(target_os = "linux")]
-        let _ = app_for_error.emit("linux-audio-notice", serde_json::json!({"error": true, "message": error.user_message()}));
-    });
+    install_error_callback(&app, &manager);
 
     let transcription_receiver = manager
         .start_recording(mic_device, system_device, auto_save)
@@ -573,6 +566,51 @@ async fn start_recording_impl<R: Runtime>(
     Ok(())
 }
 
+enum StopFailure {
+    Transcription(String),
+    /// User message about lost audio capture.
+    Capture(String),
+}
+
+/// Forward capture errors to the frontend. After a fatal error the state has already
+/// stopped capture, so end the whole session too: without that the app would keep
+/// showing a running recording that no longer receives audio.
+fn install_error_callback<R: Runtime>(app: &AppHandle<R>, manager: &RecordingManager) {
+    let app = app.clone();
+    // The state owns this callback, so a strong reference would never be released.
+    let session = Arc::downgrade(manager.get_state());
+    let stop_requested = AtomicBool::new(false);
+    manager.set_error_callback(move |error| {
+        let _ = app.emit("recording-error", error.user_message());
+        #[cfg(target_os = "linux")]
+        let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": error.user_message()}));
+
+        let Some(session) = session.upgrade().filter(|session| !session.is_recording()) else {
+            return;
+        };
+        if stop_requested.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let message = format!("{}. Stopping and saving this recording.", error.user_message());
+        // Capture threads call this and must not wait for their own shutdown. During a
+        // normal stop the session has another owner and this request does nothing.
+        tauri::async_runtime::spawn(stop_after_capture_failure(app.clone(), session, message));
+    });
+}
+
+/// Stop, save and report a recording that lost its audio capture.
+async fn stop_after_capture_failure<R: Runtime>(
+    app: AppHandle<R>,
+    session: Arc<super::RecordingState>,
+    message: String,
+) {
+    let failure = StopFailure::Capture(message);
+    if let Err(e) = stop_recording_session(app.clone(), Some(session), Some(failure), true, false).await {
+        error!("Automatic recording shutdown failed: {}", e);
+        let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": format!("Could not finish saving the recording: {}", e)}));
+    }
+}
+
 /// Keep worker failure handling outside the worker: shutdown joins the worker.
 /// Store its handle before starting the failure monitor.
 fn start_managed_transcription<R: Runtime>(
@@ -590,7 +628,7 @@ fn start_managed_transcription<R: Runtime>(
     *TRANSCRIPTION_TASK.lock().unwrap() = Some(worker);
     tokio::spawn(async move {
         if let Err(error) = wait_for_transcription_init(init_result).await {
-            if let Err(error) = stop_recording_session(app, Some(session), Some(error), false, false).await {
+            if let Err(error) = stop_recording_session(app, Some(session), Some(StopFailure::Transcription(error)), false, false).await {
                 error!("Recording shutdown after a transcription failure failed: {error}");
             }
         }
@@ -728,11 +766,11 @@ pub(crate) async fn stop_recording_for_quit<R: Runtime>(
 async fn stop_recording_session<R: Runtime>(
     app: AppHandle<R>,
     expected_session: Option<Arc<super::RecordingState>>,
-    fatal_error: Option<String>,
+    failure: Option<StopFailure>,
     save_to_database: bool,
     quit: bool,
 ) -> Result<StopOutcome, String> {
-    let result = run_stop(app.clone(), expected_session, fatal_error, save_to_database, quit).await;
+    let result = run_stop(app.clone(), expected_session, failure, save_to_database, quit).await;
     // Another stop owns the tray while it runs.
     if !matches!(result, Ok(StopOutcome::AlreadyStopping)) {
         crate::tray::update_tray_menu(&app);
@@ -745,7 +783,7 @@ async fn stop_recording_session<R: Runtime>(
 async fn run_stop<R: Runtime>(
     app: AppHandle<R>,
     expected_session: Option<Arc<super::RecordingState>>,
-    fatal_error: Option<String>,
+    failure: Option<StopFailure>,
     save_to_database: bool,
     quit: bool,
 ) -> Result<StopOutcome, String> {
@@ -770,13 +808,19 @@ async fn run_stop<R: Runtime>(
         }
     }
 
-    if let Some(error) = fatal_error {
-        let _ = app.emit("transcription-error", serde_json::json!({
-            "error": error,
-            "userMessage": "Speech recognition failed. Recording is stopping. Check your model settings.",
-            "actionable": true,
-            "phase": "active"
-        }));
+    match failure {
+        Some(StopFailure::Transcription(error)) => {
+            let _ = app.emit("transcription-error", serde_json::json!({
+                "error": error,
+                "userMessage": "Speech recognition failed. Recording is stopping. Check your model settings.",
+                "actionable": true,
+                "phase": "active"
+            }));
+        }
+        Some(StopFailure::Capture(message)) => {
+            let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": message}));
+        }
+        None => {}
     }
     drop(engine_lifecycle_guard);
 
