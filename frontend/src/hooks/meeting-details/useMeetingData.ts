@@ -20,6 +20,7 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
   const [isSaving, setIsSaving] = useState(false);
   const [isSummaryDirty, setIsSummaryDirty] = useState(false);
   const legacyEditVersionRef = useRef(0);
+  const isSavingRef = useRef(false);
 
   // Ref for BlockNoteSummaryView
   const blockNoteSummaryRef = useRef<BlockNoteSummaryViewRef>(null);
@@ -59,6 +60,9 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
   }, [meeting.id, meetingTitle]);
 
   const saveAllChanges = useCallback(async () => {
+    // Overlapping saves could finish out of order and store the older content.
+    if (isSavingRef.current) return;
+    isSavingRef.current = true;
     setIsSaving(true);
     const editVersion = legacyEditVersionRef.current;
     try {
@@ -79,6 +83,7 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
       console.error('Failed to save changes:', error);
       toast.error("Failed to save changes", { description: String(error) });
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   }, [aiSummary, handleSaveSummary]);
