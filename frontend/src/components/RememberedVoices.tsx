@@ -40,6 +40,7 @@ function matchesSearch(name: string, query: string): boolean {
 export function RememberedVoices() {
   const router = useRouter();
   const [profiles, setProfiles] = useState<SpeakerProfile[]>([]);
+  const [profilesError, setProfilesError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [expandedProfileId, setExpandedProfileId] = useState<string | null>(null);
   const [samples, setSamples] = useState<SpeakerProfileSample[]>([]);
@@ -51,9 +52,11 @@ export function RememberedVoices() {
 
   const loadProfiles = async () => {
     try {
+      setProfilesError(null);
       setProfiles(await invoke<SpeakerProfile[]>('list_speaker_profiles'));
     } catch (error) {
       console.error('[RememberedVoices] Profile list failed:', error);
+      setProfilesError(String(error));
     }
   };
 
@@ -187,7 +190,14 @@ export function RememberedVoices() {
         )}
       </div>
 
-      {profiles.length === 0 ? (
+      {profilesError ? (
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/40 p-4 text-sm text-destructive">
+          <span>Could not load remembered voices: {profilesError}</span>
+          <Button type="button" variant="outline" size="sm" onClick={() => void loadProfiles()}>
+            Retry
+          </Button>
+        </div>
+      ) : profiles.length === 0 ? (
         <p className="rounded-lg border border-dashed border-border p-4 text-sm text-muted-foreground">
           No remembered voices yet. Open a meeting, then use Attribute on a speaker and type their name.
         </p>
