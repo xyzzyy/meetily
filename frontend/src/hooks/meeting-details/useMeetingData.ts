@@ -75,7 +75,10 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
         await handleSaveSummary(aiSummary);
       }
 
-      if (legacyEditVersionRef.current === editVersion) setIsSummaryDirty(false);
+      // The BlockNote editor stays dirty if the user edited it during the save.
+      if (legacyEditVersionRef.current === editVersion && !blockNoteSummaryRef.current?.isDirty) {
+        setIsSummaryDirty(false);
+      }
       toast.success("Changes saved successfully");
     } catch (error) {
       console.error('Failed to save changes:', error);

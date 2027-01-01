@@ -9,6 +9,7 @@ import { BlockNoteView } from '@blocknote/shadcn';
 import { blocksToMarkdownSafely } from '@/lib/blocknote-markdown';
 import { useTheme } from '@/contexts/ThemeContext';
 import "@blocknote/shadcn/style.css";
+import "@blocknote/core/fonts/inter.css";
 import { TranscriptReferenceExtension } from '@/lib/transcript-reference-plugin';
 
 interface BlockNoteSummaryViewProps {
@@ -62,6 +63,20 @@ function detectSummaryFormat(data: any): { format: SummaryFormat; data: any } {
   return { format: 'legacy', data: null };
 }
 
+const contentKeys = new WeakMap<object, number>();
+let nextContentKey = 0;
+
+// `useCreateBlockNote` reads its content only at mount. New summary data from the parent
+// gets a new key, and thus a new editor without the old document, edits, or undo history.
+function getContentKey(data: object): number {
+  let key = contentKeys.get(data);
+  if (key === undefined) {
+    key = ++nextContentKey;
+    contentKeys.set(data, key);
+  }
+  return key;
+}
+
 interface ActiveBlockNoteProps {
   format: 'blocknote' | 'markdown';
   data: any;
@@ -90,6 +105,7 @@ const ActiveBlockNoteEditor = forwardRef<BlockNoteSummaryViewRef, ActiveBlockNot
       : []
   );
   const isDirtyRef = useRef(false);
+  const editVersionRef = useRef(0);
   const isContentLoaded = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -156,6 +172,7 @@ const ActiveBlockNoteEditor = forwardRef<BlockNoteSummaryViewRef, ActiveBlockNot
   const handleEditorChange = useCallback(() => {
     if (!isContentLoaded.current || !editor) return;
     currentBlocksRef.current = editor.document;
+    editVersionRef.current += 1;
     if (!isDirtyRef.current) {
       isDirtyRef.current = true;
       setIsDirty(true);
@@ -170,6 +187,7 @@ const ActiveBlockNoteEditor = forwardRef<BlockNoteSummaryViewRef, ActiveBlockNot
   const handleSave = useCallback(async () => {
     if (!onSave || !isDirtyRef.current) return;
 
+    const editVersion = editVersionRef.current;
     const blocks = editor?.document ?? currentBlocksRef.current;
     currentBlocksRef.current = blocks;
 
@@ -186,6 +204,8 @@ const ActiveBlockNoteEditor = forwardRef<BlockNoteSummaryViewRef, ActiveBlockNot
     }
 
     await onSave(saveData);
+    // An edit made during the save is not in `saveData`.
+    if (editVersionRef.current !== editVersion) return;
     isDirtyRef.current = false;
     setIsDirty(false);
   }, [onSave, editor]);
@@ -213,7 +233,8 @@ const ActiveBlockNoteEditor = forwardRef<BlockNoteSummaryViewRef, ActiveBlockNot
         return '';
       }
     },
-    isDirty,
+    // A getter, so a caller sees the result of a save before the next render.
+    get isDirty() { return isDirtyRef.current; },
   }), [handleSave, isDirty, editor, format, data]);
 
   return (
@@ -289,6 +310,7 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
 
   return (
     <ActiveBlockNoteEditor
+      key={getContentKey(data)}
       ref={ref}
       format={format}
       data={data}

@@ -17,6 +17,7 @@ function loadSummaryView() {
     if (name === '@blocknote/react') return { useCreateBlockNote: () => null };
     if (name === '@blocknote/shadcn') return { BlockNoteView: () => null };
     if (name === '@blocknote/shadcn/style.css') return {};
+    if (name === '@blocknote/core/fonts/inter.css') return {};
     if (name === '@/lib/blocknote-markdown') return {};
     if (name === '@/lib/transcript-reference-plugin') return { TranscriptReferenceExtension: {} };
     if (name === '@/contexts/ThemeContext') return { useTheme: () => ({ resolvedTheme: 'light' }) };
@@ -28,7 +29,7 @@ function loadSummaryView() {
   const module = { exports: {} };
   vm.runInNewContext(compiled.outputText, {
     module, exports: module.exports, require, React,
-    console: { log() {}, warn() {}, error() {} }, setTimeout: callback => callback(),
+    console: { log() {}, warn() {}, error() {} }, setTimeout: callback => callback(), clearTimeout() {},
   });
   return module.exports.BlockNoteSummaryView;
 }

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -117,10 +117,7 @@ pub async fn generate_with_builtin(
         return Err(anyhow!("Generation cancelled"));
     }
 
-    let response: Response = serde_json::from_str(&response_json)
-        .with_context(|| format!("Failed to parse response: {}", response_json))?;
-
-    match response {
+    match parse_response(&response_json)? {
         Response::Response { text, error } => {
             if let Some(err_msg) = error {
                 Err(anyhow!("Generation failed: {}", err_msg))
@@ -131,6 +128,18 @@ pub async fn generate_with_builtin(
         }
         Response::Error { message } => Err(anyhow!("Sidecar error: {}", message)),
     }
+}
+
+/// The error is stored with the meeting. It must not quote the response, which can
+/// hold meeting content, and `serde_json` error messages quote their input.
+fn parse_response(response_json: &str) -> Result<Response> {
+    serde_json::from_str(response_json).map_err(|e| {
+        anyhow!(
+            "Failed to parse the helper response (line {}, column {})",
+            e.line(),
+            e.column()
+        )
+    })
 }
 
 /// Shutdown the global sidecar (graceful cleanup)
@@ -194,6 +203,19 @@ mod tests {
         assert_eq!(existing_model_path(&branch, &model).unwrap(), shared_path);
         std::fs::remove_file(&shared_path).unwrap();
         assert!(existing_model_path(&branch, &model).is_err());
+    }
+
+    #[test]
+    fn response_parse_error_does_not_quote_the_response() {
+        for response in [
+            r#"{"type":"response","text":"SYNTHETIC-SECRET"#,
+            r#"{"type":"SYNTHETIC-SECRET"}"#,
+            r#""SYNTHETIC-SECRET""#,
+        ] {
+            let error = parse_response(response).unwrap_err();
+            let stored = format!("{error:#} {error:?}");
+            assert!(!stored.contains("SYNTHETIC-SECRET"), "{stored}");
+        }
     }
 
     #[test]
