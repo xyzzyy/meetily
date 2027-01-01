@@ -116,35 +116,37 @@ export default function Home() {
   const handleRecovery = async (meetingId: string) => {
     try {
       const result = await recoverMeeting(meetingId);
+      const remainingMeetings = recoverableMeetings.filter(m => m.meetingId !== meetingId);
 
-      if (result.success) {
-        toast.success('Meeting recovered successfully!', {
-          description: result.audioRecoveryStatus?.status === 'success'
-            ? 'Transcripts and audio recovered'
-            : 'Transcripts recovered (no audio available)',
-          action: result.meetingId ? {
-            label: 'View Meeting',
-            onClick: () => {
-              router.push(`/meeting-details?id=${result.meetingId}`);
+      toast.success('Meeting recovered successfully!', {
+        description: result.audioRecoveryStatus?.status === 'success'
+          ? 'Transcripts and audio recovered'
+          : 'Transcripts recovered (no audio available)',
+        action: result.meetingId ? {
+          label: 'View Meeting',
+          onClick: () => {
+            if (remainingMeetings.length > 0) {
+              sessionStorage.removeItem('recovery_dialog_shown');
             }
-          } : undefined,
-          duration: 10000,
-        });
-
-        // Refresh sidebar to show the newly recovered meeting
-        await refetchMeetings();
-
-        // If no more recoverable meetings, clear session flag so dialog can show again
-        if (recoverableMeetings.length === 0) {
-          sessionStorage.removeItem('recovery_dialog_shown');
-        }
-
-        // Auto-navigate after a short delay
-        if (result.meetingId) {
-          setTimeout(() => {
             router.push(`/meeting-details?id=${result.meetingId}`);
-          }, 2000);
-        }
+          }
+        } : undefined,
+        duration: 10000,
+      });
+
+      await refetchMeetings();
+
+      if (remainingMeetings.length === 0) {
+        sessionStorage.removeItem('recovery_dialog_shown');
+      }
+
+      if (result.meetingId) {
+        setTimeout(() => {
+          if (remainingMeetings.length > 0) {
+            sessionStorage.removeItem('recovery_dialog_shown');
+          }
+          router.push(`/meeting-details?id=${result.meetingId}`);
+        }, 2000);
       }
     } catch (error) {
       toast.error('Failed to recover meeting', {
