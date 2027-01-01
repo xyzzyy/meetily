@@ -63,13 +63,28 @@ const FALLBACK_MODELS: Record<string, string[]> = {
 
 const API_KEY_PROVIDERS = new Set(['claude', 'groq', 'openai', 'openrouter']);
 
-const emptyCustomForm = (cfg?: Partial<ModelConfig> | any): CustomOpenAIForm => ({
-  endpoint: cfg?.customOpenAIEndpoint ?? cfg?.endpoint ?? '',
-  model: cfg?.customOpenAIModel ?? cfg?.model ?? '',
-  apiKey: cfg?.customOpenAIApiKey ?? cfg?.apiKey ?? '',
-  maxTokens: cfg?.maxTokens?.toString() || '',
-  temperature: cfg?.temperature?.toString() || '',
-  topP: cfg?.topP?.toString() || '',
+const customForm = (
+  cfg: { maxTokens?: number | null; temperature?: number | null; topP?: number | null },
+  server: Pick<CustomOpenAIForm, 'endpoint' | 'model' | 'apiKey'>,
+): CustomOpenAIForm => ({
+  ...server,
+  maxTokens: cfg.maxTokens?.toString() || '',
+  temperature: cfg.temperature?.toString() || '',
+  topP: cfg.topP?.toString() || '',
+});
+
+// The general model config has the selected provider's `apiKey` and `model`.
+// Read only the custom fields, or another provider's key can go to the custom server.
+const customFormFromModelConfig = (cfg: ModelConfig): CustomOpenAIForm => customForm(cfg, {
+  endpoint: cfg.customOpenAIEndpoint ?? '',
+  model: cfg.customOpenAIModel ?? '',
+  apiKey: cfg.customOpenAIApiKey ?? '',
+});
+
+const customFormFromServerConfig = (cfg: any): CustomOpenAIForm => customForm(cfg, {
+  endpoint: cfg.endpoint ?? '',
+  model: cfg.model ?? '',
+  apiKey: cfg.apiKey ?? '',
 });
 
 const validateOllamaEndpoint = (url: string): boolean => {
@@ -140,13 +155,22 @@ export function ModelSettingsModal({
   const [isEndpointSectionCollapsed, setIsEndpointSectionCollapsed] = useState(true);
   const [ollamaNotInstalled, setOllamaNotInstalled] = useState(false);
 
-  const [custom, setCustom] = useState<CustomOpenAIForm>(() => emptyCustomForm(modelConfig));
+  const [custom, setCustom] = useState<CustomOpenAIForm>(() => customFormFromModelConfig(modelConfig));
   const [isCustomOpenAIAdvancedOpen, setIsCustomOpenAIAdvancedOpen] = useState(false);
   const [isTestingConnection, setIsTestingConnection] = useState(false);
   const [customModels, setCustomModels] = useState<string[]>([]);
   const [customModelsError, setCustomModelsError] = useState('');
   const [isLoadingCustomModels, setIsLoadingCustomModels] = useState(false);
   const customModelsRequest = useRef(0);
+
+  // Replace the key during render, before any effect can send it to the new provider.
+  const [apiKeyProvider, setApiKeyProvider] = useState(modelConfig.provider);
+  if (apiKeyProvider !== modelConfig.provider) {
+    const key = providerApiKeys?.[modelConfig.provider as keyof typeof providerApiKeys] ?? '';
+    setApiKeyProvider(modelConfig.provider);
+    setApiKey(key);
+    setIsApiKeyLocked(!!key.trim());
+  }
 
   const { isDownloading, getProgress, downloadingModels } = useOllamaDownload();
   const modelsCache = useRef<Map<string, OllamaModel[]>>(new Map());
@@ -253,7 +277,7 @@ export function ModelSettingsModal({
           if (data.provider === 'custom-openai') {
             try {
               const customCfg = (await invoke('api_get_custom_openai_config')) as any;
-              if (customCfg) setCustom(emptyCustomForm(customCfg));
+              if (customCfg) setCustom(customFormFromServerConfig(customCfg));
             } catch (err) {
               console.error('Failed to fetch custom OpenAI config:', err);
             }
@@ -273,7 +297,7 @@ export function ModelSettingsModal({
   }, [modelConfig.ollamaEndpoint, modelConfig.provider]);
 
   useEffect(() => {
-    if (modelConfig.provider === 'custom-openai') setCustom(emptyCustomForm(modelConfig));
+    if (modelConfig.provider === 'custom-openai') setCustom(customFormFromModelConfig(modelConfig));
   }, [
     modelConfig.provider, modelConfig.customOpenAIEndpoint, modelConfig.customOpenAIModel,
     modelConfig.customOpenAIApiKey, modelConfig.maxTokens, modelConfig.temperature, modelConfig.topP,
@@ -547,11 +571,12 @@ export function ModelSettingsModal({
     const providerModels = modelOptions[provider];
     const savedModel = map[provider];
     const model = savedModel && providerModels?.includes(savedModel) ? savedModel : (providerModels?.[0] ?? '');
-    setModelConfig({ ...modelConfig, provider, model });
+    const storedKey = providerApiKeys?.[provider as keyof typeof providerApiKeys] ?? null;
+    setModelConfig({ ...modelConfig, provider, model, apiKey: storedKey });
     if (provider === 'builtin-ai') void loadBuiltinAiModels();
     if (provider === 'custom-openai') {
       invoke<any>('api_get_custom_openai_config')
-        .then(cfg => { if (cfg) setCustom(emptyCustomForm(cfg)); })
+        .then(cfg => { if (cfg) setCustom(customFormFromServerConfig(cfg)); })
         .catch(err => console.error('Failed to load custom OpenAI config:', err));
     }
   };
