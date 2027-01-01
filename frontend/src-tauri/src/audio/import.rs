@@ -952,6 +952,17 @@ fn write_import_metadata(
 // Tauri Commands
 // ============================================================================
 
+/// Reading the duration can need a full decode, so keep it off the async workers.
+async fn validate_in_background(path: PathBuf) -> Result<AudioFileInfo, String> {
+    tokio::task::spawn_blocking(move || validate_audio_file(&path))
+        .await
+        .map_err(|e| format!("Validation task failed: {}", e))?
+        .map_err(|e| {
+            error!("Validation failed: {}", e);
+            e.to_string()
+        })
+}
+
 /// Select an audio file and validate it
 #[tauri::command]
 pub async fn select_and_validate_audio_command<R: Runtime>(
@@ -979,13 +990,7 @@ pub async fn select_and_validate_audio_command<R: Runtime>(
             let path_str = path.to_string();
             info!("User selected: {}", path_str);
 
-            match validate_audio_file(Path::new(&path_str)) {
-                Ok(info) => Ok(Some(info)),
-                Err(e) => {
-                    error!("Validation failed: {}", e);
-                    Err(e.to_string())
-                }
-            }
+            validate_in_background(PathBuf::from(path_str)).await.map(Some)
         }
         None => {
             info!("User cancelled file selection");
@@ -998,7 +1003,7 @@ pub async fn select_and_validate_audio_command<R: Runtime>(
 #[tauri::command]
 pub async fn validate_audio_file_command(path: String) -> Result<AudioFileInfo, String> {
     info!("Validating audio file: {}", path);
-    validate_audio_file(Path::new(&path)).map_err(|e| e.to_string())
+    validate_in_background(PathBuf::from(path)).await
 }
 
 /// Start importing an audio file (Beta gated using configContext.betaFeatures)
