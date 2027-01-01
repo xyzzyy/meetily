@@ -153,7 +153,7 @@ pub async fn parakeet_validate_model_ready() -> Result<String, String> {
 pub async fn parakeet_validate_model_ready_with_config<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<String, String> {
-    let preferred = crate::api::api::api_get_transcript_config(app.clone(), app.state(), None)
+    let preferred = crate::api::api::api_get_transcript_config(app.state())
         .await
         .ok()
         .flatten()

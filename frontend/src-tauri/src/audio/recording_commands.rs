@@ -831,7 +831,7 @@ async fn run_stop<R: Runtime>(
 
     let config = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        crate::api::api::api_get_transcript_config(app.clone(), app.clone().state(), None),
+        crate::api::api::api_get_transcript_config(app.clone().state()),
     )
     .await
     .ok()
