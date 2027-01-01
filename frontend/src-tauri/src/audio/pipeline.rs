@@ -822,6 +822,9 @@ pub struct AudioPipeline {
     chunk_id_counter: u64,
     last_summary_time: std::time::Instant,
     log_stats: PipelineLogStats,
+    /// First speech detection error of this recording. Stop reports it, because
+    /// some audio was not transcribed.
+    vad_error: Option<anyhow::Error>,
     ring_buffer: AudioMixerRingBuffer,
     mixer: ProfessionalAudioMixer,
     recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
@@ -857,6 +860,7 @@ impl AudioPipeline {
             chunk_id_counter: 0,
             last_summary_time: std::time::Instant::now(),
             log_stats: PipelineLogStats::default(),
+            vad_error: None,
             ring_buffer: AudioMixerRingBuffer::new(sample_rate),
             mixer: ProfessionalAudioMixer::new(sample_rate),
             recording_sender_for_mixed: None,
@@ -912,7 +916,7 @@ impl AudioPipeline {
             }
         }
 
-        // Flush the final mixer window and return any final transcript error.
+        // Flush the final mixer window and return any transcript error.
         let flushed = flush(&mut self);
         self.emit_log_summary(true);
         flushed?;
@@ -988,6 +992,7 @@ impl AudioPipeline {
             Ok(speech_segments) => speech_segments,
             Err(error) => {
                 self.log_stats.record_vad_failure(VadOperation::Process, &error);
+                self.vad_error.get_or_insert(error);
                 // Speech completed before or after the failed frame is still good.
                 self.vad_processor.take_completed_segments()
             }
@@ -1063,7 +1068,11 @@ impl AudioPipeline {
         })?;
         match flush_error {
             Some(error) => Err(error).context("Failed to flush final VAD audio"),
-            None => Ok(()),
+            None => match self.vad_error.take() {
+                Some(error) => Err(error)
+                    .context("Speech detection failed; some audio was not transcribed"),
+                None => Ok(()),
+            },
         }
     }
 
@@ -1131,7 +1140,7 @@ pub(crate) enum PipelineStopError {
     /// The pipeline also feeds the recording, so saved audio may be incomplete.
     #[error("{0:#}")]
     Pipeline(anyhow::Error),
-    /// Only the final transcript segments may be missing.
+    /// Only transcript segments may be missing.
     #[error("{0:#}")]
     FinalTranscript(anyhow::Error),
 }
@@ -1364,6 +1373,36 @@ mod policy_tests {
         assert_eq!(recording_receiver.recv().await.unwrap().data.len(), 9600);
         assert_eq!(recording_receiver.recv().await.unwrap().data.len(), 127);
         assert!(recording_receiver.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn speech_detection_failure_during_recording_reaches_stop() {
+        let (audio_sender, audio_receiver) = mpsc::unbounded_channel();
+        let (transcription_sender, _transcription_receiver) = mpsc::unbounded_channel();
+        let (recording_sender, mut recording_receiver) = mpsc::unbounded_channel();
+        let mut pipeline =
+            AudioPipeline::new(audio_receiver, transcription_sender, 16000, false).unwrap();
+        pipeline.recording_sender_for_mixed = Some(recording_sender);
+        pipeline.vad_processor.fail_session_for_test();
+        // 20 whole frames, so the final VAD flush has nothing left and succeeds.
+        audio_sender
+            .send(AudioChunk {
+                data: vec![0.05; 9600],
+                chunk_id: 0,
+                sample_rate: 16000,
+                timestamp: 0.0,
+                end_timestamp: None,
+                device_type: DeviceType::Microphone,
+                source_activity: None,
+            })
+            .unwrap();
+        drop(audio_sender);
+        let mut manager = AudioPipelineManager::new();
+        manager.pipeline_handle = Some(tokio::spawn(pipeline.run()));
+        let error = manager.stop().await.unwrap_err();
+        assert!(matches!(error, PipelineStopError::FinalTranscript(_)));
+        assert!(error.to_string().contains("some audio was not transcribed"));
+        assert_eq!(recording_receiver.recv().await.unwrap().data.len(), 9600);
     }
 
     #[tokio::test]

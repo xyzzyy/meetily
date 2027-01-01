@@ -235,6 +235,14 @@ impl ContinuousVadProcessor {
         })
     }
 
+    /// Make the session fail, and every replacement of it.
+    #[cfg(test)]
+    pub(super) fn fail_session_for_test(&mut self) {
+        // Silero rejects this rate.
+        self.config.sample_rate = 44_100;
+        self.session_failed = true;
+    }
+
     /// Start of confirmed speech that has not ended yet, in ms from the session start.
     pub(crate) fn open_speech_start_ms(&self) -> Option<f64> {
         self.in_speech

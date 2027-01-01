@@ -306,14 +306,19 @@ impl RecordingManager {
         let recording_duration = self.state.get_active_recording_duration();
         info!("Recording duration from state: {:?}s", recording_duration);
 
-        // Save the recording, then the diarization stems. The merge step of the
-        // recording blocks its task, so a join would not overlap them.
-        let save_result = self.recording_saver.stop_and_save(app, recording_duration).await;
-        if let Some(mut saver) = self.stem_saver.take() {
-            if let Err(error) = saver.finalize().await {
-                warn!("Could not finalize diarization stems: {error}");
+        // Save the recording and finalize diarization stems concurrently
+        let mut stems = self.stem_saver.take();
+        let (save_result, stem_result) = tokio::join!(
+            self.recording_saver.stop_and_save(app, recording_duration),
+            async {
+                if let Some(mut saver) = stems.take() {
+                    if let Err(error) = saver.finalize().await {
+                        warn!("Could not finalize diarization stems: {error}");
+                    }
+                }
             }
-        }
+        );
+        let () = stem_result;
         match save_result {
             Ok(Some(file_path)) => {
                 info!("Recording saved successfully to: {}", file_path);
