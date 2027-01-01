@@ -2,6 +2,8 @@ use sqlx::{migrate::MigrateDatabase, Result, Sqlite, SqlitePool};
 use std::fs;
 use std::path::Path;
 
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+
 use super::recovery;
 use super::repositories::summary::SummaryProcessesRepository;
 
@@ -46,7 +48,12 @@ impl DatabaseManager {
             .await
             .map_err(sqlx::Error::Protocol)?;
 
-        let pool = SqlitePool::connect(tauri_db_path).await?;
+        // sqlx keeps the journal mode stored in the file. An imported database can
+        // use the rollback journal, where a write blocks reads.
+        let options = SqliteConnectOptions::new()
+            .filename(tauri_db_path)
+            .journal_mode(SqliteJournalMode::Wal);
+        let pool = SqlitePool::connect_with(options).await?;
 
         if let Err(error) = super::indexes::core(&pool).await {
             // Close before returning so no connection still has the file open if
@@ -178,6 +185,23 @@ mod tests {
         let mut connection = connect(path).await;
         run(&mut connection, "PRAGMA journal_mode=WAL").await;
         connection.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn opening_a_rollback_journal_database_changes_it_to_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("meeting_minutes.sqlite");
+        app_database(&database).await;
+        let mut connection = connect(&database).await;
+        run(&mut connection, "PRAGMA journal_mode=DELETE").await;
+        connection.close().await.unwrap();
+
+        let missing_legacy = dir.path().join("meeting_minutes.db");
+        let manager = DatabaseManager::new(&database.to_string_lossy(), &missing_legacy.to_string_lossy())
+            .await
+            .unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(manager.pool()).await.unwrap();
+        assert_eq!(mode, "wal");
     }
 
     async fn meeting_count(manager: &DatabaseManager) -> i64 {
