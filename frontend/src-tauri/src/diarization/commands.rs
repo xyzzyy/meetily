@@ -778,12 +778,25 @@ pub struct AttributeSpeakerResponse {
 }
 
 /// A reason voices can't be learned at all right now, if there is one.
-fn voice_learning_blocker() -> Option<String> {
+async fn voice_learning_blocker() -> Option<String> {
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
         Err(error) => return Some(format!("Unable to locate the running Meetily app: {error}.")),
     };
-    is_running_from_mounted_disk_image(&executable).then(|| {
+    if !executable.starts_with("/Volumes/") {
+        return None;
+    }
+    // External drives are mounted here too, so ask macOS which volumes are disk
+    // images. Without an answer, assume the app is installed on a drive.
+    let command = tokio::process::Command::new("/usr/bin/hdiutil")
+        .arg("info")
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), command)
+        .await
+        .ok()?
+        .ok()?;
+    is_on_disk_image(&executable, &String::from_utf8_lossy(&output.stdout)).then(|| {
         "Move Meetily to Applications and eject the installer disk image to remember voices.".to_string()
     })
 }
@@ -826,7 +839,7 @@ pub async fn attribute_speaker<R: Runtime>(
 
     // Naming must always work, so any reason the voice can't be learned only
     // skips the voiceprint; it's reported back instead of failing the request.
-    let (voice, voice_note) = match voice_learning_blocker() {
+    let (voice, voice_note) = match voice_learning_blocker().await {
         Some(reason) => (None, Some(reason)),
         None => match collect_speaker_voice(&app, &state, &request.meeting_id, &request.speaker_id).await {
             Ok(Some(voice)) => (Some(voice), None),
@@ -953,8 +966,14 @@ async fn apply_attribution(
     })
 }
 
-fn is_running_from_mounted_disk_image(executable: &std::path::Path) -> bool {
-    executable.starts_with("/Volumes/")
+/// Whether `executable` is on a volume that `hdiutil info` lists as a mounted
+/// disk image. Its volume lines read `/dev/disk4s1 <type> /Volumes/Name`.
+fn is_on_disk_image(executable: &std::path::Path, hdiutil_info: &str) -> bool {
+    hdiutil_info
+        .lines()
+        .filter(|line| line.starts_with("/dev/disk"))
+        .filter_map(|line| line.find("/Volumes/").map(|start| line[start..].trim_end()))
+        .any(|volume| executable.starts_with(volume))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1347,13 +1366,15 @@ mod tests {
     }
 
     #[test]
-    fn detects_apps_running_from_a_mounted_disk_image() {
-        assert!(is_running_from_mounted_disk_image(std::path::Path::new(
-            "/Volumes/meetily/meetily.app/Contents/MacOS/meetily"
-        )));
-        assert!(!is_running_from_mounted_disk_image(std::path::Path::new(
-            "/Applications/meetily.app/Contents/MacOS/meetily"
-        )));
+    fn only_a_mounted_disk_image_counts_as_the_installer() {
+        let info = "framework       : 683\nimage-path      : /Volumes/Work/Downloads/meetily.dmg\n\
+                    /dev/disk4\tGUID_partition_scheme\t\n\
+                    /dev/disk4s1\t48465300-0000-11AA-AA11-00306543ECAC\t/Volumes/Meetily Branch\n";
+        let on_image = |path: &str| is_on_disk_image(std::path::Path::new(path), info);
+        assert!(on_image("/Volumes/Meetily Branch/Meetily.app/Contents/MacOS/meetily"));
+        assert!(!on_image("/Volumes/Work/Applications/Meetily.app/Contents/MacOS/meetily"));
+        assert!(!on_image("/Volumes/Meetily Branch 2/Meetily.app/Contents/MacOS/meetily"));
+        assert!(!on_image("/Applications/Meetily.app/Contents/MacOS/meetily"));
     }
 
     fn segment(meeting_id: &str, speaker_label: &str) -> SpeakerSegment {
