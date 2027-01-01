@@ -88,6 +88,8 @@ pub struct WhisperEngine {
     // One state is reused between requests. It keeps its context alive.
     current_context: Arc<RwLock<Option<LoadedWhisper>>>,
     current_model: Arc<RwLock<Option<String>>>,
+    // Serializes load and unload.
+    model_lifecycle_lock: Mutex<()>,
     available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
     // A model remains active until its owning worker has completed cleanup.
     active_downloads: Arc<Mutex<HashMap<String, Arc<ActiveDownload>>>>,
@@ -136,6 +138,7 @@ impl WhisperEngine {
             shared_models_dir: None,
             current_context: Arc::new(RwLock::new(None)),
             current_model: Arc::new(RwLock::new(None)),
+            model_lifecycle_lock: Mutex::new(()),
             available_models: Arc::new(RwLock::new(HashMap::new())),
             active_downloads: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
@@ -247,22 +250,29 @@ impl WhisperEngine {
     }
     
     pub async fn load_model(&self, model_name: &str) -> Result<()> {
-        let models = self.available_models.read().await;
-        let model_info = models.get(model_name)
+        // Clone the entry: loading takes seconds, and a held read guard would
+        // block discovery and downloads for that time.
+        let model_info = self
+            .available_models
+            .read()
+            .await
+            .get(model_name)
+            .cloned()
             .ok_or_else(|| anyhow!("Model {} not found", model_name))?;
 
         match model_info.status {
             ModelStatus::Available => {
-                // FIX 5: Check if this model is already loaded
-                if let Some(current_model) = self.current_model.read().await.as_ref() {
+                let _lifecycle_guard = self.model_lifecycle_lock.lock().await;
+                // Release the read guard before the unload, which needs the write lock.
+                let current_model = self.current_model.read().await.clone();
+                if let Some(current_model) = current_model {
                     if current_model == model_name {
                         log::info!("Model {} is already loaded, skipping reload", model_name);
                         return Ok(());
                     }
 
-                    // FIX 5: Unload current model before loading new one
                     log::info!("Unloading current model '{}' before loading '{}'", current_model, model_name);
-                    self.unload_model().await;
+                    self.unload_model_locked().await;
                 }
 
                 log::info!("Loading model: {}", model_name);
@@ -335,7 +345,12 @@ impl WhisperEngine {
         }
     }
 
-    pub async fn unload_model(&self) -> bool  {
+    pub async fn unload_model(&self) -> bool {
+        let _lifecycle_guard = self.model_lifecycle_lock.lock().await;
+        self.unload_model_locked().await
+    }
+
+    async fn unload_model_locked(&self) -> bool {
         let mut ctx_guard = self.current_context.write().await;
         let unloaded = ctx_guard.take().is_some();
         if unloaded {
@@ -1030,6 +1045,30 @@ mod tests {
             .iter()
             .find(|model| model.name == "tiny")
             .expect("tiny should be present in the Whisper model catalog")
+    }
+
+    #[tokio::test]
+    async fn loading_a_model_while_another_one_is_loaded_does_not_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = WhisperEngine::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap();
+        // A sparse file that passes discovery but is not a loadable model.
+        let path = dir.path().join("ggml-tiny.bin");
+        std::fs::write(&path, b"ggml\0\0\0\0").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(68 * 1024 * 1024)
+            .unwrap();
+        engine.discover_models().await.unwrap();
+        *engine.current_model.write().await = Some("base".to_string());
+
+        // The file has no weights, so the load must fail after the unload.
+        timeout(Duration::from_secs(30), engine.load_model("tiny"))
+            .await
+            .expect("the unload must not wait for a lock that load_model holds")
+            .unwrap_err();
+        assert_eq!(engine.get_current_model().await, None);
     }
 
     #[tokio::test]
