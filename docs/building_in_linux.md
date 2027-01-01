@@ -46,7 +46,11 @@ sudo pacman -S base-devel cmake git
 
 ## 🧠 Understanding Auto-Detection
 
-The build scripts (`dev-gpu.sh` and `build-gpu.sh`) orchestrate the entire build process. They first call `scripts/auto-detect-gpu.js` to identify your hardware, then build the `llama-helper` sidecar with the appropriate features, and finally launch the Tauri application.
+`dev-gpu.sh` and `build-gpu.sh` work from any directory. They change to `frontend/` and run `pnpm run tauri:dev` or `pnpm run tauri:build`. That command does the following:
+
+1. **Choose the GPU feature:** Use `TAURI_GPU_FEATURE` if it is set. Otherwise run `scripts/auto-detect-gpu.js`.
+2. **Start Tauri:** Run `tauri dev` or `tauri build` with the matching `--features` flag.
+3. **Build the sidecars:** Before the app itself, Tauri builds `llama-helper` (with CUDA, Vulkan or the CPU) and the other native helpers and copies them to `src-tauri/binaries`.
 
 ### Detection Priority
 
@@ -201,8 +205,8 @@ TAURI_GPU_FEATURE=hipblas ./dev-gpu.sh
 TAURI_GPU_FEATURE=hipblas ./build-gpu.sh
 
 # Force CPU-only (for testing)
-TAURI_GPU_FEATURE="" ./dev-gpu.sh
-TAURI_GPU_FEATURE="" ./build-gpu.sh
+TAURI_GPU_FEATURE=none ./dev-gpu.sh
+TAURI_GPU_FEATURE=none ./build-gpu.sh
 
 # Force OpenBLAS (CPU-optimized)
 TAURI_GPU_FEATURE=openblas ./dev-gpu.sh
@@ -312,17 +316,6 @@ require restarting system-audio capture.
 | Vulkan   | `--features vulkan`   | `vulkaninfo` + `VULKAN_SDK` + `BLAS_INCLUDE_DIRS` | GPU           | 3-6x          |
 | OpenBLAS | `--features openblas` | `BLAS_INCLUDE_DIRS`                               | CPU-optimized | 1.5-2x        |
 | CPU      | (none)                | (none)                                            | CPU-only      | 1x (baseline) |
-
-### Build Scripts Internals
-
-Both `dev-gpu.sh` and `build-gpu.sh` work the same way:
-
-1. **Detect location:** Find `package.json` (works from project root or `frontend/`)
-2. **Choose package manager:** Prefer `pnpm`, fallback to `npm`
-3. **Call npm script:** Run `tauri:dev` or `tauri:build`
-4. **Auto-detect GPU:** The npm script calls `scripts/tauri-auto.js`
-5. **Feature selection:** `scripts/auto-detect-gpu.js` checks hardware
-6. **Build with features:** Tauri builds with detected `--features` flag
 
 ### Environment Variables Reference
 
