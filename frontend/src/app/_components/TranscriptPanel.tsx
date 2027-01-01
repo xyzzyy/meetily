@@ -28,7 +28,7 @@ export function TranscriptPanel({
 }: TranscriptPanelProps) {
   // Contexts
   const { transcripts, transcriptContainerRef, copyTranscript } = useTranscripts();
-  const { transcriptModelConfig } = useConfig();
+  const { transcriptModelConfig, showConfidenceIndicator } = useConfig();
   const { isRecording, isPaused } = useRecordingState();
   const { checkPermissions, isChecking, hasSystemAudio, hasMicrophone } = permissions;
   const isLinux = useIsLinux();
@@ -101,7 +101,7 @@ export function TranscriptPanel({
               isProcessing={isProcessingStop}
               isStopping={isStopping}
               enableStreaming={isRecording}
-              showConfidence={true}
+              showConfidence={showConfidenceIndicator}
             />
           </div>
         </div>
