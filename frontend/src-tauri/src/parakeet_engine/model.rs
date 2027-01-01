@@ -17,8 +17,8 @@ const WINDOW_SIZE: f32 = 0.01;
 const MAX_TOKENS_PER_STEP: usize = 3;
 const TDT_DURATIONS: [usize; 5] = [0, 1, 2, 3, 4];
 
-static DECODE_SPACE_RE: Lazy<Result<Regex, regex::Error>> =
-    Lazy::new(|| Regex::new(r"\A\s|\s\B|(\s)\b"));
+static DECODE_SPACE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\A\s|\s\B|(\s)\b").expect("the pattern is valid"));
 
 #[derive(Debug, Clone)]
 pub struct TimestampedResult {
@@ -52,12 +52,6 @@ pub struct ParakeetModel {
     vocab: Vec<String>,
     blank_idx: i32,
     vocab_size: usize,
-}
-
-impl Drop for ParakeetModel {
-    fn drop(&mut self) {
-        log::debug!("Dropping ParakeetModel with {} vocab tokens", self.vocab.len());
-    }
 }
 
 impl ParakeetModel {
@@ -122,15 +116,6 @@ impl ParakeetModel {
             .with_parallel_execution(false)?;
 
         let session = builder.commit_from_file(model_dir.as_ref().join(&model_filename))?;
-
-        for input in &session.inputs {
-            log::info!(
-                "Parakeet Model '{}' input: name={}, type={:?}",
-                model_filename,
-                input.name,
-                input.input_type
-            );
-        }
 
         Ok(session)
     }
@@ -387,18 +372,15 @@ impl ParakeetModel {
             })
             .collect();
 
-        let text = match &*DECODE_SPACE_RE {
-            Ok(regex) => regex
-                .replace_all(&tokens.join(""), |caps: &regex::Captures| {
-                    if caps.get(1).is_some() {
-                        " "
-                    } else {
-                        ""
-                    }
-                })
-                .to_string(),
-            Err(_) => tokens.join(""), // Fallback if regex failed to compile
-        };
+        let text = DECODE_SPACE_RE
+            .replace_all(&tokens.join(""), |caps: &regex::Captures| {
+                if caps.get(1).is_some() {
+                    " "
+                } else {
+                    ""
+                }
+            })
+            .to_string();
 
         let float_timestamps: Vec<f32> = timestamps
             .iter()

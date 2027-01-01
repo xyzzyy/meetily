@@ -4,8 +4,7 @@ use std::path::{PathBuf};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{watch, Mutex, RwLock};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::{Mutex, RwLock};
 use whisper_rs::{WhisperContext, WhisperContextParameters, FullParams, SamplingStrategy};
 use serde::{Serialize, Deserialize};
 use anyhow::{Result, anyhow};
@@ -13,6 +12,10 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use crate::config::WHISPER_MODEL_CATALOG;
 use super::acceleration::{whisper_context_acceleration_for, WhisperCompiledBackend};
+use super::download::{
+    ActiveDownload, ActiveDownloads, CancelDownloadOutcome, DownloadCancelled,
+    CANCEL_DOWNLOAD_CLEANUP_TIMEOUT,
+};
 
 #[cfg(test)]
 #[derive(Default, Deserialize)]
@@ -45,11 +48,6 @@ pub struct ModelInfo {
     pub description: String,
 }
 
-struct ActiveDownload {
-    cancellation: CancellationToken,
-    completion: watch::Sender<bool>,
-}
-
 #[cfg(test)]
 struct DownloadStateTestHook {
     cancellation_first_lock_acquired: tokio::sync::Notify,
@@ -58,22 +56,6 @@ struct DownloadStateTestHook {
     continue_discovery: tokio::sync::Notify,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("Download cancelled by user")]
-pub(crate) struct DownloadCancelled;
-
-pub(crate) fn is_download_cancelled(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<DownloadCancelled>().is_some()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CancelDownloadOutcome {
-    Cancelled,
-    Pending,
-}
-
-const CANCEL_DOWNLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Keeps a pause-heavy chunk from stalling the single live transcription worker.
 const MAX_LIVE_RETRY_SLICES: usize = 4;
 
@@ -90,7 +72,7 @@ pub struct WhisperEngine {
     current_model: Arc<RwLock<Option<String>>>,
     available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
     // A model remains active until its owning worker has completed cleanup.
-    active_downloads: Arc<Mutex<HashMap<String, Arc<ActiveDownload>>>>,
+    active_downloads: Arc<Mutex<ActiveDownloads>>,
     #[cfg(test)]
     download_state_test_hook: std::sync::Mutex<Option<Arc<DownloadStateTestHook>>>,
 }
@@ -686,19 +668,7 @@ impl WhisperEngine {
     }
     
     async fn reserve_active_download(&self, model_name: &str) -> Result<Arc<ActiveDownload>> {
-        let mut active_downloads = self.active_downloads.lock().await;
-        if active_downloads.contains_key(model_name) {
-            return Err(anyhow!("Download already in progress for model: {}", model_name));
-        }
-
-        let (completion, _) = watch::channel(false);
-        let active_download = Arc::new(ActiveDownload {
-            cancellation: CancellationToken::new(),
-            completion,
-        });
-
-        active_downloads.insert(model_name.to_string(), Arc::clone(&active_download));
-        Ok(active_download)
+        ActiveDownload::reserve(&mut *self.active_downloads.lock().await, model_name)
     }
 
     async fn finish_download(
@@ -717,7 +687,7 @@ impl WhisperEngine {
         };
         if !active_owner_matches {
             log::warn!("Download owner for {} was no longer active during finalization", model_name);
-            active_download.completion.send_replace(true);
+            active_download.complete();
             return result;
         }
 
@@ -822,7 +792,7 @@ impl WhisperEngine {
             }
         }
 
-        active_download.completion.send_replace(true);
+        active_download.complete();
         result
     }
 
@@ -994,32 +964,19 @@ impl WhisperEngine {
     ) -> Result<CancelDownloadOutcome> {
         log::info!("Cancelling download for model: {}", model_name);
 
-        let Some(active_download) = self.active_downloads.lock().await.get(model_name).cloned() else {
-            return Ok(CancelDownloadOutcome::Cancelled);
-        };
-
-        active_download.cancellation.cancel();
-
-        let mut completion = active_download.completion.subscribe();
-        if !*completion.borrow() {
-            match tokio::time::timeout(cleanup_timeout, completion.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    return Err(anyhow!("Download worker ended before completing cancellation cleanup"));
-                }
-                Err(_) => {
-                    return Ok(CancelDownloadOutcome::Pending);
-                }
-            }
+        let active_download =
+            ActiveDownload::cancel(&*self.active_downloads.lock().await, model_name);
+        match active_download {
+            Some(download) => download.wait_for_cleanup(cleanup_timeout).await,
+            None => Ok(CancelDownloadOutcome::Cancelled),
         }
-
-        Ok(CancelDownloadOutcome::Cancelled)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::whisper_engine::download::is_download_cancelled;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
