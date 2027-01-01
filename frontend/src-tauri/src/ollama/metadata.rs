@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use reqwest::Client;
 use regex::Regex;
 use once_cell::sync::Lazy;
+use crate::http_error::request_error;
 
 /// Model metadata containing context size and other details
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,18 +77,16 @@ impl ModelMetadataCache {
             if let Some(entry) = cache.get(&cache_key) {
                 // Check if entry is still valid (within TTL)
                 if entry.fetched_at.elapsed() < self.ttl {
-                    tracing::debug!(
-                        "Cache hit for model {}: context_size={}",
-                        model_name,
-                        entry.metadata.context_size
-                    );
+                    log::debug!("Cache hit for model {}: context_size={}",
+                    model_name,
+                    entry.metadata.context_size);
                     return Ok(entry.metadata.clone());
                 }
             }
         }
 
         // Cache miss or expired - fetch from API
-        tracing::info!("Fetching metadata for model: {}", model_name);
+        log::info!("Fetching metadata for model: {}", model_name);
         let metadata = fetch_model_info(model_name, endpoint).await?;
 
         // Store in cache
@@ -110,7 +109,7 @@ impl ModelMetadataCache {
     pub async fn clear(&self) {
         let mut cache = self.cache.write().await;
         cache.clear();
-        tracing::info!("Model metadata cache cleared");
+        log::info!("Model metadata cache cleared");
     }
 }
 
@@ -160,9 +159,9 @@ async fn fetch_model_info(
             if e.is_timeout() {
                 format!("Request timed out while fetching metadata for {}", model_name)
             } else if e.is_connect() {
-                format!("Cannot connect to {}. Ollama server may not be running.", base_url)
+                request_error(&e).to_string()
             } else {
-                format!("Network error: {}", e)
+                format!("Network error: {}", request_error(&e))
             }
         })?;
 
@@ -174,7 +173,7 @@ async fn fetch_model_info(
     let show_response: OllamaShowResponse = response
         .json()
         .await
-        .map_err(|e| format!("Failed to parse API response: {}", e))?;
+        .map_err(|e| format!("Failed to parse API response: {}", request_error(&e)))?;
 
     // Try to get context size from model_info (verbose mode) first
     let mut context_size = extract_context_from_model_info(&show_response.model_info, &show_response.details.family);
@@ -197,11 +196,9 @@ async fn fetch_model_info(
             .iter()
             .find(|(fam, _)| family.to_lowercase().contains(fam))
         {
-            tracing::info!(
-                "No num_ctx in modelfile for {}, using family-based default: {} tokens",
-                model_name,
-                size
-            );
+            log::info!("No num_ctx in modelfile for {}, using family-based default: {} tokens",
+            model_name,
+            size);
             context_size = *size;
         }
     }
@@ -238,7 +235,7 @@ fn extract_context_from_model_info(
     for key in possible_keys {
         if let Some(value) = model_info.get(&key) {
             if let Some(ctx) = value.as_u64() {
-                tracing::info!("Found context size in model_info[{}]: {} tokens", key, ctx);
+                log::info!("Found context size in model_info[{}]: {} tokens", key, ctx);
                 return ctx as usize;
             }
         }
@@ -264,10 +261,8 @@ fn parse_num_ctx_from_modelfile(modelfile: &str) -> usize {
         .and_then(|caps| caps.get(1))
         .and_then(|m| m.as_str().parse::<usize>().ok())
         .unwrap_or_else(|| {
-            tracing::debug!(
-                "num_ctx not found in modelfile, using default {}",
-                ULTIMATE_FALLBACK
-            );
+            log::debug!("num_ctx not found in modelfile, using default {}",
+            ULTIMATE_FALLBACK);
             ULTIMATE_FALLBACK
         })
 }
@@ -297,11 +292,9 @@ fn get_fallback_metadata(model_name: &str) -> ModelMetadata {
         .unwrap_or("unknown")
         .to_string();
 
-    tracing::warn!(
-        "Using fallback metadata for {}: context_size={}",
-        model_name,
-        context_size
-    );
+    log::warn!("Using fallback metadata for {}: context_size={}",
+    model_name,
+    context_size);
 
     ModelMetadata {
         name: model_name.to_string(),
@@ -314,6 +307,26 @@ fn get_fallback_metadata(model_name: &str) -> ModelMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn metadata_errors_do_not_expose_endpoint_or_response_credentials() {
+        use crate::http_error::test_support::{assert_private, closed_endpoint, respond_once};
+        let error = fetch_model_info("model", Some(&closed_endpoint()))
+            .await
+            .unwrap_err();
+        assert_private(&error);
+        let (endpoint, server) = respond_once(
+            "200 OK",
+            r#"{"modelfile":"", "details":"review-header-secret"}"#,
+        )
+        .await;
+        let error = fetch_model_info("model", Some(&endpoint))
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(error.contains("decoded"));
+        assert_private(&error);
+    }
 
     #[test]
     fn test_parse_num_ctx_standard() {

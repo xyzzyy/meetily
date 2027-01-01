@@ -110,6 +110,16 @@ const PARAKEET_V3_ARTIFACTS: &[ArtifactSpec] = &[
     ArtifactSpec { filename: "vocab.txt", exact_bytes: 93_939 },
 ];
 
+// Full-precision weights. ONNX Runtime loads the encoder's external weight
+// file from the same directory.
+const PARAKEET_V3_FP32_ARTIFACTS: &[ArtifactSpec] = &[
+    ArtifactSpec { filename: "encoder-model.onnx", exact_bytes: 41_770_866 },
+    ArtifactSpec { filename: "encoder-model.onnx.data", exact_bytes: 2_435_420_160 },
+    ArtifactSpec { filename: "decoder_joint-model.onnx", exact_bytes: 72_520_893 },
+    ArtifactSpec { filename: "nemo128.onnx", exact_bytes: 139_764 },
+    ArtifactSpec { filename: "vocab.txt", exact_bytes: 93_939 },
+];
+
 const PARAKEET_V2_ARTIFACTS: &[ArtifactSpec] = &[
     ArtifactSpec { filename: "encoder-model.int8.onnx", exact_bytes: 652_184_014 },
     ArtifactSpec { filename: "decoder_joint-model.int8.onnx", exact_bytes: 8_998_286 },
@@ -124,8 +134,17 @@ const PARAKEET_MODEL_SPECS: &[ModelSpec] = &[
         quantization: QuantizationType::Int8,
         speed: "Ultra Fast (v3)",
         description: "Real time on M4 Max, latest version with int8 quantization",
-        source_base_url: "https://meetily.towardsgeneralintelligence.com/models/parakeet-tdt-0.6b-v3-onnx",
+        source_base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce",
         artifacts: PARAKEET_V3_ARTIFACTS,
+    },
+    ModelSpec {
+        name: "parakeet-tdt-0.6b-v3-fp32",
+        size_mb: 2550,
+        quantization: QuantizationType::FP32,
+        speed: "Fast (v3)",
+        description: "Full precision; steadier and more accurate than int8 on recorded calls, about 4x the download",
+        source_base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce",
+        artifacts: PARAKEET_V3_FP32_ARTIFACTS,
     },
     ModelSpec {
         name: "parakeet-tdt-0.6b-v2-int8",
@@ -263,7 +282,7 @@ impl From<std::io::Error> for ParakeetEngineError {
 pub struct ParakeetEngine {
     models_dir: PathBuf,
     shared_models_dir: Option<PathBuf>,
-    current_model: Arc<RwLock<Option<ParakeetModel>>>,
+    current_model: Arc<RwLock<Option<std::sync::Mutex<ParakeetModel>>>>,
     current_model_name: Arc<RwLock<Option<String>>>,
     model_lifecycle_lock: Mutex<()>,
     pub(crate) available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
@@ -298,7 +317,7 @@ impl ParakeetEngine {
             }
         };
 
-        log::info!("ParakeetEngine using models directory: {}", models_dir.display());
+        log::debug!("ParakeetEngine using models directory: {}", models_dir.display());
 
         // Create directory if it doesn't exist
         if !models_dir.exists() {
@@ -505,7 +524,7 @@ impl ParakeetEngine {
                     anyhow!("Failed to load Parakeet model {}: {}", model_name, error)
                 })?;
 
-                *self.current_model.write().await = Some(model);
+                *self.current_model.write().await = Some(std::sync::Mutex::new(model));
                 *self.current_model_name.write().await = Some(model_name.to_string());
 
                 log::info!(
@@ -569,26 +588,26 @@ impl ParakeetEngine {
         &self,
         audio_data: Vec<f32>,
     ) -> Result<super::model::TimestampedResult> {
-        let mut model_guard = self.current_model.write().await;
-        let model = model_guard
-            .as_mut()
-            .ok_or_else(|| anyhow!("No Parakeet model loaded. Please load a model first."))?;
+        // The owned guard moves into the blocking task, so unload_model still
+        // waits for an active transcription before it frees the model.
+        let loaded = self.current_model.clone().read_owned().await;
+        if loaded.is_none() {
+            return Err(anyhow!("No Parakeet model loaded. Please load a model first."));
+        }
 
-        let duration_seconds = audio_data.len() as f64 / 16000.0; // Assuming 16kHz
-        log::debug!(
-            "Parakeet transcribing {} samples ({:.1}s duration)",
-            audio_data.len(),
-            duration_seconds
-        );
-
-        // Transcribe using Parakeet model
-        let result = model
-            .transcribe_samples(audio_data)
-            .map_err(|e| anyhow!("Parakeet transcription failed: {}", e))?;
-
-        log::debug!("Parakeet transcription result: '{}'", result.text);
-
-        Ok(result)
+        tokio::task::spawn_blocking(move || {
+            // Decoder state is local to each request, so a panic in an earlier
+            // request must not make the model unusable.
+            loaded
+                .as_ref()
+                .ok_or_else(|| anyhow!("No Parakeet model loaded. Please load a model first."))?
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .transcribe_samples(audio_data)
+                .map_err(|e| anyhow!("Parakeet transcription failed: {}", e))
+        })
+        .await
+        .map_err(|e| anyhow!("Parakeet transcription task failed: {}", e))?
     }
 
     /// Get the models directory path
@@ -890,13 +909,9 @@ impl ParakeetEngine {
             .await
             .map_err(|error| anyhow!("Failed to create model directory: {}", error))?;
 
-        let client = reqwest::Client::builder()
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(1)
-            .timeout(Duration::from_secs(3600))
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|error| anyhow!("Failed to create HTTP client: {}", error))?;
+        // The shared download client has no total timeout; the 30-second
+        // stall timeout below stops a download that receives no data.
+        let client = crate::http::download_client();
         let total_bytes: u64 = artifacts.iter().map(|artifact| artifact.exact_bytes).sum();
         let download_started = Instant::now();
         let mut confirmed_bytes = 0u64;
@@ -941,7 +956,7 @@ impl ParakeetEngine {
             let range_start = (local_bytes > 0 && local_bytes < artifact.exact_bytes)
                 .then_some(local_bytes);
             let response = self
-                .send_download_request(&client, &file_url, range_start, active_download)
+                .send_download_request(client, &file_url, range_start, active_download)
                 .await?;
 
             let (response, mut artifact_bytes, append) = match range_start {
@@ -968,7 +983,7 @@ impl ParakeetEngine {
                     reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
                         Self::validate_unsatisfied_response(&response, artifact.exact_bytes)?;
                         let retry = self
-                            .send_download_request(&client, &file_url, None, active_download)
+                            .send_download_request(client, &file_url, None, active_download)
                             .await?;
                         Self::validate_full_response(&retry, artifact.exact_bytes)?;
                         (retry, 0, false)
@@ -1282,6 +1297,26 @@ mod tests {
         artifacts: SMALL_ARTIFACTS,
     }];
 
+    #[test]
+    fn full_precision_v3_is_offered_from_a_pinned_revision() {
+        let spec = find_model_spec("parakeet-tdt-0.6b-v3-fp32").expect("fp32 model is offered");
+        assert_eq!(spec.quantization, QuantizationType::FP32);
+        let files: Vec<_> = spec.artifacts.iter().map(|artifact| artifact.filename).collect();
+        // ParakeetModel loads these names when the model is not quantized.
+        for name in [
+            "encoder-model.onnx",
+            "encoder-model.onnx.data",
+            "decoder_joint-model.onnx",
+            "nemo128.onnx",
+            "vocab.txt",
+        ] {
+            assert!(files.contains(&name), "{name} must be downloaded");
+        }
+        let revision = spec.source_base_url.rsplit('/').next().unwrap();
+        assert!(revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(spec.size_mb as u64, spec.exact_bytes().div_ceil(1_000_000));
+    }
+
     #[tokio::test]
     async fn shared_model_discovery_prefers_owned_and_protects_shared_deletion() {
         let dir = tempdir().unwrap();
@@ -1375,6 +1410,13 @@ mod tests {
             for expected in expected_responses {
                 let (mut socket, _) = listener.accept().await.expect("accept test request");
                 let request = read_request(&mut socket).await;
+                assert!(
+                    request.to_ascii_lowercase().contains(&format!(
+                        "user-agent: meetily/{}",
+                        env!("CARGO_PKG_VERSION")
+                    )),
+                    "download request is missing the Meetily user agent: {request}"
+                );
                 assert!(
                     request.starts_with(&format!("GET /{} HTTP/", expected.filename)),
                     "unexpected request path: {request}"

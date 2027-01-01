@@ -2,6 +2,9 @@ import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'b
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import type { MeetingMetadata, PaginatedTranscriptsResponse } from '../../src/types';
 
+const originalEvent = { ...await import('@tauri-apps/api/event') };
+let onProgress: (event: { payload: { meetingId: string; status: string } }) => void;
+mock.module('@tauri-apps/api/event', () => ({ ...originalEvent, listen: async (_name: string, callback: typeof onProgress) => { onProgress = callback; return () => {}; } }));
 const originalCore = { ...await import('@tauri-apps/api/core') };
 type Request = {
   command: string;
@@ -15,16 +18,22 @@ const invoke = mock((command: string, args: Record<string, unknown>) => new Prom
 }));
 mock.module('@tauri-apps/api/core', () => ({ ...originalCore, invoke }));
 const { usePaginatedTranscripts } = await import('../../src/hooks/usePaginatedTranscripts');
-afterAll(() => mock.module('@tauri-apps/api/core', () => originalCore));
+afterAll(() => {
+  mock.module('@tauri-apps/api/core', () => originalCore);
+  mock.module('@tauri-apps/api/event', () => originalEvent);
+});
 
 let state: ReturnType<typeof usePaginatedTranscripts>;
+const renders: { meetingId: string | null; error: string | null }[] = [];
 let renderer: ReactTestRenderer | undefined;
 function View({ meetingId }: { meetingId: string | null }) {
   state = usePaginatedTranscripts({ meetingId });
+  renders.push({ meetingId, error: state.error });
   return <output>{state.metadata?.id}:{state.transcripts.map(t => t.text).join(',')}</output>;
 }
 beforeEach(() => {
   requests.length = 0;
+  renders.length = 0;
   invoke.mockClear();
   mock.module('@tauri-apps/api/core', () => ({ ...originalCore, invoke }));
 });
@@ -58,15 +67,120 @@ async function load(meetingId: string, hasMore = false) {
 }
 
 describe('paginated transcript request ownership', () => {
-  test('ignores late A metadata after B finishes and does not start A transcripts', async () => {
+  test('the first render of a different meeting cannot expose the previous refresh error', async () => {
+    await load('A');
+    await act(async () => { void state.refetch(); });
+    await resolve(request('metadata', 'A', 1), metadata('A'));
+    await act(async () => { request('transcripts', 'A', 1).reject(new Error('Refresh failed')); });
+    expect(state.error).toBe('Failed to load transcripts');
+    await show('B');
+    expect(renders.find(render => render.meetingId === 'B')?.error).toBeNull();
+  });
+
+  test('refresh keeps the loaded range visible and requests that whole range', async () => {
+    await load('A', true);
+    await act(async () => { void state.loadMore(); });
+    const rows = Array.from({ length: 200 }, (_, i) => ({
+      id: `row-${i}`, text: `row ${i}`, timestamp: '00:00', audio_start_time: i,
+    }));
+    await resolve(request('transcripts', 'A', 1), { transcripts: rows, total_count: 300, has_more: true });
+    await act(async () => { void state.refetch(); });
+    expect(state.loadedCount).toBe(201);
+    expect(state.isLoading).toBe(false);
+    await resolve(request('metadata', 'A', 1), metadata('A'));
+    const refresh = request('transcripts', 'A', 2);
+    expect(refresh.args).toMatchObject({ offset: 0, limit: 201 });
+    const updated = [page('A').transcripts[0], ...rows].map(row => ({ ...row, speaker_label: 'Alice' }));
+    await resolve(refresh, { transcripts: updated, total_count: 300, has_more: true });
+    expect(state.loadedCount).toBe(201);
+    expect(state.transcripts.every(row => row.speaker_label === 'Alice')).toBe(true);
+    expect(state.hasMore).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 110));
+    await act(async () => { void state.loadMore(); });
+    expect(request('transcripts', 'A', 3).args).toMatchObject({ offset: 201, limit: 100 });
+  });
+
+  test('a failed refresh keeps existing rows available', async () => {
+    await load('A');
+    await act(async () => { void state.refetch(); });
+    await resolve(request('metadata', 'A', 1), metadata('A'));
+    await act(async () => { request('transcripts', 'A', 1).reject(new Error('temporary failure')); });
+    expect(state.transcripts.map(row => row.text)).toEqual(['A']);
+    expect(state.isLoading).toBe(false);
+    expect(state.error).toBe('Failed to load transcripts');
+
+    // Retrying a failed refresh reloads from offset 0.
+    await act(async () => { void state.retry(); });
+    expect(request('transcripts', 'A', 2).args).toMatchObject({ offset: 0, limit: 100 });
+    await resolve(request('metadata', 'A', 2), metadata('A'));
+    await resolve(request('transcripts', 'A', 2), page('A refreshed'));
+    expect(state.error).toBeNull();
+    expect(state.transcripts.map(row => row.text)).toEqual(['A refreshed']);
+  });
+
+  test('retry after a failed loadMore requests the failed page offset and appends rows', async () => {
+    await show('A');
+    await resolve(request('metadata', 'A'), metadata('A'));
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      id: `row-${i}`, text: `row ${i}`, timestamp: '00:00', audio_start_time: i,
+    }));
+    await resolve(request('transcripts', 'A', 0), { transcripts: page1, total_count: 200, has_more: true });
+    expect(state.loadedCount).toBe(100);
+
+    // Second page (offset 100) fails.
+    await act(async () => { void state.loadMore(); });
+    const failedPage2 = request('transcripts', 'A', 1);
+    expect(failedPage2.args).toMatchObject({ offset: 100, limit: 100 });
+    await act(async () => { failedPage2.reject(new Error('page 2 failed')); });
+    expect(state.error).toBe('Failed to load transcripts');
+    expect(state.loadedCount).toBe(100);
+
+    // First retry still fails: offset 100 must remain queued for another retry.
+    await act(async () => { void state.retry(); });
+    const secondTry = request('transcripts', 'A', 2);
+    expect(secondTry.args).toMatchObject({ offset: 100, limit: 100 });
+    await act(async () => { secondTry.reject(new Error('still failing')); });
+    expect(state.error).toBe('Failed to load transcripts');
+    expect(state.loadedCount).toBe(100);
+
+    // Next retry succeeds at offset 100 and appends rows 101-200.
+    await act(async () => { void state.retry(); });
+    const thirdTry = request('transcripts', 'A', 3);
+    expect(thirdTry.args).toMatchObject({ offset: 100, limit: 100 });
+    const page2 = Array.from({ length: 100 }, (_, i) => ({
+      id: `row-${100 + i}`, text: `row ${100 + i}`, timestamp: '00:01', audio_start_time: 100 + i,
+    }));
+    await resolve(thirdTry, { transcripts: page2, total_count: 200, has_more: false });
+    expect(state.error).toBeNull();
+    expect(state.loadedCount).toBe(200);
+    expect(state.hasMore).toBe(false);
+    expect(state.transcripts[199].text).toBe('row 199');
+  });
+
+  test('a transcript response succeeding after a metadata failure preserves the metadata error', async () => {
+    await show('A');
+    const metadataReq = request('metadata', 'A');
+    const transcriptReq = request('transcripts', 'A');
+    await act(async () => { metadataReq.reject(new Error('metadata unavailable')); });
+    expect(state.error).toBe('Failed to load meeting details');
+
+    await resolve(transcriptReq, page('A'));
+    expect(state.error).toBe('Failed to load meeting details');
+    expect(state.metadata).toBeNull();
+    expect(state.isLoading).toBe(false);
+  });
+
+  test('starts both reads together and ignores late A results after B finishes', async () => {
     await show('A');
     const stale = request('metadata', 'A');
+    const stalePage = request('transcripts', 'A');
     await load('B');
+    await resolve(stalePage, page('A'));
     await resolve(stale, metadata('A'));
     expect(state.metadata?.id).toBe('B');
     expect(state.transcripts[0].text).toBe('B');
     expect(state.isLoading).toBe(false);
-    expect(requests.filter(r => r.command === 'api_get_meeting_transcripts' && r.args.meetingId === 'A')).toHaveLength(0);
+    expect(requests.filter(r => r.command === 'api_get_meeting_transcripts' && r.args.meetingId === 'A')).toHaveLength(1);
   });
 
   test('late A transcripts cannot replace B or finish its loading state', async () => {
@@ -89,12 +203,13 @@ describe('paginated transcript request ownership', () => {
     await show('B');
     await show('A');
     await resolve(request('metadata', 'A', 1), { ...metadata('A'), title: 'Current A' });
-    await resolve(request('transcripts', 'A'), page('Current A'));
+    await resolve(request('transcripts', 'A', 1), page('Current A'));
     await resolve(stale, { ...metadata('A'), title: 'Old A' });
+    await resolve(request('transcripts', 'A'), page('Old A'));
     expect(state.metadata?.title).toBe('Current A');
     expect(state.transcripts[0].text).toBe('Current A');
     expect(state.isLoading).toBe(false);
-    expect(requests.filter(r => r.command === 'api_get_meeting_transcripts' && r.args.meetingId === 'A')).toHaveLength(1);
+    expect(requests.filter(r => r.command === 'api_get_meeting_transcripts' && r.args.meetingId === 'A')).toHaveLength(2);
   });
 
   test('a stale failure cannot add an error or clear current loading', async () => {
@@ -143,16 +258,31 @@ describe('paginated transcript request ownership', () => {
     await show(null);
     await show('A');
     await resolve(request('metadata', 'A', 1), metadata('A'));
-    await resolve(request('transcripts', 'A'), page('fresh'));
+    await resolve(request('transcripts', 'A', 1), page('fresh'));
     expect(state.transcripts[0].text).toBe('fresh');
   });
 
-  test('unmount prevents a pending metadata read from starting transcript IPC', async () => {
+  test('unmount ignores both pending reads without starting more IPC', async () => {
     await show('A');
     const stale = request('metadata', 'A');
     await act(async () => { renderer!.unmount(); });
     renderer = undefined;
     await resolve(stale, metadata('A'));
-    expect(requests).toHaveLength(1);
+    await resolve(request('transcripts', 'A'), page('stale'));
+    expect(requests).toHaveLength(2);
   });
+});
+
+test('refinement finishing before the first page returns replaces that stale page', async () => {
+  await show('A');
+  await resolve(request('metadata', 'A'), metadata('A'));
+  const stalePage = request('transcripts', 'A');
+  await act(async () => { onProgress({ payload: { meetingId: 'A', status: 'completed' } }); });
+  await resolve(request('metadata', 'A', 1), metadata('A'));
+  const labeled = page('A');
+  labeled.transcripts[0].speaker_label = 'Speaker 1';
+  await resolve(request('transcripts', 'A', 1), labeled);
+  await resolve(stalePage, page('A'));
+  expect(state.transcripts[0].speaker_label).toBe('Speaker 1');
+  expect(state.segments[0].speaker_label).toBe('Speaker 1');
 });

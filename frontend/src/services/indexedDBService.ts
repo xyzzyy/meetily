@@ -29,11 +29,22 @@ export interface StoredTranscript {
   [key: string]: any;         // Allow additional fields from TranscriptUpdate
 }
 
+function requestResult<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
 class IndexedDBService {
   private db: IDBDatabase | null = null;
   private readonly DB_NAME = 'MeetilyRecoveryDB';
   private readonly DB_VERSION = 1;
   private initPromise: Promise<void> | null = null;
+  /** Accepted rows that no committed transaction holds yet. */
+  private pendingTranscripts: StoredTranscript[] = [];
+  /** Settles when the last queued operation finishes. */
+  private queueTail: Promise<void> = Promise.resolve();
 
   /**
    * Initialize database connection
@@ -49,7 +60,7 @@ class IndexedDBService {
       return Promise.resolve();
     }
 
-    this.initPromise = new Promise((resolve, reject) => {
+    this.initPromise = new Promise<void>((resolve, reject) => {
       try {
         const request = indexedDB.open(this.DB_NAME, this.DB_VERSION);
 
@@ -87,9 +98,82 @@ class IndexedDBService {
         console.error('Exception during IndexedDB initialization:', error);
         reject(error);
       }
+    }).catch((error) => {
+      // Share an open attempt, but let a later call retry after failure.
+      this.initPromise = null;
+      throw error;
     });
 
     return this.initPromise;
+  }
+
+  // Operation queue
+
+  /**
+   * Run one storage operation at a time, in call order. Each operation starts by
+   * writing the pending rows, so it sees every row accepted before it. If that
+   * write fails, the rows stay in `pendingTranscripts` and the operation runs.
+   */
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.queueTail.then(async () => {
+      await this.writePendingTranscripts();
+      return operation();
+    });
+    this.queueTail = result.then(() => {}, () => {});
+    return result;
+  }
+
+  /** Run `body` in one transaction. Resolves after the commit, or rejects after the abort. */
+  private async transact<T>(
+    stores: string[],
+    mode: IDBTransactionMode,
+    body: (transaction: IDBTransaction) => Promise<T>
+  ): Promise<T> {
+    await this.init();
+    const transaction = this.db!.transaction(stores, mode);
+    const committed = new Promise<void>((resolve, reject) => {
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB transaction aborted'));
+    });
+    committed.catch(() => {}); // The abort can come before the await below.
+    let result: T;
+    try {
+      result = await body(transaction);
+    } catch (error) {
+      try {
+        transaction.abort();
+      } catch {
+        // A failed request already aborted it.
+      }
+      await committed.catch(() => {});
+      throw error;
+    }
+    await committed;
+    return result;
+  }
+
+  private async writePendingTranscripts(): Promise<void> {
+    const rows = [...this.pendingTranscripts];
+    if (rows.length === 0) return;
+    try {
+      await this.transact(['transcripts', 'meetings'], 'readwrite', async (transaction) => {
+        const transcripts = transaction.objectStore('transcripts');
+        await Promise.all(rows.map(async (row) => requestResult(transcripts.add(row))));
+
+        const meetings = transaction.objectStore('meetings');
+        for (const meetingId of new Set(rows.map((row) => row.meetingId))) {
+          const meeting: MeetingMetadata | undefined = await requestResult(meetings.get(meetingId));
+          if (!meeting) continue;
+          meeting.lastUpdated = Date.now();
+          meeting.transcriptCount += rows.filter((row) => row.meetingId === meetingId).length;
+          await requestResult(meetings.put(meeting));
+        }
+      });
+      const written = new Set(rows);
+      this.pendingTranscripts = this.pendingTranscripts.filter((row) => !written.has(row));
+    } catch (error) {
+      console.warn('Failed to write transcripts to IndexedDB; the next operation retries:', error);
+    }
   }
 
   // Meeting operations
@@ -99,16 +183,9 @@ class IndexedDBService {
    */
   async saveMeetingMetadata(metadata: MeetingMetadata): Promise<void> {
     try {
-      if (!this.db) await this.init();
-
-      const transaction = this.db!.transaction(['meetings'], 'readwrite');
-      const store = transaction.objectStore('meetings');
-
-      await new Promise<void>((resolve, reject) => {
-        const request = store.put(metadata);
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
-      });
+      await this.enqueue(() => this.transact(['meetings'], 'readwrite', (transaction) =>
+        requestResult(transaction.objectStore('meetings').put(metadata))
+      ));
     } catch (error) {
       console.warn('Failed to save meeting metadata to IndexedDB:', error);
       // Fail silently - don't interrupt recording
@@ -116,24 +193,13 @@ class IndexedDBService {
   }
 
   /**
-   * Get meeting metadata by ID
+   * Get meeting metadata by ID. Rejects if storage cannot be read.
    */
   async getMeetingMetadata(meetingId: string): Promise<MeetingMetadata | null> {
-    try {
-      if (!this.db) await this.init();
-
-      const transaction = this.db!.transaction(['meetings'], 'readonly');
-      const store = transaction.objectStore('meetings');
-
-      return new Promise((resolve, reject) => {
-        const request = store.get(meetingId);
-        request.onsuccess = () => resolve(request.result || null);
-        request.onerror = () => reject(request.error);
-      });
-    } catch (error) {
-      console.error('Failed to get meeting metadata from IndexedDB:', error);
-      return null;
-    }
+    const meeting = await this.enqueue(() => this.transact(['meetings'], 'readonly', (transaction) =>
+      requestResult(transaction.objectStore('meetings').get(meetingId))
+    ));
+    return meeting ?? null;
   }
 
   /**
@@ -141,24 +207,14 @@ class IndexedDBService {
    */
   async getAllMeetings(): Promise<MeetingMetadata[]> {
     try {
-      if (!this.db) await this.init();
-
-      const transaction = this.db!.transaction(['meetings'], 'readonly');
-      const store = transaction.objectStore('meetings');
-
-      return new Promise((resolve, reject) => {
-        const request = store.getAll();
-        request.onsuccess = () => {
-          const allMeetings = request.result as MeetingMetadata[];
-          // Filter for unsaved meetings (savedToSQLite = false)
-          const unsavedMeetings = allMeetings.filter(m => m.savedToSQLite === false);
-
-          // Sort by most recent first
-          unsavedMeetings.sort((a, b) => b.lastUpdated - a.lastUpdated);
-          resolve(unsavedMeetings);
-        };
-        request.onerror = () => reject(request.error);
-      });
+      const meetings: MeetingMetadata[] = await this.enqueue(() =>
+        this.transact(['meetings'], 'readonly', (transaction) =>
+          requestResult(transaction.objectStore('meetings').getAll())
+        )
+      );
+      return meetings
+        .filter((meeting) => meeting.savedToSQLite === false)
+        .sort((a, b) => b.lastUpdated - a.lastUpdated);
     } catch (error) {
       console.error('Failed to get meetings from IndexedDB:', error);
       return [];
@@ -166,34 +222,22 @@ class IndexedDBService {
   }
 
   /**
-   * Mark meeting as saved to SQLite
+   * Mark meeting as saved to SQLite. Rejects if the meeting stays unsaved.
    */
   async markMeetingSaved(meetingId: string): Promise<void> {
-    try {
-      if (!this.db) await this.init();
-
-      const transaction = this.db!.transaction(['meetings'], 'readwrite');
-      const store = transaction.objectStore('meetings');
-
-      return new Promise((resolve, reject) => {
-        const getRequest = store.get(meetingId);
-        getRequest.onsuccess = () => {
-          const meeting = getRequest.result;
-          if (meeting) {
-            meeting.savedToSQLite = true;
-            meeting.lastUpdated = Date.now();
-            const putRequest = store.put(meeting);
-            putRequest.onsuccess = () => resolve();
-            putRequest.onerror = () => reject(putRequest.error);
-          } else {
-            resolve();
-          }
-        };
-        getRequest.onerror = () => reject(getRequest.error);
+    await this.enqueue(async () => {
+      if (this.pendingTranscripts.some((row) => row.meetingId === meetingId)) {
+        throw new Error('Meeting still has transcripts that are not in IndexedDB');
+      }
+      await this.transact(['meetings'], 'readwrite', async (transaction) => {
+        const store = transaction.objectStore('meetings');
+        const meeting: MeetingMetadata | undefined = await requestResult(store.get(meetingId));
+        if (!meeting) return;
+        meeting.savedToSQLite = true;
+        meeting.lastUpdated = Date.now();
+        await requestResult(store.put(meeting));
       });
-    } catch (error) {
-      console.warn('Failed to mark meeting as saved:', error);
-    }
+    });
   }
 
   /**
@@ -201,21 +245,7 @@ class IndexedDBService {
    */
   async deleteMeeting(meetingId: string): Promise<void> {
     try {
-      if (!this.db) await this.init();
-
-      const transaction = this.db!.transaction(['meetings', 'transcripts'], 'readwrite');
-      const meetingsStore = transaction.objectStore('meetings');
-      const transcriptsStore = transaction.objectStore('transcripts');
-
-      // Delete transcripts
-      await this.deleteTranscriptsForMeetingInternal(transcriptsStore, meetingId);
-
-      // Delete meeting
-      await new Promise<void>((resolve, reject) => {
-        const request = meetingsStore.delete(meetingId);
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
-      });
+      await this.enqueue(() => this.deleteMeetings(async () => [meetingId]));
     } catch (error) {
       console.error('Failed to delete meeting from IndexedDB:', error);
       throw error;
@@ -225,143 +255,82 @@ class IndexedDBService {
   // Transcript operations
 
   /**
-   * Save a transcript segment
+   * Accept a transcript segment and write it. Segments that arrive while another
+   * operation runs share the next transaction.
    */
   async saveTranscript(meetingId: string, transcript: any): Promise<void> {
-    try {
-      if (!this.db) await this.init();
-
-      const storedTranscript: StoredTranscript = {
-        ...transcript,
-        meetingId,
-        storedAt: Date.now()
-      };
-
-      const transaction = this.db!.transaction(['transcripts', 'meetings'], 'readwrite');
-      const transcriptsStore = transaction.objectStore('transcripts');
-      const meetingsStore = transaction.objectStore('meetings');
-
-      // Save transcript
-      await new Promise<void>((resolve, reject) => {
-        const request = transcriptsStore.add(storedTranscript);
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
-      });
-
-      // Update meeting metadata
-      const meeting = await new Promise<MeetingMetadata | null>((resolve, reject) => {
-        const request = meetingsStore.get(meetingId);
-        request.onsuccess = () => resolve(request.result || null);
-        request.onerror = () => reject(request.error);
-      });
-
-      if (meeting) {
-        meeting.lastUpdated = Date.now();
-        meeting.transcriptCount += 1;
-        await new Promise<void>((resolve, reject) => {
-          const request = meetingsStore.put(meeting);
-          request.onsuccess = () => resolve();
-          request.onerror = () => reject(request.error);
-        });
-      }
-    } catch (error) {
-      console.warn('Failed to save transcript to IndexedDB:', error);
-      // Fail silently - don't interrupt recording
-    }
+    this.pendingTranscripts.push({ ...transcript, meetingId, storedAt: Date.now() });
+    await this.flushPendingTranscripts();
   }
 
   /**
-   * Get all transcripts for a meeting
+   * Wait until each accepted segment had a write attempt.
+   */
+  async flushPendingTranscripts(): Promise<void> {
+    // Each queued operation writes the pending rows first.
+    await this.enqueue(async () => {});
+  }
+
+  /**
+   * Get all transcripts for a meeting. Rejects if storage cannot be read, so that
+   * a caller cannot mistake a failure for a meeting without transcripts.
    */
   async getTranscripts(meetingId: string): Promise<StoredTranscript[]> {
-    try {
-      if (!this.db) await this.init();
-
-      const transaction = this.db!.transaction(['transcripts'], 'readonly');
-      const store = transaction.objectStore('transcripts');
-      const index = store.index('meetingId');
-
-      return new Promise((resolve, reject) => {
-        const request = index.getAll(meetingId);
-        request.onsuccess = () => {
-          const transcripts = request.result as StoredTranscript[];
-          // Sort by sequence ID
-          transcripts.sort((a, b) => a.sequenceId - b.sequenceId);
-          resolve(transcripts);
-        };
-        request.onerror = () => reject(request.error);
-      });
-    } catch (error) {
-      console.error('Failed to get transcripts from IndexedDB:', error);
-      return [];
-    }
-  }
-
-  /**
-   * Get transcript count for a meeting
-   */
-  async getTranscriptCount(meetingId: string): Promise<number> {
-    try {
-      if (!this.db) await this.init();
-
-      const transaction = this.db!.transaction(['transcripts'], 'readonly');
-      const store = transaction.objectStore('transcripts');
-      const index = store.index('meetingId');
-
-      return new Promise((resolve, reject) => {
-        const request = index.count(meetingId);
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-      });
-    } catch (error) {
-      console.error('Failed to get transcript count from IndexedDB:', error);
-      return 0;
-    }
+    return this.enqueue(async () => {
+      const stored: StoredTranscript[] = await this.transact(['transcripts'], 'readonly', (transaction) =>
+        requestResult(transaction.objectStore('transcripts').index('meetingId').getAll(meetingId))
+      );
+      const pending = this.pendingTranscripts.filter((row) => row.meetingId === meetingId);
+      const sequence = (row: StoredTranscript) => row.sequenceId ?? row.sequence_id ?? 0;
+      return [...stored, ...pending].sort((a, b) => sequence(a) - sequence(b));
+    });
   }
 
   // Cleanup operations
 
   /**
+   * Delete the selected meetings and their rows in one transaction. Pending rows
+   * are dropped only after the commit, so a failed delete loses nothing.
+   */
+  private async deleteMeetings(
+    select: (meetings: IDBObjectStore) => Promise<string[]>
+  ): Promise<number> {
+    const deleted = await this.transact(['meetings', 'transcripts'], 'readwrite', async (transaction) => {
+      const meetings = transaction.objectStore('meetings');
+      const transcripts = transaction.objectStore('transcripts');
+      const meetingIds = await select(meetings);
+      for (const meetingId of meetingIds) {
+        const keys = await requestResult(transcripts.index('meetingId').getAllKeys(meetingId));
+        await Promise.all(keys.map((key) => requestResult(transcripts.delete(key))));
+        await requestResult(meetings.delete(meetingId));
+      }
+      return new Set(meetingIds);
+    });
+    this.pendingTranscripts = this.pendingTranscripts.filter((row) => !deleted.has(row.meetingId));
+    return deleted.size;
+  }
+
+  /**
+   * Delete meetings older than cutoffTime using the lastUpdated index.
+   */
+  private deleteMeetingsOlderThan(cutoffTime: number, savedOnly: boolean): Promise<number> {
+    return this.enqueue(() => this.deleteMeetings(async (meetings) => {
+      const stale: MeetingMetadata[] = await requestResult(
+        meetings.index('lastUpdated').getAll(IDBKeyRange.upperBound(cutoffTime, true))
+      );
+      return stale
+        .filter((meeting) => !savedOnly || meeting.savedToSQLite === true)
+        .map((meeting) => meeting.meetingId);
+    }));
+  }
+
+  /**
    * Delete meetings older than specified days
-   * @param daysOld Number of days threshold
-   * @returns Number of meetings deleted
    */
   async deleteOldMeetings(daysOld: number): Promise<number> {
     try {
-      if (!this.db) await this.init();
-
       const cutoffTime = Date.now() - (daysOld * 24 * 60 * 60 * 1000);
-      const transaction = this.db!.transaction(['meetings', 'transcripts'], 'readwrite');
-      const meetingsStore = transaction.objectStore('meetings');
-      const transcriptsStore = transaction.objectStore('transcripts');
-
-      // Get all meetings
-      const allMeetings = await new Promise<MeetingMetadata[]>((resolve, reject) => {
-        const request = meetingsStore.getAll();
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-      });
-
-      let deletedCount = 0;
-
-      for (const meeting of allMeetings) {
-        if (meeting.lastUpdated < cutoffTime) {
-          // Delete transcripts
-          await this.deleteTranscriptsForMeetingInternal(transcriptsStore, meeting.meetingId);
-
-          // Delete meeting
-          await new Promise<void>((resolve, reject) => {
-            const request = meetingsStore.delete(meeting.meetingId);
-            request.onsuccess = () => resolve();
-            request.onerror = () => reject(request.error);
-          });
-
-          deletedCount++;
-        }
-      }
-
-      console.log(`Cleaned up ${deletedCount} old meetings`);
-      return deletedCount;
+      return await this.deleteMeetingsOlderThan(cutoffTime, false);
     } catch (error) {
       console.error('Failed to delete old meetings:', error);
       return 0;
@@ -370,78 +339,15 @@ class IndexedDBService {
 
   /**
    * Delete saved meetings older than specified hours
-   * @param hoursOld Number of hours threshold after save
-   * @returns Number of meetings deleted
    */
   async deleteSavedMeetings(hoursOld: number): Promise<number> {
     try {
-      if (!this.db) await this.init();
-
       const cutoffTime = Date.now() - (hoursOld * 60 * 60 * 1000);
-      const transaction = this.db!.transaction(['meetings', 'transcripts'], 'readwrite');
-      const meetingsStore = transaction.objectStore('meetings');
-      const transcriptsStore = transaction.objectStore('transcripts');
-
-      // Get all meetings and filter for saved ones
-      const allMeetings = await new Promise<MeetingMetadata[]>((resolve, reject) => {
-        const request = meetingsStore.getAll();
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-      });
-
-      // Filter for saved meetings (savedToSQLite = true)
-      const savedMeetings = allMeetings.filter(m => m.savedToSQLite === true);
-
-      let deletedCount = 0;
-
-      for (const meeting of savedMeetings) {
-        if (meeting.lastUpdated < cutoffTime) {
-          // Delete transcripts
-          await this.deleteTranscriptsForMeetingInternal(transcriptsStore, meeting.meetingId);
-
-          // Delete meeting
-          await new Promise<void>((resolve, reject) => {
-            const request = meetingsStore.delete(meeting.meetingId);
-            request.onsuccess = () => resolve();
-            request.onerror = () => reject(request.error);
-          });
-
-          deletedCount++;
-        }
-      }
-
-      console.log(`Cleaned up ${deletedCount} saved meetings`);
-      return deletedCount;
+      return await this.deleteMeetingsOlderThan(cutoffTime, true);
     } catch (error) {
       console.error('Failed to delete saved meetings:', error);
       return 0;
     }
-  }
-
-  /**
-   * Helper to delete all transcripts for a meeting
-   */
-  private async deleteTranscriptsForMeetingInternal(
-    transcriptsStore: IDBObjectStore,
-    meetingId: string
-  ): Promise<void> {
-    const index = transcriptsStore.index('meetingId');
-
-    return new Promise((resolve, reject) => {
-      const request = index.openCursor(IDBKeyRange.only(meetingId));
-
-      request.onsuccess = (event) => {
-        const cursor = (event.target as IDBRequest<IDBCursorWithValue>).result;
-        if (cursor) {
-          cursor.delete();
-          cursor.continue();
-        } else {
-          resolve();
-        }
-      };
-
-      request.onerror = () => reject(request.error);
-    });
   }
 }
 

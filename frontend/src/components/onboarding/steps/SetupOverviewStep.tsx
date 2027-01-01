@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { useIsMac } from '@/hooks/usePlatform';
 import { Info } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { OnboardingContainer } from '../OnboardingContainer';
@@ -12,19 +12,7 @@ import {
 
 export function SetupOverviewStep() {
   const { goNext } = useOnboarding();
-  const [isMac, setIsMac] = useState(false);
-
-  useEffect(() => {
-    const checkPlatform = async () => {
-      try {
-        const { platform } = await import('@tauri-apps/plugin-os');
-        setIsMac(platform() === 'macos');
-      } catch (e) {
-        setIsMac(navigator.userAgent.includes('Mac'));
-      }
-    };
-    checkPlatform();
-  }, []);
+  const isMac = useIsMac();
 
   const steps = [
     {
@@ -39,10 +27,6 @@ export function SetupOverviewStep() {
     },
   ];
 
-  const handleContinue = () => {
-    goNext();
-  };
-
   return (
     <OnboardingContainer
       title="Setup Overview"
@@ -54,7 +38,7 @@ export function SetupOverviewStep() {
         {/* Steps Card */}
         <div className="w-full max-w-md bg-white dark:bg-ink-900 rounded-lg border border-gray-200 dark:border-ink-800 p-4">
           <div className="space-y-4">
-            {steps.map((step, idx) => {
+            {steps.map((step) => {
               return (
                 <div
                   key={step.number}
@@ -91,7 +75,7 @@ export function SetupOverviewStep() {
         {/* CTA Section */}
         <div className="w-full max-w-xs space-y-4">
           <Button
-            onClick={handleContinue}
+            onClick={goNext}
             className="w-full h-11 bg-primary hover:bg-primary/90 text-primary-foreground"
           >
             Let's Go

@@ -1,7 +1,12 @@
 import Foundation
 import FluidAudio
 
+private enum SpeakerModel: String, Codable {
+    case wespeaker, pyannote, nemotronInt8, nemotronFp16
+}
+
 private struct Request: Codable {
+    let model: SpeakerModel?
     let action: String
     let meetingId: String?
     let modelCachePath: String
@@ -34,7 +39,9 @@ private struct Response: Codable {
 
 @main
 private enum MeetilyDiarizationSidecar {
-    static func main() async {
+    static func main() async { await run() }
+
+    private static func run() async {
         do {
             guard #available(macOS 14.4, *) else {
                 throw SidecarError.unsupportedMacOS
@@ -43,10 +50,9 @@ private enum MeetilyDiarizationSidecar {
                 Request.self,
                 from: FileHandle.standardInput.readDataToEndOfFile()
             )
-            let manager = OfflineDiarizerManager(config: try configuration(from: request.tuning))
             let cache = URL(fileURLWithPath: request.modelCachePath, isDirectory: true)
             try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
-            try await manager.prepareModels(directory: cache)
+            let analyze = try await analyzer(for: request, cache: cache)
 
             if request.action == "prepare" {
                 try emit(Response(ok: true, meetingId: request.meetingId, intervals: [], error: nil))
@@ -59,19 +65,7 @@ private enum MeetilyDiarizationSidecar {
             var intervals: [Interval] = []
             for source in request.sources ?? [] {
                 do {
-                    let result = try await manager.process(URL(fileURLWithPath: source.path))
-                    intervals.append(contentsOf: result.segments.map { segment in
-                        let rawId = source.forcedSpeakerId ?? "\(source.kind)-\(segment.speakerId)"
-                        return Interval(
-                            speakerId: rawId,
-                            source: source.kind,
-                            start: Double(segment.startTimeSeconds),
-                            end: Double(segment.endTimeSeconds),
-                            confidence: Double(segment.qualityScore),
-                            isOverlap: false,
-                            candidateSpeakerIds: []
-                        )
-                    })
+                    intervals.append(contentsOf: try await analyze(source))
                 } catch OfflineDiarizationError.noSpeechDetected {
                     continue
                 }
@@ -101,17 +95,69 @@ private enum MeetilyDiarizationSidecar {
         }
     }
 
-    private static func configuration(from tuning: Tuning?) throws -> OfflineDiarizerConfig {
+    private static func analyzer(for request: Request, cache: URL) async throws -> (AudioSource) async throws -> [Interval] {
+        let model = request.model ?? .wespeaker
+        switch model {
+        case .wespeaker, .pyannote:
+            let config = try configuration(from: request.tuning, useCommunityDefaults: model == .pyannote)
+            let manager = OfflineDiarizerManager(config: config)
+            try await manager.prepareModels(directory: cache)
+            return { source in
+                let result = try await manager.process(URL(fileURLWithPath: source.path))
+                return result.segments.map { segment in
+                    Interval(
+                        speakerId: source.forcedSpeakerId ?? "\(source.kind)-\(segment.speakerId)",
+                        source: source.kind,
+                        start: Double(segment.startTimeSeconds),
+                        end: Double(segment.endTimeSeconds),
+                        confidence: Double(segment.qualityScore),
+                        isOverlap: false,
+                        candidateSpeakerIds: []
+                    )
+                }
+            }
+        case .nemotronInt8, .nemotronFp16:
+            let preset = model == .nemotronInt8 ? "c128-split-w8a8" : "fast128"
+            guard let config = Nemotron3Config.preset(named: preset) else {
+                throw SidecarError.invalidAction(preset)
+            }
+            let models = try await Nemotron3Models.loadFromHuggingFace(config: config, cacheDirectory: cache)
+            let diarizer = Nemotron3Diarizer(config: config, models: models)
+            return { source in
+                let audio = try AudioConverter().resampleAudioFile(path: source.path)
+                guard !audio.isEmpty else { return [] }
+                // processComplete resets speaker state for each independent source.
+                let (scores, frames) = try diarizer.processComplete(audio)
+                return Nemotron3Diarizer.segments(probabilities: scores, frameCount: frames).map { segment in
+                    let start = Int((segment.startSeconds * 100).rounded())
+                    let end = min(frames, Int((segment.endSeconds * 100).rounded()))
+                    let total = (start..<end).reduce(0.0) { sum, frame in
+                        sum + Double(scores[frame * 8 + segment.speakerIndex])
+                    }
+                    return Interval(
+                        speakerId: source.forcedSpeakerId ?? "\(source.kind)-\(segment.speakerIndex)",
+                        source: source.kind,
+                        start: Double(segment.startSeconds),
+                        end: Double(segment.endSeconds),
+                        confidence: total / Double(max(1, end - start)),
+                        isOverlap: false,
+                        candidateSpeakerIds: []
+                    )
+                }
+            }
+        }
+    }
+
+    private static func configuration(from tuning: Tuning?, useCommunityDefaults: Bool) throws -> OfflineDiarizerConfig {
         var config = OfflineDiarizerConfig()
-        // FluidAudio 0.12.4 interprets this as cosine similarity, despite its
-        // distance comment. Its 0.6 default merged distinct meeting voices.
-        // Keep speaker count automatic; the benchmark compares labels, not counts.
-        config.clustering.threshold = 0.90
+        // Preserve Meetily's 0.90 cosine cut in the new Euclidean distance units.
+        if let similarity = tuning?.clusteringThreshold ?? (useCommunityDefaults ? nil : 0.90) {
+            config.clustering.threshold = sqrt(2 * (1 - similarity))
+        }
         guard let tuning else {
             try config.validate()
             return config
         }
-        if let value = tuning.clusteringThreshold { config.clustering.threshold = value }
         if let value = tuning.warmStartFa { config.clustering.warmStartFa = value }
         if let value = tuning.warmStartFb { config.clustering.warmStartFb = value }
         if let value = tuning.minSpeakers { config.clustering.minSpeakers = value }

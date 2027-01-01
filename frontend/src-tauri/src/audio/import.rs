@@ -518,9 +518,13 @@ async fn run_import<R: Runtime>(
     } else {
         None
     };
-    let funasr_provider = if batch_engine == super::common::BatchEngine::FunAsr && total_segments > 0 {
+    let segment_provider = if batch_engine == super::common::BatchEngine::FunAsr && total_segments > 0 {
         let engine = super::common::get_or_init_funasr(&app, model.as_deref(), language.as_deref()).await?;
-        Some(crate::audio::transcription::FunAsrProvider::new(engine))
+        Some(Box::new(crate::audio::transcription::FunAsrProvider::new(engine)) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
+    } else if batch_engine == super::common::BatchEngine::Nemotron && total_segments > 0 {
+        Some(Box::new(crate::nemotron::configured_provider(&app, model.as_deref()).await.map_err(anyhow::Error::msg)?) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
+    } else if batch_engine == super::common::BatchEngine::Cohere && total_segments > 0 {
+        Some(Box::new(crate::cohere::configured_provider(&app, model.as_deref()).await.map_err(anyhow::Error::msg)?) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
     } else {
         None
     };
@@ -588,12 +592,11 @@ async fn run_import<R: Runtime>(
         }
 
         // Transcribe
-        let (text, conf) = if let Some(provider) = funasr_provider.as_ref() {
-            use crate::audio::transcription::TranscriptionProvider;
+        let (text, conf) = if let Some(provider) = segment_provider.as_ref() {
             let result = provider
                 .transcribe(segment.samples.clone(), language.clone())
                 .await
-                .map_err(|e| anyhow!("FUN-ASR transcription failed on segment {}: {}", i, e))?;
+                .map_err(|e| anyhow!("{} transcription failed on segment {}: {}", provider.provider_name(), i, e))?;
             // FUN-ASR reports no confidence; use the same placeholder as Parakeet.
             (result.text, 0.9f32)
         } else if let Some(engine) = parakeet_engine.as_ref() {
@@ -1013,8 +1016,16 @@ pub async fn start_import_audio_command<R: Runtime>(
         return Err("Import already in progress".to_string());
     }
 
+    let admission = super::common::acquire_engine_lifecycle_lock().await;
+    if super::recording_commands::is_recording().await {
+        return Err("Wait for the recording to finish before importing audio.".into());
+    }
+    let batch_guard = super::common::try_batch_processing()?;
+    drop(admission);
+
     // Spawn import in background
     tauri::async_runtime::spawn(async move {
+        let _batch_guard = batch_guard;
         let result = start_import(app, source_path, title, language, model, provider).await;
 
         if let Err(e) = result {

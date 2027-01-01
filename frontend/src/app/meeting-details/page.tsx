@@ -1,28 +1,35 @@
 "use client"
 import { useSidebar } from "@/components/Sidebar/SidebarProvider";
-import { useState, useEffect, useCallback, Suspense } from "react";
-import { MeetingSummary, SummaryProcessResponse, Transcript } from "@/types";
+import { useState, useEffect, useCallback, useRef, Suspense } from "react";
+import { MeetingMetadata, MeetingSummary, SummaryProcessResponse, Transcript } from "@/types";
 import PageContent from "./page-content";
 import { useRouter, useSearchParams } from "next/navigation";
-import Analytics from "@/lib/analytics";
 import { invoke } from "@tauri-apps/api/core";
 import { LoaderIcon } from "lucide-react";
 import { useConfig } from "@/contexts/ConfigContext";
 import { usePaginatedTranscripts } from "@/hooks/usePaginatedTranscripts";
+import { waitForAutoEnhancement } from "@/lib/enhancement-preferences";
+import { toast } from "sonner";
 import { parseSummaryContent } from "@/lib/summary-content";
 
-interface MeetingDetailsResponse {
-  id: string;
-  title: string;
-  created_at: string;
-  updated_at: string;
-  transcripts: Transcript[];
-  folder_path?: string;
+type MeetingDetailsResponse = MeetingMetadata & { transcripts: Transcript[] };
+
+function LoadingMeeting() {
+  return (
+    <div className="flex items-center justify-center h-screen">
+      <LoaderIcon className="animate-spin size-6" />
+    </div>
+  );
 }
 
 function MeetingDetailsContent() {
   const searchParams = useSearchParams();
   const meetingId = searchParams.get('id');
+  const autoGenerationSessionRef = useRef({ meetingId });
+  if (autoGenerationSessionRef.current.meetingId !== meetingId) {
+    autoGenerationSessionRef.current = { meetingId };
+  }
+  useEffect(() => () => { autoGenerationSessionRef.current = { meetingId: null }; }, []);
   const source = searchParams.get('source'); // Check if navigated from recording
   const { setCurrentMeeting, refetchMeetings } = useSidebar();
   const { isAutoSummary } = useConfig(); // Get auto-summary toggle state
@@ -47,58 +54,33 @@ function MeetingDetailsContent() {
     loadedCount,
     loadMore,
     refetch,
+    retry,
     error: transcriptError,
   } = usePaginatedTranscripts({ meetingId: meetingId || '' });
 
-  // Check if gemma3:1b model is available in Ollama
-  const checkForGemmaModel = useCallback(async (): Promise<boolean> => {
-    try {
-      const models = await invoke('get_ollama_models', { endpoint: null }) as any[];
-      const hasGemma = models.some((m: any) => m.name === 'gemma3:1b');
-      console.log('🔍 Checked for gemma3:1b:', hasGemma);
-      return hasGemma;
-    } catch (error) {
-      console.error('❌ Failed to check Ollama models:', error);
-      return false;
-    }
-  }, []);
-
-  // Set up auto-generation - respects DB as source of truth
   const setupAutoGeneration = useCallback(async () => {
-    if (hasCheckedAutoGen) return; // Only check once
+    if (hasCheckedAutoGen) return;
+    setHasCheckedAutoGen(true);
+    if (source !== 'recording' || !isAutoSummary) return;
 
-    // Only auto-generate if navigated from recording
-    if (source !== 'recording') {
-      console.log('Not from recording navigation, skipping auto-generation');
-      setHasCheckedAutoGen(true);
-      return;
-    }
-
-    // Respect user's auto-summary toggle preference
-    if (!isAutoSummary) {
-      console.log('Auto-summary is disabled in settings');
-      setHasCheckedAutoGen(true);
-      return;
-    }
-
+    const session = autoGenerationSessionRef.current;
+    const isCurrent = () => autoGenerationSessionRef.current === session;
     try {
-      // Check what's currently in database
-      const currentConfig = await invoke('api_get_model_config') as any;
-
-      // If DB already has a model, use it (never override!)
-      if (currentConfig && currentConfig.model) {
-        console.log('Using existing model from DB:', currentConfig.model);
-        setShouldAutoGenerate(true);
-        setHasCheckedAutoGen(true);
-        return;
+      if (meetingId) {
+        await waitForAutoEnhancement(meetingId);
+        if (!isCurrent()) return;
+        await refetch();
+        if (!isCurrent()) return;
       }
-
-      // DB is empty - check if gemma3:1b exists as fallback
-      const hasGemma = await checkForGemmaModel();
-
-      if (hasGemma) {
-        console.log('💾 DB empty, using gemma3:1b as initial default');
-
+      const config = await invoke<{ model?: string } | null>('api_get_model_config');
+      if (!isCurrent()) return;
+      if (!config?.model) {
+        const models = await invoke<{ name: string }[]>('get_ollama_models', { endpoint: null })
+          .catch(error => {
+            console.error('Failed to check Ollama models:', error);
+            return [];
+          });
+        if (!isCurrent() || !models.some(model => model.name === 'gemma3:1b')) return;
         await invoke('api_save_model_config', {
           provider: 'ollama',
           model: 'gemma3:1b',
@@ -106,17 +88,16 @@ function MeetingDetailsContent() {
           apiKey: null,
           ollamaEndpoint: null,
         });
-
-        setShouldAutoGenerate(true);
-      } else {
-        console.log('⚠️ No model configured and gemma3:1b not found');
       }
+      if (isCurrent()) setShouldAutoGenerate(true);
     } catch (error) {
       console.error('❌ Failed to setup auto-generation:', error);
+      if (isCurrent()) toast.error('Auto summary could not start', {
+        description: 'Retry after enhancement finishes, or generate the summary in the meeting.',
+        action: { label: 'Retry', onClick: () => { if (isCurrent()) setHasCheckedAutoGen(false); } },
+      });
     }
-
-    setHasCheckedAutoGen(true);
-  }, [hasCheckedAutoGen, checkForGemmaModel, source, isAutoSummary]);
+  }, [hasCheckedAutoGen, source, isAutoSummary, meetingId, refetch]);
 
   // Sync meeting metadata from pagination hook to meeting details state
   useEffect(() => {
@@ -125,44 +106,10 @@ function MeetingDetailsContent() {
       return;
     }
 
-    if (metadata) {
-      console.log('Meeting metadata loaded:', metadata);
-
-      // Build meeting details from metadata and paginated transcripts
-      setMeetingDetails({
-        id: metadata.id,
-        title: metadata.title,
-        created_at: metadata.created_at,
-        updated_at: metadata.updated_at,
-        transcripts: transcripts, // Paginated transcripts from hook
-        folder_path: metadata.folder_path, // For retranscription feature
-      });
-
-      // Sync with sidebar context
-      setCurrentMeeting({ id: metadata.id, title: metadata.title });
-    }
+    setMeetingDetails({ ...metadata, transcripts });
+    setCurrentMeeting({ id: metadata.id, title: metadata.title });
   }, [metadata, transcripts, meetingId, isLoadingTranscripts, setCurrentMeeting]);
 
-  // Handle transcript loading errors
-  useEffect(() => {
-    if (transcriptError) {
-      console.error('Error loading transcripts:', transcriptError);
-      setError(transcriptError);
-    }
-  }, [transcriptError]);
-
-  // Extract fetchMeetingDetails for use in child components (now refetches via hook)
-  const fetchMeetingDetails = useCallback(async () => {
-    if (!meetingId || meetingId === 'intro-call') {
-      return;
-    }
-
-    // The usePaginatedTranscripts hook automatically refetches when meetingId changes
-    // This function is kept for compatibility with onMeetingUpdated callback
-    console.log('fetchMeetingDetails called - pagination hook will handle refetch');
-  }, [meetingId]);
-
-  // Reset states when meetingId changes (prevent race conditions)
   useEffect(() => {
     setMeetingDetails(null);
     setMeetingSummary(null);
@@ -172,26 +119,13 @@ function MeetingDetailsContent() {
     // Reset auto-generation state to allow new meeting to be checked
     setHasCheckedAutoGen(false);
     setShouldAutoGenerate(false);
-  }, [meetingId]);
-
-  useEffect(() => {
-    console.log('MeetingDetails useEffect triggered - meetingId:', meetingId);
 
     if (!meetingId || meetingId === 'intro-call') {
       console.warn('No valid meeting ID in URL - meetingId:', meetingId);
       setError("No meeting selected");
       setIsLoading(false);
-      Analytics.trackPageView('meeting_details');
       return;
     }
-
-    console.log('Valid meeting ID found, fetching details for:', meetingId);
-
-    setMeetingDetails(null);
-    setMeetingSummary(null);
-    setSummaryResponse(null);
-    setError(null);
-    setIsLoading(true);
 
     let cancelled = false;
     const fetchMeetingSummary = async () => {
@@ -210,48 +144,26 @@ function MeetingDetailsContent() {
       }
     };
 
-    const loadData = async () => {
-      try {
-        await fetchMeetingSummary();
-      } finally {
-        if (!cancelled) setIsLoading(false);
-      }
-    };
-
-    loadData();
+    void fetchMeetingSummary().finally(() => {
+      if (!cancelled) setIsLoading(false);
+    });
     return () => { cancelled = true; };
   }, [meetingId]);
 
   // Auto-generation check: runs when meeting is loaded with no summary
   useEffect(() => {
-    const checkAutoGen = async () => {
-      // Only auto-generate if:
-      // 1. We have meeting details
-      // 2. No summary exists
-      // 3. Meeting has transcripts
-      // 4. Haven't checked yet
-      if (
-        meetingDetails &&
-        !isLoading &&
-        summaryResponse?.status === 'idle' &&
-        meetingSummary === null &&
-        meetingDetails.transcripts &&
-        meetingDetails.transcripts.length > 0 &&
-        !hasCheckedAutoGen
-      ) {
-        console.log('No summary found, checking for auto-generation...');
-        await setupAutoGeneration();
-      }
-    };
-
-    checkAutoGen();
+    if (meetingDetails?.transcripts.length && !isLoading && summaryResponse?.status === 'idle'
+        && meetingSummary === null && !hasCheckedAutoGen) {
+      void setupAutoGeneration();
+    }
   }, [meetingDetails, meetingSummary, summaryResponse, isLoading, hasCheckedAutoGen, setupAutoGeneration]);
 
-  if (error) {
+  const initialTranscriptError = metadata?.id !== meetingId ? transcriptError : null;
+  if (error || initialTranscriptError) {
     return (
       <div className="flex items-center justify-center h-screen">
         <div className="text-center">
-          <p className="text-red-500 dark:text-red-400 mb-4">{error}</p>
+          <p className="text-red-500 dark:text-red-400 mb-4">{error || initialTranscriptError}</p>
           <button
             onClick={() => router.push('/')}
             className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
@@ -265,42 +177,43 @@ function MeetingDetailsContent() {
 
   // Show loading spinner while initial data loads
   if (isLoading || !meetingDetails || meetingDetails.id !== meetingId) {
-    return <div className="flex items-center justify-center h-screen">
-      <LoaderIcon className="animate-spin size-6 " />
-    </div>;
+    return <LoadingMeeting />;
   }
 
-  return <PageContent
-    key={meetingId}
-    initialSummary={summaryResponse}
-    meeting={meetingDetails}
-    summaryData={meetingSummary}
-    shouldAutoGenerate={shouldAutoGenerate}
-    onAutoGenerateComplete={() => setShouldAutoGenerate(false)}
-    onMeetingUpdated={async () => {
-      // Refetch meeting details to get updated title from backend
-      await fetchMeetingDetails();
-      // Refetch meetings list to update sidebar
-      await refetchMeetings();
-    }}
-    onRefetchTranscripts={refetch}
-    // Pagination props for efficient transcript loading
-    segments={segments}
-    hasMore={hasMore}
-    isLoadingMore={isLoadingMore}
-    totalCount={totalCount}
-    loadedCount={loadedCount}
-    onLoadMore={loadMore}
-  />;
+  return (
+    <div className="flex h-screen min-h-0 flex-col">
+      {transcriptError && (
+        <div role="alert" className="flex items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-950 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+          <span>{transcriptError}. Try again.</span>
+          <button type="button" onClick={() => void retry()} className="shrink-0 underline">Retry</button>
+        </div>
+      )}
+      <div className="min-h-0 flex-1">
+        <PageContent
+          key={meetingId}
+          initialSummary={summaryResponse}
+          meeting={meetingDetails}
+          summaryData={meetingSummary}
+          shouldAutoGenerate={shouldAutoGenerate}
+          onAutoGenerateComplete={() => setShouldAutoGenerate(false)}
+          onMeetingUpdated={refetchMeetings}
+          onRefetchTranscripts={refetch}
+          // Pagination props for efficient transcript loading
+          segments={segments}
+          hasMore={hasMore}
+          isLoadingMore={isLoadingMore}
+          totalCount={totalCount}
+          loadedCount={loadedCount}
+          onLoadMore={loadMore}
+        />
+      </div>
+    </div>
+  );
 }
 
 export default function MeetingDetails() {
   return (
-    <Suspense fallback={
-      <div className="flex items-center justify-center h-screen">
-        <LoaderIcon className="animate-spin size-6" />
-      </div>
-    }>
+    <Suspense fallback={<LoadingMeeting />}>
       <MeetingDetailsContent />
     </Suspense>
   );
