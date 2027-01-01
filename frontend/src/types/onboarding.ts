@@ -34,8 +34,3 @@ export interface PermissionRowProps {
   onAction: () => void;
   onRetry?: () => void;
 }
-
-export interface StatusIndicatorProps {
-  status: 'idle' | 'checking' | 'success' | 'error';
-  size?: 'sm' | 'md' | 'lg';
-}
