@@ -127,6 +127,39 @@ test('an edit made during a save stays dirty and is saved next', async t => {
   assert.equal(summary.ref.current.isDirty, false);
 });
 
+test('a saved edit is still shown when the view mounts again', async t => {
+  const { useMeetingData } = load('hooks/meeting-details/useMeetingData.ts', {
+    '@/components/Sidebar/SidebarProvider': { useSidebar: () => ({ meetings: [] }) },
+    '@tauri-apps/api/core': { invoke: async () => {} },
+    sonner: { toast: { success() {}, error() {} } },
+    '@/lib/summary-content': { hasVisibleSummaryContent: () => true },
+  });
+  const meeting = { id: 'm', title: 'Synthetic', transcripts: [] };
+  const stored = blocks('old');
+  let data;
+  function Probe({ visible }) {
+    data = useMeetingData({ meeting, summaryData: stored });
+    return visible ? React.createElement(BlockNoteSummaryView, {
+      ref: data.blockNoteSummaryRef, summaryData: data.aiSummary, onSave: data.handleSaveSummary,
+    }) : null;
+  }
+  let renderer;
+  await act(async () => { renderer = create(React.createElement(Probe, { visible: true })); });
+  await settle();
+  t.after(() => act(() => renderer.unmount()));
+  await edit('saved edit');
+  const editor = view.editor;
+  await act(() => data.saveAllChanges());
+  await settle();
+  assert.equal(view.editor, editor, 'the save must not replace the editor');
+
+  await act(async () => { renderer.update(React.createElement(Probe, { visible: false })); });
+  await act(async () => { renderer.update(React.createElement(Probe, { visible: true })); });
+  await settle();
+
+  assert.equal(shown(), 'saved edit');
+});
+
 test('the meeting stays dirty only if the editor is still dirty after a save', async t => {
   const { useMeetingData } = load('hooks/meeting-details/useMeetingData.ts', {
     '@/components/Sidebar/SidebarProvider': { useSidebar: () => ({ meetings: [] }) },

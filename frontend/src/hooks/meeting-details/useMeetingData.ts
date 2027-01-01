@@ -52,10 +52,14 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
     const formattedSummary = 'markdown' in summary || 'summary_json' in summary
       ? summary
       : { MeetingName: meetingTitle, ...summary };
+    const editVersion = legacyEditVersionRef.current;
     await invokeTauri('api_save_meeting_summary', {
       meetingId: meeting.id,
       summary: formattedSummary,
     });
+    // Keep the saved content, or a view that mounts again shows the summary from
+    // before the edit. A summary or edit that arrived during the save is newer.
+    if (legacyEditVersionRef.current === editVersion) setAiSummaryContent(summary);
   }, [meeting.id, meetingTitle]);
 
   const saveAllChanges = useCallback(async () => {
