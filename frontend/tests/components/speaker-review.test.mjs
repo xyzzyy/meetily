@@ -305,6 +305,27 @@ for (const currentStatus of ['processing', 'preparing_models', 'rebuilding_windo
   assert.equal(panel.states.get('speakers')[0].speakerColor, '#2563eb');
   assert.equal(panel.states.get('savingSpeakerId'), null);
 }
+// A cancelled run keeps the saved labels and shows a calm cancelled state, not an error.
+{
+  const panel = makePanel({ diarizationSettings: { enabled: true },
+    diarizationStatus: { currentStatus: 'cancelled', progress: 100 } }, async () => []);
+  const tree = panel.render();
+  const content = text(tree);
+  assert.ok(content.includes('Speaker processing was cancelled'));
+  assert.equal(content.includes('Speaker processing needs attention'), false);
+  assert.equal(content.includes('Refining speakers locally…'), false);
+  assert.ok(content.includes('The saved transcript and labels were kept.'));
+  assert.ok(button(tree, 'Retry'));
+}
+{
+  const panel = makePanel({ diarizationSettings: { enabled: true },
+    diarizationStatus: { currentStatus: 'completed', progress: 100 } }, async () => {
+    throw new Error('Final speaker refinement was cancelled');
+  });
+  button(panel.render(), 'Run again').props.onClick();
+  await settle();
+  assert.equal(panel.notices.some(notice => notice.kind === 'error'), false);
+}
 console.log('Speaker review controls: all checks passed');
 
 // A speaker summary is confirmed only when every row is confirmed. Use the
