@@ -372,8 +372,6 @@ impl RecordingManager {
     pub fn get_stats(&self) -> super::recording_state::RecordingStats { self.state.get_stats() }
     pub fn get_recording_duration(&self) -> Option<f64> { self.state.get_recording_duration() }
     pub fn get_active_recording_duration(&self) -> Option<f64> { self.state.get_active_recording_duration() }
-    pub fn get_total_pause_duration(&self) -> f64 { self.state.get_total_pause_duration() }
-    pub fn get_current_pause_duration(&self) -> Option<f64> { self.state.get_current_pause_duration() }
     pub fn active_stream_count(&self) -> usize { self.stream_manager.active_stream_count() }
     pub fn set_error_callback<F: Fn(&super::recording_state::AudioError) + Send + Sync + 'static>(&self, callback: F) {
         self.state.set_error_callback(callback);
