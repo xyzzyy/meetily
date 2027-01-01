@@ -12,12 +12,10 @@ import {
 export function BetaSettings() {
   const { betaFeatures, toggleBetaFeature } = useConfig();
 
-  // Define feature order for display (allows custom ordering)
   const featureOrder: BetaFeatureKey[] = ['importAndRetranscribe'];
 
   return (
     <div className="space-y-6">
-      {/* Yellow Warning Banner */}
       <div className="flex items-start gap-3 p-4 bg-yellow-50 dark:bg-yellow-500/10 border border-yellow-200 dark:border-yellow-500/30 rounded-lg">
         <AlertCircle className="h-5 w-5 text-yellow-600 dark:text-yellow-400 flex-shrink-0 mt-0.5" />
         <div className="text-sm text-yellow-800 dark:text-yellow-200">
@@ -28,7 +26,6 @@ export function BetaSettings() {
         </div>
       </div>
 
-      {/* Dynamic Feature Toggles - Automatically renders all features */}
       {featureOrder.map((featureKey) => (
         <div
           key={featureKey}
@@ -60,7 +57,6 @@ export function BetaSettings() {
         </div>
       ))}
 
-      {/* Info Box */}
       <div className="p-4 bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/30 rounded-lg">
         <p className="text-sm text-blue-800 dark:text-blue-200">
           <strong>Note:</strong> When disabled, beta features will be hidden. Your existing meetings remain unaffected.
