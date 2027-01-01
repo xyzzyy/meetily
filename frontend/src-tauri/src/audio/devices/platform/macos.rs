@@ -3,33 +3,43 @@ use cpal::traits::{DeviceTrait, HostTrait};
 
 use crate::audio::devices::configuration::{AudioDevice, DeviceType};
 
-/// Configure macOS audio devices using ScreenCaptureKit and CoreAudio
+/// Build the output device list from the names the host reports.
+fn output_devices_from_names(names: impl IntoIterator<Item = String>) -> Vec<AudioDevice> {
+    names
+        .into_iter()
+        .map(|name| AudioDevice::new(name, DeviceType::Output))
+        .collect()
+}
+
+/// List the macOS audio devices that report a usable format
 pub fn configure_macos_audio(host: &cpal::Host) -> Result<Vec<AudioDevice>> {
     let mut devices: Vec<AudioDevice> = Vec::new();
 
-    // Existing macOS implementation
     for device in host.input_devices()? {
         if let Ok(name) = device.name() {
             devices.push(AudioDevice::new(name, DeviceType::Input));
         }
     }
 
-    // Filter function to exclude macOS built-in speakers for output devices
-    // NOTE: AirPods and other Bluetooth devices are now allowed (with device monitoring for disconnect handling)
-    fn should_include_output_device(name: &str) -> bool {
-        // Only filter out built-in speakers (they don't typically capture system audio properly)
-        !name.to_lowercase().contains("speakers")
-    }
-
     // Use default host for all macOS output devices
     // Core Audio backend uses direct cidre API for system capture, not cpal
-    for device in host.output_devices()? {
-        if let Ok(name) = device.name() {
-            if should_include_output_device(&name) {
-                devices.push(AudioDevice::new(name, DeviceType::Output));
-            }
-        }
-    }
+    let output_names = host
+        .output_devices()?
+        .filter_map(|device| device.name().ok());
+    devices.extend(output_devices_from_names(output_names));
 
     Ok(devices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_devices_include_names_with_speakers() {
+        let devices = output_devices_from_names(["MacBook Pro Speakers".to_string()]);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "MacBook Pro Speakers");
+        assert_eq!(devices[0].device_type, DeviceType::Output);
+    }
 }
