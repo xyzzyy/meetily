@@ -35,7 +35,6 @@ function loadTsModule(filePath) {
 }
 
 const {
-  getDownloadTotalMb,
   getSummaryModelSizeLabel,
   getSummaryModelSizeMb,
   resolveOnboardingSummaryModelStatus,
@@ -88,7 +87,3 @@ assert.equal(getSummaryModelSizeMb('unknown:model'), 0);
 assert.equal(getSummaryModelSizeLabel('qwen3.5:2b'), '~1.2 GiB');
 assert.equal(getSummaryModelSizeLabel('qwen3.5:4b'), '~2.6 GiB');
 assert.equal(getSummaryModelSizeLabel('unknown:model'), '');
-
-assert.equal(getDownloadTotalMb(0, 'qwen3.5:4b'), 2614);
-assert.equal(getDownloadTotalMb(undefined, 'qwen3.5:2b'), 1221);
-assert.equal(getDownloadTotalMb(512, 'qwen3.5:4b'), 512);

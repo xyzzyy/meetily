@@ -13,11 +13,6 @@ export interface MeetingSummaryLanguagePreference {
   storage: SummaryLanguageStorage;
 }
 
-type RawMeetingSummaryLanguagePreference =
-  | MeetingSummaryLanguagePreference
-  | string
-  | null;
-
 export type SummaryLanguageDetectionReason =
   | 'detected'
   | 'tie'
@@ -81,55 +76,40 @@ function writeLanguageFallback(
 }
 
 function normalisePreferenceResponse(
-  raw: RawMeetingSummaryLanguagePreference
+  raw: MeetingSummaryLanguagePreference
 ): MeetingSummaryLanguagePreference {
-  if (raw && typeof raw === 'object' && 'storage' in raw) {
-    return {
-      language: normaliseLanguageCode(raw.language),
-      storage: raw.storage === 'local_fallback' ? 'local_fallback' : 'metadata',
-    };
-  }
-
   return {
-    language: normaliseLanguageCode(raw),
-    storage: 'metadata',
+    language: normaliseLanguageCode(raw.language),
+    storage: raw.storage,
   };
 }
 
-export async function readMeetingSummaryLanguage(
-  meetingId: string
-): Promise<MeetingSummaryLanguagePreference> {
-  const response = normalisePreferenceResponse(
-    await invoke<RawMeetingSummaryLanguagePreference>('api_get_meeting_summary_language', {
-      meetingId,
-    })
-  );
-
+function resolveReadResponse(
+  prefix: string,
+  meetingId: string,
+  raw: MeetingSummaryLanguagePreference
+): MeetingSummaryLanguagePreference {
+  const response = normalisePreferenceResponse(raw);
   if (response.storage === 'local_fallback') {
     return {
-      language: readLanguageFallback(SUMMARY_LANGUAGE_FALLBACK_PREFIX, meetingId),
+      language: readLanguageFallback(prefix, meetingId),
       storage: 'local_fallback',
     };
   }
-
-  writeLanguageFallback(SUMMARY_LANGUAGE_FALLBACK_PREFIX, meetingId, null);
+  writeLanguageFallback(prefix, meetingId, null);
   return response;
 }
 
-export async function saveMeetingSummaryLanguage(
+function resolveSaveResponse(
+  prefix: string,
   meetingId: string,
-  language: string | null
-): Promise<MeetingSummaryLanguagePreference> {
-  const normalised = language ? normaliseLanguageCode(language) : null;
-  const response = normalisePreferenceResponse(
-    await invoke<RawMeetingSummaryLanguagePreference>('api_save_meeting_summary_language', {
-      meetingId,
-      summaryLanguage: normalised,
-    })
-  );
-
+  normalised: string | null,
+  raw: MeetingSummaryLanguagePreference,
+  throwOnLocalWriteError: boolean
+): MeetingSummaryLanguagePreference {
+  const response = normalisePreferenceResponse(raw);
   if (response.storage === 'local_fallback') {
-    if (!writeLanguageFallback(SUMMARY_LANGUAGE_FALLBACK_PREFIX, meetingId, normalised)) {
+    if (!writeLanguageFallback(prefix, meetingId, normalised) && throwOnLocalWriteError) {
       throw new Error('Failed to save summary language on this device');
     }
     return {
@@ -137,12 +117,32 @@ export async function saveMeetingSummaryLanguage(
       storage: 'local_fallback',
     };
   }
-
-  writeLanguageFallback(SUMMARY_LANGUAGE_FALLBACK_PREFIX, meetingId, null);
+  writeLanguageFallback(prefix, meetingId, null);
   return {
     language: normaliseLanguageCode(response.language ?? normalised),
     storage: 'metadata',
   };
+}
+
+export async function readMeetingSummaryLanguage(
+  meetingId: string
+): Promise<MeetingSummaryLanguagePreference> {
+  const raw = await invoke<MeetingSummaryLanguagePreference>('api_get_meeting_summary_language', {
+    meetingId,
+  });
+  return resolveReadResponse(SUMMARY_LANGUAGE_FALLBACK_PREFIX, meetingId, raw);
+}
+
+export async function saveMeetingSummaryLanguage(
+  meetingId: string,
+  language: string | null
+): Promise<MeetingSummaryLanguagePreference> {
+  const normalised = language ? normaliseLanguageCode(language) : null;
+  const raw = await invoke<MeetingSummaryLanguagePreference>('api_save_meeting_summary_language', {
+    meetingId,
+    summaryLanguage: normalised,
+  });
+  return resolveSaveResponse(SUMMARY_LANGUAGE_FALLBACK_PREFIX, meetingId, normalised, raw, true);
 }
 
 export async function applyPinnedSummaryLanguageToMeeting(meetingId: string): Promise<string | null> {
@@ -155,19 +155,11 @@ export async function applyPinnedSummaryLanguageToMeeting(meetingId: string): Pr
 }
 
 export async function readCachedDetectedSummaryLanguage(meetingId: string): Promise<string | null> {
-  const response = normalisePreferenceResponse(
-    await invoke<RawMeetingSummaryLanguagePreference>(
-      'api_get_meeting_detected_summary_language',
-      { meetingId }
-    )
+  const raw = await invoke<MeetingSummaryLanguagePreference>(
+    'api_get_meeting_detected_summary_language',
+    { meetingId }
   );
-
-  if (response.storage === 'local_fallback') {
-    return readLanguageFallback(DETECTED_SUMMARY_LANGUAGE_FALLBACK_PREFIX, meetingId);
-  }
-
-  writeLanguageFallback(DETECTED_SUMMARY_LANGUAGE_FALLBACK_PREFIX, meetingId, null);
-  return response.language;
+  return resolveReadResponse(DETECTED_SUMMARY_LANGUAGE_FALLBACK_PREFIX, meetingId, raw).language;
 }
 
 export async function saveCachedDetectedSummaryLanguage(
@@ -175,26 +167,14 @@ export async function saveCachedDetectedSummaryLanguage(
   language: string | null
 ): Promise<void> {
   const normalised = language ? normaliseLanguageCode(language) : null;
-  const response = normalisePreferenceResponse(
-    await invoke<RawMeetingSummaryLanguagePreference>(
-      'api_save_meeting_detected_summary_language',
-      {
-        meetingId,
-        detectedSummaryLanguage: normalised,
-      }
-    )
-  );
-
-  if (response.storage === 'local_fallback') {
-    writeLanguageFallback(
-      DETECTED_SUMMARY_LANGUAGE_FALLBACK_PREFIX,
+  const raw = await invoke<MeetingSummaryLanguagePreference>(
+    'api_save_meeting_detected_summary_language',
+    {
       meetingId,
-      normalised
-    );
-    return;
-  }
-
-  writeLanguageFallback(DETECTED_SUMMARY_LANGUAGE_FALLBACK_PREFIX, meetingId, null);
+      detectedSummaryLanguage: normalised,
+    }
+  );
+  resolveSaveResponse(DETECTED_SUMMARY_LANGUAGE_FALLBACK_PREFIX, meetingId, normalised, raw, false);
 }
 
 export async function detectTranscriptSummaryLanguage(
