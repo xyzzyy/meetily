@@ -157,6 +157,22 @@ where
     Ok(models)
 }
 
+fn is_openai_chat_model(id: &str) -> bool {
+    let family = id.split('-').next().unwrap_or_default();
+    matches!(family, "gpt" | "chatgpt" | "o1" | "o3" | "o4")
+        && ![
+            "audio",
+            "embedding",
+            "image",
+            "instruct",
+            "realtime",
+            "transcribe",
+            "tts",
+        ]
+        .iter()
+        .any(|kind| id.contains(kind))
+}
+
 #[command]
 pub async fn get_openai_models(api_key: Option<String>) -> Result<Vec<OpenAIModel>, String> {
     fetch_cached_models(
@@ -175,25 +191,7 @@ pub async fn get_openai_models(api_key: Option<String>) -> Result<Vec<OpenAIMode
         },
         |m| {
             let id = m.id.to_lowercase();
-            let ok = (id.starts_with("gpt-")
-                || id.starts_with("o1-")
-                || id.starts_with("o3-")
-                || id.starts_with("o4-")
-                || id.starts_with("chatgpt-"))
-                && ![
-                    "embedding",
-                    "tts",
-                    "whisper",
-                    "dall-e",
-                    "babbage",
-                    "davinci",
-                    "instruct",
-                    "realtime",
-                    "audio",
-                ]
-                .iter()
-                .any(|excl| id.contains(excl));
-            ok.then_some(OpenAIModel { id: m.id })
+            is_openai_chat_model(&id).then_some(OpenAIModel { id: m.id })
         },
     )
     .await
@@ -388,6 +386,24 @@ mod tests {
         assert!(cached(&cache, &[2; 32]).is_none());
         cache.write().unwrap().as_mut().unwrap().fetched_at -= CACHE_TTL;
         assert!(cached(&cache, &[1; 32]).is_none());
+    }
+
+    #[test]
+    fn openai_filter_keeps_only_chat_models() {
+        for id in ["gpt-5", "gpt-4o-mini", "chatgpt-4o-latest", "o1", "o3", "o4-mini"] {
+            assert!(is_openai_chat_model(id), "{id}");
+        }
+        for id in [
+            "gpt-image-1",
+            "gpt-4o-transcribe",
+            "gpt-4o-mini-tts",
+            "gpt-3.5-turbo-instruct",
+            "text-embedding-3-small",
+            "whisper-1",
+            "dall-e-3",
+        ] {
+            assert!(!is_openai_chat_model(id), "{id}");
+        }
     }
 
     #[tokio::test]
