@@ -249,7 +249,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     // Custom hook for auto-scrolling (supports both virtualized and non-virtualized)
     useAutoScroll({
         scrollRef,
-        segments,
+        segmentCount: segments.length,
         isRecording,
         isPaused,
         virtualizer,

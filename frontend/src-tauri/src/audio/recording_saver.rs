@@ -146,51 +146,15 @@ impl RecordingTranscript {
         Self::write_json(folder, &self.lock().list)
     }
 
-    /// Write transcripts.json to disk (atomic write with temp file and
-    /// validation). The caller holds the segment lock.
+    /// The caller holds the segment lock.
     fn write_json(folder: &PathBuf, segments: &[TranscriptSegment]) -> Result<()> {
-        info!("Writing {} transcript segments to JSON", segments.len());
-
-        let transcript_path = folder.join("transcripts.json");
-        let temp_path = folder.join(".transcripts.json.tmp");
-
-        // Create JSON structure
         let json = serde_json::json!({
             "version": "1.0",
             "segments": segments,
             "last_updated": chrono::Utc::now().to_rfc3339(),
             "total_segments": segments.len()
         });
-
-        // Serialize to pretty JSON string
-        let json_string = serde_json::to_string_pretty(&json)
-            .map_err(|e| {
-                error!("Failed to serialize transcripts to JSON: {}", e);
-                anyhow::anyhow!("JSON serialization failed: {}", e)
-            })?;
-
-        // Write to temp file with error handling
-        std::fs::write(&temp_path, &json_string)
-            .map_err(|e| {
-                error!("Failed to write transcript temp file");
-                anyhow::anyhow!("Failed to write temp file: {}", e)
-            })?;
-
-        // Verify temp file was written correctly
-        if !temp_path.exists() {
-            error!("Temp transcript file does not exist after write");
-            return Err(anyhow::anyhow!("Temp file verification failed"));
-        }
-
-        // Atomic rename
-        std::fs::rename(&temp_path, &transcript_path)
-            .map_err(|e| {
-                error!("Failed to replace transcript file");
-                anyhow::anyhow!("Failed to rename transcript file: {}", e)
-            })?;
-
-        info!("✅ Successfully wrote transcripts.json with {} segments", segments.len());
-        Ok(())
+        RecordingSaver::write_atomic(folder, "transcripts.json", &serde_json::to_vec(&json)?)
     }
 }
 
@@ -314,7 +278,7 @@ impl RecordingSaver {
         first_error: &mut Option<anyhow::Error>,
     ) {
         if let Some(saver) = saver {
-            if let Err(error) = saver.lock().await.add_chunk(chunk) {
+            if let Err(error) = saver.lock().await.add_chunk(chunk).await {
                 error!("Failed to save audio checkpoint: {error}");
                 // add_chunk retains the buffer on failure. Continue to accept
                 // audio, but do not report a successful save after a write error.
@@ -399,29 +363,24 @@ impl RecordingSaver {
         Ok(())
     }
 
-    /// Write metadata.json to disk (atomic write with temp file)
-    fn write_metadata(&self, folder: &PathBuf, metadata: &MeetingMetadata) -> Result<()> {
-        let metadata_path = folder.join("metadata.json");
-        let temp_path = folder.join(".metadata.json.tmp");
-
-        let json_string = serde_json::to_string_pretty(metadata)?;
-        std::fs::write(&temp_path, json_string)?;
-        std::fs::rename(&temp_path, &metadata_path)?;  // Atomic
-
+    fn write_atomic(folder: &PathBuf, name: &str, bytes: &[u8]) -> Result<()> {
+        let temp_path = folder.join(format!(".{name}.tmp"));
+        std::fs::write(&temp_path, bytes)?;
+        std::fs::rename(&temp_path, folder.join(name))?;
         Ok(())
     }
 
-    // in frontend/src-tauri/src/audio/recording_saver.rs
+    fn write_metadata(&self, folder: &PathBuf, metadata: &MeetingMetadata) -> Result<()> {
+        Self::write_atomic(folder, "metadata.json", serde_json::to_string_pretty(metadata)?.as_bytes())
+    }
+
     pub fn get_stats(&self) -> (usize, u32) {
-        if let Some(ref saver) = self.incremental_saver {
-            if let Ok(guard) = saver.try_lock() {
-                (guard.get_checkpoint_count() as usize, 48000)
-            } else {
-                (0, 48000)
-            }
-        } else {
-            (0, 48000)
-        }
+        let count = self
+            .incremental_saver
+            .as_ref()
+            .and_then(|s| s.try_lock().ok())
+            .map_or(0, |g| g.get_checkpoint_count() as usize);
+        (count, 48000)
     }
 
     /// Stop and save using incremental saving approach
@@ -725,6 +684,7 @@ mod tests {
             .lock()
             .await
             .add_chunk(chunk(1, 48000))
+            .await
             .unwrap();
         std::fs::create_dir(folder.join("audio.mp4")).unwrap();
         assert!(saver
@@ -747,6 +707,7 @@ mod tests {
             .lock()
             .await
             .add_chunk(chunk(1, 48000))
+            .await
             .unwrap();
         std::fs::create_dir(folder.join(".metadata.json.tmp")).unwrap();
         assert!(saver

@@ -1,6 +1,6 @@
 "use client";
 
-import { MeetingSpeaker, SpeakerProfile, Transcript, TranscriptSegmentData } from '@/types';
+import { MeetingSpeaker, SpeakerProfile, TranscriptSegmentData } from '@/types';
 import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptView';
 import { SpeakerAttributionIndicator } from '@/components/SpeakerAttributionIndicator';
 import { SpeakerColorPicker } from './SpeakerColorPicker';
@@ -20,22 +20,23 @@ import { useSpeakerRefinementAvailability } from '@/hooks/useSpeakerRefinementAv
 const isTimingMismatch = (error: unknown) =>
   String(error ?? '').includes('Speaker analysis did not cover enough of the existing transcript');
 
+const ACTIVE_REFINEMENT_STATUSES = new Set([
+  'processing', 'preparing_models', 'rebuilding_windows', 'transcribing_windows', 'saving',
+]);
+const RETRYABLE_STATUSES = new Set(['fallback_to_live', 'needs_review', 'failed', 'cancelled']);
+const ATTENTION_STATUSES = new Set([...RETRYABLE_STATUSES, 'recovery_required']);
+
 interface TranscriptPanelProps {
-  transcripts: Transcript[];
   customPrompt: string;
   onPromptChange: (value: string) => void;
   onCopyTranscript: () => void;
   onOpenMeetingFolder: () => Promise<void>;
-  isRecording: boolean;
-  disableAutoScroll?: boolean;
 
   // Scroll-to-segment support (transcript references)
   scrollToTime?: number;
   scrollToKey?: number;
 
-  // Optional pagination props (when using virtualization)
-  usePagination?: boolean;
-  segments?: TranscriptSegmentData[];
+  segments: TranscriptSegmentData[];
   hasMore?: boolean;
   isLoadingMore?: boolean;
   totalCount?: number;
@@ -58,16 +59,12 @@ interface DiarizationStatus {
 }
 
 export function TranscriptPanel({
-  transcripts,
   customPrompt,
   onPromptChange,
   onCopyTranscript,
   onOpenMeetingFolder,
-  isRecording,
-  disableAutoScroll = false,
   scrollToTime,
   scrollToKey,
-  usePagination = false,
   segments,
   hasMore,
   isLoadingMore,
@@ -78,36 +75,16 @@ export function TranscriptPanel({
   meetingFolderPath,
   onRefetchTranscripts,
 }: TranscriptPanelProps) {
-  // Convert transcripts to segments if pagination is not used but we want virtualization
-  const convertedSegments = useMemo(() => {
-    if (usePagination && segments) {
-      return segments;
-    }
-    // Convert transcripts to segments for virtualization
-    return transcripts.map(t => ({
-      id: t.id,
-      timestamp: t.audio_start_time ?? 0,
-      endTime: t.audio_end_time,
-      text: t.text,
-      confidence: t.confidence,
-      speaker_id: t.speaker_id,
-      speaker_label: t.speaker_label,
-      speaker_color: t.speaker_color,
-      is_overlap: t.is_overlap,
-      diarization_status: t.diarization_status,
-      diarization_method: t.diarization_method,
-      diarization_confidence: t.diarization_confidence,
-    }));
-  }, [transcripts, usePagination, segments]);
-
   const [speakersExpanded, setSpeakersExpanded] = useState(true);
   const [speakers, setSpeakers] = useState<MeetingSpeaker[]>([]);
   const displaySegments = useMemo(() => {
     const colors = new Map(speakers.map(speaker => [speaker.speakerId, speaker.speakerColor]));
-    return convertedSegments.map(segment => ({ ...segment,
-      speaker_color: colors.get(segment.speaker_id ?? '') ?? segment.speaker_color,
-    }));
-  }, [convertedSegments, speakers]);
+    if (!colors.size) return segments;
+    return segments.map(segment => {
+      const color = colors.get(segment.speaker_id ?? '');
+      return color == null || color === segment.speaker_color ? segment : { ...segment, speaker_color: color };
+    });
+  }, [segments, speakers]);
   const [isLoadingSpeakers, setIsLoadingSpeakers] = useState(false);
   const [savingSpeakerId, setSavingSpeakerId] = useState<string | null>(null);
   const [attributingSpeakerId, setAttributingSpeakerId] = useState<string | null>(null);
@@ -136,21 +113,24 @@ export function TranscriptPanel({
   const diarizationEnabled = !isLoadingDiarizationSettings
     && diarizationSettings.enabled && diarizationSettings.mode !== 'off';
 
-  const speakerSourceCount = usePagination
-    ? totalCount ?? convertedSegments.length
-    : transcripts.length;
+  const speakerSourceCount = totalCount ?? segments.length;
 
-  const refinementActive = isStartingDiarization || [
-    'processing', 'preparing_models', 'rebuilding_windows', 'transcribing_windows', 'saving',
-  ].includes(diarizationStatus?.currentStatus || '');
+  const refinementActive = isStartingDiarization || ACTIVE_REFINEMENT_STATUSES.has(diarizationStatus?.currentStatus || '');
   const recoveryRequired = diarizationStatus?.currentStatus === 'recovery_required';
+  const statusNeedsAttention = Boolean(diarizationStatus && ATTENTION_STATUSES.has(diarizationStatus.currentStatus));
   // Enhance holds the meeting's edit lock until it finishes.
   const editsDisabled = refinementActive || recoveryRequired || enhancementProgress !== null || savingSpeakerId !== null
     || attributingSpeakerId !== null || isApplyingCorrection || isMerging;
-  const beginEdit = () => {
-    if (editsDisabled || mutationInFlight.current) return false;
+  const runMutation = async <T,>(setBusy: (busy: boolean) => void, work: () => Promise<T>): Promise<T | undefined> => {
+    if (editsDisabled || mutationInFlight.current) return undefined;
     mutationInFlight.current = true;
-    return true;
+    setBusy(true);
+    try {
+      return await work();
+    } finally {
+      setBusy(false);
+      mutationInFlight.current = false;
+    }
   };
 
   useEffect(() => {
@@ -183,16 +163,11 @@ export function TranscriptPanel({
   }, [meetingId, speakerSourceCount]);
 
   useEffect(() => {
-    if (isRecording) {
-      setSpeakers([]);
-      return;
-    }
-
     void loadSpeakers();
-  }, [isRecording, loadSpeakers]);
+  }, [loadSpeakers]);
 
   useEffect(() => {
-    if (!meetingId || isRecording) {
+    if (!meetingId) {
       setDiarizationStatus(null);
       return;
     }
@@ -216,7 +191,6 @@ export function TranscriptPanel({
         }));
         if (event.payload.status === 'completed') {
           // The pagination hook owns refreshes even before this panel mounts.
-          if (!usePagination) void onRefetchTranscripts?.();
           void loadSpeakers();
           // Apply and Undo can restore a different status, method, and quality flags.
           void invoke<DiarizationStatus | null>('get_meeting_diarization_status', { meetingId })
@@ -226,67 +200,58 @@ export function TranscriptPanel({
       }
     ).then(cleanup => { if (disposed) cleanup(); else unlisten = cleanup; });
     return () => { disposed = true; unlisten?.(); };
-  }, [isRecording, loadSpeakers, meetingId, onRefetchTranscripts, usePagination]);
+  }, [loadSpeakers, meetingId]);
 
-  const runDiarization = async (retry: boolean) => {
-    if (!meetingId || !diarizationEnabled || !refinementSupported || !beginEdit()) return;
-    setIsStartingDiarization(true);
+  const runDiarization = (retry: boolean) => {
+    if (!meetingId || !diarizationEnabled || !refinementSupported) return;
     const command = retry ? 'retry_final_diarization' : 'start_final_diarization';
-    try {
+    return runMutation(setIsStartingDiarization, async () => {
       try {
-        await invoke(command, { request: { meetingId, overwriteManualEdits: false } });
+        try {
+          await invoke(command, { request: { meetingId, overwriteManualEdits: false } });
+        } catch (error) {
+          if (!String(error).includes('manual speaker edits')) throw error;
+          const overwrite = await confirm(
+            'This run will replace your manual speaker corrections. Continue?',
+            { title: 'Replace manual speaker edits?', kind: 'warning' }
+          );
+          if (!overwrite) return;
+          await invoke(command, { request: { meetingId, overwriteManualEdits: true } });
+        }
+        await onRefetchTranscripts?.();
+        await loadSpeakers();
       } catch (error) {
-        if (!String(error).includes('manual speaker edits')) throw error;
-        const overwrite = await confirm(
-          'This run will replace your manual speaker corrections. Continue?',
-          { title: 'Replace manual speaker edits?', kind: 'warning' }
-        );
-        if (!overwrite) return;
-        await invoke(command, { request: { meetingId, overwriteManualEdits: true } });
+        if (isTimingMismatch(error)) {
+          setDiarizationStatus({ meetingId, currentStatus: 'fallback_to_live', progress: 100, failureReason: String(error) });
+          toast.error('Speaker labels could not be matched to this transcript', {
+            description: 'The saved transcript and labels were kept. Enhance can rebuild the text and timing from the recording.',
+            ...(canEnhance ? { action: { label: 'Enhance', onClick: showEnhancement } } : {}),
+          });
+        } else {
+          toast.error('Speaker processing could not finish', { description: String(error) });
+        }
       }
-      await onRefetchTranscripts?.();
-      await loadSpeakers();
-    } catch (error) {
-      if (isTimingMismatch(error)) {
-        setDiarizationStatus({ meetingId, currentStatus: 'fallback_to_live', progress: 100, failureReason: String(error) });
-        toast.error('Speaker labels could not be matched to this transcript', {
-          description: 'The saved transcript and labels were kept. Enhance can rebuild the text and timing from the recording.',
-          ...(canEnhance ? { action: { label: 'Enhance', onClick: showEnhancement } } : {}),
-        });
-      } else {
-        toast.error('Speaker processing could not finish', { description: String(error) });
-      }
-    } finally {
-      setIsStartingDiarization(false);
-      mutationInFlight.current = false;
-    }
+    });
   };
 
-  const mergeSpeaker = async () => {
-    if (!meetingId || !mergingSpeakerId || !mergeTargetId || editsDisabled) return;
+  const mergeSpeaker = () => {
+    if (!meetingId || !mergingSpeakerId || !mergeTargetId) return;
     const target = speakers.find(speaker => speaker.speakerId === mergeTargetId);
-    if (!target || !beginEdit()) return;
-    setIsMerging(true);
-    try {
-      await invoke('merge_speakers', {
-        request: {
-          meetingId,
-          sourceSpeakerIds: [mergingSpeakerId],
-          targetSpeakerId: target.speakerId,
-          targetLabel: target.speakerLabel,
-        }
-      });
-      setMergingSpeakerId(null);
-      setMergeTargetId('');
-      await onRefetchTranscripts?.();
-      await loadSpeakers();
-      toast.success('Speakers merged');
-    } catch (error) {
-      toast.error('Could not merge speakers', { description: String(error) });
-    } finally {
-      setIsMerging(false);
-      mutationInFlight.current = false;
-    }
+    if (!target) return;
+    return runMutation(setIsMerging, async () => {
+      try {
+        await invoke('merge_speakers', {
+          request: { meetingId, sourceSpeakerIds: [mergingSpeakerId], targetSpeakerId: target.speakerId, targetLabel: target.speakerLabel },
+        });
+        setMergingSpeakerId(null);
+        setMergeTargetId('');
+        await onRefetchTranscripts?.();
+        await loadSpeakers();
+        toast.success('Speakers merged');
+      } catch (error) {
+        toast.error('Could not merge speakers', { description: String(error) });
+      }
+    });
   };
 
   const toggleSelectedRow = (id: string) => {
@@ -298,8 +263,8 @@ export function TranscriptPanel({
     });
   };
 
-  const applyRowCorrection = async () => {
-    if (!meetingId || selectedRowIds.size === 0 || editsDisabled) return;
+  const applyRowCorrection = () => {
+    if (!meetingId || selectedRowIds.size === 0) return;
     const target = speakers.find(speaker => speaker.speakerId === assignmentTargetId);
     const creating = assignmentTargetId === '__new';
     const label = creating ? newSpeakerLabel.trim() : target?.speakerLabel;
@@ -307,56 +272,46 @@ export function TranscriptPanel({
       toast.error('Choose a speaker or enter a new speaker name');
       return;
     }
-    const speakerId = assignmentOverlap
-      ? null
-      : creating
-        ? `manual-${Date.now()}`
-        : target?.speakerId;
-    if (!beginEdit()) return;
-    setIsApplyingCorrection(true);
-    try {
-      await invoke('reassign_transcripts', {
-        request: {
-          meetingId,
-          transcriptIds: Array.from(selectedRowIds),
-          speakerId,
-          speakerLabel: assignmentOverlap ? null : label,
-          isOverlap: assignmentOverlap,
-          candidateSpeakerIds: assignmentOverlap && target ? [target.speakerId] : [],
-        }
-      });
-      setSelectedRowIds(new Set());
-      setCorrectionMode(false);
-      setAssignmentTargetId('');
-      setNewSpeakerLabel('');
-      setAssignmentOverlap(false);
-      await onRefetchTranscripts?.();
-      await loadSpeakers();
-      toast.success('Transcript rows updated');
-    } catch (error) {
-      toast.error('Could not update transcript rows', { description: String(error) });
-    } finally {
-      setIsApplyingCorrection(false);
-      mutationInFlight.current = false;
-    }
+    const speakerId = assignmentOverlap ? null : creating ? `manual-${Date.now()}` : target?.speakerId;
+    return runMutation(setIsApplyingCorrection, async () => {
+      try {
+        await invoke('reassign_transcripts', {
+          request: {
+            meetingId,
+            transcriptIds: Array.from(selectedRowIds),
+            speakerId,
+            speakerLabel: assignmentOverlap ? null : label,
+            isOverlap: assignmentOverlap,
+            candidateSpeakerIds: assignmentOverlap && target ? [target.speakerId] : [],
+          },
+        });
+        setSelectedRowIds(new Set());
+        setCorrectionMode(false);
+        setAssignmentTargetId('');
+        setNewSpeakerLabel('');
+        setAssignmentOverlap(false);
+        await onRefetchTranscripts?.();
+        await loadSpeakers();
+        toast.success('Transcript rows updated');
+      } catch (error) {
+        toast.error('Could not update transcript rows', { description: String(error) });
+      }
+    });
   };
 
   const changeSpeakerColor = async (speaker: MeetingSpeaker, color: string) => {
-    if (!meetingId || !beginEdit()) return false;
-    setSavingSpeakerId(speaker.speakerId);
-    try {
-      await invoke('set_speaker_color', { request: { meetingId, speakerId: speaker.speakerId, color } });
-      setSpeakers(current => current.map(item => item.speakerId === speaker.speakerId
-        ? { ...item, speakerColor: color } : item));
-      await onRefetchTranscripts?.();
-      return true;
-    } catch (error) {
-      toast.error('Could not change speaker color', { description: String(error) });
-      return false;
-    } finally {
-      setSavingSpeakerId(null);
-      mutationInFlight.current = false;
-    }
+    if (!meetingId) return false;
+    return (await runMutation(busy => setSavingSpeakerId(busy ? speaker.speakerId : null), async () => {
+      try {
+        await invoke('set_speaker_color', { request: { meetingId, speakerId: speaker.speakerId, color } });
+        setSpeakers(current => current.map(item => item.speakerId === speaker.speakerId ? { ...item, speakerColor: color } : item));
+        await onRefetchTranscripts?.();
+        return true;
+      } catch (error) {
+        toast.error('Could not change speaker color', { description: String(error) });
+        return false;
+      }
+    })) ?? false;
   };
 
   const loadSpeakerProfiles = useCallback(async () => {
@@ -371,46 +326,31 @@ export function TranscriptPanel({
     void loadSpeakerProfiles();
   }, [loadSpeakerProfiles]);
 
-  const attributeSpeaker = async (speaker: MeetingSpeaker, attribution: SpeakerAttribution) => {
-    if (!meetingId || !beginEdit()) return;
-    setAttributingSpeakerId(speaker.speakerId);
-    try {
-      const result = await invoke<{
-        profileId: string | null;
-        name: string;
-        outcome: 'created' | 'added' | 'alreadyIncluded' | 'namedOnly';
-        voiceNote?: string | null;
-      }>('attribute_speaker', {
-        request: { meetingId, speakerId: speaker.speakerId, ...attribution },
-      });
-      setSpeakers(current => current.map(item => item.speakerId === speaker.speakerId
-        ? { ...item, speakerLabel: result.name } : item));
-      await onRefetchTranscripts?.();
-      await Promise.all([loadSpeakers(), loadSpeakerProfiles()]);
-      switch (result.outcome) {
-        case 'created':
-          toast.success(`Remembered ${result.name}'s voice`);
-          break;
-        case 'added':
-          toast.success(`Added this speaker to ${result.name}'s voice`);
-          break;
-        case 'alreadyIncluded':
-          toast.success(`Labelled as ${result.name}`, {
-            description: "This speaker's voice was already part of the remembered voice.",
-          });
-          break;
-        case 'namedOnly':
-          toast.success(`Labelled as ${result.name}`, {
-            description: result.voiceNote ?? "This speaker's voice wasn't learned.",
-          });
-          break;
+  const attributeSpeaker = (speaker: MeetingSpeaker, attribution: SpeakerAttribution) => {
+    if (!meetingId) return;
+    return runMutation(busy => setAttributingSpeakerId(busy ? speaker.speakerId : null), async () => {
+      try {
+        const result = await invoke<{
+          profileId: string | null;
+          name: string;
+          outcome: 'created' | 'added' | 'alreadyIncluded' | 'namedOnly';
+          voiceNote?: string | null;
+        }>('attribute_speaker', { request: { meetingId, speakerId: speaker.speakerId, ...attribution } });
+        setSpeakers(current => current.map(item => item.speakerId === speaker.speakerId ? { ...item, speakerLabel: result.name } : item));
+        await onRefetchTranscripts?.();
+        await Promise.all([loadSpeakers(), loadSpeakerProfiles()]);
+        const messages = {
+          created: [`Remembered ${result.name}'s voice`],
+          added: [`Added this speaker to ${result.name}'s voice`],
+          alreadyIncluded: [`Labelled as ${result.name}`, "This speaker's voice was already part of the remembered voice."],
+          namedOnly: [`Labelled as ${result.name}`, result.voiceNote ?? "This speaker's voice wasn't learned."],
+        } as const;
+        const [title, description] = messages[result.outcome];
+        toast.success(title, description ? { description } : undefined);
+      } catch (error) {
+        toast.error('Could not attribute speaker', { description: String(error) });
       }
-    } catch (error) {
-      toast.error('Could not attribute speaker', { description: String(error) });
-    } finally {
-      setAttributingSpeakerId(null);
-      mutationInFlight.current = false;
-    }
+    });
   };
 
   return (
@@ -418,7 +358,7 @@ export function TranscriptPanel({
       {/* Title area */}
       <div className="p-4 border-b border-gray-200 dark:border-ink-800">
         <TranscriptButtonGroup
-          transcriptCount={usePagination ? (totalCount ?? convertedSegments.length) : (transcripts?.length || 0)}
+          transcriptCount={speakerSourceCount}
           onCopyTranscript={onCopyTranscript}
           onOpenMeetingFolder={onOpenMeetingFolder}
           meetingId={meetingId}
@@ -455,19 +395,19 @@ export function TranscriptPanel({
         </div>
       )}
 
-      {!isRecording && diarizationStatus && !['none', 'completed'].includes(diarizationStatus.currentStatus) && (
+      {diarizationStatus && !['none', 'completed'].includes(diarizationStatus.currentStatus) && (
         <div className={`border-b px-4 py-2 text-sm ${
-          ['fallback_to_live', 'needs_review', 'failed', 'cancelled', 'recovery_required'].includes(diarizationStatus.currentStatus)
+          statusNeedsAttention
             ? 'border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 text-amber-950 dark:text-amber-200'
             : 'border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-500/10 text-blue-950 dark:text-blue-200'
         }`}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <p className="font-medium">
-                {['fallback_to_live', 'needs_review', 'failed', 'cancelled', 'recovery_required'].includes(diarizationStatus.currentStatus)
-                    ? diarizationStatus.currentStatus === 'recovery_required'
-                      ? 'Transcript recovery is required'
-                      : 'Speaker processing needs attention'
+                {recoveryRequired
+                  ? 'Transcript recovery is required'
+                  : statusNeedsAttention
+                    ? 'Speaker processing needs attention'
                     : 'Refining speakers locally…'}
               </p>
               <p className="break-words text-xs opacity-80">
@@ -489,10 +429,8 @@ export function TranscriptPanel({
                 Cancel
               </Button>
             ) : timingMismatch && canEnhance ? (
-              <Button size="sm" variant="outline" disabled={editsDisabled} onClick={showEnhancement}>
-                Enhance
-              </Button>
-            ) : ['fallback_to_live', 'needs_review', 'failed', 'cancelled'].includes(diarizationStatus.currentStatus) ? (
+              <Button size="sm" variant="outline" disabled={editsDisabled} onClick={showEnhancement}>Enhance</Button>
+            ) : RETRYABLE_STATUSES.has(diarizationStatus.currentStatus) ? (
               <Button size="sm" variant="outline" disabled={editsDisabled || !diarizationEnabled || !refinementSupported} title={unavailableReason || undefined} onClick={() => void runDiarization(true)}>
                 Retry
               </Button>
@@ -504,7 +442,7 @@ export function TranscriptPanel({
         </div>
       )}
 
-      {!isRecording && meetingId && (speakerSourceCount > 0 || isLoadingSpeakers || (meetingFolderPath && diarizationEnabled)) && (
+      {meetingId && (speakerSourceCount > 0 || isLoadingSpeakers || (meetingFolderPath && diarizationEnabled)) && (
         <div className="shrink-0 px-4 py-2 border-b border-border space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
             <Button
@@ -700,13 +638,7 @@ export function TranscriptPanel({
       <div className="flex-1 overflow-hidden pb-4">
         <VirtualizedTranscriptView
           segments={displaySegments}
-          isRecording={isRecording}
-          isPaused={false}
-          isProcessing={false}
-          isStopping={false}
-          enableStreaming={false}
-          showConfidence={true}
-          disableAutoScroll={disableAutoScroll}
+          disableAutoScroll
           scrollToTime={scrollToTime}
           scrollToKey={scrollToKey}
           hasMore={hasMore}
@@ -720,7 +652,7 @@ export function TranscriptPanel({
       </div>
 
       {/* Custom prompt input at bottom of transcript section */}
-      {!isRecording && convertedSegments.length > 0 && (
+      {segments.length > 0 && (
         <div className="p-1 border-t border-gray-200 dark:border-ink-800">
           <textarea
             placeholder="Add context for AI summary. For example people involved, meeting overview, objective etc..."
