@@ -238,8 +238,13 @@ export default function Home() {
 
         {/* Status Overlays - Processing and Saving */}
         <StatusOverlays
-          isProcessing={isProcessingStop}
-          isSaving={status === RecordingStatus.SAVING}
+          message={
+            isProcessingStop
+              ? 'Finalizing transcription...'
+              : status === RecordingStatus.SAVING
+                ? 'Saving transcript...'
+                : null
+          }
           sidebarCollapsed={sidebarCollapsed}
         />
       </div>
