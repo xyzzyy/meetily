@@ -225,7 +225,17 @@ pub async fn funasr_cancel_download(model_name: String) -> Result<bool, String> 
 
 #[tauri::command]
 pub async fn funasr_delete_model(model_name: String) -> Result<String, String> {
-    engine()?
+    use crate::audio::lifecycle::LIFECYCLE;
+
+    let engine = engine()?;
+    // Only a recording uses this engine, and it can still need the model while
+    // it stops. A model left loaded after a failed start can be deleted.
+    if LIFECYCLE.is_busy()
+        && engine.get_current_model().await.as_deref() == Some(model_name.as_str())
+    {
+        return Err("The current recording uses this model. Stop the recording before you delete it.".into());
+    }
+    engine
         .delete_model(&model_name)
         .await
         .map_err(|error| error.to_string())?;
@@ -252,8 +262,13 @@ pub async fn shutdown() {
 
 #[cfg(test)]
 mod tests {
-    use super::configured_funasr_model;
+    use super::{configured_funasr_model, funasr_delete_model, FUNASR_ENGINE};
     use crate::api::api::TranscriptConfig;
+    use crate::audio::lifecycle::LIFECYCLE;
+    use crate::audio::recording_state::RecordingState;
+    use crate::funasr_engine::engine::FunAsrEngine;
+    use crate::funasr_engine::model::MODELS;
+    use std::sync::Arc;
 
     fn config(provider: &str, model: &str) -> TranscriptConfig {
         TranscriptConfig {
@@ -283,5 +298,25 @@ mod tests {
             configured_funasr_model(Ok(Some(config("funasr", "model-a")))).unwrap(),
             "model-a".to_string()
         );
+    }
+
+    #[tokio::test]
+    async fn deleting_the_model_used_by_a_recording_is_refused() {
+        let owned = tempfile::tempdir().unwrap();
+        let engine = Arc::new(FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap());
+        engine.set_current_model_for_test(Some(MODELS[0].id)).await;
+        *FUNASR_ENGINE.lock().unwrap() = Some(engine);
+        LIFECYCLE.begin(RecordingState::new()).unwrap();
+
+        let error = funasr_delete_model(MODELS[0].id.to_string()).await.unwrap_err();
+        assert!(error.contains("Stop the recording"), "{error}");
+        // A model the recording does not use still goes to the engine.
+        let other = funasr_delete_model(MODELS[1].id.to_string()).await.unwrap_err();
+        assert!(!other.contains("Stop the recording"), "{other}");
+
+        drop(LIFECYCLE.claim_stop(None, false).ok().unwrap());
+        let idle = funasr_delete_model(MODELS[0].id.to_string()).await.unwrap_err();
+        assert!(!idle.contains("Stop the recording"), "{idle}");
+        *FUNASR_ENGINE.lock().unwrap() = None;
     }
 }
