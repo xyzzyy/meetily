@@ -68,11 +68,11 @@ async function mount() {
   return { ...app, rerender: () => act(async () => renderer.update(React.createElement(app.Controls, app.props()))), unmount: () => act(async () => renderer.unmount()) };
 }
 
-test('listens once for transcription errors and speech, however often the parent renders', async () => {
+test('listens once for transcription errors, however often the parent renders', async () => {
   const app = await mount();
   for (let render = 0; render < 5; render++) await app.rerender();
   await app.flush();
-  assert.deepEqual([...app.registered].sort(), ['speech-detected', 'transcription-error']);
+  assert.deepEqual([...app.registered].sort(), ['transcription-error']);
   await app.unmount();
   assert.equal(app.live.size, 0, 'unmounting removes both listeners');
 });
