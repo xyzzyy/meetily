@@ -17,7 +17,6 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
-use super::audio_processing::create_meeting_folder;
 use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
 use super::recording_preferences::get_default_recordings_folder;
@@ -48,6 +47,48 @@ impl ImportGuard {
 impl Drop for ImportGuard {
     fn drop(&mut self) {
         IMPORT_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Deletes the new meeting folder unless the import saved a meeting that uses it.
+struct NewFolderGuard(Option<PathBuf>);
+
+impl NewFolderGuard {
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for NewFolderGuard {
+    fn drop(&mut self) {
+        if let Some(folder) = self.0.take() {
+            if let Err(e) = std::fs::remove_dir_all(&folder) {
+                warn!("Could not remove the folder of an unfinished import: {}", e);
+            }
+        }
+    }
+}
+
+/// Create the folder for this import. `create_dir` fails on an existing path, so the
+/// returned folder belongs to this import and is safe to delete if the import fails.
+fn create_import_folder(base: &Path, title: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(base)?;
+    let folder_name = format!(
+        "{}_{}",
+        super::audio_processing::sanitize_filename(title),
+        chrono::Utc::now().format("%Y-%m-%d_%H-%M")
+    );
+    let mut folder = base.join(&folder_name);
+    let mut number = 2;
+    loop {
+        match std::fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                folder = base.join(format!("{folder_name}_{number}"));
+                number += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
 }
 
@@ -329,7 +370,8 @@ async fn run_import<R: Runtime>(
 
     // Create meeting folder
     let base_folder = get_default_recordings_folder();
-    let meeting_folder = create_meeting_folder(&base_folder, &title, false)?;
+    let meeting_folder = create_import_folder(&base_folder, &title)?;
+    let folder_guard = NewFolderGuard(Some(meeting_folder.clone()));
 
     // Copy audio file to meeting folder
     emit_progress(&app, "copying", 10, "Copying audio file...");
@@ -351,8 +393,6 @@ async fn run_import<R: Runtime>(
 
     // Check for cancellation
     if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        // Cleanup: remove the meeting folder
-        let _ = std::fs::remove_dir_all(&meeting_folder);
         return Err(anyhow!("Import cancelled"));
     }
 
@@ -383,7 +423,6 @@ async fn run_import<R: Runtime>(
 
     // Check for cancellation
     if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
         return Err(anyhow!("Import cancelled"));
     }
 
@@ -409,7 +448,6 @@ async fn run_import<R: Runtime>(
 
     // Check for cancellation
     if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
         return Err(anyhow!("Import cancelled"));
     }
 
@@ -501,7 +539,6 @@ async fn run_import<R: Runtime>(
 
     // Check for cancellation
     if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
         return Err(anyhow!("Import cancelled"));
     }
 
@@ -563,7 +600,6 @@ async fn run_import<R: Runtime>(
 
     for (i, segment) in processable_segments.iter().enumerate() {
         if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-            let _ = std::fs::remove_dir_all(&meeting_folder);
             return Err(anyhow!("Import cancelled"));
         }
 
@@ -658,7 +694,6 @@ async fn run_import<R: Runtime>(
 
     // Check for cancellation
     if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
         return Err(anyhow!("Import cancelled"));
     }
 
@@ -679,6 +714,7 @@ async fn run_import<R: Runtime>(
         meeting_folder.to_string_lossy().to_string(),
     )
     .await?;
+    folder_guard.keep();
 
     // Write transcripts.json and metadata.json to the meeting folder
     emit_progress(&app, "saving", 90, "Writing transcript files...");
@@ -1096,6 +1132,34 @@ mod tests {
 
         // Reset
         IMPORT_CANCELLED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn an_unfinished_import_removes_only_its_own_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed = dir.path().join("failed");
+        let saved = dir.path().join("saved");
+        for folder in [&failed, &saved] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("audio.wav"), b"copy").unwrap();
+        }
+        drop(NewFolderGuard(Some(failed.clone())));
+        NewFolderGuard(Some(saved.clone())).keep();
+        assert!(!failed.exists());
+        assert!(saved.join("audio.wav").is_file());
+    }
+
+    #[test]
+    fn an_import_folder_is_always_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = create_import_folder(dir.path(), "Team sync").unwrap();
+        std::fs::write(first.join("audio.wav"), b"other meeting").unwrap();
+        let second = create_import_folder(dir.path(), "Team sync").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            std::fs::read(first.join("audio.wav")).unwrap(),
+            b"other meeting"
+        );
     }
 
     #[test]
