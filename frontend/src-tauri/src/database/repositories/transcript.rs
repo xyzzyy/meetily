@@ -1,23 +1,21 @@
 use crate::api::{TranscriptSearchResult, TranscriptSegment};
 use chrono::Utc;
 use sqlx::{Connection, Error as SqlxError, SqlitePool};
-use tracing::{error, info};
+use log::{error, info};
 use uuid::Uuid;
 
 pub struct TranscriptsRepository;
 
 impl TranscriptsRepository {
-    /// Saves a new meeting and its associated transcript segments.
-    /// This function uses a transaction to ensure that either both the meeting
-    /// and all its transcripts are saved, or none of them are.
+    /// Saves a meeting and its transcript segments in one transaction.
+    /// Returns false, and changes nothing, when the meeting already exists.
     pub async fn save_transcript(
         pool: &SqlitePool,
+        meeting_id: &str,
         meeting_title: &str,
         transcripts: &[TranscriptSegment],
         folder_path: Option<String>,
-    ) -> Result<String, SqlxError> {
-        let meeting_id = format!("meeting-{}", Uuid::new_v4());
-
+    ) -> Result<bool, SqlxError> {
         let mut conn = pool.acquire().await?;
         let mut transaction = conn.begin().await?;
 
@@ -25,9 +23,10 @@ impl TranscriptsRepository {
 
         // 1. Create the new meeting
         let result = sqlx::query(
-            "INSERT INTO meetings (id, title, created_at, updated_at, folder_path) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO meetings (id, title, created_at, updated_at, folder_path) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO NOTHING",
         )
-        .bind(&meeting_id)
+        .bind(meeting_id)
         .bind(meeting_title)
         .bind(now)
         .bind(now)
@@ -35,10 +34,18 @@ impl TranscriptsRepository {
         .execute(&mut *transaction)
         .await;
 
-        if let Err(e) = result {
-            error!("Failed to create meeting '{}': {}", meeting_title, e);
-            transaction.rollback().await?;
-            return Err(e);
+        match result {
+            Err(e) => {
+                error!("Failed to create meeting with id: {}", meeting_id);
+                transaction.rollback().await?;
+                return Err(e);
+            }
+            Ok(inserted) if inserted.rows_affected() == 0 => {
+                info!("Meeting {} is already saved", meeting_id);
+                transaction.rollback().await?;
+                return Ok(false);
+            }
+            Ok(_) => {}
         }
 
         info!("Successfully created meeting with id: {}", meeting_id);
@@ -51,7 +58,7 @@ impl TranscriptsRepository {
                  VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&transcript_id)
-            .bind(&meeting_id)
+            .bind(meeting_id)
             .bind(&segment.text)
             .bind(&segment.timestamp)
             .bind(segment.audio_start_time)
@@ -61,10 +68,7 @@ impl TranscriptsRepository {
             .await;
 
             if let Err(e) = result {
-                error!(
-                    "Failed to save transcript segment for meeting {}: {}",
-                    meeting_id, e
-                );
+                error!("Failed to save transcript segment for meeting {}", meeting_id);
                 transaction.rollback().await?;
                 return Err(e);
             }
@@ -79,7 +83,7 @@ impl TranscriptsRepository {
         // Commit the transaction
         transaction.commit().await?;
 
-        Ok(meeting_id)
+        Ok(true)
     }
 
     /// Searches for a query string within the transcripts.
@@ -122,13 +126,18 @@ impl TranscriptsRepository {
 
     /// Helper function to extract a snippet of text around the first match of a query.
     fn get_match_context(transcript: &str, query: &str) -> String {
-        let transcript_lower = transcript.to_lowercase();
-        let query_lower = query.to_lowercase();
+        const CONTEXT_BYTES: usize = 100;
 
-        match transcript_lower.find(&query_lower) {
-            Some(match_index) => {
-                let start_index = match_index.saturating_sub(100);
-                let end_index = (match_index + query.len() + 100).min(transcript.len());
+        match find_case_insensitive(transcript, &query.to_lowercase()) {
+            Some((match_start, match_end)) => {
+                let start_index = floor_char_boundary(
+                    transcript,
+                    match_start.saturating_sub(CONTEXT_BYTES),
+                );
+                let end_index = ceil_char_boundary(
+                    transcript,
+                    (match_end + CONTEXT_BYTES).min(transcript.len()),
+                );
 
                 let mut context = String::new();
                 if start_index > 0 {
@@ -145,10 +154,88 @@ impl TranscriptsRepository {
     }
 }
 
+/// Byte range of the first case-insensitive match of `query_lower` in `text`.
+/// Searching the original text keeps the offsets valid where lowercasing changes
+/// a character's length (for example the Turkish capital dotted I).
+fn find_case_insensitive(text: &str, query_lower: &str) -> Option<(usize, usize)> {
+    if query_lower.is_empty() {
+        return Some((0, 0));
+    }
+    for (start, _) in text.char_indices() {
+        let mut lowered = String::new();
+        let mut end = start;
+        for (offset, character) in text[start..].char_indices() {
+            lowered.extend(character.to_lowercase());
+            end = start + offset + character.len_utf8();
+            if lowered.len() >= query_lower.len() {
+                break;
+            }
+        }
+        if lowered == query_lower {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+/// Largest character boundary at or below `index`.
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Smallest character boundary at or above `index`.
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
+
+    #[test]
+    fn match_context_never_splits_accented_text() {
+        let words = ["la reunión", "planificación", "del año", "próximo", "cuánto", "también", "equipo"];
+        for prefix in 0..60 {
+            let mut before = String::new();
+            let mut word = prefix;
+            while before.len() < 150 + prefix {
+                before.push_str(words[word % words.len()]);
+                before.push(' ');
+                word += 3;
+            }
+            let after = "y luego revisamos también el próximo año con el equipo completo ".repeat(3);
+            let text = format!("{before}presupuesto {after}");
+            let context = TranscriptsRepository::get_match_context(&text, "presupuesto");
+            assert!(context.contains("presupuesto"), "prefix {prefix}: {context}");
+        }
+    }
+
+    #[test]
+    fn match_context_is_case_insensitive_and_keeps_surrounding_text() {
+        let context = TranscriptsRepository::get_match_context("Hola, el PRESUPUESTO es claro.", "presupuesto");
+        assert_eq!(context, "Hola, el PRESUPUESTO es claro.");
+    }
+
+    #[test]
+    fn match_context_handles_characters_whose_lowercase_is_longer() {
+        // The dotted capital I lowercases to two characters, shifting byte offsets.
+        let text = format!("{} budget review {}", "İ".repeat(80), "x".repeat(150));
+        let context = TranscriptsRepository::get_match_context(&text, "budget");
+        assert!(context.contains("budget"));
+    }
+
+    #[test]
+    fn match_context_falls_back_to_the_start_without_a_match() {
+        let text = "é".repeat(300);
+        assert_eq!(TranscriptsRepository::get_match_context(&text, "zzz").chars().count(), 200);
+    }
 
     async fn migrated_test_pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -186,8 +273,10 @@ mod tests {
             diarization_confidence: Some(0.9),
         };
 
-        let meeting_id = TranscriptsRepository::save_transcript(
+        let meeting_id = "meeting-a";
+        TranscriptsRepository::save_transcript(
             &pool,
+            meeting_id,
             "Save regression test",
             &[segment],
             Some("/tmp/meeting".to_string()),
@@ -218,8 +307,10 @@ mod tests {
     #[tokio::test]
     async fn saves_meeting_without_transcript_rows() {
         let pool = migrated_test_pool().await;
-        let meeting_id = TranscriptsRepository::save_transcript(
+        let meeting_id = "meeting-a";
+        TranscriptsRepository::save_transcript(
             &pool,
+            meeting_id,
             "Empty meeting",
             &[],
             None,
@@ -239,6 +330,37 @@ mod tests {
                 .await
                 .expect("transcript count should be readable");
         assert_eq!((meeting_count, transcript_count), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_second_save_of_a_meeting_changes_nothing() {
+        let pool = migrated_test_pool().await;
+        let segment = |text: &str| TranscriptSegment {
+            id: text.into(),
+            text: text.into(),
+            timestamp: "00:01".into(),
+            ..Default::default()
+        };
+        let save = |title: &'static str, segments: Vec<TranscriptSegment>| {
+            let pool = pool.clone();
+            async move {
+                TranscriptsRepository::save_transcript(&pool, "meeting-a", title, &segments, None)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(save("First", vec![segment("first")]).await);
+        assert!(!save("Second", vec![segment("first"), segment("late")]).await);
+
+        let title: String = sqlx::query_scalar("SELECT title FROM meetings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let texts: Vec<String> = sqlx::query_scalar("SELECT transcript FROM transcripts")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!((title.as_str(), texts), ("First", vec!["first".to_string()]));
     }
 
     #[tokio::test]
@@ -271,7 +393,7 @@ mod tests {
             diarization_confidence: None,
         };
 
-        TranscriptsRepository::save_transcript(&pool, "Rollback meeting", &[segment], None)
+        TranscriptsRepository::save_transcript(&pool, "meeting-a", "Rollback meeting", &[segment], None)
             .await
             .expect_err("forced transcript failure should abort the transaction");
         let meeting_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meetings")

@@ -19,6 +19,16 @@ const PROVIDER_COMMANDS: Record<string, ProviderCommands> = {
     hasAvailableModels: 'parakeet_has_available_models',
     getAvailableModels: 'parakeet_get_available_models',
   },
+  nemotron: {
+    initialize: 'nemotron_init',
+    hasAvailableModels: 'nemotron_has_available_models',
+    getAvailableModels: 'nemotron_get_available_models',
+  },
+  cohere: {
+    initialize: 'cohere_init',
+    hasAvailableModels: 'cohere_has_available_models',
+    getAvailableModels: 'cohere_get_available_models',
+  },
   funasr: {
     initialize: 'funasr_init',
     hasAvailableModels: 'funasr_has_available_models',
