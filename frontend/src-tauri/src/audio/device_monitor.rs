@@ -11,6 +11,17 @@ use cidre::{core_audio as ca, os};
 
 use super::devices::{AudioDevice, list_audio_devices};
 
+/// Wait for a device listing, but give up at once when monitoring stops.
+async fn list_devices_or_stop(
+    stop_signal: &tokio::sync::Notify,
+    list: impl std::future::Future<Output = Result<Vec<AudioDevice>>>,
+) -> Option<Result<Vec<AudioDevice>>> {
+    tokio::select! {
+        _ = stop_signal.notified() => None,
+        listed = list => Some(listed),
+    }
+}
+
 /// Device monitoring events
 #[derive(Debug, Clone)]
 pub enum DeviceEvent {
@@ -305,12 +316,16 @@ impl AudioDeviceMonitor {
                 }
             }
 
-            // Get current device list
-            let current_devices = match list_audio_devices().await {
-                Ok(devices) => devices,
-                Err(e) => {
+            // The OS call can stall on a Bluetooth device. A stop must not wait for it.
+            let current_devices = match list_devices_or_stop(&stop_signal, list_audio_devices()).await {
+                Some(Ok(devices)) => devices,
+                Some(Err(e)) => {
                     error!("Failed to list audio devices: {}", e);
                     continue;
+                }
+                None => {
+                    info!("Device monitor received stop signal");
+                    break;
                 }
             };
 
@@ -467,5 +482,23 @@ mod tests {
 
         // Stop should be safe even if not started
         monitor.stop_monitoring().await;
+    }
+
+    #[tokio::test]
+    async fn stop_does_not_wait_for_a_stalled_device_listing() {
+        let stop_signal = Arc::new(tokio::sync::Notify::new());
+        let notifier = stop_signal.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            notifier.notify_one();
+        });
+        let stalled = std::future::pending::<Result<Vec<AudioDevice>>>();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            list_devices_or_stop(&stop_signal, stalled),
+        )
+        .await
+        .expect("stop must not wait for a stalled listing");
+        assert!(result.is_none());
     }
 }
