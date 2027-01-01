@@ -12,7 +12,9 @@ const success = mock((_title: string, _options?: any) => 'toast');
 const error = mock((_title: string, _options?: any) => 'toast');
 const push = mock((_href: string) => {});
 mock.module('@tauri-apps/api/core', () => ({ ...core, invoke }));
+let failListenFor: string | null = null;
 mock.module('@tauri-apps/api/event', () => ({ ...events, listen: async (name: string, handler: any) => {
+  if (name === failListenFor) throw new Error(`cannot listen for ${name}`);
   handlers.set(name, handler);
   return () => handlers.delete(name);
 } }));
@@ -27,6 +29,7 @@ const send = async (event: string, payload: any) => { await act(async () => hand
 const progress = (percent: number) => ({ meeting_id: 'meeting', stage: 'transcribing', progress_percentage: percent, message: 'Transcribing audio...' });
 
 beforeEach(async () => {
+  failListenFor = null;
   handlers.clear(); invoke.mockClear(); success.mockClear(); error.mockClear(); push.mockClear();
   (globalThis as any).window = { location: { pathname: '/settings', search: '' } };
   await act(async () => { renderer = create(<EnhancementRunProvider><Probe /></EnhancementRunProvider>); });
@@ -114,6 +117,14 @@ test('a run that ends right as the popup is minimized still gets its notice', as
   expect(success).toHaveBeenCalledTimes(1);
 });
 
+
+test('a failed listener registration does not stop the other enhancement listeners', async () => {
+  failListenFor = 'retranscription-progress';
+  await act(async () => { renderer.unmount(); renderer = create(<EnhancementRunProvider><Probe /></EnhancementRunProvider>); });
+  await act(async () => { await new Promise(resolve => setImmediate(resolve)); });
+  expect(handlers.has('retranscription-complete')).toBe(true);
+  expect(handlers.has('retranscription-error')).toBe(true);
+});
 
 test('native cancellation clears a discovered run without a failure notice', async () => {
   await send('retranscription-progress', progress(50));
