@@ -8,6 +8,7 @@ use tokio::sync::RwLock;
 use futures_util::StreamExt;
 use once_cell::sync::Lazy;
 use crate::ollama::metadata::ModelMetadataCache;
+use crate::ollama::base_url;
 use crate::http_error::{request_error, status_error};
 
 // Global set to track models currently being downloaded
@@ -159,11 +160,8 @@ async fn get_models_via_http_with_retry(endpoint: Option<&str>) -> Result<Vec<Ol
 }
 
 async fn get_models_via_http_async(endpoint: Option<&str>) -> Result<Vec<OllamaModel>, String> {
-    let base_url = endpoint.unwrap_or("http://localhost:11434");
-    let url = format!("{}/api/tags", base_url);
-
     let response = crate::http::api_client()
-        .get(&url)
+        .get(format!("{}/api/tags", base_url(endpoint)))
         .timeout(Duration::from_secs(3))
         .send()
         .await
@@ -314,9 +312,8 @@ async fn pull_ollama_model_inner<R: Runtime>(
     model_name: &str,
     endpoint: Option<&str>,
 ) -> Result<(), (String, String)> {
-    let base_url = endpoint.unwrap_or("http://localhost:11434");
     let response = crate::http::api_client()
-        .post(format!("{}/api/pull", base_url))
+        .post(format!("{}/api/pull", base_url(endpoint)))
         .json(&serde_json::json!({ "name": model_name, "stream": true }))
         .timeout(Duration::from_secs(600))
         .send()
@@ -383,9 +380,8 @@ async fn pull_ollama_model_inner<R: Runtime>(
 
 #[command]
 pub async fn delete_ollama_model(model_name: String, endpoint: Option<String>) -> Result<(), String> {
-    let base_url = endpoint.as_deref().unwrap_or("http://localhost:11434");
     let response = crate::http::api_client()
-        .delete(format!("{}/api/delete", base_url))
+        .delete(format!("{}/api/delete", base_url(endpoint.as_deref())))
         .json(&serde_json::json!({ "name": model_name }))
         .timeout(Duration::from_secs(30))
         .send()
@@ -440,6 +436,38 @@ mod download_tests {
         }
         assert_eq!(errors.load(Ordering::Relaxed), 2);
         assert_eq!(get_ollama_download_status(model, endpoint).await.unwrap(), "error");
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn trailing_slash_endpoint_requests_the_api_path_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 4096];
+            let count = stream.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..count]).to_string();
+            let body = r#"{"models":[{"name":"model","model":"model","modified_at":"now","size":1000}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            request
+        });
+
+        let endpoint = format!("http://{address}/");
+        let models = get_models_via_http_async(Some(&endpoint)).await.unwrap();
+        assert_eq!(models.len(), 1);
+        let request = server.await.unwrap();
+        assert!(request.starts_with("GET /api/tags HTTP/1.1"), "{request}");
     }
 }
 

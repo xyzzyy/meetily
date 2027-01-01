@@ -69,7 +69,7 @@ impl ModelMetadataCache {
         model_name: &str,
         endpoint: Option<&str>,
     ) -> Result<ModelMetadata, String> {
-        let cache_key = format!("{}::{}", model_name, endpoint.unwrap_or("default"));
+        let cache_key = format!("{}::{}", model_name, super::base_url(endpoint));
 
         // Check cache first
         {
@@ -141,8 +141,7 @@ async fn fetch_model_info(
     endpoint: Option<&str>,
 ) -> Result<ModelMetadata, String> {
     let client = Client::new();
-    let base_url = endpoint.unwrap_or("http://localhost:11434");
-    let url = format!("{}/api/show", base_url);
+    let url = format!("{}/api/show", super::base_url(endpoint));
 
     let payload = serde_json::json!({
         "name": model_name,
@@ -326,6 +325,32 @@ mod tests {
         server.await.unwrap();
         assert!(error.contains("decoded"));
         assert_private(&error);
+    }
+
+    #[tokio::test]
+    async fn trailing_slash_endpoint_requests_the_show_path_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 4096];
+            let count = stream.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..count]).to_string();
+            let body = r#"{"modelfile":"","details":{},"model_info":{}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            request
+        });
+
+        let endpoint = format!("http://{address}/");
+        fetch_model_info("model", Some(&endpoint)).await.unwrap();
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /api/show HTTP/1.1"), "{request}");
     }
 
     #[test]
