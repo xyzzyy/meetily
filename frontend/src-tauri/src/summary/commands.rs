@@ -308,7 +308,7 @@ pub async fn api_get_summary<R: Runtime>(
     _auth_token: Option<String>,
 ) -> Result<SummaryResponse, String> {
     let pool = state.db_manager.pool();
-    let process = SummaryProcessesRepository::get_summary_data_for_meeting(pool, &meeting_id)
+    let process = SummaryProcessesRepository::get_summary_data(pool, &meeting_id)
         .await
         .map_err(|e| format!("Failed to retrieve summary: {}", e))?;
     // Fetch only meeting metadata (title) rather than all transcript rows.
@@ -543,6 +543,57 @@ mod tests {
         assert!(summary_is_renderable(&json!({
             "summary_json": [{"content": [{"type": "text", "text": "Visible"}]}]
         })));
+    }
+
+    #[tokio::test]
+    async fn saved_summary_is_returned_without_transcript_chunks() {
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("meeting_minutes.sqlite");
+        let missing_legacy = dir.path().join("missing.db");
+        let db_manager = crate::database::manager::DatabaseManager::new(
+            &db_path.to_string_lossy(),
+            &missing_legacy.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('m1', 'Test meeting', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(db_manager.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result, start_time, end_time) VALUES ('m1', 'completed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z')",
+        )
+        .bind(r#"{"markdown":"Saved summary"}"#)
+        .execute(db_manager.pool())
+        .await
+        .unwrap();
+        let speaker_store = crate::database::speaker_store::SpeakerFeatureStore::new(
+            &dir.path().join("speakers.sqlite"),
+        )
+        .await
+        .unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(AppState {
+            db_manager,
+            speaker_store,
+        });
+
+        let response = api_get_summary(
+            app.handle().clone(),
+            app.state::<AppState>(),
+            "m1".into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status, "completed");
+        assert_eq!(response.meeting_name.as_deref(), Some("Test meeting"));
+        assert_eq!(response.data.unwrap()["markdown"], "Saved summary");
     }
 
     #[test]
