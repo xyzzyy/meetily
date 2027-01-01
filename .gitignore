@@ -80,3 +80,10 @@ diarization-sidecar/.build/
 diarization-sidecar/.swiftpm/
 
 frontend/src-tauri/binaries/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Retired Python backend: old checkouts can still hold private files here
+/backend/

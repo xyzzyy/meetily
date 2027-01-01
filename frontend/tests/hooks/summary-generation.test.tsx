@@ -5,11 +5,9 @@ import { parseSummaryContent } from '../../src/lib/summary-content';
 import type { MeetingSummary, SummaryProcessResponse } from '../../src/types';
 
 // Bun shares module mocks between test files; restore application modules after this suite.
-const originalAnalytics = { ...await import('../../src/lib/analytics') };
 const originalPreferences = { ...await import('../../src/lib/summary-language-preferences') };
 const originalToast = { ...await import('sonner') };
 afterAll(() => {
-  mock.module('../../src/lib/analytics', () => originalAnalytics);
   mock.module('../../src/lib/summary-language-preferences', () => originalPreferences);
   mock.module('sonner', () => originalToast);
 });
@@ -17,20 +15,20 @@ afterAll(() => {
 mock.module('next/navigation', () => ({ usePathname: () => '/meeting-details', useRouter: () => ({}) }));
 mock.module('../../src/contexts/RecordingStateContext', () => ({ useRecordingState: () => ({ isRecording: false }) }));
 const notify = mock(() => {});
+const confirmReplacement = mock(async () => false);
+mock.module('@tauri-apps/plugin-dialog', () => ({ confirm: confirmReplacement }));
 mock.module('sonner', () => ({ toast: { info: notify, error: notify, success: notify, warning: notify } }));
-const trackCompletion = mock(async (..._args: Parameters<typeof originalAnalytics.default.trackSummaryGenerationCompleted>) => {});
-mock.module('../../src/lib/analytics', () => ({ default: {
-  trackBackendConnection() {}, trackSummaryGenerationStarted: async () => {},
-  trackSummaryGenerationCompleted: trackCompletion,
-} }));
 let autoEnabled = false;
 let finalSpeaker = false;
 let startProcess: () => Promise<{ process_id: string }>;
+const transcriptPage = { transcripts: [{ text: 'Meeting transcript', timestamp: '00:00' }], total_count: 1 };
+let readTranscripts: () => Promise<unknown>;
 let getSummary: (meetingId: string) => Promise<SummaryProcessResponse>;
 const invoke = mock(async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
   if (command === 'api_get_meetings') return [];
+  if (command === 'doodle_sync') return null;
   if (command === 'api_get_summary') return getSummary(args!.meetingId as string);
-  if (command === 'api_get_meeting_transcripts') return { transcripts: [{ text: 'Meeting transcript', timestamp: '00:00', speaker_label: 'Alex', diarization_status: finalSpeaker ? 'final' : 'provisional' }], total_count: 1 };
+  if (command === 'api_get_meeting_transcripts') return readTranscripts();
   if (command === 'get_ollama_models') return [{ name: 'test' }];
   if (command === 'api_process_transcript') return startProcess();
   if (command === 'api_cancel_summary') return { cancelled: true };
@@ -51,7 +49,7 @@ const response = (overrides: Partial<SummaryProcessResponse> = {}): SummaryProce
   meeting_id: 'meeting-a', status: 'pending', start: 'attempt-a', end: null,
   data: null, error: null, meetingName: 'Meeting A', ...overrides,
 });
-let configuredModel = 'test';
+let isSummaryDirty = false;
 let state: ReturnType<typeof useSummaryGeneration>;
 function Status({ initialSummary, meetingId = 'meeting-a' }: {
   initialSummary: SummaryProcessResponse; meetingId?: string;
@@ -60,9 +58,9 @@ function Status({ initialSummary, meetingId = 'meeting-a' }: {
   const [title, updateMeetingTitle] = useState('Original title');
   state = useSummaryGeneration({
     meeting: { id: meetingId, created_at: '2026-09-01T00:00:00Z' },
-    transcripts: [], modelConfig: { provider: 'ollama', model: configuredModel, whisperModel: 'base' },
+    transcripts: [], modelConfig: { provider: 'ollama', model: 'test', whisperModel: 'base' },
     isModelConfigLoading: false, selectedTemplate: 'daily_standup',
-    setAiSummary, updateMeetingTitle, initialSummary,
+    setAiSummary, updateMeetingTitle, initialSummary, isSummaryDirty,
   });
   useAutomaticSummary({ meetingId, enabled: autoEnabled && state.summaryStatus === 'idle',
     generate: () => state.handleGenerateSummary('') });
@@ -74,12 +72,20 @@ const timers = new Map<number, () => Promise<void>>();
 let nextTimer = 0;
 const realSetInterval = globalThis.setInterval;
 const realClearInterval = globalThis.clearInterval;
+const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
 beforeEach(() => {
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: Object.assign(new EventTarget(), { visibilityState: 'visible' }),
+  });
   renderer = undefined as unknown as ReactTestRenderer;
-  configuredModel = 'test'; autoEnabled = false; finalSpeaker = false;
-  timers.clear(); notify.mockClear(); trackCompletion.mockClear(); invoke.mockClear();
+  isSummaryDirty = false; autoEnabled = false; finalSpeaker = false;
+  confirmReplacement.mockReset();
+  confirmReplacement.mockResolvedValue(false);
+  timers.clear(); notify.mockClear(); invoke.mockClear();
   getSummary = async () => response();
   startProcess = async () => ({ process_id: 'attempt-a' });
+  readTranscripts = async () => transcriptPage;
   globalThis.setInterval = ((callback: () => Promise<void>) => {
     const id = ++nextTimer; timers.set(id, callback); return id;
   }) as typeof setInterval;
@@ -89,6 +95,8 @@ afterEach(async () => {
   if (renderer) await act(async () => renderer.unmount());
   globalThis.setInterval = realSetInterval;
   globalThis.clearInterval = realClearInterval;
+  if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+  else Reflect.deleteProperty(globalThis, 'document');
 });
 async function show(initialSummary: SummaryProcessResponse | null, meetingId = 'meeting-a') {
   await act(async () => {
@@ -102,6 +110,69 @@ async function tick() {
 }
 
 describe('summary state restored when returning to a meeting', () => {
+  for (const entry of ['handleGenerateSummary', 'handleRegenerateSummary'] as const) {
+    test(`${entry} keeps unsaved edits when replacement is cancelled`, async () => {
+      isSummaryDirty = true;
+      await show(response({ status: 'completed', data: { markdown: 'Unsaved notes' } }));
+      invoke.mockClear();
+      await act(async () => { await state[entry](); });
+      expect(confirmReplacement).toHaveBeenCalledTimes(1);
+      expect(invoke.mock.calls.some(([command]) => command === 'api_process_transcript')).toBe(false);
+      expect(text()).toContain('Unsaved notes');
+    });
+
+    test(`${entry} can continue after the user confirms replacement`, async () => {
+      isSummaryDirty = true;
+      confirmReplacement.mockResolvedValue(true);
+      await show(response({ status: 'completed', data: { markdown: 'Unsaved notes' } }));
+      await act(async () => { await state[entry](); });
+      expect(confirmReplacement).toHaveBeenCalledTimes(1);
+      expect(invoke.mock.calls.some(([command]) => command === 'api_process_transcript')).toBe(true);
+    });
+  }
+
+  for (const entry of ['handleGenerateSummary', 'handleRegenerateSummary'] as const) {
+    test(`${entry} checks edits made during preflight and ignores duplicate requests`, async () => {
+      let finishRead!: (value: unknown) => void;
+      let reads = 0;
+      readTranscripts = () => ++reads === 1
+        ? new Promise(resolve => { finishRead = resolve; })
+        : Promise.resolve(transcriptPage);
+      const initial = response({ status: 'completed', data: { markdown: 'Current notes' } });
+      await show(initial);
+      let pending!: Promise<void>;
+      await act(async () => { pending = state[entry](); });
+      await act(async () => { await state[entry](); });
+      expect(invoke.mock.calls.filter(([command]) => command === 'api_get_meeting_transcripts')).toHaveLength(1);
+      isSummaryDirty = true;
+      await show(initial);
+      await act(async () => { finishRead(transcriptPage); await pending; });
+      expect(confirmReplacement).toHaveBeenCalledTimes(1);
+      expect(invoke.mock.calls.some(([command]) => command === 'api_process_transcript')).toBe(false);
+      expect(text()).toContain('Current notes');
+    });
+  }
+
+  test('a generated heading cannot replace the saved meeting title', async () => {
+    await show(response());
+    getSummary = async () => response({
+      status: 'completed', data: { markdown: 'Finished summary', MeetingName: 'Generated heading' },
+      meetingName: 'Custom saved title',
+    });
+    await tick();
+    expect(text()).toContain('Custom saved title');
+    expect(text()).not.toContain('completed:null:Generated heading');
+  });
+
+  test('a failed confirmation keeps edits and does not start generation', async () => {
+    isSummaryDirty = true;
+    confirmReplacement.mockRejectedValue(new Error('Dialog unavailable'));
+    await show(response({ status: 'completed', data: { markdown: 'Unsaved notes' } }));
+    await act(async () => { await state.handleRegenerateSummary(); });
+    expect(text()).toContain('Unsaved notes');
+    expect(invoke.mock.calls.some(([command]) => command === 'api_process_transcript')).toBe(false);
+  });
+
   test('repeated recovery read failures end regeneration and retain visible notes', async () => {
     await show(response({ data: { markdown: 'Previous summary' } }));
     getSummary = async () => { throw new Error('Database unavailable'); };
@@ -196,7 +267,7 @@ describe('summary state restored when returning to a meeting', () => {
     expect(state.summaryStatus).toBe('completed');
   });
 
-  test('hydrates completed and cancelled records without replaying notifications or analytics', async () => {
+  test('hydrates completed and cancelled records without replaying notifications', async () => {
     await show(response({ status: 'completed', data: { markdown: 'Finished while away' } }));
     expect(state.summaryStatus).toBe('completed');
     expect(text()).toContain('Finished while away');
@@ -206,7 +277,6 @@ describe('summary state restored when returning to a meeting', () => {
     expect(text()).toContain('Restored summary');
     expect(timers.size).toBe(0);
     expect(notify).not.toHaveBeenCalled();
-    expect(trackCompletion).not.toHaveBeenCalled();
   });
 
   test('ignores a response belonging to another meeting', async () => {
@@ -252,17 +322,6 @@ describe('summary state restored when returning to a meeting', () => {
     expect(state.summaryStatus).toBe('completed');
   });
 
-  test('completion analytics retain the model used to start the attempt after settings change', async () => {
-    const initial = response({ status: 'idle', start: null });
-    await show(initial);
-    await act(async () => state.handleGenerateSummary());
-    configuredModel = 'different-model';
-    await show(initial);
-    getSummary = async () => response({ status: 'completed', data: { markdown: 'Finished summary' } });
-    await tick();
-    expect(trackCompletion.mock.calls[0]?.slice(0, 3)).toEqual(['ollama', 'test', true]);
-  });
-
   test('old in-flight poll cannot stop a resumed poll for the same process', async () => {
     let resolve!: (value: SummaryProcessResponse) => void;
     getSummary = () => new Promise(done => { resolve = done; });
@@ -280,6 +339,10 @@ describe('summary state restored when returning to a meeting', () => {
 
 test('automatic summary sends speaker names only after final analysis is saved', async () => {
   autoEnabled = true;
+  readTranscripts = async () => ({ total_count: 1, transcripts: [{
+    ...transcriptPage.transcripts[0], speaker_label: 'Alex',
+    diarization_status: finalSpeaker ? 'final' : 'provisional',
+  }] });
   let finish!: () => void;
   const task = runRecordingSpeakerAnalysis('meeting-a', async () => {
     await new Promise<void>(resolve => { finish = resolve; });

@@ -1,0 +1,54 @@
+name: Set up native builds
+description: Set up the arm64 macOS SDK and optional Rust and FFmpeg caches.
+inputs:
+  cache-key:
+    description: Shared Cargo target cache prefix; leave empty to skip Rust and FFmpeg caches.
+    required: false
+    default: ''
+outputs:
+  xcode-version:
+    description: Active Xcode release, build, and macOS SDK build identifier.
+    value: ${{ steps.xcode.outputs.version }}
+  rustc-version:
+    description: Active Rust compiler version.
+    value: ${{ steps.rustc.outputs.version }}
+  deployment-target:
+    description: macOS deployment target exported as MACOSX_DEPLOYMENT_TARGET.
+    value: ${{ steps.xcode.outputs.deployment-target }}
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Record Rust compiler version
+      id: rustc
+      shell: bash
+      run: echo "version=$(rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+    - name: Configure the active Xcode SDK
+      id: xcode
+      shell: bash
+      run: |
+        test "$(uname -m)" = arm64
+        xcodebuild -version
+        xcode_ver=$(xcodebuild -version | awk 'NR==1 {v=$2} NR==2 {b=$3} END {printf "Xcode-%s-%s", v, b}')
+        sdk_build=$(xcrun --sdk macosx --show-sdk-build-version)
+        deployment_target="14.2"
+        echo "version=${xcode_ver}-${sdk_build}" >> "$GITHUB_OUTPUT"
+        echo "deployment-target=${deployment_target}" >> "$GITHUB_OUTPUT"
+        sdk_path=$(xcrun --sdk macosx --show-sdk-path)
+        test -d "$sdk_path"
+        echo "SDKROOT=$sdk_path" >> "$GITHUB_ENV"
+        echo "MACOSX_DEPLOYMENT_TARGET=${deployment_target}" >> "$GITHUB_ENV"
+    - uses: swatinem/rust-cache@v2
+      if: inputs.cache-key != ''
+      with:
+        workspaces: '. -> target'
+        shared-key: ${{ inputs.cache-key }}-${{ steps.xcode.outputs.version }}
+        cache-workspace-crates: false
+        # Save only from pushes to main and staging. Pull requests restore
+        # those caches; a cache saved from a pull request serves only that PR.
+        save-if: ${{ github.event_name == 'push' }}
+    - uses: actions/cache@v4
+      if: inputs.cache-key != ''
+      with:
+        path: frontend/src-tauri/binaries/ffmpeg-*
+        key: macos-arm64-ffmpeg-${{ hashFiles('frontend/src-tauri/build.rs', 'frontend/src-tauri/build/ffmpeg.rs') }}

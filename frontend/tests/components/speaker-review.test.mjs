@@ -30,6 +30,8 @@ function makePanel(overrides = {}, command = async () => undefined, extraProps =
   const effects = [];
   const calls = [];
   const notices = [];
+  const listeners = new Map();
+  const opened = [];
   const mutationRef = { current: false };
   const jsx = (type, props) => ({ type, props: props || {} });
   const hooks = {
@@ -50,12 +52,18 @@ function makePanel(overrides = {}, command = async () => undefined, extraProps =
       diarizationSettings: settings, isLoadingDiarizationSettings: false,
       betaFeatures: { importAndRetranscribe: true },
     }) };
+    if (name === '@/contexts/EnhancementRunContext') return { useEnhancementRun: () => ({
+      run: overrides.enhancementRun ?? null,
+      openEnhancement: (meetingId, folder) => opened.push({ meetingId, folder }),
+    }) };
     if (name === '@/hooks/useSpeakerRefinementAvailability') return { useSpeakerRefinementAvailability: () => ({ supported: overrides.refinementSupported !== false, unavailableReason: overrides.refinementSupported === false ? 'Speaker analysis is unavailable.' : null }) };
     if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
     if (name === '@tauri-apps/api/core') return {
       invoke: async (name, args) => { calls.push({ name, args }); return command(name, args); },
     };
-    if (name === '@tauri-apps/api/event') return { listen: async () => () => {} };
+    if (name === '@tauri-apps/api/event') return { listen: async (event, handler) => {
+      listeners.set(event, handler); return () => listeners.delete(event);
+    } };
     if (name === '@tauri-apps/plugin-dialog') return { confirm: async () => true };
     if (name === 'sonner') return { toast: new Proxy({}, {
       get: (_, kind) => (...args) => notices.push({ kind, args }),
@@ -74,12 +82,12 @@ function makePanel(overrides = {}, command = async () => undefined, extraProps =
   });
   const props = {
     meetingId: 'meeting', meetingFolderPath: '/retained-audio', isRecording: false,
-    transcripts: [{ id: 'r1', text: 'Example', audio_start_time: 0 }],
+    segments: [{ id: 'r1', text: 'Example', audio_start_time: 0 }],
     customPrompt: '', onPromptChange() {}, onCopyTranscript() {}, onOpenMeetingFolder() {},
     ...extraProps,
   };
   const render = () => { cursor = 0; effects.length = 0; return module.exports.TranscriptPanel(props); };
-  return { states, effects, calls, notices, settings, render };
+  return { states, effects, calls, notices, settings, render, listeners, opened };
 }
 function nodes(node) {
   if (!node || typeof node !== 'object') return [];
@@ -101,6 +109,34 @@ async function settle() { for (let i = 0; i < 15; i++) await Promise.resolve(); 
 const alice = { speakerId: 'alice', speakerLabel: 'Alice', segmentCount: 1 };
 
 const attribute = tree => nodes(tree).find(node => node.type === 'SpeakerAttributeButton');
+
+// Publication refreshes both the speakers and the saved status, including Undo.
+{
+  let savedStatus = { currentStatus: 'final', method: 'post-call', qualityFlags: ['new'] };
+  let savedSpeakers = [alice];
+  let refetches = 0;
+  const panel = makePanel({}, async name => name === 'get_meeting_diarization_status'
+    ? savedStatus : name === 'get_meeting_speakers' ? savedSpeakers : [], {
+    onRefetchTranscripts: () => { refetches++; },
+  });
+  panel.render();
+  for (const effect of panel.effects) effect();
+  await settle();
+  const handler = panel.listeners.get('diarization-progress');
+  handler({ payload: { meetingId: 'another-meeting', status: 'completed', progress: 100 } });
+  assert.equal(refetches, 0);
+  handler({ payload: { meetingId: 'meeting', status: 'completed', progress: 100 } });
+  await settle();
+  assert.equal(panel.states.get('diarizationStatus'), savedStatus);
+  assert.equal(panel.states.get('speakers'), savedSpeakers);
+  savedStatus = { currentStatus: 'provisional', method: 'live', qualityFlags: ['restored'] };
+  savedSpeakers = [{ speakerId: 'restored', speakerLabel: 'Original', segmentCount: 1 }];
+  handler({ payload: { meetingId: 'meeting', status: 'completed', progress: 100 } });
+  await settle();
+  assert.equal(panel.states.get('diarizationStatus'), savedStatus);
+  assert.equal(panel.states.get('speakers'), savedSpeakers);
+  assert.equal(refetches, 0, "The pagination listener already refreshes the transcript on completion");
+}
 
 // Attributing shows pending state, prevents duplicate commands, and permits a
 // retry after a failure. It never goes through the old rename path.
@@ -142,7 +178,7 @@ const attribute = tree => nodes(tree).find(node => node.type === 'SpeakerAttribu
 // Overlap-only and unlabelled transcripts must keep a route back to correction.
 for (const overlap of [true, false]) {
   const panel = makePanel({}, async () => [], {
-    transcripts: [{ id: 'r1', text: 'Example', audio_start_time: 0, is_overlap: overlap,
+    segments: [{ id: 'r1', text: 'Example', audio_start_time: 0, is_overlap: overlap,
       speaker_id: null, speaker_label: overlap ? 'Multiple speakers' : null }],
   });
   button(panel.render(), 'Correct rows').props.onClick();
@@ -250,7 +286,7 @@ for (const currentStatus of ['processing', 'preparing_models', 'rebuilding_windo
 {
   const blueAlice = { ...alice, speakerColor: '#2563eb' };
   const panel = makePanel({ speakers: [blueAlice] }, async () => [], {
-    transcripts: [{ id: 'r1', text: 'Example', speaker_id: 'alice', speaker_color: '#2563eb' }],
+    segments: [{ id: 'r1', text: 'Example', speaker_id: 'alice', speaker_color: '#2563eb' }],
   });
   const picker = tree => nodes(tree).find(node => node.type === 'SpeakerColorPicker');
   assert.equal(await picker(panel.render()).props.onChange('#be185d'), true);
@@ -296,12 +332,10 @@ console.log('Speaker review controls: all checks passed');
   button(panel.render(), 'Run again').props.onClick();
   await settle();
   assert.deepEqual(panel.calls.map(call => call.name), ['retry_final_diarization']);
-  assert.equal(panel.states.get('enhanceDialogOpen'), false);
+  assert.equal(panel.opened.length, 0);
   assert.ok(text(panel.render()).includes('The saved transcript and labels were kept.'));
   button(panel.render(), 'Enhance').props.onClick();
-  const dialog = nodes(panel.render()).find(node => node.type === 'RetranscribeDialog');
-  assert.equal(dialog.props.open, true);
-  assert.equal(dialog.props.meetingId, 'meeting');
+  assert.deepEqual(panel.opened, [{ meetingId: 'meeting', folder: '/retained-audio' }]);
   assert.equal(panel.calls.some(call => call.name === 'start_retranscription_command'), false);
 }
 
@@ -317,3 +351,27 @@ for (const currentStatus of ['none', 'completed', 'failed']) {
   assert.equal(attribute(tree).props.disabled, false);
   assert.equal(button(tree, 'Correct rows').props.disabled, false);
 }
+
+// A minimized enhancement shows its progress on the meeting page and can be reopened.
+{
+  const progress = { meeting_id: 'meeting', stage: 'transcribing', progress_percentage: 42.4, message: 'Transcribing audio...' };
+  const panel = makePanel({ speakers: [alice], enhancementRun: { meetingId: 'meeting', status: 'running', progress, error: null } });
+  const tree = panel.render();
+  const meter = nodes(tree).find(node => node.props.role === 'progressbar');
+  assert.ok(meter, 'the meeting page needs an enhancement meter');
+  assert.equal(meter.props['aria-valuenow'], 42);
+  assert.ok(text(tree).includes('Transcribing audio...'));
+  assert.ok(text(tree).includes('42%'));
+  assert.equal(attribute(tree).props.disabled, true, 'speaker edits wait for the enhancement');
+  button(tree, 'Show').props.onClick();
+  assert.deepEqual(panel.opened, [{ meetingId: 'meeting', folder: '/retained-audio' }]);
+}
+
+// Another meeting's enhancement does not show on this page.
+{
+  const panel = makePanel({ speakers: [alice], enhancementRun: { meetingId: 'other', status: 'running', progress: null, error: null } });
+  const tree = panel.render();
+  assert.equal(nodes(tree).some(node => node.props.role === 'progressbar'), false);
+  assert.equal(attribute(tree).props.disabled, false);
+}
+console.log('Enhancement meter checks passed');

@@ -1,36 +1,18 @@
+Related issue: <!-- Fixes #123, #123, or None -->
+
+<!-- Write for someone who has not read the code and must decide
+     whether to merge this solely based on this PR description. -->
+
 ## Description
-[Provide a detailed description of your changes]
+<!-- Start with why this change is worth making. Justify the PR's existence. Then explain what exactly this PR changes. -->
 
-## Related Issue
-[Link to the issue this PR addresses (e.g., "Fixes #123")]
+## Verification
+<!-- What shows that it works and does what you claim it does, and what you did not check. -->
 
-## Type of Change
-- [ ] Bug fix
-- [ ] New feature
-- [ ] Documentation update
-- [ ] Performance improvement
-- [ ] Code refactoring
-- [ ] Other (please describe)
+## Risks and limitations
+<!-- Optional. Remove if not applicable. What could make the reader say no. -->
 
-## Testing
-- [ ] Unit tests added/updated
-- [ ] Manual testing performed
-- [ ] All tests pass
+## Additional notes
+<!-- Optional. Remove if not applicable. -->
 
-## Documentation
-- [ ] Documentation updated
-- [ ] No documentation needed
-
-## Checklist
-- [ ] Code follows project style
-- [ ] Self-reviewed the code
-- [ ] Added comments for complex code
-- [ ] Updated README if needed
-- [ ] Branch is up to date with devtest
-- [ ] No merge conflicts
-
-## Screenshots (if applicable)
-[Add screenshots here if your changes affect the UI]
-
-## Additional Notes
-[Add any additional information that might be helpful for reviewers] 
+Created with <!-- <model> in <harness> (or e.g. by hand) -->.

@@ -1,0 +1,25 @@
+name: Main branch policy
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions: {}
+
+jobs:
+  source:
+    name: Require staging for main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Check the source branch and repository
+        run: |
+          jq -e '
+            .pull_request.head.ref == "staging" and
+            .pull_request.head.repo.id != null and
+            .pull_request.head.repo.id == .repository.id
+          ' "$GITHUB_EVENT_PATH" >/dev/null || {
+            echo "::error::Only the staging branch of this repository can merge into main. Target staging for all other changes."
+            exit 1
+          }

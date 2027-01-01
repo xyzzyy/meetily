@@ -2,8 +2,6 @@
 
 use super::common::{create_transcript_segments, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
-use crate::audio::decoder::decode_audio_file;
-use crate::audio::vad::get_speech_chunks_with_progress;
 use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_WHISPER_MODEL};
 use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
@@ -13,55 +11,41 @@ use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::collections::HashMap;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
-/// Global flag to track if retranscription is in progress
-static RETRANSCRIPTION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+/// The active meeting remains available when the webview reloads.
+static RETRANSCRIPTION_MEETING: Mutex<Option<String>> = Mutex::new(None);
+static RETRANSCRIPTION_OUTCOMES: LazyLock<Mutex<HashMap<String, &'static str>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Global flag to signal cancellation
 static RETRANSCRIPTION_CANCELLED: AtomicBool = AtomicBool::new(false);
 
-/// RAII guard for RETRANSCRIPTION_IN_PROGRESS flag
-/// Ensures flag is cleared even if retranscription panics or returns early
+/// Keep the active meeting until the background job ends, including on failure.
 struct RetranscriptionGuard;
 
 impl RetranscriptionGuard {
-    /// Create guard and set flag atomically
-    fn acquire() -> Result<Self, String> {
-        if RETRANSCRIPTION_IN_PROGRESS
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+    fn acquire(meeting_id: &str) -> Result<Self, String> {
+        let mut active = RETRANSCRIPTION_MEETING.lock().unwrap_or_else(|error| error.into_inner());
+        if active.is_some() {
             return Err("Retranscription already in progress".to_string());
         }
+        *active = Some(meeting_id.to_string());
         Ok(RetranscriptionGuard)
     }
 }
 
 impl Drop for RetranscriptionGuard {
     fn drop(&mut self) {
-        RETRANSCRIPTION_IN_PROGRESS.store(false, Ordering::SeqCst);
+        *RETRANSCRIPTION_MEETING.lock().unwrap_or_else(|error| error.into_inner()) = None;
     }
 }
 
-/// VAD redemption time in milliseconds - bridges natural pauses in speech
-/// Batch processing needs longer redemption (2000ms) than the live pipeline
-/// because it has no latency requirement, and short redemption fragments
-/// speech at every breath. Short Whisper inputs are zero-padded to its 30s
-/// window and invite hallucinated boilerplate (see pipeline.rs).
-const VAD_REDEMPTION_TIME_MS: u32 = 2000;
-
-/// Redemption time when Enhance also assigns speakers. Short pauses are kept
-/// apart so a row can end where the speaker changes. Parakeet row boundaries
-/// come from its token times; Whisper uses these shorter spans as a fallback.
-const SPEAKER_VAD_REDEMPTION_TIME_MS: u32 = 500;
-
-/// Longest input sent to the engine in one piece (16 kHz samples).
-const MAX_SEGMENT_SAMPLES: usize = 25 * 16000;
-
-/// Whisper input limit when assigning speakers, so turns aren't merged.
-const SPEAKER_WHISPER_MAX_SEGMENT_SAMPLES: usize = 8 * 16000;
+/// Detect short speech spans, then keep nearby phrases and pauses together.
+/// This is recording preparation, so all Enhance engines use the same rule.
+const ENHANCEMENT_VAD_REDEMPTION_TIME_MS: u32 = 500;
 
 /// Progress update emitted during retranscription
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +63,8 @@ pub struct RetranscriptionResult {
     pub segments_count: usize,
     pub duration_seconds: f64,
     pub language: Option<String>,
+    pub review_id: String,
+    pub warning: Option<String>,
 }
 
 /// Error during retranscription
@@ -86,11 +72,12 @@ pub struct RetranscriptionResult {
 pub struct RetranscriptionError {
     pub meeting_id: String,
     pub error: String,
+    pub cancelled: bool,
 }
 
 /// Check if retranscription is currently in progress
 pub fn is_retranscription_in_progress() -> bool {
-    RETRANSCRIPTION_IN_PROGRESS.load(Ordering::SeqCst)
+    RETRANSCRIPTION_MEETING.lock().unwrap_or_else(|error| error.into_inner()).is_some()
 }
 
 /// Cancel ongoing retranscription
@@ -107,14 +94,10 @@ pub async fn start_retranscription<R: Runtime>(
     model: Option<String>,
     provider: Option<String>,
     assign_speakers: bool,
+    preserve_speakers: bool,
 ) -> Result<RetranscriptionResult> {
     let _speaker_operation = crate::diarization::operations::try_meeting_edit(&meeting_id)
         .map_err(|error| anyhow!(error))?;
-    // Acquire guard - ensures flag is cleared even on panic/early return
-    let _guard = RetranscriptionGuard::acquire().map_err(|e| anyhow!(e))?;
-
-    // Reset cancellation flag
-    RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
 
     let _processing = if assign_speakers {
         let state = app.state::<AppState>();
@@ -142,37 +125,12 @@ pub async fn start_retranscription<R: Runtime>(
         model,
         provider,
         assign_speakers,
+        preserve_speakers,
     )
     .await;
 
     // Unload the engine after the batch job (success, failure, or cancellation)
     super::common::unload_engine_after_batch(batch_engine).await;
-
-    // Guard will automatically clear flag on drop
-    // No need for manual: RETRANSCRIPTION_IN_PROGRESS.store(false, Ordering::SeqCst);
-
-    match &result {
-        Ok(res) => {
-            let _ = app.emit(
-                "retranscription-complete",
-                serde_json::json!({
-                    "meeting_id": res.meeting_id,
-                    "segments_count": res.segments_count,
-                    "duration_seconds": res.duration_seconds,
-                    "language": res.language
-                }),
-            );
-        }
-        Err(e) => {
-            let _ = app.emit(
-                "retranscription-error",
-                RetranscriptionError {
-                    meeting_id: meeting_id.clone(),
-                    error: e.to_string(),
-                },
-            );
-        }
-    }
 
     result
 }
@@ -225,6 +183,7 @@ async fn run_retranscription<R: Runtime>(
     model: Option<String>,
     provider: Option<String>,
     assign_speakers: bool,
+    preserve_speakers: bool,
 ) -> Result<RetranscriptionResult> {
     let folder_path = PathBuf::from(&meeting_folder_path);
     let audio_path = find_audio_file(&folder_path)?;
@@ -237,6 +196,7 @@ async fn run_retranscription<R: Runtime>(
     // Determine which provider to use (default to whisper)
     let batch_engine = super::common::BatchEngine::from_provider(provider.as_deref());
     let use_parakeet = batch_engine == super::common::BatchEngine::Parakeet;
+    let use_nemotron = batch_engine == super::common::BatchEngine::Nemotron;
 
     info!(
         "Starting retranscription for meeting {} with language {:?}, model {:?}, provider {:?}",
@@ -253,9 +213,11 @@ async fn run_retranscription<R: Runtime>(
 
     // Decode the audio file (CPU-intensive, run in blocking task)
     let path_for_decode = audio_path.clone();
-    let decoded = tokio::task::spawn_blocking(move || decode_audio_file(&path_for_decode))
-        .await
-        .map_err(|e| anyhow!("Decode task panicked: {}", e))??;
+    let decoded = tokio::task::spawn_blocking(move || {
+        super::enhancement::decode_enhancement_audio(&path_for_decode)
+    })
+    .await
+    .map_err(|e| anyhow!("Decode task panicked: {}", e))??;
     let duration_seconds = decoded.duration_seconds;
 
     info!(
@@ -276,14 +238,35 @@ async fn run_retranscription<R: Runtime>(
         return Err(anyhow!("Retranscription cancelled"));
     }
 
-    // Convert to 16kHz mono format (CPU-intensive, run in blocking task)
-    let audio_samples = tokio::task::spawn_blocking(move || decoded.to_whisper_format())
-        .await
-        .map_err(|e| anyhow!("Resample task panicked: {}", e))?;
-    info!(
-        "Converted to 16kHz mono format: {} samples",
-        audio_samples.len()
-    );
+    if use_nemotron && assign_speakers {
+        // Convert to 16kHz mono format (CPU-intensive, run in blocking task)
+        let audio_samples = tokio::task::spawn_blocking(move || decoded.to_whisper_format())
+            .await
+            .map_err(|e| anyhow!("Resample task panicked: {}", e))?;
+        info!(
+            "Converted to 16kHz mono format: {} samples",
+            audio_samples.len()
+        );
+        let (transcripts, analysis) =
+            nemotron_with_speakers(&app, &meeting_id, &folder_path, model.as_deref(), &audio_samples, language.as_deref())
+                .await?;
+        let transcript_sources = vec![None; transcripts.len()];
+        return save_retranscription(
+            &app,
+            meeting_id,
+            meeting_folder_path,
+            original,
+            duration_seconds,
+            language,
+            transcripts,
+            Some(analysis),
+            transcript_sources,
+            provider,
+            model,
+            preserve_speakers,
+        )
+        .await;
+    }
 
     let speaker_analysis = if assign_speakers {
         emit_progress(
@@ -294,8 +277,14 @@ async fn run_retranscription<R: Runtime>(
             "Identifying speakers in the recording...",
         );
         Some(
-            crate::diarization::finalize::prepare_enhancement(&app, &meeting_id, &folder_path, &RETRANSCRIPTION_CANCELLED)
-                .await?,
+            crate::diarization::finalize::prepare_enhancement(
+                &app,
+                &meeting_id,
+                &folder_path,
+                super::enhancement::use_mixed_capture(&decoded),
+                &RETRANSCRIPTION_CANCELLED,
+            )
+            .await?,
         )
     } else {
         None
@@ -314,32 +303,31 @@ async fn run_retranscription<R: Runtime>(
     let app_for_vad = app.clone();
     let meeting_id_for_vad = meeting_id.clone();
 
-    let redemption_time_ms = if assign_speakers {
-        SPEAKER_VAD_REDEMPTION_TIME_MS
-    } else {
-        VAD_REDEMPTION_TIME_MS
-    };
+    // Speaker estimates describe output labels, not safe cuts in the audio.
+    // Keep the same speech context with or without speaker assignment.
+    let redemption_time_ms = ENHANCEMENT_VAD_REDEMPTION_TIME_MS;
+    let known_speech = original.clone();
     let speech_segments = tokio::task::spawn_blocking(move || {
-        get_speech_chunks_with_progress(
-            &audio_samples,
+        let on_progress = |vad_progress, segments_found| {
+            let overall_progress = 20 + (vad_progress as f32 * 0.05) as u32;
+            emit_progress(
+                &app_for_vad,
+                &meeting_id_for_vad,
+                "vad",
+                overall_progress,
+                &format!(
+                    "Detecting speech segments... {}% ({} found)",
+                    vad_progress, segments_found
+                ),
+            );
+            !RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst)
+        };
+        super::enhancement::recognition_inputs(
+            &decoded,
+            batch_engine,
             redemption_time_ms,
-            |vad_progress, segments_found| {
-                // Map VAD progress (0-100) to overall progress (20-25)
-                let overall_progress = 20 + (vad_progress as f32 * 0.05) as u32;
-                emit_progress(
-                    &app_for_vad,
-                    &meeting_id_for_vad,
-                    "vad",
-                    overall_progress,
-                    &format!(
-                        "Detecting speech segments... {}% ({} found)",
-                        vad_progress, segments_found
-                    ),
-                );
-
-                // Return false to cancel if cancellation requested
-                !RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst)
-            },
+            &known_speech,
+            on_progress,
         )
     })
     .await
@@ -413,35 +401,48 @@ async fn run_retranscription<R: Runtime>(
         None
     };
     let funasr_provider = if batch_engine == super::common::BatchEngine::FunAsr {
-        let engine = super::common::get_or_init_funasr(&app, model.as_deref(), language.as_deref()).await?;
+        let engine =
+            super::common::get_or_init_funasr(&app, model.as_deref(), language.as_deref()).await?;
         Some(crate::audio::transcription::FunAsrProvider::new(engine))
     } else {
         None
     };
 
-    // Keep input context for Parakeet, but use its token times for output rows.
-    // Whisper and FUN-ASR have no word timing on this path. When assigning
-    // speakers they get shorter, turn-aware input. Otherwise keep longer input.
-    let max_samples = if assign_speakers && !use_parakeet {
-        SPEAKER_WHISPER_MAX_SEGMENT_SAMPLES
+    let nemotron_provider = if use_nemotron {
+        Some(
+            crate::nemotron::configured_provider(&app, model.as_deref())
+                .await
+                .map_err(anyhow::Error::msg)?,
+        )
     } else {
-        MAX_SEGMENT_SAMPLES
+        None
     };
-    let turns = if use_parakeet {
-        Vec::new()
+    let cohere_provider = if batch_engine == super::common::BatchEngine::Cohere {
+        Some(
+            crate::cohere::configured_provider(&app, model.as_deref())
+                .await
+                .map_err(anyhow::Error::msg)?,
+        )
     } else {
-        speaker_analysis
-            .as_ref()
-            .map(|analysis| analysis.turn_boundaries())
-            .unwrap_or_default()
+        None
     };
+
+    // Transcribe complete speech spans before assigning speakers. A change on
+    // one track can occur during speech on the other track; cutting the mixed
+    // audio at that estimate can remove word context on both sides of the cut.
     let mut processable_segments = Vec::new();
     for segment in &speech_segments {
-        processable_segments.extend(super::enhancement::input_chunks(
-            segment,
-            max_samples,
-            &turns,
-        ));
+        processable_segments.extend(
+            super::enhancement::input_chunks(
+                segment,
+                batch_engine.enhancement_input_policy().max_input_samples,
+            )
+            .into_iter()
+            .map(|chunk| super::enhancement::RecognitionInput {
+                segment: chunk,
+                source: segment.source.clone(),
+            }),
+        );
     }
 
     let processable_count = processable_segments.len();
@@ -453,6 +454,7 @@ async fn run_retranscription<R: Runtime>(
     // Process each speech segment with progress updates
     let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new(); // (text, start_ms, end_ms)
     let mut total_confidence = 0.0f32;
+    let mut transcript_sources = Vec::new();
 
     for (i, segment) in processable_segments.iter().enumerate() {
         // Check for cancellation before each segment
@@ -486,19 +488,71 @@ async fn run_retranscription<R: Runtime>(
             continue;
         }
 
-        let (rows, confidence) = if let Some(provider) = funasr_provider.as_ref() {
+        let (rows, confidence) = if let Some(provider) = nemotron_provider.as_ref() {
+            let words = provider
+                .transcribe_words(&segment.samples, language.as_deref())
+                .await
+                .map_err(|e| anyhow!("Nemotron transcription failed on segment {i}: {e}"))?;
+            let words = words
+                .into_iter()
+                .map(|(text, start, end)| {
+                    (
+                        text,
+                        segment.start_timestamp_ms + start,
+                        segment.start_timestamp_ms + end,
+                    )
+                })
+                .collect();
+            (
+                super::enhancement::nemotron_rows(
+                    words,
+                    speaker_analysis.as_ref(),
+                    segment.source.as_deref(),
+                ),
+                0.9f32,
+            )
+        } else if let Some(provider) = cohere_provider.as_ref() {
+            let words = provider
+                .transcribe_words(
+                    &segment.samples,
+                    language.as_deref(),
+                    Some(&RETRANSCRIPTION_CANCELLED),
+                )
+                .await
+                .map_err(|e| anyhow!("Cohere Transcribe 2 failed on segment {i}: {e}"))?;
+            let words = words
+                .into_iter()
+                .map(|(text, start, end)| {
+                    (
+                        text,
+                        segment.start_timestamp_ms + start,
+                        segment.start_timestamp_ms + end,
+                    )
+                })
+                .collect();
+            (
+                super::enhancement::nemotron_rows(
+                    words,
+                    speaker_analysis.as_ref(),
+                    segment.source.as_deref(),
+                ),
+                0.9f32,
+            )
+        } else if let Some(provider) = funasr_provider.as_ref() {
             use crate::audio::transcription::TranscriptionProvider;
             let result = provider
                 .transcribe(segment.samples.clone(), language.clone())
                 .await
                 .map_err(|e| anyhow!("FUN-ASR transcription failed on segment {}: {}", i, e))?;
-            // FUN-ASR has no word times. Keep the VAD and speaker-turn spans
+            // FUN-ASR has no word times. Keep the complete VAD spans
             // selected above, without changing Parakeet's token-timed rows.
-            let rows = if result.text.trim().is_empty() {
-                Vec::new()
-            } else {
-                vec![(result.text, segment.start_timestamp_ms, segment.end_timestamp_ms)]
-            };
+            let rows = super::enhancement::untimed_row(
+                result.text,
+                segment.start_timestamp_ms,
+                segment.end_timestamp_ms,
+            )
+            .into_iter()
+            .collect();
             (rows, 0.9f32)
         } else if use_parakeet {
             let result = parakeet_engine
@@ -517,6 +571,7 @@ async fn run_retranscription<R: Runtime>(
                     segment.start_timestamp_ms,
                     segment.end_timestamp_ms - segment.start_timestamp_ms,
                     speaker_analysis.as_ref(),
+                    segment.source.as_deref(),
                 )?
             };
             (rows, 0.9f32)
@@ -524,19 +579,28 @@ async fn run_retranscription<R: Runtime>(
             let (text, confidence, _) = whisper_engine
                 .as_ref()
                 .unwrap()
-                .transcribe_audio_with_confidence(segment.samples.clone(), language.clone())
+                .transcribe_batch_audio_with_confidence(segment.samples.clone(), language.clone())
                 .await
                 .map_err(|error| anyhow!("Whisper transcription failed on segment {i}: {error}"))?;
-            let rows = if text.trim().is_empty() {
-                Vec::new()
-            } else {
-                vec![(text, segment.start_timestamp_ms, segment.end_timestamp_ms)]
-            };
+            let rows: Vec<_> = super::enhancement::untimed_row(
+                text,
+                segment.start_timestamp_ms,
+                segment.end_timestamp_ms,
+            )
+            .into_iter()
+            .collect();
             (rows, confidence)
         };
         total_confidence += confidence * rows.len() as f32;
+        transcript_sources.extend(std::iter::repeat(segment.source.clone()).take(rows.len()));
         all_transcripts.extend(rows);
     }
+    let mut ordered: Vec<_> = all_transcripts
+        .into_iter()
+        .zip(transcript_sources)
+        .collect();
+    ordered.sort_by(|a, b| a.0 .1.total_cmp(&b.0 .1).then(a.1.cmp(&b.1)));
+    let (all_transcripts, transcript_sources): (Vec<_>, Vec<_>) = ordered.into_iter().unzip();
 
     let transcribed_count = all_transcripts.len();
     let avg_confidence = if transcribed_count > 0 {
@@ -550,6 +614,94 @@ async fn run_retranscription<R: Runtime>(
         transcribed_count, processable_count, avg_confidence
     );
 
+    let effective_model = if let Some(engine) = whisper_engine.as_ref() {
+        engine.get_current_model().await
+    } else if let Some(engine) = parakeet_engine.as_ref() {
+        engine.get_current_model().await
+    } else {
+        model
+    };
+    save_retranscription(
+        &app,
+        meeting_id,
+        meeting_folder_path,
+        original,
+        duration_seconds,
+        language,
+        all_transcripts,
+        speaker_analysis,
+        transcript_sources,
+        provider,
+        effective_model,
+        preserve_speakers,
+    )
+    .await
+}
+
+/// Transcribes the whole recording with Nemotron, using the speakers the model
+/// finds. Rows come from its word times and end where the speaker changes.
+async fn nemotron_with_speakers<R: Runtime>(
+    app: &AppHandle<R>,
+    meeting_id: &str,
+    folder_path: &Path,
+    model: Option<&str>,
+    audio_samples: &[f32],
+    language: Option<&str>,
+) -> Result<(
+    Vec<(String, f64, f64)>,
+    crate::diarization::finalize::EnhancementSpeakerAnalysis,
+)> {
+    emit_progress(app, meeting_id, "transcribing", 25, "Loading Nemotron...");
+    let provider = crate::nemotron::configured_provider(app, model)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let minutes = audio_samples.len() as f64 / 16000.0 / 60.0;
+    emit_progress(
+        app,
+        meeting_id,
+        "transcribing",
+        30,
+        &format!("Transcribing {minutes:.0} min and identifying speakers with Nemotron..."),
+    );
+    let meeting = provider
+        .transcribe_meeting(audio_samples, &RETRANSCRIPTION_CANCELLED, language)
+        .await;
+    if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
+        return Err(anyhow!("Retranscription cancelled"));
+    }
+    let meeting = meeting.map_err(|e| anyhow!("Nemotron transcription failed: {e}"))?;
+    drop(provider);
+    emit_progress(app, meeting_id, "speakers", 75, "Matching speakers...");
+    let analysis = crate::diarization::finalize::prepare_enhancement_from_turns(
+        app,
+        meeting_id,
+        folder_path,
+        &meeting.turns,
+        &RETRANSCRIPTION_CANCELLED,
+    )
+    .await?;
+    Ok((
+        super::enhancement::nemotron_rows(meeting.words, Some(&analysis), None),
+        analysis,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_retranscription<R: Runtime>(
+    app: &AppHandle<R>,
+    meeting_id: String,
+    meeting_folder_path: String,
+    original: Vec<crate::database::models::Transcript>,
+    duration_seconds: f64,
+    language: Option<String>,
+    all_transcripts: Vec<(String, f64, f64)>,
+    speaker_analysis: Option<crate::diarization::finalize::EnhancementSpeakerAnalysis>,
+    transcript_sources: Vec<Option<String>>,
+    provider: Option<String>,
+    model: Option<String>,
+    preserve_speakers: bool,
+) -> Result<RetranscriptionResult> {
+    let app = app.clone();
     // Check for cancellation
     if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
         return Err(anyhow!("Retranscription cancelled"));
@@ -562,62 +714,47 @@ async fn run_retranscription<R: Runtime>(
 
     let rows = super::enhancement::transcript_rows(&meeting_id, &segments);
     let labels = speaker_analysis
-        .map(|analysis| analysis.label(&rows))
+        .map(|analysis| analysis.label_with_sources(&rows, &transcript_sources))
         .transpose()?;
     let state = app.state::<AppState>();
-    super::enhancement::publish(
+    let review_id = super::enhancement_review::stage(
         state.db_manager.pool(),
         state.speaker_store.pool(),
-        &meeting_id,
-        &original,
-        &segments,
-        labels.as_ref(),
-        &RETRANSCRIPTION_CANCELLED,
+        super::enhancement_review::Proposal {
+            meeting_id: meeting_id.clone(),
+            folder: meeting_folder_path,
+            original,
+            segments,
+            labels,
+            preserve_speakers,
+            duration_seconds,
+            language: language.clone(),
+            provider,
+            model,
+            core_backup: Vec::new(),
+            speaker_backup: String::new(),
+            publication_rows: String::new(),
+            warnings: Vec::new(),
+        },
     )
     .await?;
-    let _ = app.emit("diarization-progress", serde_json::json!({
-        "meetingId": meeting_id, "status": if labels.is_some() { "completed" } else { "none" }, "progress": if labels.is_some() {100} else {0},
-    }));
-
-    // Write updated transcripts.json and metadata.json to the meeting folder
-    emit_progress(
-        &app,
-        &meeting_id,
-        "saving",
-        90,
-        "Writing transcript files...",
-    );
-
-    if let Err(e) = write_transcripts_json(&folder_path, &segments) {
-        warn!("Failed to write transcripts.json: {}", e);
-    }
-
-    // Find audio filename for metadata
-    let audio_filename = audio_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("audio.mp4")
-        .to_string();
-
-    if let Err(e) =
-        write_retranscription_metadata(&folder_path, &meeting_id, duration_seconds, &audio_filename)
-    {
-        warn!("Failed to update metadata.json: {}", e);
-    }
-
+    let warning = apply_review_content(&app, &meeting_id, &review_id, &RETRANSCRIPTION_CANCELLED)
+        .await
+        .map_err(|e| anyhow!(e))?;
     emit_progress(
         &app,
         &meeting_id,
         "complete",
         100,
-        "Retranscription complete",
+        "Enhancement applied. Undo is available.",
     );
-
     Ok(RetranscriptionResult {
         meeting_id,
-        segments_count: segments.len(),
+        segments_count: rows.len(),
         duration_seconds,
         language,
+        review_id,
+        warning,
     })
 }
 
@@ -940,11 +1077,17 @@ pub async fn start_retranscription_command<R: Runtime>(
     model: Option<String>,
     provider: Option<String>,
     assign_speakers: Option<bool>,
+    preserve_speakers: Option<bool>,
 ) -> Result<RetranscriptionStarted, String> {
-    // Check if retranscription is already in progress (guard will be acquired in start_retranscription)
-    if RETRANSCRIPTION_IN_PROGRESS.load(Ordering::SeqCst) {
-        return Err("Retranscription already in progress".to_string());
+    // Recording startup uses this same lock until its engine and state are ready.
+    let admission = super::common::acquire_engine_lifecycle_lock().await;
+    if super::recording_commands::is_recording().await {
+        return Err("Wait for the recording to finish before enhancing a meeting.".into());
     }
+    let batch_guard = super::common::try_batch_processing()?;
+    let guard = RetranscriptionGuard::acquire(&meeting_id)?;
+    RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
+    drop(admission);
 
     // Clone values for the spawned task
     let meeting_id_clone = meeting_id.clone();
@@ -952,20 +1095,43 @@ pub async fn start_retranscription_command<R: Runtime>(
     // Spawn the retranscription in a background task
     tauri::async_runtime::spawn(async move {
         let result = start_retranscription(
-            app,
-            meeting_id_clone,
+            app.clone(),
+            meeting_id_clone.clone(),
             meeting_folder_path,
             language,
             model,
             provider,
             assign_speakers.unwrap_or(false),
+            preserve_speakers.unwrap_or(false),
         )
         .await;
 
-        // Errors are already emitted as events in start_retranscription
-        // so we just log here for debugging
-        if let Err(e) = result {
-            error!("Retranscription failed: {}", e);
+        let cancelled = result.is_err() && RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst);
+        let outcome = if result.is_ok() { "completed" } else if cancelled { "cancelled" } else { "failed" };
+        RETRANSCRIPTION_OUTCOMES.lock().unwrap_or_else(|error| error.into_inner())
+            .insert(meeting_id_clone.clone(), outcome);
+        // Retain the outcome before clearing active state or emitting the event.
+        drop(guard);
+        drop(batch_guard);
+        match result {
+            Ok(res) => {
+                let _ = app.emit("retranscription-complete", serde_json::json!({
+                    "meeting_id": res.meeting_id,
+                    "segments_count": res.segments_count,
+                    "duration_seconds": res.duration_seconds,
+                    "language": res.language,
+                    "review_id": res.review_id,
+                    "warning": res.warning,
+                }));
+            }
+            Err(e) => {
+                let _ = app.emit("retranscription-error", RetranscriptionError {
+                    meeting_id: meeting_id_clone,
+                    error: e.to_string(),
+                    cancelled,
+                });
+                error!("Retranscription failed: {}", e);
+            }
         }
     });
 
@@ -973,6 +1139,122 @@ pub async fn start_retranscription_command<R: Runtime>(
         meeting_id,
         message: "Retranscription started".to_string(),
     })
+}
+
+#[tauri::command]
+pub async fn get_enhancement_review<R: Runtime>(
+    app: AppHandle<R>,
+    meeting_id: String,
+) -> Result<Option<super::enhancement_review::ReviewPreview>, String> {
+    super::enhancement_review::latest(app.state::<AppState>().speaker_store.pool(), &meeting_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn discard_enhancement_review<R: Runtime>(
+    app: AppHandle<R>,
+    meeting_id: String,
+    review_id: String,
+) -> Result<(), String> {
+    let _edit = crate::diarization::operations::try_meeting_edit(&meeting_id)?;
+    super::enhancement_review::discard(
+        app.state::<AppState>().speaker_store.pool(),
+        &meeting_id,
+        &review_id,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn apply_enhancement_review<R: Runtime>(
+    app: AppHandle<R>,
+    meeting_id: String,
+    review_id: String,
+) -> Result<Option<String>, String> {
+    let _edit = crate::diarization::operations::try_meeting_edit(&meeting_id)?;
+    apply_review_content(&app, &meeting_id, &review_id, &AtomicBool::new(false)).await
+}
+
+async fn apply_review_content<R: Runtime>(
+    app: &AppHandle<R>,
+    meeting_id: &str,
+    review_id: &str,
+    cancelled: &AtomicBool,
+) -> Result<Option<String>, String> {
+    let state = app.state::<AppState>();
+    let proposal =
+        super::enhancement_review::load(state.speaker_store.pool(), &meeting_id, &review_id)
+            .await
+            .map_err(|e| e.to_string())?;
+    let speaker_snapshot =
+        super::enhancement_review::speaker_snapshot(state.speaker_store.pool(), &meeting_id)
+            .await
+            .map_err(|e| e.to_string())?;
+    if speaker_snapshot != proposal.speaker_backup {
+        return Err("Speaker labels changed while Enhance was running. The saved transcript was kept. Run Enhance again.".into());
+    }
+    super::enhancement::publish_with_speaker_policy(
+        state.db_manager.pool(),
+        state.speaker_store.pool(),
+        &meeting_id,
+        &proposal.original,
+        &proposal.segments,
+        proposal.labels.as_ref(),
+        proposal.preserve_speakers,
+        cancelled,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_speaker_refresh(app, meeting_id);
+    let folder = PathBuf::from(&proposal.folder);
+    let transcript_export = write_transcripts_json(&folder, &proposal.segments);
+    let audio = find_audio_file(&folder)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "audio.mp4".into());
+    let metadata_export =
+        write_retranscription_metadata(&folder, &meeting_id, proposal.duration_seconds, &audio);
+    let mut warnings = proposal.warnings;
+    if transcript_export.is_err() || metadata_export.is_err() {
+        warnings.push("The transcript is saved in the app, but its recording folder export could not be updated.".into());
+    }
+    Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
+}
+
+#[tauri::command]
+pub async fn undo_enhancement<R: Runtime>(
+    app: AppHandle<R>,
+    meeting_id: String,
+    review_id: String,
+) -> Result<Option<String>, String> {
+    let _edit = crate::diarization::operations::try_meeting_edit(&meeting_id)?;
+    let state = app.state::<AppState>();
+    let proposal = super::enhancement_review::undo(
+        state.db_manager.pool(),
+        state.speaker_store.pool(),
+        &meeting_id,
+        &review_id,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_speaker_refresh(&app, &meeting_id);
+    let segments =
+        super::enhancement_review::original_segments(&proposal).map_err(|e| e.to_string())?;
+    if write_transcripts_json(&PathBuf::from(&proposal.folder), &segments).is_err() {
+        return Ok(Some("Undo restored the transcript in the app, but its recording folder export could not be updated.".into()));
+    }
+    Ok(None)
+}
+
+fn emit_speaker_refresh<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) {
+    let _ = app.emit(
+        "diarization-progress",
+        serde_json::json!({
+            "meetingId": meeting_id, "status": "completed", "progress": 100, "error": null,
+        }),
+    );
 }
 
 #[tauri::command]
@@ -985,13 +1267,86 @@ pub async fn cancel_retranscription_command() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn is_retranscription_in_progress_command() -> bool {
-    is_retranscription_in_progress()
+pub async fn is_retranscription_in_progress_command(meeting_id: Option<String>) -> bool {
+    let active = RETRANSCRIPTION_MEETING.lock().unwrap_or_else(|error| error.into_inner());
+    match meeting_id {
+        Some(id) => active.as_ref() == Some(&id),
+        None => active.is_some(),
+    }
+}
+
+#[tauri::command]
+pub async fn get_retranscription_outcome(meeting_id: String) -> &'static str {
+    let active = RETRANSCRIPTION_MEETING.lock().unwrap_or_else(|error| error.into_inner());
+    if active.as_ref() == Some(&meeting_id) {
+        return "running";
+    }
+    RETRANSCRIPTION_OUTCOMES.lock().unwrap_or_else(|error| error.into_inner())
+        .get(&meeting_id).copied().unwrap_or("unknown")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn command_reports_a_busy_meeting_before_worker_start() {
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let meeting_id = "enhancement-start-error-test";
+        let _lock = crate::diarization::operations::try_meeting_edit(meeting_id).unwrap();
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        app.listen("retranscription-error", move |event| {
+            let _ = send.send(event.payload().to_string());
+        });
+        start_retranscription_command(
+            app.handle().clone(),
+            meeting_id.into(),
+            "/unused".into(),
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+        )
+        .await
+        .unwrap();
+        let payload = tokio::time::timeout(std::time::Duration::from_secs(3), receive.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(error["meeting_id"], meeting_id);
+        assert!(error["error"].as_str().unwrap().contains("in progress"));
+        assert!(!is_retranscription_in_progress_command(Some(meeting_id.into())).await);
+        assert_eq!(get_retranscription_outcome(meeting_id.into()).await, "failed");
+        assert_eq!(get_retranscription_outcome("missing-meeting".into()).await, "unknown");
+
+        let batch_guard = super::super::common::try_batch_processing().unwrap();
+        let guard = RetranscriptionGuard::acquire("enhancement-blocks-recording-test").unwrap();
+        assert!(is_retranscription_in_progress_command(Some("enhancement-blocks-recording-test".into())).await);
+        assert_eq!(get_retranscription_outcome("enhancement-blocks-recording-test".into()).await, "running");
+        assert!(!is_retranscription_in_progress_command(Some("other-meeting".into())).await);
+        let error = super::super::recording_commands::start_recording_with_meeting_name(
+            app.handle().clone(), None,
+        ).await.unwrap_err();
+        assert!(error.contains("Wait for audio processing"));
+        let error = super::super::recording_commands::start_recording_with_devices_and_meeting(
+            app.handle().clone(), None, None, None,
+        ).await.unwrap_err();
+        assert!(error.contains("Wait for audio processing"));
+        let error = super::super::import::start_import_audio_command(
+            app.handle().clone(), "/unused".into(), "Import".into(), None, None, None,
+        ).await.unwrap_err();
+        assert!(error.contains("Another audio processing job"));
+        drop(guard);
+        let error = start_retranscription_command(
+            app.handle().clone(), "blocked-by-import".into(), "/unused".into(), None, None, None, None, None,
+        ).await.unwrap_err();
+        assert!(error.contains("Another audio processing job"));
+        drop(batch_guard);
+        assert!(!is_retranscription_in_progress_command(None).await);
+    }
 
     #[test]
     fn test_create_transcript_segments_empty() {
@@ -1071,9 +1426,6 @@ mod tests {
     fn test_cancellation_flag() {
         // Reset flag to known state
         RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
-        RETRANSCRIPTION_IN_PROGRESS.store(false, Ordering::SeqCst);
-
-        assert!(!is_retranscription_in_progress());
 
         // Test cancellation
         cancel_retranscription();
@@ -1081,15 +1433,6 @@ mod tests {
 
         // Reset for other tests
         RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
-    }
-
-    #[test]
-    fn test_vad_redemption_time_constant() {
-        // Batch processing uses 2000ms to bridge natural pauses in full-file VAD.
-        // Only speaker assignment keeps short pauses apart.
-        assert_eq!(VAD_REDEMPTION_TIME_MS, 2000);
-        assert_eq!(SPEAKER_VAD_REDEMPTION_TIME_MS, 500);
-        assert_eq!(MAX_SEGMENT_SAMPLES, 25 * 16000);
     }
 
     #[test]
@@ -1209,5 +1552,279 @@ mod tests {
         assert_eq!(metadata["summary_language"], "fr");
         assert_eq!(metadata["custom_field"], "preserve me");
         assert!(metadata.get("detected_summary_language").is_none());
+    }
+    /// Local full-recording replay. Supply private audio and model paths in the
+    /// environment; the test does not download models or package meeting audio.
+    /// MEETILY_BENCHMARK_PROVIDER selects whisper, parakeet, or funasr.
+    /// MEETILY_BENCHMARK_BASELINE can supply saved live JSON for quiet-speech regions.
+    #[tokio::test]
+    #[ignore = "requires MEETILY_BENCHMARK_AUDIO, MEETILY_BENCHMARK_MODELS, and MEETILY_BENCHMARK_OUTPUT"]
+    async fn replay_whole_recording_for_quality_comparison() {
+        use std::io::Write;
+        let audio = PathBuf::from(
+            std::env::var("MEETILY_BENCHMARK_AUDIO").expect("set the source audio path"),
+        );
+        let models = PathBuf::from(
+            std::env::var("MEETILY_BENCHMARK_MODELS").expect("set the read-only model directory"),
+        );
+        let output = PathBuf::from(
+            std::env::var("MEETILY_BENCHMARK_OUTPUT").expect("set a new output path"),
+        );
+        let provider =
+            std::env::var("MEETILY_BENCHMARK_PROVIDER").unwrap_or_else(|_| "whisper".into());
+        assert!(
+            ["whisper", "parakeet", "funasr"].contains(&provider.as_str()),
+            "unknown benchmark provider"
+        );
+        let batch_engine = super::super::common::BatchEngine::from_provider(Some(&provider));
+        let model =
+            std::env::var("MEETILY_BENCHMARK_MODEL").unwrap_or_else(|_| match batch_engine {
+                super::super::common::BatchEngine::Whisper => "large-v3".into(),
+                super::super::common::BatchEngine::Parakeet => {
+                    crate::config::DEFAULT_PARAKEET_MODEL.into()
+                }
+                super::super::common::BatchEngine::FunAsr => {
+                    crate::config::DEFAULT_FUNASR_MODEL.into()
+                }
+                super::super::common::BatchEngine::Nemotron => {
+                    unreachable!("Nemotron uses its dedicated native-server regression test")
+                }
+                super::super::common::BatchEngine::Cohere => {
+                    unreachable!("Cohere uses its dedicated native-server test")
+                }
+            });
+        let language = std::env::var("MEETILY_BENCHMARK_LANGUAGE")
+            .ok()
+            .filter(|s| s != "auto");
+        let owned = tempfile::tempdir().unwrap();
+        let whisper = if batch_engine == super::super::common::BatchEngine::Whisper {
+            let engine = WhisperEngine::new_with_models_dir(Some(owned.path().to_path_buf()))
+                .unwrap()
+                .with_shared_models_dir(Some(models.clone()));
+            engine.discover_models().await.unwrap();
+            engine.load_model(&model).await.unwrap();
+            Some(engine)
+        } else {
+            None
+        };
+        let parakeet = if batch_engine == super::super::common::BatchEngine::Parakeet {
+            let engine = ParakeetEngine::new_with_models_dir(Some(owned.path().to_path_buf()))
+                .unwrap()
+                .with_shared_models_dir(Some(models.join("parakeet")));
+            engine.discover_models().await.unwrap();
+            engine.load_model(&model).await.unwrap();
+            Some(engine)
+        } else {
+            None
+        };
+        let funasr = if batch_engine == super::super::common::BatchEngine::FunAsr {
+            let engine = crate::funasr_engine::engine::FunAsrEngine::new(
+                owned.path().to_path_buf(),
+                Some(models),
+            )
+            .unwrap();
+            engine.load_selected_model(&model).await.unwrap();
+            Some(engine)
+        } else {
+            None
+        };
+        let decoded = super::super::enhancement::decode_enhancement_audio(&audio).unwrap();
+        let baseline:Vec<crate::database::models::Transcript>=std::env::var("MEETILY_BENCHMARK_BASELINE").ok().map(|path| {
+            let source:serde_json::Value=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            source["segments"].as_array().unwrap().iter().enumerate().map(|(i,row)| {
+                serde_json::from_value(serde_json::json!({"id":format!("baseline-{i}"),"meeting_id":"benchmark",
+                    "transcript":row["text"],"timestamp":"","audio_start_time":row["audio_start_time"],
+                    "audio_end_time":row["audio_end_time"],"duration":row["duration"]})).unwrap()
+            }).collect()
+        }).unwrap_or_default();
+        let contexts = super::super::enhancement::recognition_inputs(
+            &decoded,
+            batch_engine,
+            ENHANCEMENT_VAD_REDEMPTION_TIME_MS,
+            &baseline,
+            |_, _| true,
+        )
+        .unwrap();
+        let chunks: Vec<_> = contexts
+            .iter()
+            .flat_map(|s| {
+                super::super::enhancement::input_chunks(
+                    s,
+                    batch_engine.enhancement_input_policy().max_input_samples,
+                )
+                .into_iter()
+                .map(|segment| super::super::enhancement::RecognitionInput {
+                    segment,
+                    source: s.source.clone(),
+                })
+            })
+            .collect();
+        use sha2::Digest;
+        let recognition_inputs:Vec<_>=chunks.iter().map(|chunk|serde_json::json!({
+            "source":chunk.source,"start_ms":chunk.start_timestamp_ms,"end_ms":chunk.end_timestamp_ms,
+            "samples":chunk.samples.len(),"audio_sha256":format!("{:x}",sha2::Sha256::digest(bytemuck::cast_slice::<f32,u8>(&chunk.samples)))
+        })).collect();
+        let mut rows = Vec::new();
+        let mut sources = Vec::new();
+        let live_settings = std::env::var("MEETILY_BENCHMARK_LIVE_SETTINGS").as_deref() == Ok("1");
+        for chunk in chunks {
+            let decoded_rows = if let Some(engine) = parakeet.as_ref() {
+                let result = engine
+                    .transcribe_audio_timed(chunk.samples.clone())
+                    .await
+                    .unwrap();
+                if result.text.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    super::super::enhancement::parakeet_rows(
+                        &result,
+                        chunk.start_timestamp_ms,
+                        chunk.end_timestamp_ms - chunk.start_timestamp_ms,
+                        None,
+                        chunk.source.as_deref(),
+                    )
+                    .unwrap()
+                }
+            } else {
+                let text = if let Some(engine) = funasr.as_ref() {
+                    engine
+                        .transcribe(
+                            chunk.samples.clone(),
+                            crate::funasr_engine::normalize_language(language.as_deref()).unwrap(),
+                        )
+                        .await
+                        .unwrap()
+                } else if live_settings {
+                    whisper
+                        .as_ref()
+                        .unwrap()
+                        .transcribe_audio_with_confidence(chunk.samples.clone(), language.clone())
+                        .await
+                        .unwrap()
+                        .0
+                } else {
+                    whisper
+                        .as_ref()
+                        .unwrap()
+                        .transcribe_batch_audio_with_confidence(
+                            chunk.samples.clone(),
+                            language.clone(),
+                        )
+                        .await
+                        .unwrap()
+                        .0
+                };
+                super::super::enhancement::untimed_row(
+                    text,
+                    chunk.start_timestamp_ms,
+                    chunk.end_timestamp_ms,
+                )
+                .into_iter()
+                .collect()
+            };
+            sources.extend(std::iter::repeat(chunk.source.clone()).take(decoded_rows.len()));
+            rows.extend(decoded_rows);
+        }
+        if let Some(engine) = funasr {
+            engine.unload_model().await;
+        }
+        let mut ordered: Vec<_> = rows.into_iter().zip(sources).collect();
+        ordered.sort_by(|a, b| a.0 .1.total_cmp(&b.0 .1).then(a.1.cmp(&b.1)));
+        let (rows, sources): (Vec<_>, Vec<_>) = ordered.into_iter().unzip();
+        let segments = create_transcript_segments(&rows);
+        assert!(!segments.is_empty(), "the replay must produce text");
+        let report = serde_json::json!({"provider":provider,"model":model,"language":language,
+            "duration_seconds":decoded.duration_seconds,"source_sample_rate":decoded.sample_rate,"preprocessing":"source-aware","input_policy":batch_engine.enhancement_input_policy(),"live_settings":live_settings,"segments":segments,"sources":sources,"baseline":baseline,"recognition_inputs":recognition_inputs});
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&output)
+            .unwrap();
+        file.write_all(&serde_json::to_vec_pretty(&report).unwrap())
+            .unwrap();
+        if let Ok(expected) = std::env::var("MEETILY_BENCHMARK_EXPECT_TEXT") {
+            let normalize = |text: &str| {
+                text.to_lowercase()
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let actual = report["segments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["text"].as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                normalize(&actual).contains(&normalize(&expected)),
+                "the checked phrase was not retained; inspect {}",
+                output.display()
+            );
+        }
+    }
+
+    /// Controlled word-error diagnosis through the loaded application engine.
+    #[tokio::test]
+    #[ignore = "requires MEETILY_DIAGNOSTIC_CASES, MEETILY_BENCHMARK_MODELS, and MEETILY_BENCHMARK_OUTPUT"]
+    async fn diagnose_recognition_on_fixed_audio() {
+        use sha2::Digest;
+        use std::io::Write;
+        #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            path: PathBuf,
+            start: f64,
+            end: f64,
+            #[serde(default)]
+            language: Option<String>,
+            #[serde(default)]
+            live_settings: bool,
+            #[serde(default)]
+            options: crate::whisper_engine::whisper_engine::DiagnosticDecodeOptions,
+        }
+        let cases: Vec<Case> = serde_json::from_slice(
+            &std::fs::read(std::env::var("MEETILY_DIAGNOSTIC_CASES").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let owned = tempfile::tempdir().unwrap();
+        let engine = WhisperEngine::new_with_models_dir(Some(owned.path().to_path_buf()))
+            .unwrap()
+            .with_shared_models_dir(Some(PathBuf::from(
+                std::env::var("MEETILY_BENCHMARK_MODELS").unwrap(),
+            )));
+        engine.discover_models().await.unwrap();
+        engine.load_model("large-v3").await.unwrap();
+        let mut output = Vec::new();
+        for case in cases {
+            let bytes = std::fs::read(&case.path).unwrap();
+            let all: Vec<f32> = bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            let audio = all
+                [(case.start * 16000.0).round() as usize..(case.end * 16000.0).round() as usize]
+                .to_vec();
+            let digest = format!(
+                "{:x}",
+                sha2::Sha256::digest(bytemuck::cast_slice::<f32, u8>(&audio))
+            );
+            let (text, _, _) = engine
+                .transcribe_diagnostic(audio, case.language, !case.live_settings, case.options)
+                .await
+                .unwrap();
+            println!("{}: {}", case.name, text);
+            output.push(serde_json::json!({"case":case.name,"start":case.start,"end":case.end,"audio_sha256":digest,"text":text}));
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(std::env::var("MEETILY_BENCHMARK_OUTPUT").unwrap())
+            .unwrap();
+        file.write_all(&serde_json::to_vec_pretty(&output).unwrap())
+            .unwrap();
     }
 }
