@@ -92,7 +92,6 @@ export function BuiltInModelManager({
       } else if (status === 'completed' || status === 'cancelled') {
         removeDownloadState(model);
         fetchModels();
-        if (status === 'completed') toast.success(`Model ${model} downloaded successfully`);
       } else if (status === 'error') {
         removeDownloadState(model);
         setModels(prev => prev.map(m => (m.name === model ? { ...m, status: { type: 'error', progress: 0 } as any } : m)));
@@ -115,7 +114,6 @@ export function BuiltInModelManager({
     } catch (error) {
       console.error('Failed to download model:', error);
       if (String(error).startsWith('CANCELLED:')) return;
-      toast.error(`Failed to download ${modelName}`);
       setDownloadingModels(prev => { const next = new Set(prev); next.delete(modelName); return next; });
       fetchModels();
     }
@@ -124,7 +122,6 @@ export function BuiltInModelManager({
   const cancelDownload = async (modelName: string) => {
     try {
       await invoke('builtin_ai_cancel_download', { modelName });
-      toast.info(`Download of ${modelName} cancelled`);
       setDownloadingModels(prev => { const next = new Set(prev); next.delete(modelName); return next; });
     } catch (error) {
       console.error('Failed to cancel download:', error);
