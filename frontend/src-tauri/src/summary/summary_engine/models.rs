@@ -124,23 +124,11 @@ pub struct ModelDef {
     pub description: String,
 }
 
-/// Get all available built-in AI models
+/// Get all available built-in AI models, best summary quality first.
+/// The UI preselects the first downloaded model in this order.
 /// Add new models here - the system will automatically detect and manage them
 pub fn get_available_models() -> Vec<ModelDef> {
     vec![
-        // Qwen 3.5 2B - Balanced tier
-        ModelDef {
-            name: "qwen3.5:2b".to_string(),
-            display_name: "Qwen 3.5 2B (Balanced)".to_string(),
-            gguf_file: "Qwen3.5-2B-Q4_K_M.gguf".to_string(),
-            template: "qwen3.5_nonthinking".to_string(),
-            download_url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf".to_string(),
-            size_mb: 1221,
-            context_size: 32768,
-            layer_count: 24,
-            sampling: SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]),
-            description: "Balanced Qwen 3.5 model for built-in summaries. Higher quality with modest local requirements.".to_string(),
-        },
         // Qwen 3.5 4B - High quality tier
         ModelDef {
             name: "qwen3.5:4b".to_string(),
@@ -153,6 +141,19 @@ pub fn get_available_models() -> Vec<ModelDef> {
             layer_count: 32,
             sampling: SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]),
             description: "High-quality Qwen 3.5 model for built-in summaries. Best local Qwen option in the current lineup.".to_string(),
+        },
+        // Qwen 3.5 2B - Balanced tier
+        ModelDef {
+            name: "qwen3.5:2b".to_string(),
+            display_name: "Qwen 3.5 2B (Balanced)".to_string(),
+            gguf_file: "Qwen3.5-2B-Q4_K_M.gguf".to_string(),
+            template: "qwen3.5_nonthinking".to_string(),
+            download_url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf".to_string(),
+            size_mb: 1221,
+            context_size: 32768,
+            layer_count: 24,
+            sampling: SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]),
+            description: "Balanced Qwen 3.5 model for built-in summaries. Higher quality with modest local requirements.".to_string(),
         },
         // Gemma 3 4B - Legacy alternative retained for users who prefer Gemma output.
         ModelDef {
