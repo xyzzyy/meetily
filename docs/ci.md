@@ -120,7 +120,7 @@ each file gets its own process and uses either Bun or Node's test runner,
 depending on its imports. The build guard tests run from the repository root:
 
 ```sh
-node --test .github/verify-portable-ggml.test.cjs .github/verify-playwright-container.test.cjs
+node --test .github/verify-portable-ggml.test.cjs
 python3 -m unittest discover -s diarization-sidecar/Benchmarks -p 'test_*.py' -v
 ```
 
