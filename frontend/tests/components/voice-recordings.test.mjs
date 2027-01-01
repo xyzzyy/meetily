@@ -32,8 +32,12 @@ const sample = (meetingId, extra = {}) => ({
   speakerLabel: 'Scrum Master Madior', speechSeconds: 30, removable: true, ...extra,
 });
 
-function makeSettings({ samples, confirmAnswer = true, removeOutcome = 'recalculated', profiles = [madior], rename = async () => {} }) {
+function makeSettings({ samples, confirmAnswer = true, removeOutcome = 'recalculated', profiles = [madior], rename = async () => {}, listProfiles, samplesFor, runEffects = false }) {
   let cursor = 0;
+  let refCursor = 0;
+  const refs = [];
+  const effects = [];
+  let ranEffects = false;
   const states = new Map();
   const calls = [];
   const dialogs = [];
@@ -47,13 +51,18 @@ function makeSettings({ samples, confirmAnswer = true, removeOutcome = 'recalcul
         if (!states.has(key)) states.set(key, initial);
         return [states.get(key), value => states.set(key, typeof value === 'function' ? value(states.get(key)) : value)];
       },
-      useEffect: () => {},
+      useRef(initial) {
+        const index = refCursor++;
+        if (!(index in refs)) refs[index] = { current: initial };
+        return refs[index];
+      },
+      useEffect(fn) { effects.push(fn); },
     };
     if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
     if (name === '@tauri-apps/api/core') return { invoke: async (command, args) => {
       calls.push({ command, args });
-      if (command === 'list_speaker_profiles') return profiles;
-      if (command === 'list_speaker_profile_samples') return currentSamples;
+      if (command === 'list_speaker_profiles') return listProfiles ? listProfiles() : profiles;
+      if (command === 'list_speaker_profile_samples') return samplesFor ? samplesFor(args.profileId) : currentSamples;
       if (command === 'update_speaker_profile') return rename(args.request);
       if (command === 'remove_speaker_profile_sample') {
         currentSamples = currentSamples.filter(item => item.meetingId !== args.request.meetingId);
@@ -72,7 +81,17 @@ function makeSettings({ samples, confirmAnswer = true, removeOutcome = 'recalcul
   const module = { exports: {} };
   vm.runInNewContext(compiled.outputText, { exports: module.exports, module, require: mockRequire, console, Number, Date });
   states.set('profiles', profiles);
-  const render = () => { cursor = 0; return module.exports.RememberedVoices(); };
+  const render = () => {
+    cursor = 0;
+    refCursor = 0;
+    effects.length = 0;
+    const tree = module.exports.RememberedVoices();
+    if (runEffects && !ranEffects) {
+      ranEffects = true;
+      for (const effect of effects.splice(0)) effect();
+    }
+    return tree;
+  };
   return { render, states, calls, dialogs, routes };
 }
 
@@ -89,7 +108,10 @@ function text(node) {
 }
 const buttons = (tree, label) => nodes(tree).filter(node => node.type === 'Button' && text(node) === label);
 const toggles = tree => nodes(tree).filter(node => node.type === 'button' && 'aria-expanded' in node.props);
-const open = (settings, index = 0) => toggles(settings.render())[index].props.onClick();
+const open = (settings, index = 0) => {
+  toggles(settings.render())[index].props.onClick();
+  settings.render();
+};
 const renameButton = (tree, name = madior.name) => nodes(tree)
   .find(node => node.type === 'Button' && node.props['aria-label'] === `Rename ${name}`);
 const nameInput = tree => nodes(tree).find(node => node.type === 'Input' && node.props.id === 'remembered-voice-name');
@@ -334,5 +356,62 @@ async function settle() { for (let i = 0; i < 20; i++) await Promise.resolve(); 
   const tree = settings.render();
   assert.ok(text(tree).includes('No remembered voices yet'));
   assert.equal(nodes(tree).some(node => node.type === 'Input'), false);
+}
+// A failed profile load shows an error with a retry instead of the empty state.
+{
+  let attempts = 0;
+  const settings = makeSettings({ samples: [], profiles: [], runEffects: true,
+    listProfiles: async () => {
+      if (++attempts === 1) throw new Error('Database unavailable');
+      return [madior];
+    } });
+  settings.render();
+  await settle();
+  let tree = settings.render();
+  const alert = nodes(tree).find(node => node.props?.role === 'alert');
+  assert.ok(alert, 'a profile load failure needs an alert');
+  assert.ok(text(alert).includes('Could not load remembered voices'));
+  assert.ok(text(alert).includes('Database unavailable'));
+  assert.equal(text(tree).includes('No remembered voices yet'), false);
+  buttons(tree, 'Retry')[0].props.onClick();
+  await settle();
+  tree = settings.render();
+  assert.ok(text(tree).includes('Scrum Master Madior'));
+  assert.equal(nodes(tree).some(node => node.props?.role === 'alert'), false);
+}
+// A slow response for an old voice cannot replace the samples of the open voice.
+{
+  const resolvers = {};
+  const settings = makeSettings({ samples: [], profiles: [madior, andrew],
+    samplesFor: profileId => new Promise(resolve => { resolvers[profileId] = resolve; }) });
+  const toggle = id => nodes(settings.render()).find(node => node.type === 'button'
+    && node.props['aria-controls'] === `voice-recordings-${id}`).props.onClick();
+  toggle('p1');
+  settings.render();
+  toggle('p2');
+  settings.render();
+  resolvers.p2([sample('m2')]);
+  await settle();
+  resolvers.p1([sample('m1')]);
+  await settle();
+  const content = text(settings.render());
+  assert.ok(content.includes('Meeting m2'));
+  assert.equal(content.includes('Meeting m1'), false);
+}
+// Collapsing a voice while its recordings load ignores the late result.
+{
+  let resolveSamples;
+  const settings = makeSettings({ samples: [], profiles: [madior],
+    samplesFor: () => new Promise(resolve => { resolveSamples = resolve; }) });
+  const toggle = () => nodes(settings.render()).find(node => node.type === 'button'
+    && node.props['aria-controls'] === 'voice-recordings-p1').props.onClick();
+  toggle();
+  settings.render();
+  toggle();
+  settings.render();
+  resolveSamples([sample('m1')]);
+  await settle();
+  assert.equal(settings.states.get('samples').length, 0);
+  assert.equal(settings.states.get('samplesLoading'), false);
 }
 console.log('Remembered voice recordings: all checks passed');
