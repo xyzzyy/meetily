@@ -11,6 +11,9 @@ use crate::{
     parakeet_engine::model::TimestampedResult,
 };
 
+/// Audio covered by one Parakeet encoder frame.
+const ENCODER_FRAME_MS: f64 = 80.0;
+
 /// Return word spans on the recording timeline. Ends are bounded estimates from
 /// token emissions, not uniformly distributed word times.
 fn timed_words(
@@ -23,13 +26,21 @@ fn timed_words(
     }
     let mut times = Vec::with_capacity(result.timestamps.len());
     let mut previous = 0.0;
+    let mut last_in_audio = 0.0;
     for time in &result.timestamps {
         let time = *time as f64 * 1000.0;
-        if !time.is_finite() || time < previous || time < 0.0 || time >= duration_ms {
+        if !time.is_finite() || time < previous || time > duration_ms + ENCODER_FRAME_MS {
             return None;
         }
         previous = time;
-        times.push(time);
+        // The encoder pads its input, so its last frame can start exactly at
+        // the end of the audio. Keep that token, with a short span inside it.
+        last_in_audio = if time < duration_ms {
+            time
+        } else {
+            (duration_ms - 40.0).max(last_in_audio)
+        };
+        times.push(last_in_audio);
     }
     // Take word boundaries from the model's own text. Its spacing rules only
     // change whitespace (" ." joins the previous word, a lone " " separates
@@ -1369,11 +1380,23 @@ mod tests {
         let empty = timed("", &[], &[]);
         assert!(timed_words(&empty, 0.0, 1000.0).is_none());
 
-        let at_end = timed("one", &["one"], &[0.1]);
-        assert!(timed_words(&at_end, 0.0, 100.0).is_none());
+        let past_end = timed("one", &["one"], &[0.2]);
+        assert!(timed_words(&past_end, 0.0, 100.0).is_none());
 
         let backwards = timed("one two", &["one", " two"], &[0.2, 0.1]);
         assert!(timed_words(&backwards, 0.0, 1000.0).is_none());
+    }
+
+    #[test]
+    fn timed_words_keep_a_token_in_the_padded_last_frame() {
+        let result = timed("Hello world", &[" Hello", " world"], &[0.0, 0.25]);
+        assert_eq!(
+            timed_words(&result, 1000.0, 250.0).unwrap(),
+            vec![
+                ("Hello".to_string(), 1000.0, 1160.0),
+                ("world".to_string(), 1210.0, 1250.0),
+            ]
+        );
     }
 
     #[test]
