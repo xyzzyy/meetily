@@ -6,6 +6,7 @@ use realfft::RealFftPlanner;
 use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use nnnoiseless::DenoiseState;
 
@@ -28,33 +29,42 @@ pub fn sanitize_filename(name: &str) -> String {
 /// Creates structure: base_path/MeetingName_YYYY-MM-DD_HH-MM/
 ///                    ├── .checkpoints/  (for incremental saves, optional)
 ///
-/// # Arguments
-/// * `base_path` - Base directory for meetings
-/// * `meeting_name` - Name of the meeting
-/// * `create_checkpoints_dir` - Whether to create .checkpoints/ subdirectory (only needed when auto_save is true)
+/// The folder is always new. If the name is taken, a number is added (`_2`, `_3`, ...),
+/// so two meetings with the same title in the same minute never share files.
 pub fn create_meeting_folder(
     base_path: &PathBuf,
     meeting_name: &str,
     create_checkpoints_dir: bool,
 ) -> Result<PathBuf> {
     let timestamp = Utc::now().format("%Y-%m-%d_%H-%M").to_string();
-    let sanitized_name = sanitize_filename(meeting_name);
-    let folder_name = format!("{}_{}", sanitized_name, timestamp);
-    let meeting_folder = base_path.join(folder_name);
+    let folder_name = format!("{}_{}", sanitize_filename(meeting_name), timestamp);
+    let meeting_folder = create_new_folder(base_path, &folder_name)?;
 
-    // Create main meeting folder
-    std::fs::create_dir_all(&meeting_folder)?;
-
-    // Only create .checkpoints subdirectory if requested (when auto_save is true)
     if create_checkpoints_dir {
-        let checkpoints_dir = meeting_folder.join(".checkpoints");
-        std::fs::create_dir_all(&checkpoints_dir)?;
-        log::info!("Created meeting folder with checkpoints");
+        std::fs::create_dir(meeting_folder.join(".checkpoints"))?;
+        info!("Created meeting folder with checkpoints");
     } else {
-        log::info!("Created meeting folder without checkpoints");
+        info!("Created meeting folder without checkpoints");
     }
 
     Ok(meeting_folder)
+}
+
+fn create_new_folder(base_path: &PathBuf, folder_name: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(base_path)?;
+    let mut folder = base_path.join(folder_name);
+    let mut number = 2;
+    loop {
+        // create_dir fails on an existing folder, so concurrent callers cannot get the same one.
+        match std::fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                folder = base_path.join(format!("{folder_name}_{number}"));
+                number += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 pub fn normalize_v2(audio: &[f32]) -> Vec<f32> {
@@ -703,6 +713,22 @@ pub fn write_transcript_json_to_file(
     std::fs::write(&file_path, json_string)?;
 
     Ok(file_path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod meeting_folder_tests {
+    use super::*;
+
+    #[test]
+    fn meetings_with_the_same_name_never_share_a_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().to_path_buf();
+        let first = create_meeting_folder(&base, "Standup", true).unwrap();
+        std::fs::write(first.join("keep.txt"), b"user data").unwrap();
+        let second = create_meeting_folder(&base, "Standup", true).unwrap();
+        assert_ne!(first, second);
+        assert!(first.join("keep.txt").is_file());
+    }
 }
 
 #[cfg(test)]

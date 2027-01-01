@@ -393,31 +393,40 @@ impl RecordingManager {
         self.diarization_enabled = enabled;
     }
 
+    async fn finalize_diarization_stems(&mut self) {
+        if let Some(mut saver) = self.stem_saver.take() {
+            if let Err(error) = saver.finalize().await {
+                warn!("Diarization stem finalization failed; recording remains usable: {error}");
+            }
+        }
+    }
+
     /// A handle to this recording's transcript.
     pub fn transcript(&self) -> super::recording_saver::RecordingTranscript {
         self.recording_saver.transcript()
     }
-    pub fn get_meeting_name(&self) -> Option<String> { self.recording_saver.get_meeting_name() }
 
-    /// Cleanup all resources without saving
+    /// Get meeting name from current recording session
+    /// Used for syncing frontend state after page reload during active recording
+    pub fn get_meeting_name(&self) -> Option<String> {
+        self.recording_saver.get_meeting_name()
+    }
+
+    /// Stop everything and remove the meeting folder. Only for a start that failed
+    /// or was cancelled.
     pub async fn cleanup_without_save(&mut self) {
-        if self.is_recording() {
-            debug!("Stopping recording without saving during cleanup");
-
-            // Stop recording state first
-            self.state.stop_recording();
-
-            // Stop audio streams
-            if let Err(e) = self.stream_manager.stop_streams().await {
-                error!("Error stopping audio streams during cleanup: {}", e);
-            }
-
-            // Stop audio pipeline
-            if let Err(e) = self.pipeline_manager.stop().await {
-                error!("Error stopping audio pipeline during cleanup: {}", e);
-            }
+        self.state.stop_recording();
+        if let Err(e) = self.stream_manager.stop_streams().await {
+            error!("Error stopping audio streams during cleanup: {}", e);
+        }
+        if let Err(e) = self.pipeline_manager.stop().await {
+            error!("Error stopping audio pipeline during cleanup: {}", e);
         }
         self.state.cleanup();
+
+        // The stem writer must close its files before their folder can be removed.
+        self.finalize_diarization_stems().await;
+        self.recording_saver.discard().await;
     }
 
     /// Get the meeting folder path (if available)
@@ -554,6 +563,27 @@ mod stop_tests {
         assert!(outcome.audio_error.is_none());
         assert!(outcome.transcript_error.is_none());
     }
+
+    #[tokio::test]
+    async fn failed_start_removes_its_meeting_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let mut manager = RecordingManager::new();
+        manager
+            .prepare_meeting_folder_at_for_test(&base.path().to_path_buf(), "Failed start")
+            .unwrap();
+        let folder = manager.get_meeting_folder().unwrap();
+        assert!(folder.exists());
+
+        manager.state.start_recording().unwrap();
+
+        manager.cleanup_without_save().await;
+
+        assert!(!folder.exists());
+        assert!(base.path().exists());
+        assert!(manager.get_meeting_folder().is_none());
+        assert!(!manager.state.is_recording());
+    }
+
     #[tokio::test]
     async fn pipeline_failure_reports_incomplete_audio() {
         let mut manager = RecordingManager::new();
