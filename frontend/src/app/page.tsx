@@ -11,7 +11,6 @@ import { StatusOverlays } from '@/app/_components/StatusOverlays';
 import { TranscriptPanel } from './_components/TranscriptPanel';
 import { useModalState } from '@/hooks/useModalState';
 import { useRecordingStart } from '@/hooks/useRecordingStart';
-import { useRecordingStop } from '@/hooks/useRecordingStop';
 import { useTranscriptRecovery } from '@/hooks/useTranscriptRecovery';
 import { indexedDBService } from '@/services/indexedDBService';
 import { toast } from 'sonner';
@@ -24,7 +23,6 @@ export default function Home() {
   // Local page state (not moved to contexts)
   const [isRecording, setIsRecordingState] = useState(false);
   const [barHeights, setBarHeights] = useState(['58%', '76%', '58%']);
-  const [isRecordingDisabled, setIsRecordingDisabled] = useState(false);
   const [showRecoveryDialog, setShowRecoveryDialog] = useState(false);
   const recoveryCheckStartedRef = useRef(false);
 
@@ -48,12 +46,6 @@ export default function Home() {
       setIsMeetingActive(true);
     }
   }, [recordingState.isRecording, setIsMeetingActive]);
-
-  // Get handleRecordingStop function and setIsStopping (state comes from global context)
-  const { handleRecordingStop, setIsStopping } = useRecordingStop(
-    setIsRecordingState,
-    setIsRecordingDisabled
-  );
 
   // Recovery hook
   const {
@@ -189,7 +181,7 @@ export default function Home() {
   }, [recordingState.isRecording]);
 
   // Computed values using global status
-  const isProcessingStop = status === RecordingStatus.PROCESSING_TRANSCRIPTS || isProcessing;
+  const isProcessingStop = isProcessing;
 
   return (
     <div className="flex flex-col h-screen bg-gray-50 dark:bg-ink-950">
@@ -234,12 +226,8 @@ export default function Home() {
                   <div className="bg-white dark:bg-ink-900 rounded-full shadow-lg flex items-center">
                     <RecordingControls
                       isRecording={recordingState.isRecording}
-                      onRecordingStop={(callApi = true) => handleRecordingStop(callApi)}
                       onRecordingStart={handleRecordingStart}
-                      onStopInitiated={() => setIsStopping(true)}
-                      onStopRequestFinished={() => setIsStopping(false)}
                       barHeights={barHeights}
-                      isRecordingDisabled={isRecordingDisabled}
                       isParentProcessing={isProcessingStop}
                     />
                   </div>
@@ -250,7 +238,7 @@ export default function Home() {
 
         {/* Status Overlays - Processing and Saving */}
         <StatusOverlays
-          isProcessing={status === RecordingStatus.PROCESSING_TRANSCRIPTS && !recordingState.isRecording}
+          isProcessing={isProcessingStop}
           isSaving={status === RecordingStatus.SAVING}
           sidebarCollapsed={sidebarCollapsed}
         />

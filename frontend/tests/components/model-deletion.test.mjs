@@ -26,10 +26,15 @@ function manager([file, component, name, command], options = {}) {
   function visit(node) {
     if (ts.isVariableDeclaration(node) && ts.isArrayBindingPattern(node.name)
         && ts.isCallExpression(node.initializer)
-        && node.initializer.expression.getText(ast) === 'useState') {
-      stateNames.push(node.name.elements[0].name.getText(ast));
+        && node.initializer.expression.getText() === 'useState') {
+      stateNames.push(node.name.elements[0].name.getText());
     }
     ts.forEachChild(node, visit);
+  }
+  const hookPath = path.join(root, 'src/hooks/useLocalModelManager.ts');
+  const hook = fs.readFileSync(hookPath, 'utf8');
+  if (source.includes('useLocalModelManager')) {
+    visit(ts.createSourceFile(hookPath, hook, ts.ScriptTarget.Latest, true));
   }
   visit(ast);
   const model = { name, display_name: name, size_mb: 100, context_size: 100,
@@ -63,6 +68,14 @@ function manager([file, component, name, command], options = {}) {
   };
   const api = { deleteCorruptedModel: remove, getAvailableModels: async () => [] };
   const mockRequire = id => {
+    if (id === '@/hooks/useLocalModelManager') {
+      const exports = {};
+      const compiledHook = ts.transpileModule(hook, { compilerOptions: {
+        module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020,
+      } });
+      vm.runInNewContext(compiledHook.outputText, { exports, require: mockRequire, Set, Map, Date });
+      return exports;
+    }
     if (id === 'react') return hooks;
     if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
     if (id === '@tauri-apps/api/core') return { invoke: async (cmd, args) => {

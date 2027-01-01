@@ -6,7 +6,7 @@ import ts from 'typescript';
 import React from 'react';
 import { act, create } from 'react-test-renderer';
 
-async function mount(config, { runEffects = false } = {}) {
+async function mount(config, { runEffects = false, providerApiKeys } = {}) {
   const source = fs.readFileSync(new URL('../../src/components/ModelSettingsModal.tsx', import.meta.url), 'utf8');
   const compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, esModuleInterop: true },
@@ -32,11 +32,13 @@ async function mount(config, { runEffects = false } = {}) {
         calls.push({ command, args });
         if (command === 'get_openrouter_models') return [{ id: 'test/model', name: 'Test model' }];
         if (command === 'get_groq_models') return [];
+        if (command === 'get_custom_openai_models') return [];
         if (command === 'api_get_auto_generate_setting') return true;
       } };
       if (name === './Sidebar/SidebarProvider') return { useSidebar: () => ({ serverAddress: '' }) };
       if (name === '@/contexts/ConfigContext') return { useConfig: () => ({
         isModelSettingsBusy: false,
+        providerApiKeys,
         runModelSettingsOperation: async fn => { await fn(); return true; },
         getProviderApiKeyChange: () => ({ version: 0, value: null }),
       }) };
@@ -143,3 +145,45 @@ test('a model name does not bypass the existing API key check', async () => {
   assert.deepEqual(app.saved, []);
   await app.unmount();
 });
+
+// The test holds the model config, so it applies each change that the dialog requests.
+async function selectProvider(app, provider) {
+  const select = app.renderer.root.find(node => typeof node.props.onValueChange === 'function'
+    && node.props.value !== undefined);
+  await act(async () => select.props.onValueChange(provider));
+  await app.update(app.changes.at(-1));
+}
+
+const providerApiKeys = { openai: 'fake-openai-key', claude: 'fake-claude-key', groq: null };
+
+test('a switch to the custom server does not send it another provider key', async t => {
+  const app = await mount(
+    { provider: 'openai', model: 'gpt-4o', apiKey: providerApiKeys.openai },
+    { runEffects: true, providerApiKeys },
+  );
+  t.after(app.unmount);
+  await selectProvider(app, 'custom-openai');
+  const field = id => app.renderer.root.findAllByType('input').find(node => node.props.id === id);
+  assert.equal(field('custom-api-key').props.value, '');
+  assert.equal(field('custom-model').props.value, '');
+  await act(async () => field('custom-endpoint').props.onChange({ target: { value: 'http://localhost:8080/v1' } }));
+  await act(async () => app.renderer.root.findAllByType('button')
+    .find(button => button.props.children === 'Fetch Models').props.onClick());
+  assert.equal(app.calls.find(call => call.command === 'get_custom_openai_models').args.apiKey, null);
+});
+
+for (const [provider, command, keys] of [
+  ['claude', 'get_anthropic_models', ['fake-claude-key']],
+  ['groq', 'get_groq_models', []],
+]) {
+  test(`a switch to ${provider} requests models only with the ${provider} key`, async t => {
+    const app = await mount(
+      { provider: 'openai', model: 'gpt-4o', apiKey: providerApiKeys.openai },
+      { runEffects: true, providerApiKeys },
+    );
+    t.after(app.unmount);
+    await selectProvider(app, provider);
+    assert.deepEqual(app.calls.filter(call => call.command === command).map(call => call.args.apiKey), keys);
+    assert.equal(app.changes.at(-1).apiKey, providerApiKeys[provider]);
+  });
+}

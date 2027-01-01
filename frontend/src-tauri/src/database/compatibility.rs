@@ -98,7 +98,8 @@ async fn separate_legacy_speaker_data(
     if temp_feature_path.exists() {
         std::fs::remove_file(temp_feature_path).map_err(stringify)?;
     }
-    let feature_store = super::speaker_store::SpeakerFeatureStore::new(temp_feature_path)
+    remove_sidecar_files(temp_feature_path)?;
+    let feature_store = super::speaker_store::SpeakerFeatureStore::new_temporary(temp_feature_path)
         .await
         .map_err(stringify)?;
     copy_and_verify_feature_store(pool, &feature_store, &mut marker).await?;
@@ -150,8 +151,28 @@ async fn copy_and_verify_feature_store(
         verify_pool(feature_store.pool()).await?;
         Ok(())
     }.await;
+    // Leave WAL mode before closing so sqlx's background SQLite close cannot
+    // unlink `-wal`/`-shm` concurrently with a retry that recreates this path.
+    let leave_wal = async {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(feature_store.pool())
+            .await
+            .map_err(stringify)?;
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+            .fetch_one(feature_store.pool())
+            .await
+            .map_err(stringify)?;
+        if !mode.eq_ignore_ascii_case("delete") {
+            return Err(format!(
+                "Temporary speaker database stayed in {mode} journal mode instead of delete"
+            ));
+        }
+        Ok::<(), String>(())
+    }
+    .await;
     feature_store.pool().close().await;
-    result
+    result?;
+    leave_wal
 }
 
 async fn has_legacy_feature_schema(pool: &SqlitePool) -> Result<bool, String> {
@@ -173,22 +194,15 @@ async fn has_legacy_feature_schema(pool: &SqlitePool) -> Result<bool, String> {
 }
 
 async fn copy_legacy_feature_data(core: &SqlitePool, feature: &SqlitePool) -> Result<(), String> {
-    if table_exists(core, "diarization_settings").await? {
-        copy_rows(
-            core,
-            feature,
-            "SELECT id, enabled, mode, show_provisional_labels, post_call_refinement_enabled, overlap_handling, speaker_review_enabled, updated_at FROM diarization_settings",
-            "INSERT OR REPLACE INTO diarization_settings (id, enabled, mode, show_provisional_labels, post_call_refinement_enabled, overlap_handling, speaker_review_enabled, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        ).await?;
-    }
-    if table_exists(core, "meeting_diarization_status").await? {
-        copy_table_via_json(core, feature, "meeting_diarization_status").await?;
-    }
-    if table_exists(core, "speaker_segments").await? {
-        copy_table_via_json(core, feature, "speaker_segments").await?;
-    }
-    if table_exists(core, "speaker_profiles").await? {
-        copy_table_via_json(core, feature, "speaker_profiles").await?;
+    for table in [
+        "diarization_settings",
+        "meeting_diarization_status",
+        "speaker_segments",
+        "speaker_profiles",
+    ] {
+        if table_exists(core, table).await? {
+            copy_table_via_json(core, feature, table).await?;
+        }
     }
     if table_exists(core, "diarization_runs").await? {
         copy_legacy_runs(core, feature).await?;
@@ -208,6 +222,7 @@ async fn copy_legacy_feature_data(core: &SqlitePool, feature: &SqlitePool) -> Re
             value("diarization_method", "NULL"), value("diarization_confidence", "NULL")
         );
         let rows = sqlx::query(&query).fetch_all(core).await.map_err(stringify)?;
+        let mut tx = feature.begin().await.map_err(stringify)?;
         for row in rows {
             sqlx::query(
                 "INSERT OR REPLACE INTO transcript_speakers (
@@ -231,10 +246,11 @@ async fn copy_legacy_feature_data(core: &SqlitePool, feature: &SqlitePool) -> Re
             .bind(row.try_get::<String, _>(11).unwrap_or_else(|_| "none".to_string()))
             .bind(row.try_get::<Option<String>, _>(12).map_err(stringify)?)
             .bind(row.try_get::<Option<f64>, _>(13).map_err(stringify)?)
-            .execute(feature)
+            .execute(&mut *tx)
             .await
             .map_err(stringify)?;
         }
+        tx.commit().await.map_err(stringify)?;
     }
     // Migrations ran before the imported profiles and transcript links existed.
     // Apply the same repair used for stores converted by earlier builds.
@@ -417,11 +433,12 @@ async fn install_database(
 
     std::fs::rename(&staging, destination).map_err(stringify)?;
     remove_sidecar_files(destination)?;
-    for path in [source.to_path_buf(), sibling(source, "wal"), sibling(source, "shm")] {
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(stringify)?;
-        }
+    match std::fs::remove_file(source) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(stringify(error)),
     }
+    remove_sidecar_files(source)?;
     Ok(())
 }
 
@@ -436,8 +453,10 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 fn remove_sidecar_files(database: &Path) -> Result<(), String> {
     for suffix in ["wal", "shm"] {
         let path = sibling(database, suffix);
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(stringify)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(stringify(error)),
         }
     }
     Ok(())
@@ -468,18 +487,15 @@ async fn feature_counts(pool: &SqlitePool) -> Result<BTreeMap<String, i64>, Stri
 
 async fn expected_legacy_feature_counts(pool: &SqlitePool) -> Result<BTreeMap<String, i64>, String> {
     let mut counts = BTreeMap::new();
-    for (target, source) in [
-        ("speaker_segments", "speaker_segments"),
-        ("speaker_profiles", "speaker_profiles"),
-        ("diarization_runs", "diarization_runs"),
-        ("meeting_diarization_status", "meeting_diarization_status"),
-    ] {
-        let value = if table_exists(pool, source).await? { count(pool, source).await? } else { 0 };
-        counts.insert(target.to_string(), value);
+    for table in ["speaker_segments", "speaker_profiles", "diarization_runs", "meeting_diarization_status"] {
+        let value = if table_exists(pool, table).await? { count(pool, table).await? } else { 0 };
+        counts.insert(table.to_string(), value);
     }
-    let transcript_count = if table_columns(pool, "transcripts").await?.iter().any(|column| column == "speaker_id") {
+    let transcript_count = if table_columns(pool, "transcripts").await?.iter().any(|c| c == "speaker_id") {
         count(pool, "transcripts").await?
-    } else { 0 };
+    } else {
+        0
+    };
     counts.insert("transcript_speakers".to_string(), transcript_count);
     Ok(counts)
 }
@@ -496,12 +512,6 @@ async fn table_exists(pool: &SqlitePool, table: &str) -> Result<bool, String> {
 async fn table_columns(pool: &SqlitePool, table: &str) -> Result<Vec<String>, String> {
     let rows = sqlx::query(&format!("PRAGMA table_info({table})")).fetch_all(pool).await.map_err(stringify)?;
     rows.into_iter().map(|row| row.try_get::<String, _>("name").map_err(stringify)).collect()
-}
-
-async fn copy_rows(_core: &SqlitePool, _feature: &SqlitePool, _select: &str, _insert: &str) -> Result<(), String> {
-    // diarization_settings is covered by the generic copier; this signature is
-    // retained only to keep the call site explicit about the singleton row.
-    copy_table_via_json(_core, _feature, "diarization_settings").await
 }
 
 fn hash_file(path: &Path) -> Result<String, String> {
@@ -530,6 +540,27 @@ mod tests {
     use sqlx::{migrate::MigrateDatabase, Sqlite};
 
     #[tokio::test]
+    async fn failed_speaker_link_batch_rolls_back_earlier_rows() {
+        let memory = || sqlx::sqlite::SqlitePoolOptions::new().max_connections(1);
+        let core = memory().connect("sqlite::memory:").await.unwrap();
+        let feature = memory().connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./speaker-migrations").run(&feature).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE transcripts (id TEXT, meeting_id TEXT, audio_start_time REAL,
+                audio_end_time REAL, speaker_id TEXT);
+             INSERT INTO transcripts VALUES ('a', 'm', 0, 1, 's'), ('b', 'm', 1, 2, 's');",
+        ).execute(&core).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_second BEFORE INSERT ON transcript_speakers
+             WHEN EXISTS (SELECT 1 FROM transcript_speakers)
+             BEGIN SELECT RAISE(ABORT, 'second link failed'); END",
+        ).execute(&feature).await.unwrap();
+        let error = copy_legacy_feature_data(&core, &feature).await.unwrap_err();
+        assert!(error.contains("second link failed"), "{error}");
+        assert_eq!(count(&feature, "transcript_speakers").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn temporary_feature_store_closes_after_each_copy_and_verification_result() {
         for failure in ["source", "copy", "counts", "mismatch", "verify", "none"] {
             let dir = tempfile::tempdir().unwrap();
@@ -537,7 +568,7 @@ mod tests {
             Sqlite::create_database(&core_path.to_string_lossy()).await.unwrap();
             let core = SqlitePool::connect(&core_path.to_string_lossy()).await.unwrap();
             let temporary = dir.path().join("speaker_recognition.sqlite.tmp");
-            let store = super::super::speaker_store::SpeakerFeatureStore::new(&temporary).await.unwrap();
+            let store = super::super::speaker_store::SpeakerFeatureStore::new_temporary(&temporary).await.unwrap();
             match failure {
                 "source" => core.close().await,
                 "copy" => {
@@ -580,11 +611,55 @@ mod tests {
                 assert!(error.contains(expected), "{failure}: {error}");
             }
             assert!(store.pool().is_closed(), "temporary store stays open after {failure}");
+            assert!(!sibling(&temporary, "wal").exists(), "WAL file remained after {failure}");
+            assert!(!sibling(&temporary, "shm").exists(), "SHM file remained after {failure}");
             core.close().await;
             std::fs::remove_file(&temporary).unwrap();
-            let retry = super::super::speaker_store::SpeakerFeatureStore::new(&temporary).await.unwrap();
+            remove_sidecar_files(&temporary).unwrap();
+            let retry = super::super::speaker_store::SpeakerFeatureStore::new_temporary(&temporary).await.unwrap();
             retry.pool().close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn copy_and_verify_reports_failure_when_another_connection_blocks_leaving_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let core_path = dir.path().join("core.sqlite");
+        Sqlite::create_database(&core_path.to_string_lossy()).await.unwrap();
+        let core = SqlitePool::connect(&core_path.to_string_lossy()).await.unwrap();
+        let temporary = dir.path().join("speaker_recognition.sqlite.tmp");
+        let store = super::super::speaker_store::SpeakerFeatureStore::new_temporary(&temporary).await.unwrap();
+
+        // Hold an independent read transaction on the same file so SQLite cannot
+        // take the exclusive lock required to exit WAL mode.
+        let blocker = SqlitePool::connect(&temporary.to_string_lossy()).await.unwrap();
+        let mut blocker_tx = blocker.begin().await.unwrap();
+        let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM speaker_profiles")
+            .fetch_one(&mut *blocker_tx)
+            .await
+            .unwrap();
+
+        let mut marker = MigrationMarker {
+            backup_path: dir.path().join("backup.sqlite"),
+            source_database_hash: String::new(),
+            meeting_count: 0,
+            transcript_count: 0,
+            feature_row_counts: BTreeMap::new(),
+            phase: "backup_verified".to_string(),
+        };
+
+        let error = copy_and_verify_feature_store(&core, &store, &mut marker)
+            .await
+            .unwrap_err();
+        assert!(store.pool().is_closed(), "temporary store must still close on WAL-exit failure");
+        assert!(
+            error.contains("journal mode") || error.contains("locked") || error.contains("busy"),
+            "unexpected WAL-exit error: {error}"
+        );
+
+        drop(blocker_tx);
+        blocker.close().await;
+        core.close().await;
     }
 
     #[tokio::test]
@@ -678,6 +753,10 @@ mod tests {
             "SELECT transcript_id, speaker_label, speaker_source FROM transcript_speakers WHERE transcript_id='t1'",
         ).fetch_one(&feature).await.unwrap();
         assert_eq!(metadata, ("t1".to_string(), "Alice".to_string(), "microphone".to_string()));
+        let settings_enabled: i64 = sqlx::query_scalar(
+            "SELECT enabled FROM diarization_settings WHERE id='1'",
+        ).fetch_one(&feature).await.unwrap();
+        assert_eq!(settings_enabled, 1);
         let sample: (String, String, String, Vec<u8>, i64, f64) = sqlx::query_as(
             "SELECT profile_id, meeting_id, speaker_id, embedding, sample_count, speech_seconds FROM speaker_profile_samples",
         ).fetch_one(&feature).await.unwrap();
