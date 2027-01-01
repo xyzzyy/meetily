@@ -455,11 +455,18 @@ impl RecordingManager {
         // Each platform freezes timing when its capture state stops. Read
         // statistics after drain so they include the last accepted chunks.
         if self.stopped_metrics.is_none() {
+            let stats = self.state.get_stats();
+            // Linux mixes audio on the recording timeline: pauses are absent and
+            // recovered gaps are silence. Its length is the saved duration, so a
+            // wait for lost capture before the stop does not count.
+            let active_duration = self.state.get_active_recording_duration().map(|clock| {
+                if cfg!(target_os = "linux") { stats.total_duration } else { clock }
+            });
             self.stopped_metrics = Some(RecordingMetrics {
                 duration: self.state.get_recording_duration(),
-                active_duration: self.state.get_active_recording_duration(),
+                active_duration,
                 pause_duration: self.state.get_total_pause_duration(),
-                stats: self.state.get_stats(),
+                stats,
             });
         }
         self.state.cleanup();
@@ -835,38 +842,99 @@ mod stop_tests {
                 assert!(metrics.pause_duration >= 0.05);
                 assert!(metrics.active_duration.unwrap() < metrics.pause_duration);
             } else {
-                assert!(metrics.active_duration.unwrap() >= 0.05);
+                assert_eq!(metrics.pause_duration, 0.0);
             }
         }
     }
 
-    #[tokio::test]
-    async fn saved_metadata_does_not_count_the_wait_after_capture_is_lost() {
-        let directory = tempfile::tempdir().unwrap();
+    /// Start a recording with a real pipeline and auto-save off.
+    fn recording_with_pipeline(
+        directory: &std::path::Path,
+    ) -> (RecordingManager, mpsc::UnboundedReceiver<AudioChunk>) {
+        use super::super::device_detection::InputDeviceKind;
         let mut manager = RecordingManager::new();
         manager.recording_saver
-            .initialize_meeting_folder_at(&directory.path().to_path_buf(), "Meeting", false)
+            .initialize_meeting_folder_at(&directory.to_path_buf(), "Meeting", false)
             .unwrap();
         manager.state.start_recording().unwrap();
-        let sleep = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
-        // A loss that recovers stays part of the recording.
-        manager.state.set_capture_lost(true);
-        sleep(100).await;
-        manager.state.set_capture_lost(false);
-        manager.state.set_capture_lost(true);
-        sleep(500).await;
-        manager.state.set_capture_lost(true);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        manager.pipeline_manager
+            .start(
+                manager.state.clone(), sender, 1000, 48_000, None, None,
+                "Test microphone".into(), InputDeviceKind::Wired,
+                "Test speakers".into(), InputDeviceKind::Wired,
+            )
+            .unwrap();
+        (manager, receiver)
+    }
+
+    /// Deliver silent microphone audio at a position on the recording timeline.
+    fn capture(manager: &RecordingManager, start: f64, seconds: f64) {
+        for index in 0..(seconds * 10.0).round() as u64 {
+            manager.state.send_captured_chunk(AudioChunk {
+                data: vec![0.0; 4800], sample_rate: 48_000,
+                timestamp: start + index as f64 / 10.0,
+                end_timestamp: None, chunk_id: index,
+                device_type: super::super::recording_state::DeviceType::Microphone,
+                source_activity: None,
+            }).unwrap();
+        }
+    }
+
+    /// Stop and save. Linux saves the length of the mixed audio; other
+    /// platforms keep the recording clock.
+    async fn assert_saved_duration(mut manager: RecordingManager, audio: f64) {
         manager.stop_streams_and_force_flush().await;
+        let metrics = manager.stopped_metrics.as_ref().unwrap();
+        let mixed = metrics.stats.total_duration;
+        assert!((mixed - audio).abs() < 1e-6, "mixed audio: {mixed}");
+        let expected = if cfg!(target_os = "linux") {
+            audio
+        } else {
+            metrics.duration.unwrap() - metrics.pause_duration
+        };
         let app = tauri::test::mock_app();
         manager.save_recording_only(app.handle()).await.unwrap();
-
         let folder = manager.get_meeting_folder().unwrap();
         let metadata: serde_json::Value = serde_json::from_slice(
             &std::fs::read(folder.join("metadata.json")).unwrap(),
         )
         .unwrap();
         let saved = metadata["duration_seconds"].as_f64().unwrap();
-        assert!((0.1..0.5).contains(&saved), "saved duration: {saved}");
+        assert!((saved - expected).abs() < 0.005, "saved {saved}, expected {expected}");
+    }
+
+    #[tokio::test]
+    async fn a_pause_after_capture_loss_does_not_shorten_the_saved_duration() {
+        let directory = tempfile::tempdir().unwrap();
+        let (manager, _transcripts) = recording_with_pipeline(directory.path());
+        capture(&manager, 0.0, 1.0);
+        manager.state.pause_recording().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        manager.state.resume_recording().unwrap();
+        assert_saved_duration(manager, 1.0).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_capture_loss_does_not_save_the_wait() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut manager, _transcripts) = recording_with_pipeline(directory.path());
+        capture(&manager, 0.0, 1.0);
+        manager.device_monitor = Some(AudioDeviceMonitor::with_task_for_test(tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        })));
+        assert_saved_duration(manager, 1.0).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_right_after_recovery_keeps_the_gap_and_the_recovered_audio() {
+        let directory = tempfile::tempdir().unwrap();
+        let (manager, _transcripts) = recording_with_pipeline(directory.path());
+        capture(&manager, 0.0, 1.0);
+        capture(&manager, 6.0, 0.5);
+        // Only the Linux mixer places audio by position and fills the gap.
+        let audio = if cfg!(target_os = "linux") { 6.5 } else { 1.5 };
+        assert_saved_duration(manager, audio).await;
     }
 
     #[tokio::test]

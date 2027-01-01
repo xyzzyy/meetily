@@ -143,8 +143,6 @@ pub struct RecordingState {
     // Recording start time for accurate timestamps
     recording_start: Mutex<Option<Instant>>,
     recording_end: Mutex<Option<Instant>>,
-    // Set while no capture stream works, so a stop does not count that wait
-    capture_lost_since: Mutex<Option<Instant>>,
     // Pause time tracking
     pause_start: Mutex<Option<Instant>>,
     total_pause_duration: Mutex<std::time::Duration>,
@@ -169,7 +167,6 @@ impl RecordingState {
             stats: Mutex::new(RecordingStats::default()),
             recording_start: Mutex::new(None),
             recording_end: Mutex::new(None),
-            capture_lost_since: Mutex::new(None),
             pause_start: Mutex::new(None),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
         })
@@ -183,7 +180,6 @@ impl RecordingState {
     pub fn start_recording(&self) -> Result<()> {
         let mut start = self.recording_start.lock().unwrap();
         *self.recording_end.lock().unwrap() = None;
-        *self.capture_lost_since.lock().unwrap() = None;
         *self.pause_start.lock().unwrap() = None;
         *self.total_pause_duration.lock().unwrap() = std::time::Duration::ZERO;
         *start = Some(Instant::now());
@@ -199,8 +195,7 @@ impl RecordingState {
         // Use the start lock to serialize timing changes with start and pause.
         let _start = self.recording_start.lock().unwrap();
         if self.is_recording.swap(false, Ordering::SeqCst) {
-            let end = self.capture_lost_since.lock().unwrap().take()
-                .unwrap_or_else(Instant::now);
+            let end = Instant::now();
             *self.recording_end.lock().unwrap() = Some(end);
             if let Some(pause_start) = self.pause_start.lock().unwrap().take() {
                 *self.total_pause_duration.lock().unwrap() += end.saturating_duration_since(pause_start);
@@ -214,18 +209,6 @@ impl RecordingState {
         *self.microphone_device.lock().unwrap() = None;
         *self.system_device.lock().unwrap() = None;
         log::info!("Recording stopped, device references cleared");
-    }
-
-    /// Record whether all capture streams are lost. If the recording stops
-    /// before they recover, its duration ends where the loss started.
-    #[cfg(any(target_os = "linux", test))]
-    pub(super) fn set_capture_lost(&self, lost: bool) {
-        let mut since = self.capture_lost_since.lock().unwrap();
-        if lost {
-            since.get_or_insert_with(Instant::now);
-        } else {
-            *since = None;
-        }
     }
 
     pub fn pause_recording(&self) -> Result<()> {
@@ -405,6 +388,10 @@ impl RecordingState {
     }
 
     // Statistics
+    pub(super) fn add_mixed_audio(&self, seconds: f64) {
+        self.stats.lock().unwrap().total_duration += seconds;
+    }
+
     pub fn get_stats(&self) -> RecordingStats {
         self.stats.lock().unwrap().clone()
     }
@@ -464,7 +451,6 @@ impl RecordingState {
         *self.stats.lock().unwrap() = RecordingStats::default();
         *self.recording_start.lock().unwrap() = None;
         *self.recording_end.lock().unwrap() = None;
-        *self.capture_lost_since.lock().unwrap() = None;
         *self.pause_start.lock().unwrap() = None;
         *self.total_pause_duration.lock().unwrap() = std::time::Duration::ZERO;
         self.error_count.store(0, Ordering::SeqCst);
