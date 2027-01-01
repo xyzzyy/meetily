@@ -231,6 +231,11 @@ impl FunAsrEngine {
         self.current_model.read().await.clone()
     }
 
+    #[cfg(test)]
+    pub(super) async fn set_current_model_for_test(&self, model_id: Option<&str>) {
+        *self.current_model.write().await = model_id.map(str::to_string);
+    }
+
     pub async fn transcribe(&self, audio: Vec<f32>, language: &str) -> Result<String> {
         let model_id = self
             .get_current_model()
