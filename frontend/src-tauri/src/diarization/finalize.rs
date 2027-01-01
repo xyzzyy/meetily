@@ -2285,7 +2285,6 @@ mod tests {
         assert!(samples.iter().all(|sample| *sample == 0.0));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn speaker_embedding_stops_on_cancel_and_reports_task_failures() {
         let ids: BTreeSet<String> = ["a", "b"].map(String::from).into();
@@ -2335,6 +2334,7 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("task failed"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn cancelling_profile_audio_does_not_wait_for_the_decoder() {
         use std::os::unix::fs::PermissionsExt;
