@@ -219,8 +219,10 @@ pub(crate) fn decode_enhancement_audio(path: &std::path::Path) -> Result<Enhance
                             ));
                         }
                     }
-                    // Probe container duration without decoding the full MP4 (~1.4 GB/hr WAV avoided).
-                    let primary_duration = super::decoder::probe_duration_with_ffmpeg(path);
+                    // Use the header duration when it matches the decoded timeline, to
+                    // avoid a full decode (~1.4 GB/hr WAV).
+                    let primary_duration = super::decoder::probe_media_header(path)
+                        .and_then(|header| header.audio_duration());
                     let (mic_res, sys_res) = rayon::join(
                         || super::decoder::decode_audio_file(&microphone),
                         || super::decoder::decode_audio_file(&system),
@@ -1616,6 +1618,37 @@ mod tests {
                 actual.samples, expected.samples,
                 "{problem}: fallback must keep the complete recording"
             );
+        }
+    }
+
+    /// The MP4 header of a delayed recording says 1 s, but the decoded timeline
+    /// is 1.5 s. Only tracks that cover the decoded timeline are complete.
+    #[test]
+    fn enhancement_compares_tracks_with_the_decoded_timeline_of_a_delayed_recording() {
+        for (track_seconds, accepted) in [("1.5", true), ("1", false)] {
+            let folder = lossless_source_fixture();
+            let primary = folder.path().join("audio.mp4");
+            let ffmpeg = super::super::ffmpeg::find_ffmpeg_path().unwrap();
+            let run = |args: &[&str], output: &std::path::Path| {
+                let status = std::process::Command::new(&ffmpeg)
+                    .args(["-v", "error", "-y"])
+                    .args(args)
+                    .arg(output)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            };
+            let plain = folder.path().join("plain.m4a");
+            run(&["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac"], &plain);
+            let plain = plain.to_str().unwrap();
+            run(&["-itsoffset", "0.5", "-i", plain, "-c", "copy", "-copyts"], &primary);
+            let source = format!("sine=sample_rate=16000:duration={track_seconds}");
+            for name in ["microphone", "system"] {
+                let track = folder.path().join(format!(".diarization/{name}.flac"));
+                run(&["-f", "lavfi", "-i", &source, "-c:a", "flac"], &track);
+            }
+            let decoded = decode_enhancement_audio(&primary).unwrap();
+            assert_eq!(!decoded.tracks.is_empty(), accepted, "{track_seconds} s tracks");
         }
     }
 

@@ -279,10 +279,11 @@ async fn run_retranscription<R: Runtime>(
 
     // Compute mixed-capture decision once off the async thread, then run speaker
     // diarization and VAD concurrently because they are independent.
-    let decoded = std::sync::Arc::new(decoded);
-    let decoded_for_mixed = decoded.clone();
-    let use_mixed = tokio::task::spawn_blocking(move || {
-        super::enhancement::use_mixed_capture(&decoded_for_mixed)
+    // The audio moves into each worker in turn. The VAD worker drops it, so the
+    // full recording is not held during inference.
+    let (decoded, use_mixed) = tokio::task::spawn_blocking(move || {
+        let use_mixed = super::enhancement::use_mixed_capture(&decoded);
+        (decoded, use_mixed)
     })
     .await
     .map_err(|e| anyhow!("Capture check panicked: {}", e))?;
@@ -303,7 +304,6 @@ async fn run_retranscription<R: Runtime>(
     let meeting_id_for_vad = meeting_id.clone();
     let redemption_time_ms = ENHANCEMENT_VAD_REDEMPTION_TIME_MS;
     let known_speech = original.clone();
-    let decoded_for_vad = decoded.clone();
     // Per-operation cancellation flag so either branch failing (or cancel_retranscription)
     // stops the other branch immediately, and `tokio::join!` waits for both workers
     // before releasing the retranscription processing lock.
@@ -382,7 +382,7 @@ async fn run_retranscription<R: Runtime>(
                 !op_cancelled_for_vad.load(Ordering::SeqCst)
             };
             super::enhancement::recognition_inputs_with_mode(
-                &decoded_for_vad,
+                &decoded,
                 batch_engine,
                 redemption_time_ms,
                 &known_speech,
