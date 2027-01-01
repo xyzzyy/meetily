@@ -88,7 +88,6 @@ Before rewriting an issue, read its original intent and current state. Preserve 
 
 ## Writing PR Descriptions
 
-Use `.github/pull_request_template.md`. Start the description with what goes
-wrong and why it matters. Then explain the change and the new behavior. Keep it
-brief. Do not include commit lists, rebase logs or search notes. Update the
+Use `.github/pull_request_template.md`. Start the description with why the
+change is worth making. Then explain what the PR changes. Keep it brief. Do not include commit lists, rebase logs or search notes. Update the
 description when the diff changes.
