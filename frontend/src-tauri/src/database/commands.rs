@@ -109,6 +109,15 @@ pub async fn check_homebrew_database(path: String) -> Result<Option<DatabaseChec
         }))
 }
 
+/// Protocol errors already contain the message for the user. SQLx's default
+/// prefix would incorrectly suggest that the data is invalid.
+fn user_message(context: &str, error: sqlx::Error) -> String {
+    match error {
+        sqlx::Error::Protocol(message) => message,
+        error => format!("{context}: {error}"),
+    }
+}
+
 async fn install_state(
     app: &AppHandle,
     db_manager: DatabaseManager,
@@ -138,7 +147,7 @@ pub async fn import_and_initialize_database(
 ) -> Result<(), String> {
     let db_manager = DatabaseManager::import_legacy_database(&app, &legacy_db_path)
         .await
-        .map_err(|e| format!("Failed to import database: {e}"))?;
+        .map_err(|e| user_message("Failed to import database", e))?;
     install_state(&app, db_manager, "Could not recover imported speaker data").await?;
     app.emit("database-initialized", ())
         .map_err(|e| format!("Failed to emit database-initialized event: {e}"))
@@ -149,7 +158,7 @@ pub async fn import_and_initialize_database(
 pub async fn initialize_fresh_database(app: AppHandle) -> Result<(), String> {
     let db_manager = DatabaseManager::new_from_app_handle(&app)
         .await
-        .map_err(|e| format!("Failed to initialize database: {e}"))?;
+        .map_err(|e| user_message("Failed to initialize database", e))?;
     install_state(
         &app,
         db_manager.clone(),

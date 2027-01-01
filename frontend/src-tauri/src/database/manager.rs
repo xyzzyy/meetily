@@ -4,6 +4,7 @@ use std::path::Path;
 
 use super::recovery;
 use super::repositories::summary::SummaryProcessesRepository;
+use super::snapshot;
 
 #[derive(Clone)]
 pub struct DatabaseManager {
@@ -19,13 +20,13 @@ impl DatabaseManager {
         }
 
         if !Path::new(tauri_db_path).exists() {
-            // A WAL next to a missing database belongs to an earlier file. SQLite
-            // would apply it to the new one, so move it aside first.
-            if let Some(moved) = recovery::set_aside_orphaned_wal(Path::new(tauri_db_path))
+            // A WAL or journal next to a missing database belongs to an earlier
+            // file. SQLite would apply it to the new one, so move it aside first.
+            for moved in recovery::set_aside_orphaned_files(Path::new(tauri_db_path))
                 .map_err(sqlx::Error::Io)?
             {
                 log::warn!(
-                    "Moved a WAL left from an earlier database file to {}",
+                    "Moved a file left from an earlier database to {}",
                     moved.display()
                 );
             }
@@ -35,7 +36,8 @@ impl DatabaseManager {
                     backend_db_path,
                     tauri_db_path
                 );
-                fs::copy(backend_db_path, tauri_db_path).map_err(|e| sqlx::Error::Io(e))?;
+                snapshot::copy_database(Path::new(backend_db_path), Path::new(tauri_db_path))
+                    .await?;
             } else {
                 log::info!("Creating database at {}", tauri_db_path);
                 Sqlite::create_database(tauri_db_path).await?;
@@ -113,7 +115,7 @@ impl DatabaseManager {
     ) -> Result<Self> {
         let dir = Self::app_directory(app_handle)?;
         fs::create_dir_all(&dir).map_err(sqlx::Error::Io)?;
-        fs::copy(legacy_db_path, dir.join("meeting_minutes.db")).map_err(sqlx::Error::Io)?;
+        stage_legacy_database(Path::new(legacy_db_path), &dir.join("meeting_minutes.db")).await?;
         Self::new_from_app_handle(app_handle).await
     }
 
@@ -140,6 +142,15 @@ impl DatabaseManager {
 
         Ok(())
     }
+}
+
+/// Put the selected database where startup imports it from. The app can select
+/// that file itself, which then needs no copy.
+async fn stage_legacy_database(source: &Path, staged: &Path) -> Result<()> {
+    if matches!((source.canonicalize(), staged.canonicalize()), (Ok(a), Ok(b)) if a == b) {
+        return Ok(());
+    }
+    snapshot::copy_database(source, staged).await
 }
 
 #[cfg(test)]
@@ -260,6 +271,157 @@ mod tests {
         assert_eq!(meeting_count(&manager).await, 0);
         manager.pool.close().await;
         assert_eq!(fs::read(orphaned_wal(dir.path())).unwrap(), old_wal);
+    }
+
+    /// The main file and the companion files SQLite keeps data in.
+    fn contents(database: &Path) -> Vec<Option<Vec<u8>>> {
+        ["", "-wal", "-journal"]
+            .iter()
+            .map(|suffix| fs::read(recovery::companion(database, suffix)).ok())
+            .collect()
+    }
+
+    /// A database in rollback-journal mode, as the Python backend leaves it, with
+    /// a write that has reached the main file but is not committed.
+    async fn unfinished_write(database: &Path) -> SqliteConnection {
+        app_database(database).await;
+        let mut connection = connect(database).await;
+        run(&mut connection, "PRAGMA journal_mode=DELETE").await;
+        // Large enough that SQLite must write changed pages to the main file
+        // before the commit, even with the page cache that parallel tests share.
+        run(
+            &mut connection,
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+             INSERT INTO meetings (id, title, created_at, updated_at)
+             SELECT 'meeting-' || i, printf('%.1000c', 'x'), '2026-01-01', '2026-01-01' FROM n",
+        )
+        .await;
+        run(&mut connection, "PRAGMA cache_size=10").await;
+        run(&mut connection, "BEGIN").await;
+        run(&mut connection, "UPDATE meetings SET title = replace(title, 'xxxxxxxxxxx', 'uncommitted')").await;
+        connection
+    }
+
+    #[tokio::test]
+    async fn import_includes_commits_that_are_still_in_the_wal_of_a_running_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("old.db");
+        let database = dir.path().join("meeting_minutes.sqlite");
+        app_database(&source).await;
+        let mut writer = connect(&source).await;
+        run(&mut writer, "PRAGMA wal_autocheckpoint=0").await;
+        add_meetings(&mut writer, 0, 100).await;
+        run(&mut writer, "PRAGMA wal_checkpoint(TRUNCATE)").await;
+        add_meetings(&mut writer, 100, 20).await;
+
+        // Do not read the source here: closing any handle on a file drops this
+        // process's SQLite locks on it, which would disarm the writer.
+        let manager = DatabaseManager::open(&database, &source.to_string_lossy()).await.unwrap();
+        assert_eq!(meeting_count(&manager).await, 120);
+        assert_eq!(quick_check(&manager).await, "ok");
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(manager.pool()).await.unwrap();
+        assert_eq!(mode, "wal", "the journal mode is kept");
+        manager.pool.close().await;
+
+        // The same files with no app running, which must also stay as they are.
+        let left = dir.path().join("left.db");
+        fs::copy(&source, &left).unwrap();
+        fs::copy(recovery::wal_path(&source), recovery::wal_path(&left)).unwrap();
+        writer.close().await.unwrap();
+        let before = contents(&left);
+        let database = dir.path().join("from_left.sqlite");
+        let manager = DatabaseManager::open(&database, &left.to_string_lossy()).await.unwrap();
+        assert_eq!(meeting_count(&manager).await, 120);
+        manager.pool.close().await;
+        assert_eq!(contents(&left), before);
+    }
+
+    #[tokio::test]
+    async fn import_leaves_out_a_write_that_a_crash_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live.db");
+        let source = dir.path().join("old.db");
+        let database = dir.path().join("meeting_minutes.sqlite");
+        let writer = unfinished_write(&live).await;
+        // The files as a crash would leave them: nothing holds a lock on them.
+        fs::copy(&live, &source).unwrap();
+        fs::copy(recovery::companion(&live, "-journal"), recovery::companion(&source, "-journal")).unwrap();
+        writer.close().await.unwrap();
+        let before = contents(&source);
+        let reached = |bytes: &[u8]| bytes.windows(11).any(|window| window == b"uncommitted");
+        assert!(reached(before[0].as_ref().unwrap()), "the write is in the main file");
+
+        let manager = DatabaseManager::open(&database, &source.to_string_lossy()).await.unwrap();
+        assert_eq!(quick_check(&manager).await, "ok");
+        assert_eq!(meeting_count(&manager).await, 20_000);
+        let uncommitted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meetings WHERE title LIKE '%uncommitted%'")
+            .fetch_one(manager.pool())
+            .await
+            .unwrap();
+        assert_eq!(uncommitted, 0);
+        manager.pool.close().await;
+        assert_eq!(contents(&source), before, "the source is not rolled back or changed");
+    }
+
+    #[tokio::test]
+    async fn a_source_that_is_being_written_is_refused_and_the_destination_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("old.db");
+        let staged = dir.path().join("meeting_minutes.db");
+        fs::write(&staged, b"earlier file").unwrap();
+        let writer = unfinished_write(&source).await;
+        let names = file_names(dir.path());
+
+        let error = stage_legacy_database(&source, &staged).await.unwrap_err();
+        assert!(error.to_string().contains("Could not make a safe copy"), "{error}");
+        assert_eq!(fs::read(&staged).unwrap(), b"earlier file");
+        assert_eq!(file_names(dir.path()), names, "no partial copy stays");
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_damaged_source_is_refused_and_no_database_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("old.db");
+        let database = dir.path().join("meeting_minutes.sqlite");
+        fs::write(&source, b"This file is not a SQLite database.").unwrap();
+
+        let error = DatabaseManager::open(&database, &source.to_string_lossy()).await.err().unwrap();
+        assert!(error.to_string().contains("Could not make a safe copy"), "{error}");
+        assert_eq!(file_names(dir.path()), ["old.db"]);
+    }
+
+    #[tokio::test]
+    async fn selecting_the_apps_own_legacy_file_keeps_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("meeting_minutes.db");
+        app_database(&staged).await;
+        let before = contents(&staged);
+
+        stage_legacy_database(&staged, &staged).await.unwrap();
+        assert_eq!(contents(&staged), before);
+    }
+
+    #[tokio::test]
+    async fn companions_of_a_replaced_file_are_not_applied_to_the_new_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("old.db");
+        let staged = dir.path().join("meeting_minutes.db");
+        let database = dir.path().join("meeting_minutes.sqlite");
+        app_database(&source).await;
+        let mut connection = connect(&source).await;
+        add_meetings(&mut connection, 0, 3).await;
+        connection.close().await.unwrap();
+        fs::write(&staged, b"earlier file").unwrap();
+        fs::write(recovery::companion(&staged, "-wal"), b"earlier wal").unwrap();
+        fs::write(recovery::companion(&staged, "-journal"), b"earlier journal").unwrap();
+
+        stage_legacy_database(&source, &staged).await.unwrap();
+        assert!(!recovery::companion(&staged, "-wal").exists());
+        assert!(!recovery::companion(&staged, "-journal").exists());
+        let manager = DatabaseManager::open(&database, &staged.to_string_lossy()).await.unwrap();
+        assert_eq!(meeting_count(&manager).await, 3);
+        manager.pool.close().await;
     }
 
     #[tokio::test]

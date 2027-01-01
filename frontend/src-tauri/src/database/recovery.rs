@@ -28,26 +28,28 @@ fn shm_path(database: &Path) -> PathBuf {
     companion(database, "-shm")
 }
 
-fn companion(database: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn companion(database: &Path, suffix: &str) -> PathBuf {
     let mut name = database.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
 }
 
-/// Before `database` is created or copied into place, move aside a WAL that was
-/// left behind by an earlier file of the same name, so SQLite cannot apply it to
-/// the new file. The WAL is renamed to pair with
+/// Before `database` is created or copied into place, move aside a WAL or
+/// rollback journal that was left behind by an earlier file of the same name, so
+/// SQLite cannot apply it to the new file. Each is renamed to pair with
 /// `<name>.orphaned-<time>.<extension>`, so it still opens with its original
-/// main file if that is ever put back under that name. Returns the new WAL path.
-pub(crate) fn set_aside_orphaned_wal(database: &Path) -> std::io::Result<Option<PathBuf>> {
-    let wal = wal_path(database);
-    let moved = if wal.exists() {
-        let target = wal_path(&unused_orphan_path(database));
-        std::fs::rename(&wal, &target)?;
-        Some(target)
-    } else {
-        None
-    };
+/// main file if that is ever put back under that name. Returns the new paths.
+pub(crate) fn set_aside_orphaned_files(database: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let orphan = unused_orphan_path(database);
+    let mut moved = Vec::new();
+    for suffix in ["-wal", "-journal"] {
+        let file = companion(database, suffix);
+        if file.exists() {
+            let target = companion(&orphan, suffix);
+            std::fs::rename(&file, &target)?;
+            moved.push(target);
+        }
+    }
     // The -shm file is an index SQLite rebuilds from the WAL; it holds no data.
     match std::fs::remove_file(shm_path(database)) {
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
@@ -75,7 +77,10 @@ fn unused_orphan_path(database: &Path) -> PathBuf {
         };
         let candidate =
             database.with_file_name(format!("{stem}.orphaned-{stamp}{suffix}{extension}"));
-        if !candidate.exists() && !wal_path(&candidate).exists() {
+        if ["", "-wal", "-journal"]
+            .iter()
+            .all(|suffix| !companion(&candidate, suffix).exists())
+        {
             return candidate;
         }
         attempt += 1;
@@ -97,7 +102,7 @@ pub(crate) async fn is_readable(database: &Path) -> sqlx::Result<bool> {
     check_database(&copy).await
 }
 
-async fn check_database(database: &Path) -> sqlx::Result<bool> {
+pub(crate) async fn check_database(database: &Path) -> sqlx::Result<bool> {
     let result = async {
         let mut connection = SqliteConnectOptions::new()
             .filename(database)
