@@ -41,7 +41,7 @@ await undo.props.onClick();
 assert.equal(instance.calls[0].command,'undo_enhancement');
 assert.equal(instance.calls[0].args.meetingId,'meeting');
 assert.equal(instance.calls[0].args.reviewId,'run-1');
-assert.equal(instance.refreshed(),1);
+assert.equal(instance.refreshed(),0,'The pagination listener reloads the transcript from the completion event');
 console.log('Enhance Undo control checks passed');
 
 // Another meeting's run greys out Enhance and says why on hover, without opening the popup.
