@@ -50,6 +50,7 @@ export const AISummary = ({ summary, status, error, onSummaryChange }: Props) =>
   const [lastSelectedBlock, setLastSelectedBlock] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [dragStartBlock, setDragStartBlock] = useState<string | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
   const hiddenInputRef = useRef<HTMLTextAreaElement>(null);
 
   const [history, setHistory] = useState<Summary[]>([currentSummary]);
@@ -185,11 +186,15 @@ export const AISummary = ({ summary, status, error, onSummaryChange }: Props) =>
     const onMouseUp = () => setIsDragging(false);
     const onClick = () => setContextMenu(prev => ({ ...prev, visible: false }));
     const onKeyDown = (e: KeyboardEvent) => {
+      // These shortcuts belong to the summary. Elsewhere they keep their usual effect.
+      const inside = (node: Node | null) => Boolean(node && containerRef.current?.contains(node));
+      if (!inside(e.target as Node | null) && !inside(document.activeElement)) return;
       if (e.metaKey || e.ctrlKey) {
         if (e.key === 'z') {
           e.preventDefault();
           stepHistory(e.shiftKey ? 1 : -1);
-        } else if (e.key === 'c') {
+        } else if (e.key === 'c' && selectedBlocks.length > 1) {
+          e.preventDefault();
           navigator.clipboard.writeText(getSelectedBlocksContent());
         }
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedBlocks.length > 1) {
@@ -258,7 +263,7 @@ export const AISummary = ({ summary, status, error, onSummaryChange }: Props) =>
   }
 
   return (
-    <div className="relative">
+    <div ref={containerRef} className="relative">
       {selectedBlocks.length > 1 && (
         <textarea ref={hiddenInputRef} className="sr-only" readOnly value={getSelectedBlocksContent()} tabIndex={-1} />
       )}
