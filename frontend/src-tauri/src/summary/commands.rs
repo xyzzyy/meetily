@@ -445,8 +445,6 @@ pub async fn api_cancel_summary(
     let started_at = DateTime::parse_from_rfc3339(&process_id)
         .map_err(|_| "Invalid summary process ID".to_string())?
         .with_timezone(&Utc);
-    log_info!("api_cancel_summary called for meeting_id: {}", meeting_id);
-
     let cancellation_requested = SummaryService::cancel_summary(&meeting_id, started_at);
     let cancelled = if cancellation_requested {
         let pool = state.db_manager.pool();
@@ -454,11 +452,9 @@ pub async fn api_cancel_summary(
             .await
         {
             Ok(true) => {
-                log_info!("Successfully cancelled summary generation for meeting_id: {}", meeting_id);
                 true
             }
             Ok(false) => {
-                log_info!("Summary generation was already terminal for meeting_id: {}", meeting_id);
                 false
             }
             Err(error) => {
