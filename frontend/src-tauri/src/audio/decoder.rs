@@ -244,6 +244,16 @@ fn read_wav_as_mono(mut input: impl std::io::Read) -> std::io::Result<Vec<f32>> 
     Ok(mono)
 }
 
+/// Count the frames of the WAV stream without keeping the samples.
+fn count_wav_frames(mut input: impl std::io::Read) -> std::io::Result<u64> {
+    let frame = read_wav_channels(&mut input)? as u64 * 4;
+    let bytes = std::io::copy(&mut input, &mut std::io::sink())?;
+    if bytes % frame != 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(bytes / frame)
+}
+
 /// Check if a file extension requires ffmpeg pre-conversion
 pub(crate) fn needs_ffmpeg_conversion(path: &Path) -> bool {
     path.extension()
@@ -322,13 +332,48 @@ pub fn decode_audio_to_16k_mono(
         return Ok(DecodedAudio { samples, sample_rate: 16000, channels: 1, duration_seconds });
     }
 
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("this format");
-    let ffmpeg_path = find_ffmpeg_path()
-        .ok_or_else(|| anyhow!("FFmpeg not found. FFmpeg is required to decode .{ext} files."))?;
-
     if let Some(cb) = &progress_callback {
         cb(0, "Decoding audio with FFmpeg...");
     }
+
+    let mono = read_ffmpeg_audio(path, |pipe| read_wav_as_mono(pipe))?;
+    if mono.is_empty() {
+        return Err(empty_ffmpeg_output());
+    }
+
+    let samples = normalize_audio_samples(mono);
+    let duration_seconds = samples.len() as f64 / 16000.0;
+    if let Some(cb) = &progress_callback {
+        cb(100, "FFmpeg decode complete");
+    }
+    Ok(DecodedAudio { samples, sample_rate: 16000, channels: 1, duration_seconds })
+}
+
+/// The length of the decoded audio. FFmpeg output is counted as it arrives, so
+/// memory use does not grow with the length of the file.
+pub(crate) fn decoded_duration(path: &Path) -> Result<f64> {
+    if !needs_ffmpeg_conversion(path) {
+        return Ok(decode_audio_file(path)?.duration_seconds);
+    }
+    let frames = read_ffmpeg_audio(path, |pipe| count_wav_frames(pipe))?;
+    if frames == 0 {
+        return Err(empty_ffmpeg_output());
+    }
+    Ok(frames as f64 / 16000.0)
+}
+
+fn empty_ffmpeg_output() -> anyhow::Error {
+    anyhow!("FFmpeg produced empty audio output. The input may contain no audio.")
+}
+
+/// Run FFmpeg to a 16 kHz float WAV pipe and give the pipe to `read`.
+fn read_ffmpeg_audio<T>(
+    path: &Path,
+    read: impl FnOnce(std::process::ChildStdout) -> std::io::Result<T>,
+) -> Result<T> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("this format");
+    let ffmpeg_path = find_ffmpeg_path()
+        .ok_or_else(|| anyhow!("FFmpeg not found. FFmpeg is required to decode .{ext} files."))?;
 
     let mut command = ffmpeg_cmd(&ffmpeg_path);
     command
@@ -351,32 +396,20 @@ pub fn decode_audio_to_16k_mono(
         String::from_utf8_lossy(&bytes).trim().to_string()
     });
 
-    let mono = read_wav_as_mono(pipe);
-    if mono.is_err() {
+    let output = read(pipe);
+    if output.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;
     let errors = errors.join().unwrap_or_default();
-    let mono = match mono {
-        Ok(mono) if status.success() => mono,
-        _ => {
-            return Err(anyhow!(
-                "FFmpeg decode failed with {}. The input may contain no audio. {}",
-                status,
-                errors
-            ))
-        }
-    };
-    if mono.is_empty() {
-        return Err(anyhow!("FFmpeg produced empty audio output. The input may contain no audio."));
+    match output {
+        Ok(output) if status.success() => Ok(output),
+        _ => Err(anyhow!(
+            "FFmpeg decode failed with {}. The input may contain no audio. {}",
+            status,
+            errors
+        )),
     }
-
-    let samples = normalize_audio_samples(mono);
-    let duration_seconds = samples.len() as f64 / 16000.0;
-    if let Some(cb) = &progress_callback {
-        cb(100, "FFmpeg decode complete");
-    }
-    Ok(DecodedAudio { samples, sample_rate: 16000, channels: 1, duration_seconds })
 }
 
 /// What the FFmpeg header says about a file, without a decode.
@@ -717,6 +750,25 @@ mod tests {
         let header = probe_media_header(&long_video).unwrap();
         assert!(header.has_audio());
         assert_eq!(header.audio_duration(), None);
+    }
+
+    #[test]
+    fn streamed_duration_equals_the_full_decode_and_keeps_decode_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        let stereo = path("stereo.m4a");
+        let source = "sine=duration=2:sample_rate=48000";
+        run_ffmpeg(&["-f", "lavfi", "-i", source, "-ac", "2", "-c:a", "aac"], &stereo);
+        let delayed = path("delayed.m4a");
+        let input = stereo.to_str().unwrap();
+        run_ffmpeg(&["-itsoffset", "0.5", "-i", input, "-c", "copy", "-copyts"], &delayed);
+        let decoded = decode_audio_to_16k_mono(&delayed, None).unwrap();
+        assert_eq!(decoded_duration(&delayed).unwrap(), decoded.duration_seconds);
+
+        let corrupt = path("corrupt.mp4");
+        std::fs::write(&corrupt, b"not a media file").unwrap();
+        let error = decoded_duration(&corrupt).unwrap_err().to_string();
+        assert!(error.contains("FFmpeg decode failed"), "{error}");
     }
 
     /// Imported files can sit on read-only media, so conversion must not write
