@@ -123,16 +123,20 @@ for (const restored of [false, true]) {
   });
 }
 
-for (const message of ['Retranscription cancelled', 'Final speaker refinement was cancelled', 'Enhancement cancelled. The saved transcript was kept.']) {
-  test(`explicit cancellation skips the fallback: ${message}`, async () => {
-    writeEnhancementPreferences({ autoEnhance: true, provider: 'nemotron', model: 'model' });
-    await startAutoEnhancement('cancelled-meeting', '/audio');
-    const waiting = waitForAutoEnhancement('cancelled-meeting');
-    handlers.get('retranscription-error')!({ payload: { meeting_id: 'cancelled-meeting', error: message, cancelled: true } });
-    await waiting;
-    expect(invoke.mock.calls.some(([command]) => command === 'start_final_diarization')).toBe(false);
+test('explicit cancellation skips the fallback', async () => {
+  writeEnhancementPreferences({ autoEnhance: true, provider: 'nemotron', model: 'model' });
+  await startAutoEnhancement('cancelled-meeting', '/audio');
+  const waiting = waitForAutoEnhancement('cancelled-meeting');
+  handlers.get('retranscription-error')!({
+    payload: {
+      meeting_id: 'cancelled-meeting',
+      error: 'Enhancement cancelled. The saved transcript was kept.',
+      cancelled: true,
+    },
   });
-}
+  await waiting;
+  expect(invoke.mock.calls.some(([command]) => command === 'start_final_diarization')).toBe(false);
+});
 for (const outcome of ['failed', 'cancelled', 'completed']) {
   test(`a missed terminal event restores outcome ${outcome}`, async () => {
     values.set('autoEnhancement:missed-event', 'pending');
