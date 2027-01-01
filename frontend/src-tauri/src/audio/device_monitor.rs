@@ -261,7 +261,7 @@ impl AudioDeviceMonitor {
         device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
     ) {
         let mut last_device_count: Option<usize> = None;
-        let mut check_interval = Duration::from_secs(2);
+        let check_interval = Duration::from_secs(2);
 
         #[cfg(target_os = "macos")]
         let _listener_guard = register_device_change_listeners(device_change_notify.clone());
@@ -364,16 +364,6 @@ impl AudioDeviceMonitor {
                         });
                     }
                 }
-            }
-
-            let next_interval = if monitored_devices.iter().any(|d| d.consecutive_missing > 0) {
-                Duration::from_secs(2)
-            } else {
-                Duration::from_secs(5)
-            };
-            if next_interval != check_interval {
-                debug!("Adjusting monitor interval to {:?}", next_interval);
-                check_interval = next_interval;
             }
         }
     }

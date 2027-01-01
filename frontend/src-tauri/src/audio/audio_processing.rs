@@ -374,8 +374,11 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
             }
         }
         // Flush buffered FFT filter state with zero-padded frames until all target samples emerge.
+        // An FFT block can hold about one second of input (47999 Hz -> 16000 Hz), so
+        // the limit on the rounds must cover two blocks of that length.
+        let max_flush_rounds = 2 * from_sample_rate as usize / chunk_size + 8;
         let mut flush_rounds = 0;
-        while !failed && output.len() < needed_len && flush_rounds < 8 {
+        while !failed && output.len() < needed_len && flush_rounds < max_flush_rounds {
             match fft_resampler.process_partial(None::<&[&[f32]]>, None) {
                 Ok(out) => output.extend_from_slice(&out[0]),
                 Err(_) => {
@@ -471,7 +474,8 @@ mod terminal_drain_tests {
 
     #[test]
     fn resample_keeps_the_last_impulse_of_a_short_block() {
-        for (from, len) in [(8000, 3000), (32000, 3400)] {
+        // 47999 Hz needs an FFT block of 47999 input samples.
+        for (from, len) in [(8000, 3000), (32000, 3400), (47999, 3000), (47999, 50_000)] {
             let mut input = vec![0.0; len];
             input[len - 1] = 1.0;
             let output = resample(&input, from, 16000).unwrap();

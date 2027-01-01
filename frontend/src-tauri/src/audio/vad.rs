@@ -183,6 +183,8 @@ pub struct ContinuousVadProcessor {
     session_start_sample: usize,
     /// `session` failed and could not be replaced yet.
     session_failed: bool,
+    #[cfg(test)]
+    replacement_attempts: usize,
     chunk_size: usize,
     sample_rate: u32,
     buffer: Vec<f32>,
@@ -218,6 +220,8 @@ impl ContinuousVadProcessor {
             config,
             session_start_sample: 0,
             session_failed: false,
+            #[cfg(test)]
+            replacement_attempts: 0,
             chunk_size: vad_chunk_size,
             sample_rate: input_sample_rate, // Store input rate for resampling ratio in resample_to_16k()
             buffer: Vec::with_capacity(vad_chunk_size * 2),
@@ -269,20 +273,27 @@ impl ContinuousVadProcessor {
         // Advance with a read cursor and compact once after the loop (O(N) instead of O(N^2) drain).
         let mut offset = 0;
         let mut first_error = None;
-        let mut failures = 0;
+        let mut replacement_tried = false;
         while offset + self.chunk_size <= self.buffer.len() {
             let mut frame = [0.0f32; 480];
             frame.copy_from_slice(&self.buffer[offset..offset + self.chunk_size]);
             offset += self.chunk_size;
 
-            // A new session loads the model again, so replace it at most once
-            // for each call. After that, only advance the clock.
-            if self.session_failed && (failures > 1 || !self.replace_session()) {
-                self.processed_samples += frame.len();
-                continue;
+            // A new session loads the model again, so try to replace it at most
+            // once for each call. Without a session, only advance the clock.
+            if self.session_failed {
+                if !replacement_tried {
+                    replacement_tried = true;
+                    if let Err(err) = self.replace_session() {
+                        first_error.get_or_insert(err);
+                    }
+                }
+                if self.session_failed {
+                    self.processed_samples += frame.len();
+                    continue;
+                }
             }
             if let Err(err) = on_frame(self, &frame) {
-                failures += 1;
                 self.abandon_session(frame.len());
                 first_error.get_or_insert(err);
             }
@@ -320,16 +331,16 @@ impl ContinuousVadProcessor {
         self.session_failed = true;
     }
 
-    fn replace_session(&mut self) -> bool {
-        match VadSession::new(self.config) {
-            Ok(session) => {
-                self.session = session;
-                self.session_start_sample = self.processed_samples;
-                self.session_failed = false;
-            }
-            Err(error) => warn!("Could not replace the failed VAD session: {error:?}"),
+    fn replace_session(&mut self) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.replacement_attempts += 1;
         }
-        !self.session_failed
+        self.session = VadSession::new(self.config)
+            .map_err(|e| anyhow!("Could not replace the failed VAD session: {e:?}"))?;
+        self.session_start_sample = self.processed_samples;
+        self.session_failed = false;
+        Ok(())
     }
 
     /// End the open speech before Silero reports its end.
@@ -413,11 +424,12 @@ impl ContinuousVadProcessor {
                 padded_chunk.resize(self.chunk_size, 0.0);
             }
 
-            if !self.session_failed || self.replace_session() {
-                if let Err(error) = self.process_chunk(&padded_chunk) {
-                    self.abandon_session(padded_chunk.len());
-                    return Err(error);
-                }
+            if self.session_failed {
+                self.replace_session()?;
+            }
+            if let Err(error) = self.process_chunk(&padded_chunk) {
+                self.abandon_session(padded_chunk.len());
+                return Err(error);
             }
         }
 
@@ -1031,6 +1043,27 @@ mod tests {
             assert!(processor.session.session_audio_samples() <= FRAME);
             assert_eq!(processor.processed_samples, round * 20 * FRAME);
         }
+    }
+
+    #[test]
+    fn a_failed_session_replacement_is_tried_once_for_each_call_and_reported() {
+        let mut processor = ContinuousVadProcessor::new(16_000, 500).unwrap();
+        // Silero rejects this rate, so no new session can start.
+        processor.config.sample_rate = 44_100;
+        processor.buffer = vec![0.0; 20 * FRAME];
+        let result =
+            processor.drain_buffered_frames(|_, _| Err(anyhow!("synthetic VAD error")));
+        assert!(result.is_err());
+        assert_eq!(processor.replacement_attempts, 1);
+
+        assert!(processor.process_audio(&[0.0; 20 * FRAME]).is_err());
+        assert_eq!(processor.replacement_attempts, 2);
+        assert_eq!(processor.processed_samples, 40 * FRAME);
+        assert!(processor.buffer.is_empty());
+
+        processor.buffer = vec![0.0; 100];
+        assert!(processor.flush().is_err());
+        assert_eq!(processor.replacement_attempts, 3);
     }
 
     #[test]
