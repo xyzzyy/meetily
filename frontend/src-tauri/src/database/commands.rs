@@ -23,6 +23,13 @@ pub async fn check_first_launch(app: AppHandle) -> Result<bool, String> {
         .map_err(|e| format!("Failed to check first launch: {}", e))
 }
 
+/// Whether commands that use the database can run. On first launch the state is
+/// managed only after the frontend initializes the database.
+#[tauri::command]
+pub fn is_database_ready(app: AppHandle) -> bool {
+    app.try_state::<AppState>().is_some()
+}
+
 /// Check for legacy database in the default app data directory
 #[tauri::command]
 pub async fn select_legacy_database_path(app: AppHandle) -> Result<Option<String>, String> {
@@ -150,12 +157,6 @@ pub async fn initialize_fresh_database(app: AppHandle) -> Result<(), String> {
     let db_manager = DatabaseManager::new_from_app_handle(&app)
         .await
         .map_err(|e| format!("Failed to initialize database: {e}"))?;
-    install_state(
-        &app,
-        db_manager.clone(),
-        "Could not recover speaker data during initialization",
-    )
-    .await?;
     let pool = db_manager.pool();
 
     let model = get_recommended_summary_model_for_current_system().unwrap_or("qwen3.5:2b");
@@ -174,6 +175,14 @@ pub async fn initialize_fresh_database(app: AppHandle) -> Result<(), String> {
     {
         error!("Failed to set default transcription model config: {e}");
     }
+
+    // Manage the state after the defaults, so settings loaded from now on include them.
+    install_state(
+        &app,
+        db_manager.clone(),
+        "Could not recover speaker data during initialization",
+    )
+    .await?;
 
     info!("Fresh database initialized successfully with default models");
 

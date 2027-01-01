@@ -1,6 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
+import { toast } from 'sonner';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { PermissionStatus, OnboardingPermissions } from '@/types/onboarding';
@@ -84,6 +85,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
 
   const saveTimeoutRef = useRef<NodeJS.Timeout>();
   const isCompletingRef = useRef(false);
+  const databaseSetupRef = useRef<Promise<void>>();
 
   const resolveSummaryModel = async (preferredModel: string) => {
     const recommendedModel = await invoke<string>('builtin_ai_get_recommended_model');
@@ -103,7 +105,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
   };
 
   useEffect(() => {
-    (async () => {
+    databaseSetupRef.current = (async () => {
       try {
         const isFirstLaunch = await invoke<boolean>('check_first_launch');
         if (!isFirstLaunch) {
@@ -133,6 +135,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
         }
       } catch (error) {
         console.error('[OnboardingContext] Database initialization failed:', error);
+        toast.error('Could not set up your meeting database', { description: String(error), duration: Infinity });
         setDatabaseExists(false);
       }
     })();
@@ -260,6 +263,13 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
       if (saveTimeoutRef.current) {
         clearTimeout(saveTimeoutRef.current);
         saveTimeoutRef.current = undefined;
+      }
+      // Setup can still be running, or have failed and left no database open.
+      await databaseSetupRef.current;
+      if (await invoke<boolean>('is_database_ready') === false) {
+        const message = 'The meeting database is not set up. Restart Meetily Branch to try again.';
+        toast.error('Could not finish setup', { description: message });
+        throw new Error(message);
       }
       let modelToSave = selectedSummaryModel;
       if (!modelToSave) {
