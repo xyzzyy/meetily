@@ -305,12 +305,6 @@ export const AISummary = ({ summary, status, error, onSummaryChange }: Props) =>
               if (e.shiftKey && lastSelectedBlock) setSelectedBlocks(getBlockRange(lastSelectedBlock, blockId));
               setIsDragging(false);
             }}
-            onKeyDown={e => {
-              if ((e.key === 'Delete' || e.key === 'Backspace') && selectedBlocks.length > 1) {
-                e.preventDefault();
-                handleDeleteSelectedBlocks();
-              }
-            }}
             onTitleChange={handleTitleChange}
             onSectionDelete={sectionKey => { const next = { ...currentSummary }; delete next[sectionKey]; onSummaryChange(next); }}
             onBlockDelete={handleBlockDelete}
