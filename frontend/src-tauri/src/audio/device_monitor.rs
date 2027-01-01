@@ -196,21 +196,15 @@ impl AudioDeviceMonitor {
         )
     }
 
-    /// Notify the monitor that the mic has been hot-swapped to a new device.
-    /// Optionally also update the system audio tracked name (since BT devices
-    /// like AirPods are often both mic AND speaker — when they disconnect,
-    /// both entries go stale). The monitor loop picks this up on its next
-    /// poll cycle.
+    /// Tell the monitor which devices the recording uses now, after a hot-swap.
+    ///
+    /// An empty microphone name or a `None` system name leaves that device
+    /// unchanged. Updates that arrive before the next poll cycle are merged.
     pub fn notify_mic_swapped(&self, new_mic_name: String, new_system_name: Option<String>) {
         if let Ok(mut mailbox) = self.device_update_mailbox.lock() {
-            #[cfg(not(target_os = "linux"))]
-            { *mailbox = Some((new_mic_name, new_system_name)); }
-            #[cfg(target_os = "linux")]
-            {
-                let pending = mailbox.get_or_insert_with(|| (String::new(), None));
-                if !new_mic_name.is_empty() { pending.0 = new_mic_name; }
-                if new_system_name.is_some() { pending.1 = new_system_name; }
-            }
+            let pending = mailbox.get_or_insert_with(|| (String::new(), None));
+            if !new_mic_name.is_empty() { pending.0 = new_mic_name; }
+            if new_system_name.is_some() { pending.1 = new_system_name; }
         }
     }
 
@@ -322,21 +316,17 @@ impl AudioDeviceMonitor {
             // consecutive_missing.
             if let Ok(mut mailbox) = device_update_mailbox.lock() {
                 if let Some((new_mic_name, new_system_name)) = mailbox.take() {
-                    #[cfg(target_os = "linux")]
-                    {
-                        if !new_mic_name.is_empty() && !monitored_devices.iter().any(|d| d.device_type == DeviceMonitorType::Microphone) {
-                            monitored_devices.push(MonitoredDevice::new(new_mic_name.clone(), DeviceMonitorType::Microphone));
-                        }
-                        if let Some(name) = &new_system_name {
-                            if !monitored_devices.iter().any(|d| d.device_type == DeviceMonitorType::SystemAudio) {
-                                monitored_devices.push(MonitoredDevice::new(name.clone(), DeviceMonitorType::SystemAudio));
-                            }
+                    if !new_mic_name.is_empty() && !monitored_devices.iter().any(|d| d.device_type == DeviceMonitorType::Microphone) {
+                        monitored_devices.push(MonitoredDevice::new(new_mic_name.clone(), DeviceMonitorType::Microphone));
+                    }
+                    if let Some(name) = &new_system_name {
+                        if !monitored_devices.iter().any(|d| d.device_type == DeviceMonitorType::SystemAudio) {
+                            monitored_devices.push(MonitoredDevice::new(name.clone(), DeviceMonitorType::SystemAudio));
                         }
                     }
                     for dev in &mut monitored_devices {
                         match dev.device_type {
                             DeviceMonitorType::Microphone => {
-                                #[cfg(target_os = "linux")]
                                 if new_mic_name.is_empty() { continue; }
                                 info!("[DEVICE_MONITOR] Updated tracked mic: '{}' → '{}' (hot-swap)", dev.name, new_mic_name);
                                 *dev = MonitoredDevice::new(new_mic_name.clone(), dev.device_type.clone());
@@ -467,5 +457,17 @@ mod tests {
 
         // Stop should be safe even if not started
         monitor.stop_monitoring().await;
+    }
+
+    #[test]
+    fn swap_updates_merge_and_leave_unnamed_devices_unchanged() {
+        let (monitor, _receiver) = AudioDeviceMonitor::new();
+        monitor.notify_mic_swapped("new mic".to_string(), None);
+        monitor.notify_mic_swapped(String::new(), Some("new speakers".to_string()));
+        let pending = monitor.device_update_mailbox.lock().unwrap().take();
+        assert_eq!(
+            pending,
+            Some(("new mic".to_string(), Some("new speakers".to_string())))
+        );
     }
 }
