@@ -456,14 +456,13 @@ impl RecordingManager {
         // statistics after drain so they include the last accepted chunks.
         if self.stopped_metrics.is_none() {
             let stats = self.state.get_stats();
-            // Linux mixes audio on the recording timeline: pauses are absent and
-            // recovered gaps are silence. Its length is the saved duration, so a
-            // wait for lost capture before the stop does not count.
-            let active_duration = self.state.get_active_recording_duration().map(|clock| {
-                if cfg!(target_os = "linux") { stats.total_duration } else { clock }
-            });
+            let duration = self.state.get_recording_duration();
+            // The saved duration is the length of the mixed audio, which the
+            // transcript timestamps use. The recording clock can differ from it:
+            // the mixer can pad a source, and lost capture adds no audio.
+            let active_duration = duration.map(|_| stats.total_duration);
             self.stopped_metrics = Some(RecordingMetrics {
-                duration: self.state.get_recording_duration(),
+                duration,
                 active_duration,
                 pause_duration: self.state.get_total_pause_duration(),
                 stats,
@@ -823,7 +822,7 @@ mod stop_tests {
         let metrics = manager.stopped_metrics.as_ref().unwrap();
         assert_eq!(metrics.duration, duration);
         assert!(metrics.pause_duration >= 0.02);
-        assert!(metrics.active_duration.unwrap() < metrics.pause_duration);
+        assert_eq!(metrics.active_duration, Some(0.0));
     }
 
     #[tokio::test]
@@ -838,9 +837,9 @@ mod stop_tests {
             manager.stop_streams_and_force_flush().await;
             let metrics = manager.stopped_metrics.as_ref().unwrap();
             assert!(metrics.duration.unwrap() >= 0.05);
+            assert_eq!(metrics.active_duration, Some(0.0));
             if paused {
                 assert!(metrics.pause_duration >= 0.05);
-                assert!(metrics.active_duration.unwrap() < metrics.pause_duration);
             } else {
                 assert_eq!(metrics.pause_duration, 0.0);
             }
@@ -850,6 +849,7 @@ mod stop_tests {
     /// Start a recording with a real pipeline and auto-save off.
     fn recording_with_pipeline(
         directory: &std::path::Path,
+        recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
     ) -> (RecordingManager, mpsc::UnboundedReceiver<AudioChunk>) {
         use super::super::device_detection::InputDeviceKind;
         let mut manager = RecordingManager::new();
@@ -860,7 +860,7 @@ mod stop_tests {
         let (sender, receiver) = mpsc::unbounded_channel();
         manager.pipeline_manager
             .start(
-                manager.state.clone(), sender, 1000, 48_000, None, None,
+                manager.state.clone(), sender, 1000, 48_000, recording_sender, None,
                 "Test microphone".into(), InputDeviceKind::Wired,
                 "Test speakers".into(), InputDeviceKind::Wired,
             )
@@ -881,18 +881,9 @@ mod stop_tests {
         }
     }
 
-    /// Stop and save. Linux saves the length of the mixed audio; other
-    /// platforms keep the recording clock.
-    async fn assert_saved_duration(mut manager: RecordingManager, audio: f64) {
+    /// Stop, save, and read the duration from the metadata.
+    async fn saved_duration(manager: &mut RecordingManager) -> f64 {
         manager.stop_streams_and_force_flush().await;
-        let metrics = manager.stopped_metrics.as_ref().unwrap();
-        let mixed = metrics.stats.total_duration;
-        assert!((mixed - audio).abs() < 1e-6, "mixed audio: {mixed}");
-        let expected = if cfg!(target_os = "linux") {
-            audio
-        } else {
-            metrics.duration.unwrap() - metrics.pause_duration
-        };
         let app = tauri::test::mock_app();
         manager.save_recording_only(app.handle()).await.unwrap();
         let folder = manager.get_meeting_folder().unwrap();
@@ -900,14 +891,18 @@ mod stop_tests {
             &std::fs::read(folder.join("metadata.json")).unwrap(),
         )
         .unwrap();
-        let saved = metadata["duration_seconds"].as_f64().unwrap();
-        assert!((saved - expected).abs() < 0.005, "saved {saved}, expected {expected}");
+        metadata["duration_seconds"].as_f64().unwrap()
+    }
+
+    async fn assert_saved_duration(mut manager: RecordingManager, audio: f64) {
+        let saved = saved_duration(&mut manager).await;
+        assert!((saved - audio).abs() < 1e-6, "saved {saved}, mixed audio {audio}");
     }
 
     #[tokio::test]
     async fn a_pause_after_capture_loss_does_not_shorten_the_saved_duration() {
         let directory = tempfile::tempdir().unwrap();
-        let (manager, _transcripts) = recording_with_pipeline(directory.path());
+        let (manager, _transcripts) = recording_with_pipeline(directory.path(), None);
         capture(&manager, 0.0, 1.0);
         manager.state.pause_recording().unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -918,7 +913,7 @@ mod stop_tests {
     #[tokio::test]
     async fn a_stop_during_capture_loss_does_not_save_the_wait() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut manager, _transcripts) = recording_with_pipeline(directory.path());
+        let (mut manager, _transcripts) = recording_with_pipeline(directory.path(), None);
         capture(&manager, 0.0, 1.0);
         manager.device_monitor = Some(AudioDeviceMonitor::with_task_for_test(tokio::spawn(async {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -929,12 +924,44 @@ mod stop_tests {
     #[tokio::test]
     async fn a_stop_right_after_recovery_keeps_the_gap_and_the_recovered_audio() {
         let directory = tempfile::tempdir().unwrap();
-        let (manager, _transcripts) = recording_with_pipeline(directory.path());
+        let (manager, _transcripts) = recording_with_pipeline(directory.path(), None);
         capture(&manager, 0.0, 1.0);
         capture(&manager, 6.0, 0.5);
         // Only the Linux mixer places audio by position and fills the gap.
         let audio = if cfg!(target_os = "linux") { 6.5 } else { 1.5 };
         assert_saved_duration(manager, audio).await;
+    }
+
+    #[tokio::test]
+    async fn the_saved_duration_matches_the_mixed_samples_of_both_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let (recording_sender, mut recording) = mpsc::unbounded_channel();
+        let (mut manager, _transcripts) =
+            recording_with_pipeline(directory.path(), Some(recording_sender));
+        // The sources deliver different chunk sizes, as real devices do.
+        let sources = [
+            (super::super::recording_state::DeviceType::Microphone, 4800),
+            (super::super::recording_state::DeviceType::System, 4096),
+        ];
+        let mut sent = [0, 0];
+        while sent.iter().any(|&samples| samples < 3 * 48_000) {
+            let source = usize::from(sent[1] < sent[0]);
+            let (device_type, size) = sources[source].clone();
+            manager.state.send_captured_chunk(AudioChunk {
+                data: vec![0.0; size], sample_rate: 48_000,
+                timestamp: sent[source] as f64 / 48_000.0,
+                end_timestamp: None, chunk_id: 0, device_type,
+                source_activity: None,
+            }).unwrap();
+            sent[source] += size;
+        }
+        let saved = saved_duration(&mut manager).await;
+        let mixed: usize = std::iter::from_fn(|| recording.try_recv().ok())
+            .map(|chunk| chunk.data.len())
+            .sum();
+        assert!(mixed >= 3 * 48_000, "mixed samples: {mixed}");
+        let audio = mixed as f64 / 48_000.0;
+        assert!((saved - audio).abs() < 1e-6, "saved {saved}, mixed audio {audio}");
     }
 
     #[tokio::test]
@@ -961,7 +988,7 @@ mod stop_tests {
         let expected = (metrics.duration, metrics.active_duration, metrics.pause_duration);
         assert!(metrics.duration.unwrap() >= 0.02);
         assert!(metrics.pause_duration >= 0.02);
-        assert!(metrics.active_duration.unwrap() < metrics.pause_duration);
+        assert_eq!(metrics.active_duration, Some(0.0));
         assert_eq!(metrics.stats.chunks_processed, 1);
         assert!(device.upgrade().is_none(), "metrics must not retain audio devices");
         assert_eq!(manager.state.get_stats().chunks_processed, 0);
