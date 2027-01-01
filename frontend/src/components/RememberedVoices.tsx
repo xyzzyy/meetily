@@ -17,9 +17,12 @@ function initials(name: string): string {
 }
 
 function formatSeconds(seconds: number): string {
-  if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
-  const minutes = Math.floor(seconds / 60);
-  const rest = Math.round(seconds % 60);
+  const totalSeconds = Math.round(seconds);
+  if (totalSeconds < 60) {
+    return `${seconds < 10 ? seconds.toFixed(1) : totalSeconds}s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const rest = totalSeconds % 60;
   return rest ? `${minutes}m ${rest}s` : `${minutes}m`;
 }
 
