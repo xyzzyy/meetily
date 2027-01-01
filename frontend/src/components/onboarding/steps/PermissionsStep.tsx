@@ -78,6 +78,7 @@ export function PermissionsStep() {
       window.location.reload();
     } catch (error) {
       console.error('Failed to complete onboarding:', error);
+      alert('Failed to complete setup. Please try again.');
     }
   };
 
