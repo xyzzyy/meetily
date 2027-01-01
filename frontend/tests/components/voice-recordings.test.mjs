@@ -292,6 +292,18 @@ async function settle() { for (let i = 0; i < 20; i++) await Promise.resolve(); 
   assert.ok(content.includes('1m of speech · 2 meetings'));
   assert.ok(content.includes('18s of speech · 1 meeting'));
 }
+// Speech duration rounds before splitting minutes, so 59.6s is 1m and 119.6s is 2m.
+{
+  const settings = makeSettings({ samples: [], profiles: [
+    { ...madior, id: 'p3', name: 'Almost minute', speechSeconds: 59.6, recordingCount: 1 },
+    { ...madior, id: 'p4', name: 'Almost two', speechSeconds: 119.6, recordingCount: 1 },
+  ] });
+  const content = text(settings.render());
+  assert.ok(content.includes('1m of speech'));
+  assert.ok(content.includes('2m of speech'));
+  assert.equal(content.includes('60s'), false);
+  assert.equal(content.includes('1m 60s'), false);
+}
 // Searching filters names by every word typed, in any order and case.
 {
   const settings = makeSettings({ samples: [], profiles: [andrew, madior] });
