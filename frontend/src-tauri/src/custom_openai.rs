@@ -19,8 +19,9 @@ pub async fn get_custom_openai_models(
     if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
         return Err("Endpoint must start with http:// or https://".into());
     }
-    let client = crate::cloud_models::model_client()?;
-    let mut request = client.get(format!("{endpoint}/models"));
+    let mut request = crate::http::api_client()
+        .get(format!("{endpoint}/models"))
+        .timeout(std::time::Duration::from_secs(15));
     if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
         request = request.bearer_auth(key.trim());
     }

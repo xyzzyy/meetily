@@ -1,4 +1,4 @@
-use once_cell::sync::{Lazy, OnceCell};
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::RwLock;
@@ -115,10 +115,7 @@ where
         return Ok(cached);
     }
 
-    let Ok(client) = model_client() else {
-        return Ok(fallback());
-    };
-    let req = client
+    let req = crate::http::api_client()
         .get(url)
         .timeout(Duration::from_secs(5));
     let req = authorize(req, &key);
@@ -264,17 +261,6 @@ pub async fn get_groq_models(api_key: Option<String>) -> Result<Vec<GroqModel>, 
     .await
 }
 
-/// One client for model discovery, so repeated list requests reuse connections.
-pub(crate) fn model_client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: OnceCell<reqwest::Client> = OnceCell::new();
-    CLIENT.get_or_try_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("Cannot create HTTP client: {e}"))
-    })
-}
-
 // OpenRouter publishes one catalogue for every account, so it needs no key.
 type Catalog = Option<(Instant, Vec<OpenRouterModel>)>;
 
@@ -322,7 +308,7 @@ pub async fn get_openrouter_models() -> Result<Vec<OpenRouterModel>, String> {
     if let Some(models) = fresh_models(&cache) {
         return Ok(models);
     }
-    let response = model_client()?
+    let response = crate::http::api_client()
         .get("https://openrouter.ai/api/v1/models")
         .timeout(Duration::from_secs(10))
         .send()
