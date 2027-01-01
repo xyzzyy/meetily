@@ -1,12 +1,11 @@
 import type { MeetingSummary } from '@/types';
-import { z } from 'zod';
 
 const REASONING_MARKER = /<\/?think(?:ing)?(?:\s+[^>]*)?>/i;
-const SummaryObject = z.record(z.unknown());
 
-function parseSummaryObject(value: unknown) {
-  const parsed = SummaryObject.safeParse(value);
-  return parsed.success ? parsed.data : null;
+function parseSummaryObject(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
 }
 
 function containsReasoningMarker(value: unknown): boolean {
@@ -62,19 +61,13 @@ export function hasVisibleSummaryContent(value: unknown): value is MeetingSummar
     .some(([, section]) => hasLegacySectionText(section));
 }
 
-const SummaryMetadata = z.object({
-  MeetingName: z.string().optional(),
-  reasoning_stripped: z.boolean().optional(),
-  normalization_fallback: z.boolean().optional(),
-}).passthrough();
-
 export function readSummaryMetadata(value: unknown) {
-  const parsed = SummaryMetadata.safeParse(value);
-  return parsed.success
+  const obj = parseSummaryObject(value);
+  return obj
     ? {
-        meetingName: parsed.data.MeetingName ?? null,
-        reasoningStripped: parsed.data.reasoning_stripped === true,
-        normalizationFallback: parsed.data.normalization_fallback === true,
+        meetingName: typeof obj.MeetingName === 'string' ? obj.MeetingName : null,
+        reasoningStripped: obj.reasoning_stripped === true,
+        normalizationFallback: obj.normalization_fallback === true,
       }
     : {
         meetingName: null,

@@ -14,7 +14,7 @@ const compiled = ts.transpileModule(source, {
 const commands = { openai: 'get_openai_models', claude: 'get_anthropic_models', groq: 'get_groq_models' };
 
 // Discovery requests stay pending so each test can choose the response order.
-async function mount({ provider, keys, staleKey = keys[provider] }) {
+async function mount({ provider, keys, staleKey = keys[provider], model = '' }) {
   const requests = [];
   const passthrough = ({ children }) => children ?? null;
   const module = { exports: {} };
@@ -38,23 +38,28 @@ async function mount({ provider, keys, staleKey = keys[provider] }) {
       if (name === '@/contexts/OllamaDownloadContext') return { useOllamaDownload: () => ({
         isDownloading: () => false, getProgress: () => 0, downloadingModels: new Set(),
       }) };
-      if (name === '@/lib/utils') return { cn: (...values) => values.filter(Boolean).join(' ') };
+      if (name === '@/lib/utils') return {
+        cn: (...values) => values.filter(Boolean).join(' '), isOllamaNotInstalledError: () => false,
+      };
       if (name === 'sonner') return { toast: { error() {} } };
       if (name === 'lucide-react') return new Proxy({}, { get: () => () => null });
+      if (name === '@/components/ui/button') return { Button: props => React.createElement('button', props) };
       if (name === '@/components/ui/input') return { Input: props => React.createElement('input', props) };
       return new Proxy({}, { get: () => passthrough });
     },
   });
   let context;
+  const saved = [];
   function View() {
-    const [modelConfig, setModelConfig] = React.useState({ provider, model: '', whisperModel: 'small', apiKey: staleKey });
+    const [modelConfig, setModelConfig] = React.useState({ provider, model, whisperModel: 'small', apiKey: staleKey });
     const [providerApiKeys, setKeys] = React.useState(keys);
     change = next => setModelConfig(previous => ({ ...previous, provider: next }));
     setKey = (name, value) => setKeys(previous => ({ ...previous, [name]: value }));
     context = { modelConfig, setModelConfig, providerApiKeys, isModelSettingsBusy: false,
-      getProviderApiKeyChange: () => ({ version: 0, value: null }) };
+      getProviderApiKeyChange: () => ({ version: 0, value: null }),
+      runModelSettingsOperation: async operation => { await operation(); return true; } };
     return React.createElement(module.exports.ModelSettingsModal, {
-      modelConfig, setModelConfig, onSave() {}, skipInitialFetch: true,
+      modelConfig, setModelConfig, onSave: config => saved.push(config), skipInitialFetch: true,
     });
   }
   await act(async () => { renderer = create(React.createElement(View)); });
@@ -62,6 +67,11 @@ async function mount({ provider, keys, staleKey = keys[provider] }) {
     .find(node => node.props.placeholder === 'Enter your API key');
   return {
     requests,
+    saved,
+    saveButton: () => renderer.root.findAll(node => node.props.children === 'Save' && node.props.onClick)[0],
+    selected: () => renderer.root.findByProps({ role: 'combobox' }).findByType('span').props.children,
+    choose: id => act(async () => renderer.root
+      .find(node => typeof node.props.onSelect === 'function' && node.props.value === id).props.onSelect(id)),
     models: () => renderer.root.findAll(node => typeof node.props.onSelect === 'function').map(node => node.props.value),
     change: next => act(async () => change(next)),
     setKey: (name, value) => act(async () => setKey(name, value)),
@@ -101,6 +111,16 @@ test('a saved key opens locked when the model settings hold no key', async t => 
   assert.equal(app.keyInput().props.disabled, true);
 });
 
+test('a return to a provider does not send the unsaved key', async t => {
+  const app = await mount({ provider: 'openai', keys });
+  t.after(app.unmount);
+  await app.type('unsaved-test-key');
+  await app.change('custom-openai');
+  const sent = app.requests.length;
+  await app.change('openai');
+  assert.deepEqual(app.requests.slice(sent).map(request => request.apiKey), [keys.openai]);
+});
+
 for (const provider of Object.keys(commands)) {
   const id = name => `${provider}-${name}`;
 
@@ -127,5 +147,30 @@ for (const provider of Object.keys(commands)) {
     assert.ok(!app.models().includes(id('private')));
     await app.setKey(provider, null);
     assert.ok(!app.models().includes(id('private')));
+  });
+}
+
+for (const provider of Object.keys(commands)) {
+  test(`${provider}: Save refuses the previous account's model after a key change`, async t => {
+    const app = await mount({ provider, keys, model: 'old-account-model' });
+    t.after(app.unmount);
+    await app.requests[0].reply(['old-account-model']);
+    assert.equal(app.saveButton().props.disabled, false);
+
+    await app.type('second-test-key');
+    const assertRefused = async () => {
+      assert.equal(app.selected(), 'Select model...');
+      assert.equal(app.saveButton().props.disabled, true);
+      await act(async () => app.saveButton().props.onClick());
+      assert.deepEqual(app.saved, []);
+    };
+    await assertRefused(); // The list for the new key is not here yet.
+    await app.requests.at(-1).reply(['new-account-model']);
+    await assertRefused();
+
+    await app.choose('new-account-model');
+    assert.equal(app.saveButton().props.disabled, false);
+    await act(async () => app.saveButton().props.onClick());
+    assert.deepEqual(app.saved.map(config => [config.apiKey, config.model]), [['second-test-key', 'new-account-model']]);
   });
 }
