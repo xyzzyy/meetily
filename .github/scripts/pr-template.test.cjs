@@ -230,6 +230,56 @@ Created with Gemini 4 Neon in T3 Code.
   assert.ok(result.errors.some((e) => e.includes("Missing required section `## Verification`")));
 });
 
+const bodyWithDescription = (description) => `Related issue: None
+
+## Description
+${description}
+
+## Verification
+Ran the tests.
+
+Created with by hand.
+`;
+
+test("shows comment markers in code spans and unclosed ones in text", () => {
+  for (const description of [
+    "Strip `<!--` from notes.",
+    "Strip ``a ` <!--`` from notes.",
+    "Strip <!-- from notes.",
+    "Strip `<!--` and `-->` <!-- hidden --> from notes.",
+  ]) {
+    assert.deepEqual(validatePullRequestBody(bodyWithDescription(description)).errors, [], description);
+  }
+});
+
+test("still hides comments that follow a code span or span lines", () => {
+  for (const description of ["<!-- `x` -->", "<!-- one\n\ntwo -->", "<!-- never closed"]) {
+    assert.equal(validatePullRequestBody(bodyWithDescription(description)).valid, false, description);
+  }
+  const body = bodyWithDescription("Use `x`. <!-- hidden\n## Verification\n-->").replace("Ran the tests.", "");
+  assert.deepEqual(validatePullRequestBody(body).errors, ["Required section `## Verification` cannot be empty."]);
+});
+
+test("recognizes code fences that open on a list-item line", () => {
+  for (const description of [
+    "- ```text\n  run\n  ```",
+    "10. ~~~\n    ## Verification\n    ~~~",
+    "- one\n  - ```\n    run\n    ```",
+    "- ```text\n  never closed",
+  ]) {
+    assert.deepEqual(validatePullRequestBody(bodyWithDescription(description)).errors, [], description);
+  }
+  const fenced = "Related issue: None\n\n- ```\n  ## Description\n  a\n  ## Verification\n  b\n  ```\n\nCreated with by hand.";
+  assert.equal(validatePullRequestBody(fenced).errors.length, 2);
+});
+
+test("a large body of unfinished comments and code spans does not stall validation", () => {
+  const start = Date.now();
+  validatePullRequestBody("a <!--\n".repeat(9000));
+  validatePullRequestBody("- ".repeat(30000) + "x");
+  assert.ok(Date.now() - start < 5000);
+});
+
 test("enforce succeeds on valid PR and fails with summary on invalid PR", async () => {
   let infoMsg = null;
   let failedMsg = null;
