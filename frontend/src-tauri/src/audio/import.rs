@@ -176,8 +176,7 @@ pub fn validate_audio_file(path: &Path) -> Result<AudioFileInfo> {
                     "Metadata extraction failed: {}, falling back to full decode",
                     e
                 );
-                let decoded = super::decoder::decode_audio_to_16k_mono(path, None)?;
-                decoded.duration_seconds
+                super::decoder::decoded_duration(path)?
             }
         }
     };
@@ -666,11 +665,11 @@ pub async fn select_and_validate_audio_command<R: Runtime>(
             let path_str = path.to_string();
             info!("User selected: {}", path_str);
 
-            match validate_audio_file(Path::new(&path_str)) {
+            match validate_off_runtime(path_str).await {
                 Ok(info) => Ok(Some(info)),
                 Err(e) => {
                     error!("Validation failed: {}", e);
-                    Err(e.to_string())
+                    Err(e)
                 }
             }
         }
@@ -685,7 +684,15 @@ pub async fn select_and_validate_audio_command<R: Runtime>(
 #[tauri::command]
 pub async fn validate_audio_file_command(path: String) -> Result<AudioFileInfo, String> {
     info!("Validating audio file: {}", path);
-    validate_audio_file(Path::new(&path)).map_err(|e| e.to_string())
+    validate_off_runtime(path).await
+}
+
+/// Validation can decode the whole file, so it does not run on an async worker.
+async fn validate_off_runtime(path: String) -> Result<AudioFileInfo, String> {
+    tokio::task::spawn_blocking(move || validate_audio_file(Path::new(&path)))
+        .await
+        .map_err(|e| format!("Validation task failed: {}", e))?
+        .map_err(|e| e.to_string())
 }
 
 /// Start importing an audio file (Beta gated using configContext.betaFeatures)
