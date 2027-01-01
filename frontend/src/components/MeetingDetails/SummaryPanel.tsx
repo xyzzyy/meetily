@@ -290,7 +290,7 @@ export function SummaryPanel({
       ) : !hasSummary ? (
         <EmptyStateSummary
           onGenerate={() => onGenerateSummary(customPrompt)}
-          hasModel={modelConfig.provider !== null && modelConfig.model !== null}
+          hasModel={Boolean(modelConfig.provider && modelConfig.model)}
           isGenerating={isSummaryLoading}
           error={summaryError}
         />
