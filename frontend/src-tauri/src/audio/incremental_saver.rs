@@ -16,7 +16,6 @@ async fn run_ffmpeg_concat(
     checkpoints_dir: &std::path::Path,
     files: &[PathBuf],
     output: &std::path::Path,
-    faststart: bool,
 ) -> Result<()> {
     let list_file = checkpoints_dir.join("concat_list.txt");
     let mut list_content = String::new();
@@ -33,9 +32,6 @@ async fn run_ffmpeg_concat(
 
     let mut command = std::process::Command::new(ffmpeg_path);
     command.args(["-f", "concat", "-safe", "0", "-i", &list_str, "-c", "copy"]);
-    if faststart {
-        command.args(["-movflags", "+faststart"]);
-    }
     command.args(["-y", &output_str]);
     #[cfg(target_os = "windows")]
     {
@@ -82,23 +78,14 @@ impl IncrementalAudioSaver {
         })
     }
 
-    pub fn add_chunk(&mut self, chunk: AudioChunk) -> Result<()> {
+    /// Attempt a checkpoint after each 30 seconds of new audio. Keep buffered
+    /// samples after a failed write, and wait for another interval before retry.
+    pub async fn add_chunk(&mut self, chunk: AudioChunk) -> Result<()> {
         self.samples_since_checkpoint_attempt += chunk.data.len();
         self.checkpoint_buffer.push(chunk.data);
         if self.samples_since_checkpoint_attempt >= self.checkpoint_interval_samples {
             self.samples_since_checkpoint_attempt = 0;
-            self.save_checkpoint()?;
-            self.checkpoint_buffer.clear();
-        }
-        Ok(())
-    }
-
-    pub async fn add_chunk_async(&mut self, chunk: AudioChunk) -> Result<()> {
-        self.samples_since_checkpoint_attempt += chunk.data.len();
-        self.checkpoint_buffer.push(chunk.data);
-        if self.samples_since_checkpoint_attempt >= self.checkpoint_interval_samples {
-            self.samples_since_checkpoint_attempt = 0;
-            self.save_checkpoint_async().await?;
+            self.save_checkpoint().await?;
             self.checkpoint_buffer.clear();
         }
         Ok(())
@@ -133,17 +120,7 @@ impl IncrementalAudioSaver {
         Ok(())
     }
 
-    fn save_checkpoint(&mut self) -> Result<()> {
-        let audio_data = self.collect_buffered_samples();
-        if audio_data.is_empty() {
-            return Ok(());
-        }
-        Self::encode_checkpoint_blocking(&self.checkpoints_dir, self.checkpoint_count, self.sample_rate, &audio_data)?;
-        self.checkpoint_count += 1;
-        Ok(())
-    }
-
-    async fn save_checkpoint_async(&mut self) -> Result<()> {
+    async fn save_checkpoint(&mut self) -> Result<()> {
         let audio_data = self.collect_buffered_samples();
         if audio_data.is_empty() {
             return Ok(());
@@ -162,7 +139,7 @@ impl IncrementalAudioSaver {
 
     pub async fn finalize(&mut self) -> Result<PathBuf> {
         if !self.checkpoint_buffer.is_empty() {
-            self.save_checkpoint_async().await?;
+            self.save_checkpoint().await?;
             self.checkpoint_buffer.clear();
             self.samples_since_checkpoint_attempt = 0;
         }
@@ -178,7 +155,7 @@ impl IncrementalAudioSaver {
             files.push(path);
         }
         let final_audio_path = self.meeting_folder.join("audio.mp4");
-        run_ffmpeg_concat(&self.checkpoints_dir, &files, &final_audio_path, true).await?;
+        run_ffmpeg_concat(&self.checkpoints_dir, &files, &final_audio_path).await?;
         if !final_audio_path.exists() {
             return Err(anyhow!("Merged audio file was not created: {}", final_audio_path.display()));
         }
@@ -264,7 +241,7 @@ pub async fn recover_audio_from_checkpoints(
     let output_path = folder_path.join("audio.mp4");
     let output_path_str = output_path.to_str().ok_or("Invalid output path")?.to_string();
 
-    match run_ffmpeg_concat(&checkpoints_dir, &checkpoint_files, &output_path, false).await {
+    match run_ffmpeg_concat(&checkpoints_dir, &checkpoint_files, &output_path).await {
         Ok(()) => Ok(AudioRecoveryStatus {
             status: "success".into(),
             chunk_count,
@@ -402,7 +379,7 @@ mod tests {
                 device_type: DeviceType::Microphone,
                 source_activity: None,
             };
-            saver.add_chunk(chunk).unwrap();
+            saver.add_chunk(chunk).await.unwrap();
         }
 
         // Verify 2 checkpoints created
@@ -439,24 +416,24 @@ mod tests {
         let blocked = checkpoints.join("audio_chunk_000.mp4");
         std::fs::create_dir(&blocked).unwrap();
         let mut expected = chunk(1, 4800).data;
-        assert!(saver.add_chunk(chunk(1, 4800)).is_err());
+        assert!(saver.add_chunk(chunk(1, 4800)).await.is_err());
         for id in 2..10 {
             let audio = chunk(id, 500);
             expected.extend_from_slice(&audio.data);
             // An error here would mean an early retry against the blocked path.
-            assert!(saver.add_chunk(audio).is_ok());
+            assert!(saver.add_chunk(audio).await.is_ok());
         }
         let audio = chunk(1, 800);
         expected.extend_from_slice(&audio.data);
-        assert!(saver.add_chunk(audio).is_err());
+        assert!(saver.add_chunk(audio).await.is_err());
         assert_eq!(saver.buffered_audio(), expected);
         assert_eq!(saver.checkpoint_count, 0);
         std::fs::remove_dir(blocked).unwrap();
-        assert!(saver.add_chunk(chunk(1, 4800)).is_ok());
+        assert!(saver.add_chunk(chunk(1, 4800)).await.is_ok());
         assert_eq!(saver.checkpoint_count, 1);
         assert!(saver.checkpoint_buffer.is_empty());
         assert_eq!(saver.samples_since_checkpoint_attempt, 0);
-        assert!(saver.add_chunk(chunk(2, 1)).is_ok());
+        assert!(saver.add_chunk(chunk(2, 1)).await.is_ok());
         assert_eq!(saver.checkpoint_count, 1);
         // Finalization must save even less than one interval of new audio.
         assert!(saver.finalize().await.unwrap().is_file());

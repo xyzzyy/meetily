@@ -278,7 +278,7 @@ impl RecordingSaver {
         first_error: &mut Option<anyhow::Error>,
     ) {
         if let Some(saver) = saver {
-            if let Err(error) = saver.lock().await.add_chunk_async(chunk).await {
+            if let Err(error) = saver.lock().await.add_chunk(chunk).await {
                 error!("Failed to save audio checkpoint: {error}");
                 // add_chunk retains the buffer on failure. Continue to accept
                 // audio, but do not report a successful save after a write error.
@@ -684,6 +684,7 @@ mod tests {
             .lock()
             .await
             .add_chunk(chunk(1, 48000))
+            .await
             .unwrap();
         std::fs::create_dir(folder.join("audio.mp4")).unwrap();
         assert!(saver
@@ -706,6 +707,7 @@ mod tests {
             .lock()
             .await
             .add_chunk(chunk(1, 48000))
+            .await
             .unwrap();
         std::fs::create_dir(folder.join(".metadata.json.tmp")).unwrap();
         assert!(saver

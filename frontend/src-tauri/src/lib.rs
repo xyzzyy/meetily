@@ -283,9 +283,17 @@ async fn start_recording<R: Runtime>(
     if is_recording().await {
         return Err("Recording already in progress".to_string());
     }
-    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, meeting_name)
-        .await
-        .map_err(|e| format!("Failed to start recording: {e}"))
+    // A missing device selects the system default here. Do not use
+    // `start_recording_with_devices_and_meeting`, which reads saved devices.
+    let recording_result = audio::recording_commands::start_recording_with_devices_and_meeting(
+        app.clone(),
+        mic_device_name,
+        system_device_name,
+        meeting_name.clone(),
+    )
+    .await
+    .map_err(|e| format!("Failed to start recording: {e}"));
+    report_recording_start(app, recording_result, meeting_name).await
 }
 
 /// Stop one recording. Only the `Stopped` outcome owns the stop; callers must
@@ -463,6 +471,15 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
         .await
     };
 
+    report_recording_start(app, recording_result, meeting_name_for_notification).await
+}
+
+/// Update the tray and notify the user after a recording start command.
+async fn report_recording_start<R: Runtime>(
+    app: AppHandle<R>,
+    recording_result: Result<(), String>,
+    meeting_name: Option<String>,
+) -> Result<(), String> {
     match recording_result {
         Ok(_) => {
             tray::update_tray_menu(&app);
@@ -471,7 +488,7 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
             if let Err(e) = notifications::commands::show_recording_started_notification(
                 &app,
                 &notification_manager_state,
-                meeting_name_for_notification,
+                meeting_name,
             )
             .await
             {

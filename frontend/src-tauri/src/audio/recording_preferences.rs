@@ -602,6 +602,24 @@ pub async fn get_audio_backend_info() -> Result<Vec<BackendInfo>, String> {
 mod tests {
     use super::*;
 
+    /// `start_recording` passes its device arguments here, including two
+    /// missing ones. Saved devices must not replace the system defaults.
+    #[tokio::test]
+    async fn missing_start_devices_ignore_saved_preferences() {
+        for unresolved in [false, true] {
+            let prefs = RecordingPreferences {
+                preferred_mic_device: Some("Synthetic microphone".into()),
+                preferred_system_device: Some("Synthetic system".into()),
+                unresolved_devices: [unresolved; 2],
+                ..RecordingPreferences::default()
+            };
+            assert_eq!(
+                resolve_start_devices(&prefs, None, None).await,
+                Ok((None, None))
+            );
+        }
+    }
+
     #[test]
     fn default_recordings_folder_is_branch_owned() {
         let folder = get_default_recordings_folder();
