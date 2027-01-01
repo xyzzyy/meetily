@@ -1,54 +1,28 @@
-// Run with: bun test frontend/tests/components/voice-recordings.test.mjs
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { createFakeHooks, extractUseStateNames, loadTsModule, nodes, settle, text } from '../helpers/load-ts-module.mjs';
 
-const require = createRequire(import.meta.url);
-const ts = require(process.env.TYPESCRIPT_PATH || 'typescript');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const sourcePath = path.join(root, 'src/components/RememberedVoices.tsx');
-const source = fs.readFileSync(sourcePath, 'utf8');
-const ast = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const stateNames = [];
-(function visit(node) {
-  if (ts.isVariableDeclaration(node) && ts.isArrayBindingPattern(node.name)
-      && node.initializer && ts.isCallExpression(node.initializer)
-      && node.initializer.expression.getText(ast) === 'useState') {
-    stateNames.push(node.name.elements[0].name.getText(ast));
-  }
-  ts.forEachChild(node, visit);
-})(ast);
-const compiled = ts.transpileModule(source, { compilerOptions: {
-  module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX,
-} });
+const stateNames = extractUseStateNames(sourcePath, 'RememberedVoices.tsx');
 
-const madior = { id: 'p1', name: 'Scrum Master Madior', modelVersion: 'v1', sampleCount: 27, speechSeconds: 60, recordingCount: 2 };
-const andrew = { id: 'p2', name: 'Andrew (Me)', modelVersion: 'v1', sampleCount: 4, speechSeconds: 17.6, recordingCount: 1 };
+const madior = { id: 'p1', name: 'Scrum Master Madior', speechSeconds: 60, recordingCount: 2 };
+const andrew = { id: 'p2', name: 'Andrew (Me)', speechSeconds: 17.6, recordingCount: 1 };
 const sample = (meetingId, extra = {}) => ({
   meetingId, speakerId: 'S1', meetingTitle: `Meeting ${meetingId}`, meetingCreatedAt: '2026-10-14T13:21:05Z',
   speakerLabel: 'Scrum Master Madior', speechSeconds: 30, removable: true, ...extra,
 });
 
 function makeSettings({ samples, confirmAnswer = true, removeOutcome = 'recalculated', profiles = [madior], rename = async () => {} }) {
-  let cursor = 0;
-  const states = new Map();
+  const fakeHooks = createFakeHooks(stateNames, { profiles });
   const calls = [];
   const dialogs = [];
   const routes = [];
   let currentSamples = samples;
   const jsx = (type, props) => ({ type, props: props || {} });
   const mockRequire = name => {
-    if (name === 'react') return {
-      useState(initial) {
-        const key = stateNames[cursor++];
-        if (!states.has(key)) states.set(key, initial);
-        return [states.get(key), value => states.set(key, typeof value === 'function' ? value(states.get(key)) : value)];
-      },
-      useEffect: () => {},
-    };
+    if (name === 'react') return fakeHooks.hooks;
     if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
     if (name === '@tauri-apps/api/core') return { invoke: async (command, args) => {
       calls.push({ command, args });
@@ -69,33 +43,22 @@ function makeSettings({ samples, confirmAnswer = true, removeOutcome = 'recalcul
     if (name === 'next/navigation') return { useRouter: () => ({ push: url => routes.push(url) }) };
     return new Proxy({}, { get: (_, key) => String(key) });
   };
-  const module = { exports: {} };
-  vm.runInNewContext(compiled.outputText, { exports: module.exports, module, require: mockRequire, console, Number, Date });
-  states.set('profiles', profiles);
-  const render = () => { cursor = 0; return module.exports.RememberedVoices(); };
-  return { render, states, calls, dialogs, routes };
+  const { RememberedVoices } = loadTsModule(sourcePath, mockRequire, { console, Number, Date });
+  const render = () => { fakeHooks.reset(); return RememberedVoices(); };
+  return { render, states: fakeHooks.states, calls, dialogs, routes };
 }
 
-function nodes(node) {
-  if (!node || typeof node !== 'object') return [];
-  if (Array.isArray(node)) return node.flatMap(nodes);
-  return [node, ...nodes(node.props?.children), ...nodes(node.props?.control)];
-}
-function text(node) {
-  if (Array.isArray(node)) return node.map(text).join('');
-  if (node === null || node === undefined || typeof node === 'boolean') return '';
-  if (typeof node !== 'object') return String(node);
-  return text(node.props?.children);
-}
 const buttons = (tree, label) => nodes(tree).filter(node => node.type === 'Button' && text(node) === label);
 const toggles = tree => nodes(tree).filter(node => node.type === 'button' && 'aria-expanded' in node.props);
-const open = (settings, index = 0) => toggles(settings.render())[index].props.onClick();
+const open = (settings, index = 0) => {
+  toggles(settings.render())[index].props.onClick();
+  settings.render();
+};
 const renameButton = (tree, name = madior.name) => nodes(tree)
   .find(node => node.type === 'Button' && node.props['aria-label'] === `Rename ${name}`);
 const nameInput = tree => nodes(tree).find(node => node.type === 'Input' && node.props.id === 'remembered-voice-name');
 const submitRename = settings => nodes(settings.render()).find(node => node.type === 'form')
   .props.onSubmit({ preventDefault() {} });
-async function settle() { for (let i = 0; i < 20; i++) await Promise.resolve(); }
 
 // Rename starts with the current name and saves the trimmed name for the selected voice.
 {
