@@ -345,9 +345,21 @@ impl RecordingManager {
     pub fn set_error_callback<F: Fn(&super::recording_state::AudioError) + Send + Sync + 'static>(&self, callback: F) {
         self.state.set_error_callback(callback);
     }
-    pub fn has_fatal_error(&self) -> bool { self.state.has_fatal_error() }
-    pub fn set_meeting_name(&mut self, name: Option<String>) { self.recording_saver.set_meeting_name(name); }
-    pub fn set_diarization_enabled(&mut self, enabled: bool) { self.diarization_enabled = enabled; }
+
+    /// Check if there's a fatal error
+    pub fn has_fatal_error(&self) -> bool {
+        self.state.has_fatal_error()
+    }
+
+    /// Set the meeting name for this recording session
+    pub fn set_meeting_name(&mut self, name: Option<String>) {
+        self.recording_saver.set_meeting_name(name);
+    }
+
+    pub fn set_diarization_enabled(&mut self, enabled: bool) {
+        self.diarization_enabled = enabled;
+    }
+
     /// A handle to this recording's transcript.
     pub fn transcript(&self) -> super::recording_saver::RecordingTranscript {
         self.recording_saver.transcript()
