@@ -101,7 +101,7 @@ export function TranscriptPanel({
   const [newSpeakerLabel, setNewSpeakerLabel] = useState('');
   const [assignmentOverlap, setAssignmentOverlap] = useState(false);
   const [diarizationStatus, setDiarizationStatus] = useState<DiarizationStatus | null>(null);
-  const { diarizationSettings, isLoadingDiarizationSettings, betaFeatures } = useConfig();
+  const { diarizationSettings, isLoadingDiarizationSettings, betaFeatures, showConfidenceIndicator } = useConfig();
   const { supported: refinementSupported, unavailableReason } = useSpeakerRefinementAvailability();
   const canEnhance = Boolean(betaFeatures.importAndRetranscribe && meetingId && meetingFolderPath);
   const { run: enhancementRun, openEnhancement } = useEnhancementRun();
@@ -639,6 +639,7 @@ export function TranscriptPanel({
         <VirtualizedTranscriptView
           segments={displaySegments}
           disableAutoScroll
+          showConfidence={showConfidenceIndicator}
           scrollToTime={scrollToTime}
           scrollToKey={scrollToKey}
           hasMore={hasMore}
