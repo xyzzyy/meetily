@@ -278,7 +278,7 @@ fn closeout_bytes(available: usize, consumed: u64, cutoff: Option<u64>) -> usize
     cutoff.map_or(available, |end| end.saturating_sub(consumed).min(available as u64) as usize)
 }
 
-fn pump(mainloop: &mut Mainloop) -> Result<()> {
+pub(super) fn pump(mainloop: &mut Mainloop) -> Result<()> {
     // Drain pending events without starving sample delivery and stop checks.
     for _ in 0..32 {
         match mainloop.iterate(false) {
