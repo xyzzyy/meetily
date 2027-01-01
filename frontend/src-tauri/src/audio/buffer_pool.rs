@@ -129,6 +129,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pooled_buffer_returns_empty_with_capacity() {
+        let pool = AudioBufferPool::new(2, 512);
+        PooledBuffer::new(pool.clone()).push(1.0);
+        assert_eq!(pool.pool_size(), 1);
+        let buffer = pool.get_buffer();
+        assert!(buffer.is_empty());
+        assert!(buffer.capacity() >= 512);
+        assert_eq!(pool.pool_size(), 0);
+    }
+
+    #[test]
     fn test_buffer_pool() {
         let pool = AudioBufferPool::new(3, 1024);
         assert_eq!(pool.pool_size(), 0);
