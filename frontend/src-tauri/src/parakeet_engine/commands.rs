@@ -1,4 +1,4 @@
-use crate::parakeet_engine::parakeet_engine::{is_download_cancelled, CancelDownloadOutcome};
+use crate::whisper_engine::download::{is_download_cancelled, CancelDownloadOutcome};
 use crate::parakeet_engine::{
     DownloadProgress, ModelInfo, ModelStatus, ParakeetEngine, QuantizationType,
 };
