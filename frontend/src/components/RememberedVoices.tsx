@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { invoke } from '@tauri-apps/api/core';
 import { confirm, message } from '@tauri-apps/plugin-dialog';
@@ -48,6 +48,9 @@ export function RememberedVoices() {
   const [renamingProfile, setRenamingProfile] = useState<SpeakerProfile | null>(null);
   const [newName, setNewName] = useState('');
   const [renameError, setRenameError] = useState<string | null>(null);
+  const samplesRequestRef = useRef(0);
+  const expandedProfileIdRef = useRef<string | null>(null);
+  expandedProfileIdRef.current = expandedProfileId;
 
   const loadProfiles = async () => {
     try {
@@ -62,20 +65,30 @@ export function RememberedVoices() {
   }, []);
 
   const loadSamples = async (profileId: string) => {
+    const requestId = ++samplesRequestRef.current;
     setSamplesLoading(true);
     try {
-      setSamples(await invoke<SpeakerProfileSample[]>('list_speaker_profile_samples', { profileId }));
+      const result = await invoke<SpeakerProfileSample[]>('list_speaker_profile_samples', { profileId });
+      if (requestId === samplesRequestRef.current && expandedProfileIdRef.current === profileId) {
+        setSamples(result);
+      }
     } catch (error) {
-      setSamples([]);
-      await message(String(error), { title: 'Could not load recordings', kind: 'error' });
+      if (requestId === samplesRequestRef.current && expandedProfileIdRef.current === profileId) {
+        setSamples([]);
+        await message(String(error), { title: 'Could not load recordings', kind: 'error' });
+      }
     } finally {
-      setSamplesLoading(false);
+      if (requestId === samplesRequestRef.current) {
+        setSamplesLoading(false);
+      }
     }
   };
 
   const toggleSamples = (profileId: string) => {
     if (expandedProfileId === profileId) {
+      samplesRequestRef.current += 1;
       setExpandedProfileId(null);
+      setSamplesLoading(false);
       return;
     }
     setExpandedProfileId(profileId);

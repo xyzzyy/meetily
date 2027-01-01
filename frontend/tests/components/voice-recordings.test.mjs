@@ -34,7 +34,9 @@ const sample = (meetingId, extra = {}) => ({
 
 function makeSettings({ samples, confirmAnswer = true, removeOutcome = 'recalculated', profiles = [madior], rename = async () => {} }) {
   let cursor = 0;
+  let refCursor = 0;
   const states = new Map();
+  const refs = [];
   const calls = [];
   const dialogs = [];
   const routes = [];
@@ -46,6 +48,10 @@ function makeSettings({ samples, confirmAnswer = true, removeOutcome = 'recalcul
         const key = stateNames[cursor++];
         if (!states.has(key)) states.set(key, initial);
         return [states.get(key), value => states.set(key, typeof value === 'function' ? value(states.get(key)) : value)];
+      },
+      useRef(initial) {
+        const index = refCursor++;
+        return refs[index] ||= { current: initial };
       },
       useEffect: () => {},
     };
@@ -72,7 +78,7 @@ function makeSettings({ samples, confirmAnswer = true, removeOutcome = 'recalcul
   const module = { exports: {} };
   vm.runInNewContext(compiled.outputText, { exports: module.exports, module, require: mockRequire, console, Number, Date });
   states.set('profiles', profiles);
-  const render = () => { cursor = 0; return module.exports.RememberedVoices(); };
+  const render = () => { cursor = 0; refCursor = 0; return module.exports.RememberedVoices(); };
   return { render, states, calls, dialogs, routes };
 }
 
@@ -89,7 +95,10 @@ function text(node) {
 }
 const buttons = (tree, label) => nodes(tree).filter(node => node.type === 'Button' && text(node) === label);
 const toggles = tree => nodes(tree).filter(node => node.type === 'button' && 'aria-expanded' in node.props);
-const open = (settings, index = 0) => toggles(settings.render())[index].props.onClick();
+const open = (settings, index = 0) => {
+  toggles(settings.render())[index].props.onClick();
+  settings.render();
+};
 const renameButton = (tree, name = madior.name) => nodes(tree)
   .find(node => node.type === 'Button' && node.props['aria-label'] === `Rename ${name}`);
 const nameInput = tree => nodes(tree).find(node => node.type === 'Input' && node.props.id === 'remembered-voice-name');
