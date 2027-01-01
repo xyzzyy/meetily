@@ -10,7 +10,7 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 // Run the actual inline scripts and job guards, with no YAML dependency.
 // This reader only supports the literal scripts and folded guards used here.
 function loadJob(file, job) {
-  const workflow = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8");
+  const workflow = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8").replace(/\r\n/g, "\n");
   const block = workflow.match(new RegExp(`^  ${job}:\\n([\\s\\S]*?)(?=^  [\\w-]+:|$(?![\\s\\S]))`, "m"));
   assert.ok(block, `Missing job: ${job}`);
   const lines = block[1].split("\n");
@@ -540,7 +540,7 @@ test("command filtering preserves case and surrounding whitespace", async () => 
 
 test("both issue jobs preserve pending work in the same queue", () => {
   for (const [file, job] of [["issue-enforce.yml", "enforce"], ["issue-grace.yml", "reopen"]]) {
-    const source = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8");
+    const source = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8").replace(/\r\n/g, "\n");
     const block = source.match(new RegExp(`^  ${job}:\\n([\\s\\S]*?)(?=^  [\\w-]+:|$(?![\\s\\S]))`, "m"))[1];
     assert.match(block, /      group: issue-template-\$\{\{ github.event.issue.number \}\}/);
     assert.match(block, /      queue: max\b/);
