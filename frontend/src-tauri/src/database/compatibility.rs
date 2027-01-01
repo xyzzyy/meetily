@@ -229,6 +229,7 @@ async fn copy_legacy_feature_data(core: &SqlitePool, feature: &SqlitePool) -> Re
             value("diarization_method", "NULL"), value("diarization_confidence", "NULL")
         );
         let rows = sqlx::query(&query).fetch_all(core).await.map_err(stringify)?;
+        let mut tx = feature.begin().await.map_err(stringify)?;
         for row in rows {
             sqlx::query(
                 "INSERT OR REPLACE INTO transcript_speakers (
@@ -252,10 +253,11 @@ async fn copy_legacy_feature_data(core: &SqlitePool, feature: &SqlitePool) -> Re
             .bind(row.try_get::<String, _>(11).unwrap_or_else(|_| "none".to_string()))
             .bind(row.try_get::<Option<String>, _>(12).map_err(stringify)?)
             .bind(row.try_get::<Option<f64>, _>(13).map_err(stringify)?)
-            .execute(feature)
+            .execute(&mut *tx)
             .await
             .map_err(stringify)?;
         }
+        tx.commit().await.map_err(stringify)?;
     }
     // Migrations ran before the imported profiles and transcript links existed.
     // Apply the same repair used for stores converted by earlier builds.
@@ -552,6 +554,27 @@ fn stringify(error: impl std::fmt::Display) -> String { error.to_string() }
 mod tests {
     use super::*;
     use sqlx::{migrate::MigrateDatabase, Sqlite};
+
+    #[tokio::test]
+    async fn failed_speaker_link_batch_rolls_back_earlier_rows() {
+        let memory = || sqlx::sqlite::SqlitePoolOptions::new().max_connections(1);
+        let core = memory().connect("sqlite::memory:").await.unwrap();
+        let feature = memory().connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./speaker-migrations").run(&feature).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE transcripts (id TEXT, meeting_id TEXT, audio_start_time REAL,
+                audio_end_time REAL, speaker_id TEXT);
+             INSERT INTO transcripts VALUES ('a', 'm', 0, 1, 's'), ('b', 'm', 1, 2, 's');",
+        ).execute(&core).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_second BEFORE INSERT ON transcript_speakers
+             WHEN EXISTS (SELECT 1 FROM transcript_speakers)
+             BEGIN SELECT RAISE(ABORT, 'second link failed'); END",
+        ).execute(&feature).await.unwrap();
+        let error = copy_legacy_feature_data(&core, &feature).await.unwrap_err();
+        assert!(error.contains("second link failed"), "{error}");
+        assert_eq!(count(&feature, "transcript_speakers").await.unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn temporary_feature_store_closes_after_each_copy_and_verification_result() {
