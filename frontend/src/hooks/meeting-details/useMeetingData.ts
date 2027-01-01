@@ -1,5 +1,5 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
-import { MeetingSummary, Summary, Transcript } from '@/types';
+import { MeetingSummary, Summary, MeetingMetadata, Transcript } from '@/types';
 import { BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummaryView';
 import { CurrentMeeting, useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
@@ -7,19 +7,19 @@ import { toast } from 'sonner';
 import { hasVisibleSummaryContent } from '@/lib/summary-content';
 
 interface UseMeetingDataProps {
-  meeting: any;
+  meeting: MeetingMetadata & { transcripts: Transcript[] };
   summaryData: MeetingSummary | null;
-  onMeetingUpdated?: () => Promise<void>;
 }
 
-export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMeetingDataProps) {
+export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
   // State
   // Use prop directly since summary generation fetches transcripts independently
   const transcripts = meeting.transcripts;
   const [meetingTitle, setMeetingTitle] = useState(meeting.title || '+ New Call');
-  const [aiSummary, setAiSummary] = useState<MeetingSummary | null>(summaryData);
+  const [aiSummary, setAiSummaryContent] = useState<MeetingSummary | null>(summaryData);
   const [isSaving, setIsSaving] = useState(false);
   const [isSummaryDirty, setIsSummaryDirty] = useState(false);
+  const legacyEditVersionRef = useRef(0);
 
   // Ref for BlockNoteSummaryView
   const blockNoteSummaryRef = useRef<BlockNoteSummaryViewRef>(null);
@@ -27,17 +27,22 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
   // Sidebar context
   const { setCurrentMeeting, setMeetings, meetings: sidebarMeetings } = useSidebar();
 
-  // Sync aiSummary state when summaryData prop changes (fixes display of fetched summaries)
-  useEffect(() => {
-    console.log('[useMeetingData] Syncing summary data from prop:', summaryData ? 'present' : 'null');
-    setAiSummary(summaryData);
-  }, [summaryData]); // Only trigger when parent prop changes, not when aiSummary changes
-
-  const handleSummaryChange = useCallback((newSummary: Summary) => {
-    setAiSummary(newSummary);
+  // Backend replacements are saved content. User edits use handleSummaryChange.
+  const setAiSummary = useCallback((summary: MeetingSummary | null) => {
+    legacyEditVersionRef.current += 1;
+    setAiSummaryContent(summary);
+    setIsSummaryDirty(false);
   }, []);
 
+  useEffect(() => {
+    setAiSummary(summaryData);
+  }, [summaryData, setAiSummary]);
 
+  const handleSummaryChange = useCallback((newSummary: Summary) => {
+    legacyEditVersionRef.current += 1;
+    setAiSummaryContent(newSummary);
+    setIsSummaryDirty(true);
+  }, []);
 
   const handleSaveSummary = useCallback(async (summary: MeetingSummary) => {
     if (!hasVisibleSummaryContent(summary)) {
@@ -55,6 +60,7 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
 
   const saveAllChanges = useCallback(async () => {
     setIsSaving(true);
+    const editVersion = legacyEditVersionRef.current;
     try {
       // Save BlockNote editor changes if dirty
       if (blockNoteSummaryRef.current?.isDirty) {
@@ -64,6 +70,10 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
         await handleSaveSummary(aiSummary);
       }
 
+      // The BlockNote editor stays dirty if the user edited it during the save.
+      if (legacyEditVersionRef.current === editVersion && !blockNoteSummaryRef.current?.isDirty) {
+        setIsSummaryDirty(false);
+      }
       toast.success("Changes saved successfully");
     } catch (error) {
       console.error('Failed to save changes:', error);
@@ -75,7 +85,6 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
 
   // Update meeting title from external source (e.g., AI summary)
   const updateMeetingTitle = useCallback((newTitle: string) => {
-    console.log('📝 Updating meeting title to:', newTitle);
     setMeetingTitle(newTitle);
     const updatedMeetings = sidebarMeetings.map((m: CurrentMeeting) =>
       m.id === meeting.id ? { id: m.id, title: newTitle } : m
