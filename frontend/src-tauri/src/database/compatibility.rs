@@ -730,6 +730,10 @@ mod tests {
             "SELECT transcript_id, speaker_label, speaker_source FROM transcript_speakers WHERE transcript_id='t1'",
         ).fetch_one(&feature).await.unwrap();
         assert_eq!(metadata, ("t1".to_string(), "Alice".to_string(), "microphone".to_string()));
+        let settings_enabled: i64 = sqlx::query_scalar(
+            "SELECT enabled FROM diarization_settings WHERE id='1'",
+        ).fetch_one(&feature).await.unwrap();
+        assert_eq!(settings_enabled, 1);
         let sample: (String, String, String, Vec<u8>, i64, f64) = sqlx::query_as(
             "SELECT profile_id, meeting_id, speaker_id, embedding, sample_count, speech_seconds FROM speaker_profile_samples",
         ).fetch_one(&feature).await.unwrap();
