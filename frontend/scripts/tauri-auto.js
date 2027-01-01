@@ -4,8 +4,6 @@
  */
 
 const { execSync } = require('child_process');
-const path = require('path');
-const fs = require('fs');
 const os = require('os');
 
 // Get the command (dev or build)
@@ -18,10 +16,10 @@ if (!command || !['dev', 'build'].includes(command)) {
 // Detect GPU feature
 let feature = '';
 
-// Check for environment variable override first
-if (process.env.TAURI_GPU_FEATURE) {
-  feature = process.env.TAURI_GPU_FEATURE;
-  console.log(`🔧 Using forced GPU feature from environment: ${feature}`);
+// A set variable wins over detection. Empty means CPU, as in build-llama-sidecar.js.
+if (process.env.TAURI_GPU_FEATURE !== undefined) {
+  feature = process.env.TAURI_GPU_FEATURE.trim();
+  console.log(`🔧 Using forced GPU feature from environment: ${feature || 'none'}`);
 } else {
   try {
     const result = execSync('node scripts/auto-detect-gpu.js', {
@@ -42,9 +40,10 @@ const env = { ...process.env };
 
 if (platform === 'linux' && feature === 'cuda') {
   console.log('🐧 Linux/CUDA detected: Setting CMAKE flags for NVIDIA GPU');
-  env.CMAKE_CUDA_ARCHITECTURES = '75';
-  env.CMAKE_CUDA_STANDARD = '17';
-  env.CMAKE_POSITION_INDEPENDENT_CODE = 'ON';
+  // Defaults only: keep the values the user set for their GPU.
+  env.CMAKE_CUDA_ARCHITECTURES ||= '75';
+  env.CMAKE_CUDA_STANDARD ||= '17';
+  env.CMAKE_POSITION_INDEPENDENT_CODE ||= 'ON';
 }
 
 // Build the tauri command
