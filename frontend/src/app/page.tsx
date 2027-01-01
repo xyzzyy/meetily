@@ -17,7 +17,7 @@ import { toast } from 'sonner';
 import { useRouter } from 'next/navigation';
 
 const SettingsModals = dynamic(() => import('./_components/SettingsModal').then(m => m.SettingsModals), { ssr: false });
-const TranscriptRecovery = dynamic(() => import('@/components/TranscriptRecovery').then(m => m.TranscriptRecovery), { ssr: false });
+const TranscriptRecovery = dynamic(() => import('@/components/TranscriptRecovery/TranscriptRecovery').then(m => m.TranscriptRecovery), { ssr: false });
 
 export default function Home() {
   // Local page state (not moved to contexts)
