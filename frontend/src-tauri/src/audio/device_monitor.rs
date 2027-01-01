@@ -19,13 +19,6 @@ pub enum DeviceEvent {
         device_name: String,
         device_type: DeviceMonitorType,
     },
-    /// A previously disconnected device has reconnected
-    DeviceReconnected {
-        device_name: String,
-        device_type: DeviceMonitorType,
-    },
-    /// Device list has changed (new device added or removed)
-    DeviceListChanged,
 }
 
 /// Type of device being monitored
@@ -67,16 +60,6 @@ impl MonitoredDevice {
             3 // 3 polling cycles (6-15 seconds)
         } else {
             2 // 2 polling cycles (4-10 seconds)
-        }
-    }
-
-    /// Get appropriate reconnect check interval
-    #[allow(dead_code)]
-    fn reconnect_interval(&self) -> Duration {
-        if self.is_bluetooth {
-            Duration::from_secs(5) // Check every 5s for Bluetooth
-        } else {
-            Duration::from_secs(3) // Check every 3s for wired devices
         }
     }
 }
@@ -283,7 +266,6 @@ impl AudioDeviceMonitor {
         device_change_notify: Arc<tokio::sync::Notify>,
         device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
     ) {
-        let mut last_device_list = Vec::new();
         let check_interval = Duration::from_secs(2); // Poll every 2 seconds
 
         #[cfg(target_os = "macos")]
@@ -352,14 +334,6 @@ impl AudioDeviceMonitor {
                 }
             }
 
-            // Check if device list changed
-            if current_devices.len() != last_device_list.len() {
-                debug!("Device list changed: {} -> {} devices",
-                       last_device_list.len(), current_devices.len());
-                let _ = event_sender.send(DeviceEvent::DeviceListChanged);
-            }
-            last_device_list = current_devices.clone();
-
             // Check each monitored device
             for monitored in &mut monitored_devices {
                 let device_found = current_devices.iter().any(|d| {
@@ -378,11 +352,6 @@ impl AudioDeviceMonitor {
                         // Device has reconnected!
                         info!("✅ Device '{}' reconnected after {} missing checks",
                               monitored.name, monitored.consecutive_missing);
-
-                        let _ = event_sender.send(DeviceEvent::DeviceReconnected {
-                            device_name: monitored.name.clone(),
-                            device_type: monitored.device_type.clone(),
-                        });
 
                         monitored.consecutive_missing = 0;
                     }
@@ -423,12 +392,6 @@ impl AudioDeviceMonitor {
                 debug!("Adjusting monitor interval to {:?}", next_interval);
             }
         }
-    }
-}
-
-impl Default for AudioDeviceMonitor {
-    fn default() -> Self {
-        Self::new().0
     }
 }
 

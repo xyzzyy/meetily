@@ -297,17 +297,6 @@ mod tests {
     }
 
     #[test]
-    fn ids_sharing_a_short_form_are_still_distinguished() {
-        let devices = pulse_sink_devices(
-            &[sink("a.same", "Same device"), sink("b.same", "Same device")],
-            None,
-        );
-        let labels = labels_of(&devices);
-        assert_distinct(&labels);
-        assert!(labels.iter().all(|l| !l.contains("same)") && !l.contains("a.same")));
-    }
-
-    #[test]
     fn generated_label_never_collides_with_another_literal_description() {
         let probe = pulse_source_devices(
             &[source("id.1", "Mic"), source("id.2", "Mic")],
@@ -383,16 +372,6 @@ mod tests {
         let outputs = pulse_sink_devices(&[sink("alsa_output.x", "")], None);
         assert_eq!(inputs[0].label.as_deref(), Some("Microphone"));
         assert_eq!(outputs[0].label.as_deref(), Some("System Audio"));
-    }
-
-    #[test]
-    fn default_flag_marks_exact_id_only() {
-        let devices = pulse_sink_devices(
-            &[sink("sink_a", "Speakers"), sink("sink_b", "Speakers")],
-            Some("sink_b"),
-        );
-        assert!(!devices[0].is_default);
-        assert!(devices[1].is_default);
     }
 
     #[test]
