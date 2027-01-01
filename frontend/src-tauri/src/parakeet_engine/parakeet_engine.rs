@@ -737,11 +737,11 @@ impl ParakeetEngine {
 
 
     async fn send_download_request(
-        &self,
         client: &reqwest::Client,
         file_url: &str,
         range_start: Option<u64>,
         active_download: &ActiveDownload,
+        response_timeout: Duration,
     ) -> Result<reqwest::Response> {
         let mut request = client.get(file_url);
         if let Some(range_start) = range_start {
@@ -751,7 +751,8 @@ impl ParakeetEngine {
         tokio::select! {
             biased;
             _ = active_download.cancellation.cancelled() => Err(DownloadCancelled.into()),
-            response = request.send() => response
+            response = timeout(response_timeout, request.send()) => response
+                .map_err(|_| anyhow!("The download server did not answer. Try the download again."))?
                 .map_err(|error| anyhow!("Failed to start download for {}: {}", file_url, error)),
         }
     }
@@ -955,9 +956,14 @@ impl ParakeetEngine {
             let file_url = format!("{}/{}", base_url.trim_end_matches('/'), artifact.filename);
             let range_start = (local_bytes > 0 && local_bytes < artifact.exact_bytes)
                 .then_some(local_bytes);
-            let response = self
-                .send_download_request(client, &file_url, range_start, active_download)
-                .await?;
+            let response = Self::send_download_request(
+                client,
+                &file_url,
+                range_start,
+                active_download,
+                Duration::from_secs(30),
+            )
+            .await?;
 
             let (response, mut artifact_bytes, append) = match range_start {
                 Some(range_start) => match response.status() {
@@ -982,9 +988,14 @@ impl ParakeetEngine {
                     }
                     reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
                         Self::validate_unsatisfied_response(&response, artifact.exact_bytes)?;
-                        let retry = self
-                            .send_download_request(client, &file_url, None, active_download)
-                            .await?;
+                        let retry = Self::send_download_request(
+                            client,
+                            &file_url,
+                            None,
+                            active_download,
+                            Duration::from_secs(30),
+                        )
+                        .await?;
                         Self::validate_full_response(&retry, artifact.exact_bytes)?;
                         (retry, 0, false)
                     }
@@ -1802,6 +1813,29 @@ mod tests {
         assert!(events.iter().all(|progress| progress.downloaded_bytes <= progress.total_bytes));
         assert_eq!(events.last().expect("final event").percent, 100);
         assert!(events[..events.len() - 1].iter().all(|progress| progress.percent < 100));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_does_not_hold_the_download() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/model.bin", listener.local_addr().unwrap());
+        let (_temp_dir, engine, _model_dir) = test_engine().await;
+        let owner = engine.reserve_active_download(TEST_MODEL_NAME).await.unwrap();
+
+        let error = timeout(
+            Duration::from_secs(5),
+            ParakeetEngine::send_download_request(
+                crate::http::download_client(),
+                &url,
+                None,
+                &owner,
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("the request must stop waiting for response headers")
+        .unwrap_err();
+        assert!(error.to_string().contains("did not answer"), "{error}");
     }
 
     #[tokio::test]
