@@ -12,6 +12,7 @@ use anyhow::{Result, anyhow};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use crate::config::WHISPER_MODEL_CATALOG;
+use crate::http::partial;
 use super::acceleration::{whisper_context_acceleration_for, WhisperCompiledBackend};
 
 #[cfg(test)]
@@ -201,6 +202,12 @@ impl WhisperEngine {
                         }
                     }
                     Err(_) => ModelStatus::Missing
+                }
+            } else if let Ok(metadata) = std::fs::metadata(partial(&model_path)) {
+                // The app quit during a download. Show the file so the user can delete it.
+                ModelStatus::Corrupted {
+                    file_size: metadata.len(),
+                    expected_min_size: (size_mb as f64 * 0.9) as u64 * 1024 * 1024,
                 }
             } else {
                 ModelStatus::Missing
@@ -670,10 +677,12 @@ impl WhisperEngine {
                 ));
             }
         };
-        if model_info.path.exists() {
-            fs::remove_file(&model_info.path)
-                .await
-                .map_err(|e| anyhow!("Failed to delete file '{}': {}", model_info.path.display(), e))?;
+        for path in [&model_info.path, &partial(&model_info.path)] {
+            if path.exists() {
+                fs::remove_file(path)
+                    .await
+                    .map_err(|e| anyhow!("Failed to delete file '{}': {}", path.display(), e))?;
+            }
         }
         if let Some(model) = self.available_models.write().await.get_mut(model_name) {
             model.status = ModelStatus::Missing;
@@ -708,6 +717,7 @@ impl WhisperEngine {
         file_path: &PathBuf,
         mut result: Result<()>,
     ) -> Result<()> {
+        let part_path = partial(file_path);
         let active_owner_matches = {
             let active_downloads = self.active_downloads.lock().await;
             matches!(
@@ -722,7 +732,7 @@ impl WhisperEngine {
         }
 
         if result.is_ok() && !active_download.cancellation.is_cancelled() {
-            result = self.validate_model_file(file_path).await;
+            result = self.validate_model_file(&part_path).await;
 
             if result.is_ok() {
                 let expected_min_size = WHISPER_MODEL_CATALOG
@@ -731,7 +741,7 @@ impl WhisperEngine {
                     .map(|model| ((model.2 as f64 * 0.9) as u64) * 1024 * 1024);
 
                 result = match expected_min_size {
-                    Some(expected_min_size) => match fs::metadata(file_path).await {
+                    Some(expected_min_size) => match fs::metadata(&part_path).await {
                         Ok(metadata) if metadata.len() >= expected_min_size => Ok(()),
                         Ok(metadata) => Err(anyhow!(
                             "Downloaded model file is too small: {} bytes (expected at least {} bytes)",
@@ -751,11 +761,11 @@ impl WhisperEngine {
             }
         }
 
-        if result.is_err() && !active_download.cancellation.is_cancelled() && file_path.exists() {
-            if let Err(e) = fs::remove_file(file_path).await {
+        if result.is_err() && !active_download.cancellation.is_cancelled() && part_path.exists() {
+            if let Err(e) = fs::remove_file(&part_path).await {
                 log::warn!("Failed to clean up failed download file: {}", e);
             } else {
-                log::info!("Cleaned up failed download file: {}", file_path.display());
+                log::info!("Cleaned up failed download file: {}", part_path.display());
             }
         }
 
@@ -766,6 +776,14 @@ impl WhisperEngine {
                     if active_download.cancellation.is_cancelled() {
                         (false, true)
                     } else {
+                        if result.is_ok() {
+                            if let Err(e) = fs::rename(&part_path, file_path).await {
+                                result = Err(anyhow!("Failed to install the downloaded model: {}", e));
+                                if part_path.exists() {
+                                    let _ = fs::remove_file(&part_path).await;
+                                }
+                            }
+                        }
                         active_downloads.remove(model_name);
                         (true, false)
                     }
@@ -779,11 +797,11 @@ impl WhisperEngine {
 
         if cancellation_won {
             result = Err(DownloadCancelled.into());
-            if file_path.exists() {
-                if let Err(e) = fs::remove_file(file_path).await {
+            if part_path.exists() {
+                if let Err(e) = fs::remove_file(&part_path).await {
                     log::warn!("Failed to clean up cancelled download file: {}", e);
                 } else {
-                    log::info!("Cleaned up cancelled download file: {}", file_path.display());
+                    log::info!("Cleaned up cancelled download file: {}", part_path.display());
                 }
             }
 
@@ -849,7 +867,7 @@ impl WhisperEngine {
             .download_model_with_owner(
                 model_name,
                 model_url,
-                &file_path,
+                &partial(&file_path),
                 &active_download,
                 progress_callback,
             )
@@ -1032,6 +1050,32 @@ mod tests {
             .expect("tiny should be present in the Whisper model catalog")
     }
 
+    /// A sparse file that passes discovery but is not a loadable model.
+    fn write_valid_tiny_file(path: &std::path::Path) {
+        std::fs::write(path, b"ggml\0\0\0\0").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(68 * 1024 * 1024)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_download_left_by_a_quit_is_never_available_and_can_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = WhisperEngine::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap();
+        let part = partial(&dir.path().join("ggml-tiny.bin"));
+        write_valid_tiny_file(&part);
+
+        let models = engine.discover_models().await.unwrap();
+        assert!(matches!(tiny_model(&models).status, ModelStatus::Corrupted { .. }));
+        engine.delete_model("tiny").await.unwrap();
+        assert!(!part.exists());
+        let models = engine.discover_models().await.unwrap();
+        assert!(matches!(tiny_model(&models).status, ModelStatus::Missing));
+    }
+
     #[tokio::test]
     async fn shared_model_discovery_prefers_owned_and_protects_shared_deletion() {
         use std::io::Write;
@@ -1145,13 +1189,7 @@ mod tests {
         let engine = WhisperEngine::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap();
         let model_path = dir.path().join("ggml-tiny.bin");
 
-        std::fs::write(&model_path, b"ggml\0\0\0\0").unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&model_path)
-            .unwrap()
-            .set_len(68 * 1024 * 1024)
-            .unwrap();
+        write_valid_tiny_file(&partial(&model_path));
 
         engine.discover_models().await.unwrap();
         let active_download = engine.reserve_active_download("tiny").await.unwrap();
@@ -1166,6 +1204,7 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(model_path.exists() && !partial(&model_path).exists());
         assert!(!engine.active_downloads.lock().await.contains_key("tiny"));
         assert!(matches!(
             engine
@@ -1190,7 +1229,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = WhisperEngine::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap();
         let model_path = dir.path().join("ggml-tiny.bin");
-        std::fs::write(&model_path, b"not-a-model").unwrap();
+        std::fs::write(partial(&model_path), b"not-a-model").unwrap();
 
         engine.discover_models().await.unwrap();
         let active_download = engine.reserve_active_download("tiny").await.unwrap();
@@ -1203,7 +1242,7 @@ mod tests {
             .to_string()
             .contains("Invalid model file: missing GGML/GGUF magic number"));
         assert!(!engine.active_downloads.lock().await.contains_key("tiny"));
-        assert!(!model_path.exists());
+        assert!(!model_path.exists() && !partial(&model_path).exists());
         assert!(matches!(
             engine
                 .available_models
@@ -1336,13 +1375,7 @@ mod tests {
         let engine = WhisperEngine::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap();
         let model_path = dir.path().join("ggml-tiny.bin");
 
-        std::fs::write(&model_path, b"ggml\0\0\0\0").unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&model_path)
-            .unwrap()
-            .set_len(68 * 1024 * 1024)
-            .unwrap();
+        write_valid_tiny_file(&partial(&model_path));
 
         engine.discover_models().await.unwrap();
         let active_download = engine.reserve_active_download("tiny").await.unwrap();
@@ -1572,7 +1605,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = WhisperEngine::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap();
         let model_path = dir.path().join("ggml-tiny.bin");
-        std::fs::write(&model_path, vec![0_u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(partial(&model_path), vec![0_u8; 2 * 1024 * 1024]).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
 
@@ -1593,7 +1626,7 @@ mod tests {
         server.await.unwrap();
 
         assert!(!engine.active_downloads.lock().await.contains_key("tiny"));
-        assert!(!model_path.exists());
+        assert!(!model_path.exists() && !partial(&model_path).exists());
         let models = engine.discover_models().await.unwrap();
         assert!(matches!(tiny_model(&models).status, ModelStatus::Missing));
     }
