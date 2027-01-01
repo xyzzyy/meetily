@@ -1,10 +1,8 @@
-use log::{debug as log_debug, error as log_error, info as log_info, warn as log_warn};
+use log::{error as log_error, info as log_info, warn as log_warn};
 use crate::audio::recording_saver::TranscriptSegment as RecordedSegment;
-use crate::utils::url_origin_for_log;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tauri::{AppHandle, Runtime};
-use tauri_plugin_store::StoreExt;
 
 use crate::{
     database::{
@@ -17,16 +15,6 @@ use crate::{
     state::AppState,
     summary::CustomOpenAIConfig,
 };
-
-// Hardcoded server URL
-const APP_SERVER_URL: &str = "http://localhost:5167";
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ApiResponse<T> {
-    pub success: bool,
-    pub data: Option<T>,
-    pub error: Option<String>,
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Meeting {
@@ -41,26 +29,6 @@ pub struct TranscriptSearchResult {
     #[serde(rename = "matchContext")]
     pub match_context: String,
     pub timestamp: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ProfileRequest {
-    pub email: String,
-    pub license_key: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveProfileRequest {
-    pub id: String,
-    pub email: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct UpdateProfileRequest {
-    pub email: String,
-    pub license_key: String,
-    pub company: String,
-    pub position: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -209,53 +177,6 @@ impl From<RecordedSegment> for TranscriptSegment {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Profile {
-    pub id: String,
-    pub name: Option<String>,
-    pub email: String,
-    pub license_key: String,
-    pub company: Option<String>,
-    pub position: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-    pub is_licensed: bool,
-}
-
-// Helper function to get auth token from store (optional)
-#[allow(dead_code)]
-async fn get_auth_token<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
-    let store = match app.store("store.json") {
-        Ok(store) => store,
-        Err(_) => return None,
-    };
-
-    match store.get("authToken") {
-        Some(token) if token.as_str().is_some() => {
-            log_info!("Auth token loaded from store");
-            token.as_str().map(str::to_owned)
-        }
-        Some(_) => {
-            log_warn!("Auth token in store is not a string");
-            None
-        }
-        None => {
-            log_warn!("No auth token found in store");
-            None
-        }
-    }
-}
-
-// Helper function to get server address - now hardcoded
-async fn get_server_address<R: Runtime>(_app: &AppHandle<R>) -> Result<String, String> {
-    log_info!(
-        "Using configured API origin={}",
-        url_origin_for_log(APP_SERVER_URL)
-    );
-    Ok(APP_SERVER_URL.to_string())
-}
-
-// Generic API call function with optional authentication
 fn reqwest_error_class(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() {
         "timeout"
@@ -269,107 +190,6 @@ fn reqwest_error_class(error: &reqwest::Error) -> &'static str {
         "request"
     }
 }
-async fn make_api_request<R: Runtime, T: for<'de> Deserialize<'de>>(
-    app: &AppHandle<R>,
-    endpoint: &str,
-    method: &str,
-    body: Option<&str>,
-    additional_headers: Option<HashMap<String, String>>,
-    auth_token: Option<String>,
-) -> Result<T, String> {
-    let client = reqwest::Client::new();
-    let server_url = get_server_address(app).await?;
-    let url = format!("{}{}", server_url, endpoint);
-    let origin = url_origin_for_log(&url);
-    log_info!(
-        "API request started; method={}, route={}, origin={}",
-        method,
-        endpoint.split('?').next().unwrap_or(endpoint),
-        origin
-    );
-
-    let mut request = match method.to_uppercase().as_str() {
-        "GET" => client.get(&url),
-        "POST" => client.post(&url),
-        "PUT" => client.put(&url),
-        "DELETE" => client.delete(&url),
-        _ => return Err(format!("Unsupported HTTP method: {}", method)),
-    };
-
-    if let Some(token) = auth_token {
-        request = request.header("Authorization", format!("Bearer {}", token));
-    } else {
-        log_warn!("API request has no authorization token");
-    }
-
-    request = request.header("Content-Type", "application/json");
-    if let Some(headers) = additional_headers {
-        for (key, value) in headers {
-            request = request.header(&key, &value);
-        }
-    }
-    if let Some(body_str) = body {
-        request = request.body(body_str.to_string());
-    }
-
-    let response = request.send().await.map_err(|error| {
-        log_error!(
-            "API request failed; method={}, route={}, origin={}, error_class={}",
-            method,
-            endpoint.split('?').next().unwrap_or(endpoint),
-            origin,
-            reqwest_error_class(&error)
-        );
-        format!("Request failed: {}", error)
-    })?;
-    let status = response.status();
-
-    if !status.is_success() {
-        let error_text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Unknown error".to_string());
-        log_error!(
-            "API response failed; method={}, route={}, origin={}, status={}, response_bytes={}",
-            method,
-            endpoint.split('?').next().unwrap_or(endpoint),
-            origin,
-            status,
-            error_text.len()
-        );
-        return Err(format!("HTTP {}: {}", status, error_text));
-    }
-
-    let response_text = response.text().await.map_err(|error| {
-        log_error!(
-            "API response read failed; method={}, route={}, origin={}, error_class={}",
-            method,
-            endpoint.split('?').next().unwrap_or(endpoint),
-            origin,
-            reqwest_error_class(&error)
-        );
-        format!("Failed to read response: {}", error)
-    })?;
-    log_info!(
-        "API response received; method={}, route={}, origin={}, status={}, response_bytes={}",
-        method,
-        endpoint.split('?').next().unwrap_or(endpoint),
-        origin,
-        status,
-        response_text.len()
-    );
-
-    serde_json::from_str(&response_text).map_err(|error| {
-        log_error!(
-            "API response parse failed; method={}, route={}, origin={}, status={}, error_class=json",
-            method,
-            endpoint.split('?').next().unwrap_or(endpoint),
-            origin,
-            status
-        );
-        format!("Failed to parse JSON: {}", error)
-    })
-}
 
 // API Commands for Tauri
 
@@ -377,34 +197,18 @@ async fn make_api_request<R: Runtime, T: for<'de> Deserialize<'de>>(
 pub async fn api_get_meetings<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
-    auth_token: Option<String>,
+    _auth_token: Option<String>,
 ) -> Result<Vec<Meeting>, String> {
-    log_info!(
-        "api_get_meetings called with auth_token(native) : {}",
-        auth_token.is_some()
-    );
-    let pool = state.db_manager.pool();
-    let meetings: Result<Vec<MeetingModel>, sqlx::Error> =
-        MeetingsRepository::get_meetings(pool).await;
-
-    match meetings {
-        Ok(meeting_models) => {
-            log_info!("Successfully got {} meetings", meeting_models.len());
-
-            let result: Vec<Meeting> = meeting_models
-                .into_iter()
-                .map(|m| Meeting {
-                    id: m.id,
-                    title: m.title,
-                })
-                .collect();
-            Ok(result)
-        }
-        Err(e) => {
+    let meeting_models = MeetingsRepository::get_meetings(state.db_manager.pool())
+        .await
+        .map_err(|e| {
             log_error!("Error getting meetings: {}", e);
-            Err(e.to_string())
-        }
-    }
+            e.to_string()
+        })?;
+    Ok(meeting_models
+        .into_iter()
+        .map(|m| Meeting { id: m.id, title: m.title })
+        .collect())
 }
 
 #[tauri::command]
@@ -412,98 +216,11 @@ pub async fn api_search_transcripts<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     query: String,
-    auth_token: Option<String>,
+    _auth_token: Option<String>,
 ) -> Result<Vec<TranscriptSearchResult>, String> {
-    log_info!(
-        "Transcript search requested; query_chars={}, auth_present={}",
-        query.chars().count(),
-        auth_token.is_some()
-    );
-
-    let pool = state.db_manager.pool();
-
-    match TranscriptsRepository::search_transcripts(pool, &query).await {
-        Ok(results) => {
-            log_info!(
-                "Search completed successfully with {} results.",
-                results.len()
-            );
-            Ok(results)
-        }
-        Err(e) => {
-            log_error!("Transcript search failed");
-            Err(format!("Failed to search transcripts: {}", e))
-        }
-    }
-}
-
-#[tauri::command]
-pub async fn api_get_profile<R: Runtime>(
-    app: AppHandle<R>,
-    email: String,
-    license_key: String,
-    auth_token: Option<String>,
-) -> Result<Profile, String> {
-    log_info!("Profile lookup requested; auth_present={}", auth_token.is_some());
-
-    let profile_request = ProfileRequest { email, license_key };
-    let body = serde_json::to_string(&profile_request).map_err(|e| e.to_string())?;
-
-    make_api_request::<R, Profile>(&app, "/get-profile", "POST", Some(&body), None, auth_token)
+    TranscriptsRepository::search_transcripts(state.db_manager.pool(), &query)
         .await
-}
-
-#[tauri::command]
-pub async fn api_save_profile<R: Runtime>(
-    app: AppHandle<R>,
-    id: String,
-    email: String,
-    auth_token: Option<String>,
-) -> Result<serde_json::Value, String> {
-    log_info!("Profile save requested; auth_present={}", auth_token.is_some());
-
-    let save_request = SaveProfileRequest { id, email };
-    let body = serde_json::to_string(&save_request).map_err(|e| e.to_string())?;
-
-    make_api_request::<R, serde_json::Value>(
-        &app,
-        "/save-profile",
-        "POST",
-        Some(&body),
-        None,
-        auth_token,
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn api_update_profile<R: Runtime>(
-    app: AppHandle<R>,
-    email: String,
-    license_key: String,
-    company: String,
-    position: String,
-    auth_token: Option<String>,
-) -> Result<serde_json::Value, String> {
-    log_info!("Profile update requested; auth_present={}", auth_token.is_some());
-
-    let update_request = UpdateProfileRequest {
-        email,
-        license_key,
-        company,
-        position,
-    };
-    let body = serde_json::to_string(&update_request).map_err(|e| e.to_string())?;
-
-    make_api_request::<R, serde_json::Value>(
-        &app,
-        "/update-profile",
-        "POST",
-        Some(&body),
-        None,
-        auth_token,
-    )
-    .await
+        .map_err(|e| format!("Failed to search transcripts: {}", e))
 }
 
 #[tauri::command]
@@ -512,48 +229,23 @@ pub async fn api_get_model_config<R: Runtime>(
     state: tauri::State<'_, AppState>,
     _auth_token: Option<String>,
 ) -> Result<Option<ModelConfig>, String> {
-    log_info!("api_get_model_config called (native)");
     let pool = state.db_manager.pool();
-
-    match SettingsRepository::get_model_config(pool).await {
-        Ok(Some(config)) => {
-            log_info!(
-                "Model config loaded; provider={}, model={}, whisper_model={}, endpoint_configured={}",
-                config.provider,
-                config.model,
-                config.whisper_model,
-                config.ollama_endpoint.is_some()
-            );
-            match SettingsRepository::get_api_key(pool, &config.provider).await {
-                Ok(api_key) => {
-                    log_info!("Successfully retrieved model config and API key.");
-                    Ok(Some(ModelConfig {
-                        provider: config.provider,
-                        model: config.model,
-                        whisper_model: config.whisper_model,
-                        api_key,
-                        ollama_endpoint: config.ollama_endpoint,
-                    }))
-                }
-                Err(e) => {
-                    log_error!(
-                        "Failed to get API key for provider {}: {}",
-                        &config.provider,
-                        e
-                    );
-                    Err(e.to_string())
-                }
-            }
-        }
-        Ok(None) => {
-            log_warn!("⚠️ No model config found in database - database may be empty or settings table not initialized");
-            Ok(None)
-        }
-        Err(e) => {
-            log_error!("❌ Failed to get model config from database: {}", e);
-            Err(e.to_string())
-        }
-    }
+    let Some(config) = SettingsRepository::get_model_config(pool)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let api_key = SettingsRepository::get_api_key(pool, &config.provider)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Some(ModelConfig {
+        provider: config.provider,
+        model: config.model,
+        whisper_model: config.whisper_model,
+        api_key,
+        ollama_endpoint: config.ollama_endpoint,
+    }))
 }
 
 #[tauri::command]
@@ -567,16 +259,8 @@ pub async fn api_save_model_config<R: Runtime>(
     ollama_endpoint: Option<String>,
     _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    log_info!(
-        "Model config save requested; provider={}, model={}, whisper_model={}, endpoint_configured={}",
-        provider,
-        model,
-        whisper_model,
-        ollama_endpoint.is_some()
-    );
     let pool = state.db_manager.pool();
-
-    if let Err(e) = SettingsRepository::save_model_config(
+    SettingsRepository::save_model_config(
         pool,
         &provider,
         &model,
@@ -584,33 +268,19 @@ pub async fn api_save_model_config<R: Runtime>(
         ollama_endpoint.as_deref(),
     )
     .await
-    {
-        log_error!("❌ Failed to save model config to database: {}", e);
-        return Err(e.to_string());
+    .map_err(|e| e.to_string())?;
+
+    if let Some(key) = api_key.filter(|k| !k.is_empty() && provider != "custom-openai") {
+        SettingsRepository::save_api_key(pool, &provider, &key)
+            .await
+            .map_err(|e| e.to_string())?;
     }
 
-    // Skip API key saving for custom-openai provider (it uses customOpenAIConfig JSON instead)
-    if let Some(key) = api_key {
-        if !key.is_empty() && provider != "custom-openai" {
-            log_info!("🔑 API key provided, saving...");
-            if let Err(e) = SettingsRepository::save_api_key(pool, &provider, &key).await {
-                log_error!("❌ Failed to save API key: {}", e);
-                return Err(e.to_string());
-            }
-        }
-    }
-
-    // Trigger graceful shutdown of built-in AI sidecar if it's running
-    // This ensures that if the user switched models/providers, the old one is cleaned up
-    // The shutdown happens in the background, so it won't block the UI
     if let Err(e) = crate::summary::summary_engine::client::shutdown_sidecar_gracefully().await {
         log_warn!("Failed to initiate graceful sidecar shutdown: {}", e);
     }
 
-    log_info!("✅ Successfully saved model configuration to database");
-    Ok(
-        serde_json::json!({ "status": "success", "message": "Model configuration saved successfully" }),
-    )
+    Ok(serde_json::json!({ "status": "success", "message": "Model configuration saved successfully" }))
 }
 
 #[tauri::command]
@@ -620,23 +290,10 @@ pub async fn api_get_api_key<R: Runtime>(
     provider: String,
     _auth_token: Option<String>,
 ) -> Result<String, String> {
-    log_info!(
-        "api_get_api_key called (native) for provider '{}'",
-        &provider
-    );
-    match SettingsRepository::get_api_key(&state.db_manager.pool(), &provider).await {
-        Ok(key) => {
-            log_info!(
-                "Successfully retrieved API key for provider '{}'.",
-                &provider
-            );
-            Ok(key.unwrap_or_default())
-        }
-        Err(e) => {
-            log_error!("Failed to get API key for provider '{}': {}", &provider, e);
-            Err(e.to_string())
-        }
-    }
+    SettingsRepository::get_api_key(state.db_manager.pool(), &provider)
+        .await
+        .map(|k| k.unwrap_or_default())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -645,44 +302,21 @@ pub async fn api_get_transcript_config<R: Runtime>(
     state: tauri::State<'_, AppState>,
     _auth_token: Option<String>,
 ) -> Result<Option<TranscriptConfig>, String> {
-    log_info!("api_get_transcript_config called (native)");
     let pool = state.db_manager.pool();
-
-    match SettingsRepository::get_transcript_config(pool).await {
-        Ok(Some(config)) => {
-            log_info!(
-                "Found transcript config: provider={}, model={}",
-                &config.provider,
-                &config.model
-            );
-            match SettingsRepository::get_transcript_api_key(pool, &config.provider).await {
-                Ok(api_key) => {
-                    log_info!("Successfully retrieved transcript config and API key.");
-                    Ok(Some(TranscriptConfig {
-                        provider: config.provider,
-                        model: config.model,
-                        api_key,
-                    }))
-                }
-                Err(e) => {
-                    log_error!(
-                        "Failed to get transcript API key for provider {}: {}",
-                        &config.provider,
-                        e
-                    );
-                    Err(e.to_string())
-                }
-            }
-        }
-        Ok(None) => {
-            log_info!("No transcript model has been selected.");
-            Ok(None)
-        }
-        Err(e) => {
-            log_error!("Failed to get transcript config: {}", e);
-            Err(e.to_string())
-        }
-    }
+    let Some(config) = SettingsRepository::get_transcript_config(pool)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let api_key = SettingsRepository::get_transcript_api_key(pool, &config.provider)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Some(TranscriptConfig {
+        provider: config.provider,
+        model: config.model,
+        api_key,
+    }))
 }
 
 #[tauri::command]
@@ -694,36 +328,21 @@ pub async fn api_save_transcript_config<R: Runtime>(
     api_key: Option<String>,
     _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    log_info!(
-        "Transcript config save requested; provider={}, model={}",
-        provider,
-        model
-    );
     if provider.trim().is_empty() || model.trim().is_empty() {
         return Err("Select a transcription provider and model before saving.".to_string());
     }
     let pool = state.db_manager.pool();
+    SettingsRepository::save_transcript_config(pool, &provider, &model)
+        .await
+        .map_err(|e| e.to_string())?;
 
-    if let Err(e) = SettingsRepository::save_transcript_config(pool, &provider, &model).await {
-        log_error!("Failed to save transcript config: {}", e);
-        return Err(e.to_string());
+    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+        SettingsRepository::save_transcript_api_key(pool, &provider, &key)
+            .await
+            .map_err(|e| e.to_string())?;
     }
 
-    if let Some(key) = api_key {
-        if !key.is_empty() {
-            log_info!("API key provided, saving for transcript provider...");
-            if let Err(e) = SettingsRepository::save_transcript_api_key(pool, &provider, &key).await
-            {
-                log_error!("Failed to save transcript API key: {}", e);
-                return Err(e.to_string());
-            }
-        }
-    }
-
-    log_info!("Successfully saved transcript configuration.");
-    Ok(
-        serde_json::json!({ "status": "success", "message": "Transcript configuration saved successfully" }),
-    )
+    Ok(serde_json::json!({ "status": "success", "message": "Transcript configuration saved successfully" }))
 }
 
 #[tauri::command]
@@ -733,27 +352,10 @@ pub async fn api_get_transcript_api_key<R: Runtime>(
     provider: String,
     _auth_token: Option<String>,
 ) -> Result<String, String> {
-    log_info!(
-        "api_get_transcript_api_key called (native) for provider '{}'",
-        &provider
-    );
-    match SettingsRepository::get_transcript_api_key(&state.db_manager.pool(), &provider).await {
-        Ok(key) => {
-            log_info!(
-                "Successfully retrieved transcript API key for provider '{}'.",
-                &provider
-            );
-            Ok(key.unwrap_or_default())
-        }
-        Err(e) => {
-            log_error!(
-                "Failed to get transcript API key for provider '{}': {}",
-                &provider,
-                e
-            );
-            Err(e.to_string())
-        }
-    }
+    SettingsRepository::get_transcript_api_key(state.db_manager.pool(), &provider)
+        .await
+        .map(|k| k.unwrap_or_default())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -763,24 +365,9 @@ pub async fn api_delete_api_key<R: Runtime>(
     provider: String,
     _auth_token: Option<String>,
 ) -> Result<(), String> {
-    log_info!(
-        "log_api_delete_api_key called (native) for provider '{}'",
-        &provider
-    );
-    match SettingsRepository::delete_api_key(&state.db_manager.pool(), &provider).await {
-        Ok(_) => {
-            log_info!("Successfully deleted API key for provider '{}'.", &provider);
-            Ok(())
-        }
-        Err(e) => {
-            log_error!(
-                "Failed to delete API key for provider '{}': {}",
-                &provider,
-                e
-            );
-            Err(e.to_string())
-        }
-    }
+    SettingsRepository::delete_api_key(state.db_manager.pool(), &provider)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn delete_meeting_and_cleanup(
@@ -816,31 +403,11 @@ pub async fn api_delete_meeting<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     meeting_id: String,
-    auth_token: Option<String>,
+    _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    log_info!(
-        "api_delete_meeting called for meeting_id(native): {}, auth_token: {}",
-        meeting_id,
-        auth_token.is_some()
-    );
-
-    let pool = state.db_manager.pool();
-
-    match delete_meeting_and_cleanup(pool, state.speaker_store.pool(), &meeting_id).await {
-        Ok(true) => {
-            log_info!("Successfully deleted meeting {}", meeting_id);
-            Ok(serde_json::json!({
-                "status": "success",
-                "message": "Meeting deleted successfully"
-            }))
-        }
-        Ok(false) => {
-            log_warn!("Meeting not found or already deleted: {}", meeting_id);
-            Err(format!(
-                "Meeting not found or could not be deleted: {}",
-                meeting_id
-            ))
-        }
+    match delete_meeting_and_cleanup(state.db_manager.pool(), state.speaker_store.pool(), &meeting_id).await {
+        Ok(true) => Ok(serde_json::json!({ "status": "success", "message": "Meeting deleted successfully" })),
+        Ok(false) => Err(format!("Meeting not found or could not be deleted: {}", meeting_id)),
         Err(e) => {
             log_error!("Error deleting meeting {}: {}", meeting_id, e);
             Err(format!("Failed to delete meeting: {}", e))
@@ -866,43 +433,25 @@ pub async fn api_get_meeting<R: Runtime>(
     Ok(meeting)
 }
 
-/// Get meeting metadata without transcripts (for pagination)
 #[tauri::command]
 pub async fn api_get_meeting_metadata<R: Runtime>(
     _app: AppHandle<R>,
     meeting_id: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<MeetingMetadata, String> {
-    log_info!(
-        "api_get_meeting_metadata called for meeting_id: {}",
-        meeting_id
-    );
-
-    let pool = state.db_manager.pool();
-
-    match MeetingsRepository::get_meeting_metadata(pool, &meeting_id).await {
-        Ok(Some(meeting)) => {
-            log_info!("Successfully retrieved meeting metadata {}", meeting_id);
-            Ok(MeetingMetadata {
-                id: meeting.id,
-                title: meeting.title,
-                created_at: meeting.created_at.0.to_rfc3339(),
-                updated_at: meeting.updated_at.0.to_rfc3339(),
-                folder_path: meeting.folder_path,
-            })
-        }
-        Ok(None) => {
-            log_warn!("Meeting not found: {}", meeting_id);
-            Err(format!("Meeting not found: {}", meeting_id))
-        }
-        Err(e) => {
-            log_error!("Error retrieving meeting metadata {}: {}", meeting_id, e);
-            Err(format!("Failed to retrieve meeting metadata: {}", e))
-        }
-    }
+    let meeting = MeetingsRepository::get_meeting_metadata(state.db_manager.pool(), &meeting_id)
+        .await
+        .map_err(|e| format!("Failed to retrieve meeting metadata: {}", e))?
+        .ok_or_else(|| format!("Meeting not found: {}", meeting_id))?;
+    Ok(MeetingMetadata {
+        id: meeting.id,
+        title: meeting.title,
+        created_at: meeting.created_at.0.to_rfc3339(),
+        updated_at: meeting.updated_at.0.to_rfc3339(),
+        folder_path: meeting.folder_path,
+    })
 }
 
-/// Get paginated transcripts for a meeting
 #[tauri::command]
 pub async fn api_get_meeting_transcripts<R: Runtime>(
     _app: AppHandle<R>,
@@ -928,28 +477,15 @@ pub async fn api_save_meeting_title<R: Runtime>(
     state: tauri::State<'_, AppState>,
     meeting_id: String,
     title: String,
-    auth_token: Option<String>,
+    _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    log_info!(
-        "api_save_meeting_title called for meeting_id: {}, auth_token: {}",
-        meeting_id,
-        auth_token.is_some()
-    );
-    let pool = state.db_manager.pool();
-    match MeetingsRepository::update_meeting_title(pool, &meeting_id, &title).await {
-        Ok(true) => {
-            log_info!("Successfully saved meeting title");
-            Ok(serde_json::json!({"message": "Meeting title saved successfully"}))
-        }
-        Ok(false) => {
-            log_error!("No meeting found with id {}", meeting_id);
-            Err(format!("No meeting found with id {}", meeting_id))
-        }
-        Err(e) => {
-            log_error!("Failed to update meeting {}", e);
-            Err(format!("Failed to update meeting: {}", e))
-        }
+    let updated = MeetingsRepository::update_meeting_title(state.db_manager.pool(), &meeting_id, &title)
+        .await
+        .map_err(|e| format!("Failed to update meeting: {}", e))?;
+    if !updated {
+        return Err(format!("No meeting found with id {}", meeting_id));
     }
+    Ok(serde_json::json!({"message": "Meeting title saved successfully"}))
 }
 
 #[tauri::command]
@@ -960,16 +496,14 @@ pub async fn api_save_transcript<R: Runtime>(
     meeting_title: String,
     transcripts: Vec<serde_json::Value>,
     folder_path: Option<String>,
-    auth_token: Option<String>,
+    _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
-        "Transcript save requested; transcript_count={}, folder_configured={}, auth_present={}",
+        "Transcript save requested; transcript_count={}, folder_configured={}",
         transcripts.len(),
-        folder_path.is_some(),
-        auth_token.is_some()
+        folder_path.is_some()
     );
 
-    // Convert serde_json::Value to TranscriptSegment
     let transcripts_to_save: Vec<TranscriptSegment> = transcripts
         .into_iter()
         .map(serde_json::from_value)
@@ -1113,7 +647,6 @@ async fn persist_committed_speaker_metadata(
     transaction.commit().await
 }
 
-/// Opens the meeting's recording folder in the system file explorer
 #[tauri::command]
 pub async fn open_meeting_folder<R: Runtime>(
     _app: AppHandle<R>,
@@ -1184,82 +717,6 @@ pub async fn open_meeting_folder<R: Runtime>(
     }
 }
 
-// Simple test command to check backend connectivity
-#[tauri::command]
-pub async fn test_backend_connection<R: Runtime>(
-    app: AppHandle<R>,
-    auth_token: Option<String>,
-) -> Result<String, String> {
-    log_debug!("Testing backend connection...");
-
-    let client = reqwest::Client::new();
-    let server_url = get_server_address(&app).await?;
-
-    log_debug!("Testing connection to origin={}", url_origin_for_log(&server_url));
-
-    let mut request = client.get(&format!("{}/docs", server_url));
-
-    if let Some(token) = auth_token {
-        request = request.header("Authorization", format!("Bearer {}", token));
-    }
-
-    match request.send().await {
-        Ok(response) => {
-            let status = response.status();
-            log_debug!("Backend responded with status: {}", status);
-            Ok(format!("Backend is reachable. Status: {}", status))
-        }
-        Err(e) => {
-            log_debug!(
-                "Backend connection failed; error_class={}",
-                reqwest_error_class(&e)
-            );
-            Err(format!("Failed to connect to backend: {}", e))
-        }
-    }
-}
-
-#[tauri::command]
-pub async fn debug_backend_connection<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
-    log_debug!("=== DEBUG: Testing backend connection ===");
-
-    // Test 1: Check server address from store
-    let server_url = match get_server_address(&app).await {
-        Ok(url) => {
-            log_debug!("Configured backend origin={}", url_origin_for_log(&url));
-            url
-        }
-        Err(e) => {
-            log_error!("Failed to resolve configured backend origin");
-            return Err(format!("Failed to get server URL: {}", e));
-        }
-    };
-
-    // Test 2: Make a simple HTTP request to the backend
-    let client = reqwest::Client::new();
-    let test_url = format!("{}/docs", server_url); // Try the docs endpoint which should be public
-
-    log_debug!("Testing connection to origin={}", url_origin_for_log(&test_url));
-
-    match client.get(&test_url).send().await {
-        Ok(response) => {
-            let status = response.status();
-            log_debug!("✓ Backend responded with status: {}", status);
-            Ok(format!(
-                "Backend connection successful! Status: {}, URL: {}",
-                status, server_url
-            ))
-        }
-        Err(e) => {
-            log_error!(
-                "Backend connection failed; error_class={}",
-                reqwest_error_class(&e)
-            );
-            Err(format!("Backend connection failed: {}", e))
-        }
-    }
-}
-
 fn parse_external_url(raw: &str) -> Result<url::Url, String> {
     let url = url::Url::parse(raw).map_err(|_| "Invalid external URL".to_string())?;
     if url.scheme() != "https" || url.host_str().is_none() {
@@ -1284,10 +741,6 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     .map_err(|error| format!("Failed to open URL: {error}"))?
 }
 
-// ===== CUSTOM OPENAI API COMMANDS =====
-
-/// Saves the custom OpenAI configuration
-/// This configuration is stored as JSON and includes endpoint, apiKey, model, and optional parameters
 #[tauri::command]
 pub async fn api_save_custom_openai_config<R: Runtime>(
     _app: AppHandle<R>,
@@ -1309,27 +762,17 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
     if model.trim().is_empty() {
         return Err("Model name is required".to_string());
     }
-
-    // Validate endpoint URL format
     if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
         return Err("Endpoint must start with http:// or https://".to_string());
     }
-
-    // Validate optional numeric parameters
-    if let Some(temp) = temperature {
-        if !(0.0..=2.0).contains(&temp) {
-            return Err("Temperature must be between 0.0 and 2.0".to_string());
-        }
+    if temperature.is_some_and(|t| !(0.0..=2.0).contains(&t)) {
+        return Err("Temperature must be between 0.0 and 2.0".to_string());
     }
-    if let Some(top) = top_p {
-        if !(0.0..=1.0).contains(&top) {
-            return Err("Top P must be between 0.0 and 1.0".to_string());
-        }
+    if top_p.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
+        return Err("Top P must be between 0.0 and 1.0".to_string());
     }
-    if let Some(tokens) = max_tokens {
-        if tokens < 1 {
-            return Err("Max tokens must be at least 1".to_string());
-        }
+    if max_tokens.is_some_and(|m| m < 1) {
+        return Err("Max tokens must be at least 1".to_string());
     }
 
     let config = CustomOpenAIConfig {
@@ -1340,7 +783,6 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
         temperature,
         top_p,
     };
-
     let pool = state.db_manager.pool();
 
     match SettingsRepository::save_custom_openai_config(pool, &config).await {
@@ -1358,7 +800,6 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
     }
 }
 
-/// Gets the custom OpenAI configuration
 #[tauri::command]
 pub async fn api_get_custom_openai_config<R: Runtime>(
     _app: AppHandle<R>,
@@ -1384,8 +825,6 @@ pub async fn api_get_custom_openai_config<R: Runtime>(
     }
 }
 
-/// Tests the connection to a custom OpenAI-compatible endpoint
-/// Makes a minimal request to verify the endpoint is reachable and responds correctly
 #[tauri::command]
 pub async fn api_test_custom_openai_connection<R: Runtime>(
     _app: AppHandle<R>,
@@ -1402,7 +841,6 @@ async fn test_custom_openai_connection(
     model: String,
 ) -> Result<serde_json::Value, String> {
     log_info!("Custom OpenAI connection test requested; model={}", model);
-
     if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
         return Err("Endpoint must start with http:// or https://".to_string());
     }
@@ -1424,9 +862,9 @@ async fn test_custom_openai_connection(
         })?;
     let mut request = client
         .post(&url)
+        .timeout(std::time::Duration::from_secs(30))
         .header("Content-Type", "application/json")
         .json(&test_request);
-
     if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
         request = request.header("Authorization", format!("Bearer {}", key));
     }
@@ -1631,6 +1069,7 @@ mod meeting_deletion_tests {
             .unwrap());
     }
 }
+
 
 #[cfg(test)]
 mod external_url_tests {
