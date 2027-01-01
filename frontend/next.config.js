@@ -10,8 +10,6 @@ const nextConfig = {
   images: {
     unoptimized: true,
   },
-  // Add basePath configuration
-  basePath: '',
   assetPrefix: '/',
   compiler: {
     removeConsole: process.env.NODE_ENV === 'production' ? { exclude: ['error', 'warn'] } : false,
@@ -20,7 +18,6 @@ const nextConfig = {
     optimizePackageImports: ['lucide-react', 'date-fns', 'framer-motion'],
   },
 
-  // Add webpack configuration for Tauri
   webpack: (config, { isServer }) => {
     if (!isServer) {
       config.resolve.fallback = {

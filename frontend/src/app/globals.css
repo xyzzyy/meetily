@@ -32,22 +32,6 @@
   animation: vibrate 0.3s linear;
 }
 
-@keyframes fade-in {
-  0% {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-
-  100% {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.animate-fade-in {
-  animation: fade-in 0.4s ease-out;
-}
-
 @keyframes fade-in-up {
   from {
     opacity: 0;
@@ -66,14 +50,6 @@
 
 .delay-75 {
   animation-delay: 75ms;
-}
-
-.delay-100 {
-  animation-delay: 100ms;
-}
-
-.delay-150 {
-  animation-delay: 150ms;
 }
 
 @layer base {
@@ -99,11 +75,6 @@
     --input: 0 0% 89.8%;
     --ring: 0 0% 3.9%;
     --radius: 0.5rem;
-    --chart-1: 12 76% 61%;
-    --chart-2: 173 58% 39%;
-    --chart-3: 197 37% 24%;
-    --chart-4: 43 74% 66%;
-    --chart-5: 27 87% 67%;
   }
 
   /* BlockNote's shadcn theme ships its own near-black dark palette; keep editors on the app palette */
@@ -129,11 +100,6 @@
     --border: 240 4.2% 13.9%;
     --input: 240 4% 24.5%;
     --ring: 240 3.6% 56.1%;
-    --chart-1: 220 70% 50%;
-    --chart-2: 160 60% 45%;
-    --chart-3: 30 80% 55%;
-    --chart-4: 280 65% 60%;
-    --chart-5: 340 75% 55%;
   }
 }
 
@@ -142,22 +108,10 @@
     @apply border-border;
   }
 
-  /* html, */
   body {
     @apply bg-background text-foreground;
     overflow: hidden;
     height: 100%;
-  }
-
-  /* Make the window draggable */
-  .titlebar {
-    -webkit-app-region: drag;
-    app-region: drag;
-  }
-
-  .no-drag {
-    -webkit-app-region: no-drag;
-    app-region: no-drag;
   }
 
   /* Custom scrollbar styles */
