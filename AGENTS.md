@@ -16,7 +16,7 @@ See [architecture and audio pipeline](docs/architecture.md), including [frontend
 
 Use pnpm 9.15.9. Run these commands from `frontend/`:
 
-Before running desktop dev/build commands, complete the [first-run sidecar setup](docs/BUILDING.md#first-run-sidecar-setup). Installing frontend dependencies alone does not stage `llama-helper`.
+`pnpm run tauri:dev` and `pnpm run tauri:build` build the [native helpers](docs/BUILDING.md#native-helpers), including `llama-helper`, before Tauri starts.
 
 | Command | Purpose |
 | --- | --- |
@@ -26,7 +26,7 @@ Before running desktop dev/build commands, complete the [first-run sidecar setup
 
 Use the Tauri app for development and validation; a standalone Next.js server does not exercise native commands, audio, or permissions.
 
-See [build and platform setup](docs/BUILDING.md), [development commands and debugging](docs/BUILDING.md#development-commands-and-debugging), and [GPU acceleration](docs/GPU_ACCELERATION.md) for prerequisites and platform-specific options. After sidecar preparation, prefer the package scripts over clean-run wrappers, which can remove dependencies and generated output.
+See [build and platform setup](docs/BUILDING.md), [development commands and debugging](docs/BUILDING.md#development-commands-and-debugging), and [GPU acceleration](docs/GPU_ACCELERATION.md) for prerequisites and platform-specific options. Prefer the package scripts over clean-run wrappers, which can remove dependencies and generated output.
 
 ## Working in This Repository
 
@@ -72,7 +72,7 @@ See [build and platform setup](docs/BUILDING.md), [development commands and debu
 
 ## Issues, PRs, and Authorization
 
-- This repository is the Meetily Branch fork (`xyzzyy/meetily`). Issues and PRs belong in this repository, and PRs target `main`. Where [CONTRIBUTING.md](CONTRIBUTING.md) names the upstream repository or the `devtest` branch, use this repository and `main` instead. Never write to the upstream repository.
+- This repository is the Meetily Branch fork (`xyzzyy/meetily`). Issues and PRs belong in this repository, and PRs target `staging`. A maintainer merges `staging` into `main` with a PR; that PR runs the macOS app build, which must pass before it can merge. Where [CONTRIBUTING.md](CONTRIBUTING.md) names the upstream repository, use this repository instead. Never write to the upstream repository.
 - When preparing an issue or PR, read and follow [CONTRIBUTING.md](CONTRIBUTING.md) for duplicate searches, coordination with existing work, review expectations, and submission requirements. Local-only edits and investigations do not require a GitHub duplicate search.
 - Do not commit, push, create issues or PRs, or post comments without explicit user authorization for that action. Permission to edit locally is not permission to publish.
 - Before requesting publication authorization, provide related issue/PR links, a concise change explanation, verification results, and known limitations.
@@ -85,3 +85,9 @@ Describe the problem, why it matters, and the result you want. Keep solution cho
 Keep the issue brief. Include only evidence and links that help explain or investigate this problem. Give each useful source a short note about its relevance. Omit search diaries, unrelated results, and repeated details. Distinguish observed behavior, source findings, and untested ideas. Agents must check the current code and merged work before calling a bug unresolved. Check a checklist item only when it is true. Put later progress updates and resolution details in comments. Keep the original problem or request in the issue body.
 
 Before rewriting an issue, read its original intent and current state. Preserve the requester's explicit constraints. Do not expand the task.
+
+## Writing PR Descriptions
+
+Use `.github/pull_request_template.md`. Start the description with why the
+change is worth making. Then explain what the PR changes. Keep it brief. Do not include commit lists, rebase logs or search notes. Update the
+description when the diff changes.

@@ -67,7 +67,7 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 9.15.9
+          package_json_file: frontend/package.json
           run_install: false
 
       - name: Setup Node
@@ -361,37 +361,12 @@ jobs:
 
       - name: Build llama-helper sidecar
         shell: bash
-        run: |
-          echo "Building llama-helper sidecar..."
+        env:
+          TAURI_ENV_TARGET_TRIPLE: ${{ matrix.target }}
+          # Metal on macOS, Vulkan on Windows, CPU on Linux.
+          TAURI_GPU_FEATURE: ${{ contains(matrix.platform, 'macos') && 'metal' || contains(matrix.platform, 'windows') && 'vulkan' || 'none' }}
+        run: node frontend/scripts/build-llama-sidecar.js --release
 
-          # Determine llama-helper features based on platform
-          LLAMA_FEATURES=""
-          if [[ "${{ matrix.platform }}" == *"macos"* ]]; then
-            LLAMA_FEATURES="--features metal"
-            echo "Using Metal GPU acceleration for macOS"
-          elif [[ "${{ matrix.platform }}" == *"windows"* ]]; then
-            LLAMA_FEATURES="--features vulkan"
-            echo "Using Vulkan GPU acceleration for Windows"
-          else
-            echo "Using CPU-only mode for Linux"
-          fi
-
-          # Build llama-helper from workspace root
-          # llama.cpp's bundled cpp-httplib does not compile against OpenSSL 4 (const X509_NAME); the helper never uses HTTPS, so build it without OpenSSL.
-          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo build --release -p llama-helper $LLAMA_FEATURES
-
-          # Determine binary extension
-          EXT=""
-          if [[ "${{ matrix.platform }}" == *"windows"* ]]; then
-            EXT=".exe"
-          fi
-
-          # Copy binary to binaries directory
-          mkdir -p frontend/src-tauri/binaries
-          cp target/release/llama-helper${EXT} frontend/src-tauri/binaries/llama-helper-${{ matrix.target }}${EXT}
-
-          echo "Copied llama-helper to frontend/src-tauri/binaries/llama-helper-${{ matrix.target }}${EXT}"
-          ls -la frontend/src-tauri/binaries/
       - name: Build FUN-ASR helper sidecar
         shell: bash
         run: |

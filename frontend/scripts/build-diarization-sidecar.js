@@ -21,7 +21,10 @@ const output = path.join(
   'binaries',
   'meetily-diarization-aarch64-apple-darwin'
 );
-// Ask xcrun last: it finds the SDK in a full Xcode install too.
+// Swift compiles with the clang of the selected developer directory (Xcode or
+// Command Line Tools). The libc++ headers must come from the SDK that xcrun
+// gives for that same directory. Headers from the other install do not match
+// that clang and stop the FluidAudio C++ build.
 function xcrunSdkPath() {
   try {
     return execFileSync('xcrun', ['--sdk', 'macosx', '--show-sdk-path'], { encoding: 'utf8' }).trim();
@@ -31,10 +34,10 @@ function xcrunSdkPath() {
 }
 const sdkCandidates = [
   process.env.SDKROOT,
+  xcrunSdkPath(),
   '/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk',
 ];
-const sdk = sdkCandidates.filter(Boolean).find(candidate => fs.existsSync(candidate))
-  ?? [xcrunSdkPath()].filter(Boolean).find(candidate => fs.existsSync(candidate));
+const sdk = sdkCandidates.filter(Boolean).find(candidate => fs.existsSync(candidate));
 
 if (!sdk) {
   console.error('A macOS SDK (from Xcode or Apple Command Line Tools) is required to build speaker recognition.');
@@ -44,6 +47,7 @@ if (!sdk) {
 const cxxIncludes = path.join(sdk, 'usr', 'include', 'c++', 'v1');
 const environment = {
   ...process.env,
+  SDKROOT: sdk,
   CLANG_MODULE_CACHE_PATH: '/tmp/meetily-clang-cache',
   SWIFT_MODULECACHE_PATH: '/tmp/meetily-swift-cache',
   CPLUS_INCLUDE_PATH: cxxIncludes,
