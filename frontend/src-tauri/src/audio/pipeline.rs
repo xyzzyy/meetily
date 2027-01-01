@@ -486,12 +486,10 @@ pub(super) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::Mute
 pub struct AudioCapture {
     device: Arc<AudioDevice>,
     state: Arc<RecordingState>,
-    sample_rate: u32, // Original device sample rate
     channels: u16,
     chunk_counter: Arc<std::sync::atomic::AtomicU64>,
     device_type: DeviceType,
     recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
-    needs_resampling: bool, // Flag if resampling is required
     resampler: Arc<std::sync::Mutex<Option<CaptureResampler>>>,
     // One lock orders callbacks, Core Audio batching, and the terminal drain.
     processing: Arc<std::sync::Mutex<CaptureProcessing>>,
@@ -506,7 +504,59 @@ pub struct AudioCapture {
 
 struct CaptureProcessing {
     finished: bool,
+    /// Rate of the samples the device delivers.
+    input_rate: u32,
     pending_samples: Vec<f32>,
+}
+
+/// Build the resampler that brings a capture to the pipeline rate.
+///
+/// One resampler is kept for the whole capture. A new one per callback loses the
+/// filter state between chunks and changes their length and level.
+fn capture_resampler(input_rate: u32) -> Option<CaptureResampler> {
+    const RESAMPLER_CHUNK_SIZE: usize = 512;
+    if input_rate == 48000 {
+        return None;
+    }
+    let ratio = 48000.0 / input_rate as f64;
+
+    // Adaptive parameters based on sample rate ratio (same logic as resample_audio)
+    let (sinc_len, interpolation_type, oversampling) = if ratio >= 2.0 {
+        (512, SincInterpolationType::Cubic, 512)
+    } else if ratio >= 1.5 {
+        (384, SincInterpolationType::Cubic, 384)
+    } else if ratio > 1.0 {
+        (256, SincInterpolationType::Linear, 256)
+    } else if ratio <= 0.5 {
+        (512, SincInterpolationType::Cubic, 512)
+    } else {
+        (384, SincInterpolationType::Linear, 384)
+    };
+
+    let params = SincInterpolationParameters {
+        sinc_len,
+        f_cutoff: 0.95,
+        interpolation: interpolation_type,
+        oversampling_factor: oversampling,
+        window: WindowFunction::BlackmanHarris2,
+    };
+
+    match SincFixedIn::<f32>::new(
+        ratio,
+        2.0, // Maximum relative deviation
+        params,
+        RESAMPLER_CHUNK_SIZE,
+        1, // Mono
+    ) {
+        Ok(resampler) => Some(CaptureResampler::new(resampler, input_rate, 48000)),
+        Err(e) => {
+            warn!(
+                "⚠️ Failed to create persistent resampler: {}, will use fallback",
+                e
+            );
+            None
+        }
+    }
 }
 
 impl AudioCapture {
@@ -624,78 +674,27 @@ impl AudioCapture {
 
         // CRITICAL FIX: Initialize persistent resampler to preserve energy across chunks
         // Creating a new resampler per chunk causes energy amplification and incorrect output sizes
-        // Use fixed chunk size of 512 samples with buffering for variable-size input
-        const RESAMPLER_CHUNK_SIZE: usize = 512;
-
-        let resampler = if needs_resampling {
-            let ratio = TARGET_SAMPLE_RATE as f64 / sample_rate as f64;
-
-            // Adaptive parameters based on sample rate ratio (same logic as resample_audio)
-            let (sinc_len, interpolation_type, oversampling) = if ratio >= 2.0 {
-                (512, SincInterpolationType::Cubic, 512)
-            } else if ratio >= 1.5 {
-                (384, SincInterpolationType::Cubic, 384)
-            } else if ratio > 1.0 {
-                (256, SincInterpolationType::Linear, 256)
-            } else if ratio <= 0.5 {
-                (512, SincInterpolationType::Cubic, 512)
-            } else {
-                (384, SincInterpolationType::Linear, 384)
-            };
-
-            let params = SincInterpolationParameters {
-                sinc_len,
-                f_cutoff: 0.95,
-                interpolation: interpolation_type,
-                oversampling_factor: oversampling,
-                window: WindowFunction::BlackmanHarris2,
-            };
-
-            match SincFixedIn::<f32>::new(
-                ratio,
-                2.0, // Maximum relative deviation
-                params,
-                RESAMPLER_CHUNK_SIZE,
-                1, // Mono
-            ) {
-                Ok(resampler) => {
-                    info!(
-                        "✅ Persistent resampler initialized for '{}' ({}Hz → {}Hz, chunk_size={})",
-                        device.name, sample_rate, TARGET_SAMPLE_RATE, RESAMPLER_CHUNK_SIZE
-                    );
-                    info!("   Buffering enabled for variable-size chunks (e.g., 320, 512, 1024, etc.)");
-                    Some(CaptureResampler::new(
-                        resampler,
-                        sample_rate,
-                        TARGET_SAMPLE_RATE,
-                    ))
-                }
-                Err(e) => {
-                    warn!(
-                        "⚠️ Failed to create persistent resampler: {}, will use fallback",
-                        e
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let resampler = capture_resampler(sample_rate);
+        if resampler.is_some() {
+            info!(
+                "✅ Persistent resampler initialized for '{}' ({}Hz → {}Hz)",
+                device.name, sample_rate, TARGET_SAMPLE_RATE
+            );
+        }
 
         Self {
             #[cfg(target_os = "linux")]
             fallback_clock: Arc::new(std::sync::Mutex::new((None, 0))),
             device,
             state,
-            sample_rate,
             channels,
             chunk_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             device_type,
             recording_sender,
-            needs_resampling,
             resampler: Arc::new(std::sync::Mutex::new(resampler)),
             processing: Arc::new(std::sync::Mutex::new(CaptureProcessing {
                 finished: false,
+                input_rate: sample_rate,
                 pending_samples: Vec::with_capacity(1024),
             })),
             noise_suppressor: Arc::new(std::sync::Mutex::new(noise_suppressor)),
@@ -721,20 +720,35 @@ impl AudioCapture {
         if processing.finished || !self.state.is_active() {
             return;
         }
-        self.process_input(data, timestamp);
+        self.process_input(data, processing.input_rate, timestamp);
     }
 
     /// The native callback admits these samples before it puts them in its queue.
+    /// `input_rate` is the rate the device reports now. It can change while recording.
     #[cfg(target_os = "macos")]
-    pub(super) fn process_captured_samples(&self, samples: &[f32]) {
+    pub(super) fn process_captured_samples(&self, samples: &[f32], input_rate: u32) {
         let mut processing = lock_unpoisoned(&self.processing);
         if processing.finished {
             return;
         }
+        if input_rate != 0 && input_rate != processing.input_rate {
+            info!(
+                "Audio device '{}' changed from {} Hz to {} Hz",
+                self.device.name, processing.input_rate, input_rate
+            );
+            // Finish the audio captured at the old rate first.
+            let pending = std::mem::take(&mut processing.pending_samples);
+            self.process_input(&pending, processing.input_rate, None);
+            if let Err(e) = self.drain_resampler() {
+                warn!("Failed to drain the resampler at a rate change: {}", e);
+            }
+            *lock_unpoisoned(&self.resampler) = capture_resampler(input_rate);
+            processing.input_rate = input_rate;
+        }
         for chunk in samples.chunks(1024) {
             processing.pending_samples.extend_from_slice(chunk);
             if processing.pending_samples.len() >= 1024 {
-                self.process_input(&processing.pending_samples, None);
+                self.process_input(&processing.pending_samples, processing.input_rate, None);
                 processing.pending_samples.clear();
             }
         }
@@ -748,15 +762,9 @@ impl AudioCapture {
         }
         processing.finished = true;
         let samples = std::mem::take(&mut processing.pending_samples);
-        self.process_input(&samples, None);
+        self.process_input(&samples, processing.input_rate, None);
         // A resampler failure must not skip the noise suppression tail.
-        let mut result = Ok(());
-        if let Some(resampler) = lock_unpoisoned(&self.resampler).as_mut() {
-            match resampler.finish() {
-                Ok(tail) => self.process_output(tail, None),
-                Err(e) => result = Err(e),
-            }
-        }
+        let result = self.drain_resampler();
         let noise_tail = lock_unpoisoned(&self.noise_suppressor)
             .as_mut()
             .map(|suppressor| suppressor.flush())
@@ -765,7 +773,16 @@ impl AudioCapture {
         result
     }
 
-    fn process_input(&self, data: &[f32], timestamp: Option<f64>) {
+    fn drain_resampler(&self) -> Result<()> {
+        let tail = match lock_unpoisoned(&self.resampler).as_mut() {
+            Some(resampler) => resampler.finish()?,
+            None => return Ok(()),
+        };
+        self.process_output(tail, None);
+        Ok(())
+    }
+
+    fn process_input(&self, data: &[f32], input_rate: u32, timestamp: Option<f64>) {
         if data.is_empty() {
             return;
         }
@@ -776,19 +793,22 @@ impl AudioCapture {
             data.to_vec()
         };
 
-        if self.needs_resampling {
-            let mut resampler = lock_unpoisoned(&self.resampler);
-            mono_data = if let Some(resampler) = resampler.as_mut() {
-                match resampler.process(&mono_data) {
-                    Ok(output) => output,
-                    Err(e) => {
-                        warn!("Capture resampling failed: {}", e);
-                        self.state.report_error(AudioError::ProcessingFailed);
-                        return;
-                    }
+        if input_rate != 48000 {
+            let resampled = match lock_unpoisoned(&self.resampler).as_mut() {
+                Some(resampler) => resampler.process(&mono_data),
+                None => Ok(super::audio_processing::resample_audio(
+                    &mono_data,
+                    input_rate,
+                    48000,
+                )),
+            };
+            mono_data = match resampled {
+                Ok(output) => output,
+                Err(e) => {
+                    warn!("Capture resampling failed: {}", e);
+                    self.state.report_error(AudioError::ProcessingFailed);
+                    return;
                 }
-            } else {
-                super::audio_processing::resample_audio(&mono_data, self.sample_rate, 48000)
             };
         }
         self.process_output(mono_data, timestamp);
@@ -925,11 +945,7 @@ impl AudioCapture {
         // Use 48kHz if we resampled, otherwise use original rate
         let audio_chunk = AudioChunk {
             data: mono_data, // Raw audio (resampled if needed), no gain yet
-            sample_rate: if self.needs_resampling {
-                48000
-            } else {
-                self.sample_rate
-            },
+            sample_rate: 48000,
             timestamp,
             end_timestamp: None,
             chunk_id,
@@ -1751,7 +1767,7 @@ mod policy_tests {
     #[test]
     fn core_audio_batch_keeps_samples_accepted_before_pause_and_stop() {
         let (capture, state, mut receiver) = capture_for_test(48000, DeviceType::System);
-        capture.process_captured_samples(&[0.25; 127]);
+        capture.process_captured_samples(&[0.25; 127], 48000);
         state.pause_recording().unwrap();
         capture.process_audio_data(&[0.75; 128]);
         state.stop_recording();
@@ -1762,6 +1778,21 @@ mod policy_tests {
             receiver.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn device_rate_change_keeps_the_duration_of_both_parts() {
+        let (capture, state, mut receiver) = capture_for_test(48000, DeviceType::System);
+        capture.process_captured_samples(&[0.25; 4801], 48000);
+        capture.process_captured_samples(&[0.25; 1600], 16000);
+        capture.process_captured_samples(&[0.25; 127], 48000);
+        state.stop_recording();
+        capture.finish().unwrap();
+        let output: Vec<f32> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .flat_map(|chunk| chunk.data)
+            .collect();
+        assert_eq!(output.len(), 4801 + 4800 + 127);
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -2150,12 +2181,12 @@ mod policy_tests {
     #[test]
     fn queued_native_samples_are_delivered_before_the_capture_finishes() {
         let (capture, state, mut receiver) = capture_for_test(48000, DeviceType::System);
-        capture.process_captured_samples(&[0.25]);
+        capture.process_captured_samples(&[0.25], 48000);
         state.stop_recording();
         // These samples were admitted by the producer before stop and can arrive afterwards.
-        capture.process_captured_samples(&[0.5; 131072]);
+        capture.process_captured_samples(&[0.5; 131072], 48000);
         capture.finish().unwrap();
-        capture.process_captured_samples(&[0.75; 1024]);
+        capture.process_captured_samples(&[0.75; 1024], 48000);
         let output: Vec<f32> = std::iter::from_fn(|| receiver.try_recv().ok())
             .flat_map(|chunk| chunk.data)
             .collect();
