@@ -12,7 +12,7 @@ use crate::summary::language_detection::{
 };
 use crate::summary::processor::{clean_llm_markdown_detailed, contains_reasoning_marker};
 use crate::summary::service::SummaryService;
-use log::{error as log_error, info as log_info, warn as log_warn};
+use log::{error as log_error, info as log_info};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -88,9 +88,6 @@ enum MeetingFolderResolution {
     NoFolder,
 }
 
-/// Saves a meeting summary (Native SQLx implementation)
-///
-/// Expected format: { "markdown": "...", "summary_json": [...BlockNote blocks...] }
 #[tauri::command]
 pub async fn api_save_meeting_summary<R: Runtime>(
     _app: AppHandle<R>,
@@ -99,58 +96,46 @@ pub async fn api_save_meeting_summary<R: Runtime>(
     summary: serde_json::Value,
     _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    log_info!(
-        "api_save_meeting_summary (native) called for meeting_id: {}",
-        meeting_id
-    );
     if !summary_is_renderable(&summary) {
         return Err("Summary contains no visible content or model reasoning markers and was not saved.".into());
     }
-    let pool = state.db_manager.pool();
-
-
-    match SummaryProcessesRepository::update_meeting_summary(pool, &meeting_id, &summary).await {
-        Ok(true) => {
-            log_info!("Summary saved successfully for meeting_id: {}", meeting_id);
-            Ok(serde_json::json!({
-                "message": "Meeting summary saved successfully"
-            }))
-        }
-        Ok(false) => {
-            log_warn!(
-                "Meeting not found or invalid JSON for meeting_id: {}",
-                meeting_id
-            );
-            Err("Meeting not found or can't convert the json".into())
-        }
-        Err(e) => {
+    let updated = SummaryProcessesRepository::update_meeting_summary(state.db_manager.pool(), &meeting_id, &summary)
+        .await
+        .map_err(|e| {
             log_error!("Failed to save meeting summary for {}: {}", meeting_id, e);
-            Err(e.to_string())
+            e.to_string()
+        })?;
+    if !updated {
+        return Err("Meeting not found or can't convert the json".into());
+    }
+    Ok(serde_json::json!({ "message": "Meeting summary saved successfully" }))
+}
+
+async fn with_meeting_folder<F>(
+    pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+    f: F,
+) -> Result<MeetingSummaryLanguagePreference, String>
+where
+    F: FnOnce(&PathBuf) -> anyhow::Result<Option<String>>,
+{
+    match resolve_meeting_folder(pool, meeting_id).await? {
+        MeetingFolderResolution::Folder(folder) => {
+            f(&folder).map(MeetingSummaryLanguagePreference::metadata).map_err(|e| e.to_string())
         }
+        MeetingFolderResolution::NoFolder => Ok(MeetingSummaryLanguagePreference::local_fallback()),
     }
 }
 
-/// Gets the per-meeting summary language override from metadata.json.
 #[tauri::command]
 pub async fn api_get_meeting_summary_language<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     meeting_id: String,
 ) -> Result<MeetingSummaryLanguagePreference, String> {
-    log_info!(
-        "api_get_meeting_summary_language called for meeting_id: {}",
-        meeting_id
-    );
-
-    match resolve_meeting_folder(state.db_manager.pool(), &meeting_id).await? {
-        MeetingFolderResolution::Folder(folder) => read_summary_language_from_metadata(&folder)
-            .map(MeetingSummaryLanguagePreference::metadata)
-            .map_err(|e| e.to_string()),
-        MeetingFolderResolution::NoFolder => Ok(MeetingSummaryLanguagePreference::local_fallback()),
-    }
+    with_meeting_folder(state.db_manager.pool(), &meeting_id, |f| read_summary_language_from_metadata(f)).await
 }
 
-/// Saves or clears the per-meeting summary language override in metadata.json.
 #[tauri::command]
 pub async fn api_save_meeting_summary_language<R: Runtime>(
     _app: AppHandle<R>,
@@ -158,45 +143,22 @@ pub async fn api_save_meeting_summary_language<R: Runtime>(
     meeting_id: String,
     summary_language: Option<String>,
 ) -> Result<MeetingSummaryLanguagePreference, String> {
-    log_info!(
-        "api_save_meeting_summary_language called for meeting_id: {}, language: {:?}",
-        meeting_id,
-        summary_language
-    );
-
-    match resolve_meeting_folder(state.db_manager.pool(), &meeting_id).await? {
-        MeetingFolderResolution::Folder(folder) => {
-            write_summary_language_to_metadata(&folder, summary_language.as_deref())
-                .map_err(|e| e.to_string())?;
-            read_summary_language_from_metadata(&folder)
-                .map(MeetingSummaryLanguagePreference::metadata)
-                .map_err(|e| e.to_string())
-        }
-        MeetingFolderResolution::NoFolder => Ok(MeetingSummaryLanguagePreference::local_fallback()),
-    }
+    with_meeting_folder(state.db_manager.pool(), &meeting_id, |f| {
+        write_summary_language_to_metadata(f, summary_language.as_deref())?;
+        read_summary_language_from_metadata(f)
+    })
+    .await
 }
 
-/// Gets the cached Auto-detected summary language from metadata.json.
 #[tauri::command]
 pub async fn api_get_meeting_detected_summary_language<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     meeting_id: String,
 ) -> Result<MeetingSummaryLanguagePreference, String> {
-    log_info!(
-        "api_get_meeting_detected_summary_language called for meeting_id: {}",
-        meeting_id
-    );
-
-    match resolve_meeting_folder(state.db_manager.pool(), &meeting_id).await? {
-        MeetingFolderResolution::Folder(folder) => read_detected_summary_language_from_metadata(&folder)
-            .map(MeetingSummaryLanguagePreference::metadata)
-            .map_err(|e| e.to_string()),
-        MeetingFolderResolution::NoFolder => Ok(MeetingSummaryLanguagePreference::local_fallback()),
-    }
+    with_meeting_folder(state.db_manager.pool(), &meeting_id, |f| read_detected_summary_language_from_metadata(f)).await
 }
 
-/// Saves or clears the cached Auto-detected summary language in metadata.json.
 #[tauri::command]
 pub async fn api_save_meeting_detected_summary_language<R: Runtime>(
     _app: AppHandle<R>,
@@ -204,22 +166,11 @@ pub async fn api_save_meeting_detected_summary_language<R: Runtime>(
     meeting_id: String,
     detected_summary_language: Option<String>,
 ) -> Result<MeetingSummaryLanguagePreference, String> {
-    log_info!(
-        "api_save_meeting_detected_summary_language called for meeting_id: {}, language: {:?}",
-        meeting_id,
-        detected_summary_language
-    );
-
-    match resolve_meeting_folder(state.db_manager.pool(), &meeting_id).await? {
-        MeetingFolderResolution::Folder(folder) => {
-            write_detected_summary_language_to_metadata(&folder, detected_summary_language.as_deref())
-                .map_err(|e| e.to_string())?;
-            read_detected_summary_language_from_metadata(&folder)
-                .map(MeetingSummaryLanguagePreference::metadata)
-                .map_err(|e| e.to_string())
-        }
-        MeetingFolderResolution::NoFolder => Ok(MeetingSummaryLanguagePreference::local_fallback()),
-    }
+    with_meeting_folder(state.db_manager.pool(), &meeting_id, |f| {
+        write_detected_summary_language_to_metadata(f, detected_summary_language.as_deref())?;
+        read_detected_summary_language_from_metadata(f)
+    })
+    .await
 }
 
 /// Detects the dominant supported summary language from transcript segments.
@@ -349,9 +300,6 @@ fn redact_flagged_reasoning(mut result: serde_json::Value) -> serde_json::Value 
     result
 }
 
-/// Gets summary status and data (Native SQLx implementation)
-///
-/// Returns summary status (pending/processing/completed/failed) and parsed result data
 #[tauri::command]
 pub async fn api_get_summary<R: Runtime>(
     _app: AppHandle<R>,
@@ -359,100 +307,52 @@ pub async fn api_get_summary<R: Runtime>(
     meeting_id: String,
     _auth_token: Option<String>,
 ) -> Result<SummaryResponse, String> {
-    log_info!(
-        "api_get_summary (native) called for meeting_id: {}",
-        meeting_id
-    );
     let pool = state.db_manager.pool();
+    let process = SummaryProcessesRepository::get_summary_data_for_meeting(pool, &meeting_id)
+        .await
+        .map_err(|e| format!("Failed to retrieve summary: {}", e))?;
+    // Fetch only meeting metadata (title) rather than all transcript rows.
+    let meeting_name = MeetingsRepository::get_meeting_metadata(pool, &meeting_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.title);
 
-    match SummaryProcessesRepository::get_summary_data_for_meeting(pool, &meeting_id).await {
-        Ok(Some(process)) => {
-            let mut status = process.status.to_lowercase();
-            let mut error = process.error;
+    let Some(process) = process else {
+        return Ok(SummaryResponse {
+            status: "idle".to_string(),
+            meeting_name,
+            meeting_id,
+            start: None,
+            end: None,
+            data: None,
+            error: None,
+        });
+    };
 
-            // Parse result data if it exists (regardless of status) so restored
-            // summaries remain available after cancellation or failure.
-            let mut data = if let Some(result_str) = process.result {
-                match serde_json::from_str::<serde_json::Value>(&result_str) {
-                    Ok(parsed) => Some(redact_flagged_reasoning(parsed)),
-                    Err(e) => {
-                        log_error!("Failed to parse summary result JSON: {}", e);
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            if status == "completed" && !data.as_ref().is_some_and(summary_is_renderable) {
-                status = "error".to_string();
-                error = Some(
-                    "Stored summary data is missing or invalid. Generate the summary again."
-                        .to_string(),
-                );
-                data = None;
-            }
-
-            // Fetch meeting title from database
-            let meeting_name = match MeetingsRepository::get_meeting(pool, &meeting_id).await {
-                Ok(Some(meeting_details)) => {
-                    log_info!("Fetched meeting title for meeting_id: {}", meeting_id);
-                    Some(meeting_details.title)
-                }
-                Ok(None) => {
-                    log_warn!("Meeting not found for meeting_id: {}", meeting_id);
-                    None
-                }
-                Err(e) => {
-                    log_error!("Failed to fetch meeting title: {}", e);
-                    None
-                }
-            };
-
-            let response = SummaryResponse {
-                status: status.clone(),
-                meeting_name,
-                meeting_id: meeting_id.clone(),
-                start: process
-                    .start_time
-                    .map(|time| time.to_rfc3339_opts(SecondsFormat::Nanos, true)),
-                end: process.end_time.map(|time| time.to_rfc3339()),
-                data,
-                error,
-            };
-
-            log_info!(
-                "Summary status for {}: {}, has_data: {}, meeting_name_found: {}",
-                meeting_id,
-                status,
-                response.data.is_some(),
-                response.meeting_name.is_some()
-            );
-            Ok(response)
-        }
-        Ok(None) => {
-            log_info!("No summary process found for meeting_id: {}", meeting_id);
-
-            // Still fetch meeting title for idle state
-            let meeting_name = match MeetingsRepository::get_meeting(pool, &meeting_id).await {
-                Ok(Some(meeting_details)) => Some(meeting_details.title),
-                _ => None,
-            };
-
-            Ok(SummaryResponse {
-                status: "idle".to_string(),
-                meeting_name,
-                meeting_id,
-                start: None,
-                end: None,
-                data: None,
-                error: None,
-            })
-        }
-        Err(e) => {
-            log_error!("Error retrieving summary for {}: {}", meeting_id, e);
-            Err(format!("Failed to retrieve summary: {}", e))
-        }
+    let mut status = process.status.to_lowercase();
+    let mut error = process.error;
+    let mut data = process.result.and_then(|result_str| {
+        serde_json::from_str::<serde_json::Value>(&result_str)
+            .map(redact_flagged_reasoning)
+            .map_err(|e| log_error!("Failed to parse summary result JSON: {}", e))
+            .ok()
+    });
+    if status == "completed" && !data.as_ref().is_some_and(summary_is_renderable) {
+        status = "error".to_string();
+        error = Some("Stored summary data is missing or invalid. Generate the summary again.".to_string());
+        data = None;
     }
+
+    Ok(SummaryResponse {
+        status,
+        meeting_name,
+        meeting_id,
+        start: process.start_time.map(|t| t.to_rfc3339_opts(SecondsFormat::Nanos, true)),
+        end: process.end_time.map(|t| t.to_rfc3339()),
+        data,
+        error,
+    })
 }
 
 /// Processes transcript and generates summary (Native SQLx implementation)
