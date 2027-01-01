@@ -1,9 +1,17 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
+use sqlx::{migrate::Migrate, Row, SqlitePool};
 use std::{collections::BTreeMap, fs::File, io::Read, path::{Path, PathBuf}};
 
 const LEGACY_MIGRATIONS: [i64; 2] = [20260626000100, 20260714000000];
+/// The core migration that adds the columns in `BACKEND_AUDIO_COLUMNS`.
+const AUDIO_SYNC_MIGRATION: i64 = 20251006000000;
+const BACKEND_AUDIO_COLUMNS: [(&str, &str, &str); 4] = [
+    ("meetings", "folder_path", "TEXT"),
+    ("transcripts", "audio_start_time", "REAL"),
+    ("transcripts", "audio_end_time", "REAL"),
+    ("transcripts", "duration", "REAL"),
+];
 const MARKER_FILE: &str = "speaker-recognition-migration-state.json";
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -14,6 +22,61 @@ struct MigrationMarker {
     transcript_count: i64,
     feature_row_counts: BTreeMap<String, i64>,
     phase: String,
+}
+
+/// The last Python backend already created the columns that one core migration
+/// adds, so that migration failed on databases imported from it. Add whichever
+/// columns are missing and record the migration as applied.
+pub(super) async fn adopt_backend_audio_columns(pool: &SqlitePool) -> sqlx::Result<()> {
+    let mut missing = Vec::new();
+    for (table, column, kind) in BACKEND_AUDIO_COLUMNS {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(pool)
+        .await?;
+        if !exists {
+            missing.push((table, column, kind));
+        }
+    }
+    if missing.len() == BACKEND_AUDIO_COLUMNS.len() {
+        return Ok(());
+    }
+
+    let mut transaction = pool.begin().await?;
+    transaction.ensure_migrations_table().await?;
+    let applied: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?)")
+            .bind(AUDIO_SYNC_MIGRATION)
+            .fetch_one(&mut *transaction)
+            .await?;
+    if applied {
+        return Ok(());
+    }
+    for (table, column, kind) in missing {
+        sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let migrator = sqlx::migrate!("./migrations");
+    let migration = migrator
+        .iter()
+        .find(|migration| migration.version == AUDIO_SYNC_MIGRATION)
+        .ok_or_else(|| sqlx::Error::Protocol("The audio column migration is missing".into()))?;
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES (?, ?, 1, ?, 0)",
+    )
+    .bind(migration.version)
+    .bind(migration.description.to_string())
+    .bind(migration.checksum.to_vec())
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    log::info!("Adopted the audio columns of a database from the Python backend");
+    Ok(())
 }
 
 pub async fn prepare_upstream_compatible_core(core_path: &Path) -> Result<(), String> {

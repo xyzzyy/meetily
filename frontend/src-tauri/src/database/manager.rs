@@ -48,7 +48,7 @@ impl DatabaseManager {
 
         let pool = SqlitePool::connect(tauri_db_path).await?;
 
-        if let Err(error) = super::indexes::core(&pool).await {
+        if let Err(error) = Self::prepare_schema(&pool).await {
             // Close before returning so no connection still has the file open if
             // the caller goes on to inspect or repair it.
             pool.close().await;
@@ -63,6 +63,17 @@ impl DatabaseManager {
         }
 
         Ok(DatabaseManager { pool })
+    }
+
+    async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
+        match super::indexes::core(pool).await {
+            // A database from the Python backend already has the audio columns.
+            Err(error) if error.to_string().contains("duplicate column name") => {
+                super::compatibility::adopt_backend_audio_columns(pool).await?;
+                super::indexes::core(pool).await
+            }
+            result => result,
+        }
     }
 
     /// Open the core database. When that fails, check a copy of the files to
@@ -260,6 +271,57 @@ mod tests {
         assert_eq!(meeting_count(&manager).await, 0);
         manager.pool.close().await;
         assert_eq!(fs::read(orphaned_wal(dir.path())).unwrap(), old_wal);
+    }
+
+    /// The tables of the last Python backend, which already had the audio columns.
+    async fn python_backend_database(path: &Path) {
+        let mut connection = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, folder_path TEXT)",
+            "CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, transcript TEXT NOT NULL, timestamp TEXT NOT NULL, summary TEXT, action_items TEXT, key_points TEXT, audio_start_time REAL, audio_end_time REAL, duration REAL, FOREIGN KEY (meeting_id) REFERENCES meetings(id))",
+            "INSERT INTO meetings VALUES ('m1', 'Imported', '2025-10-01 09:00:00', '2025-10-01 09:00:00', '/recordings/m1')",
+        ] {
+            run(&mut connection, sql).await;
+        }
+        connection.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_database_from_the_last_python_backend_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("meeting_minutes.sqlite");
+        let legacy = dir.path().join("meeting_minutes.db");
+        python_backend_database(&legacy).await;
+
+        // A second launch must accept the adopted migration record too.
+        for _ in 0..2 {
+            let manager = DatabaseManager::open(&database, &legacy.to_string_lossy()).await.unwrap();
+            assert_eq!(meeting_count(&manager).await, 1);
+            let folder: String = sqlx::query_scalar("SELECT folder_path FROM meetings")
+                .fetch_one(manager.pool()).await.unwrap();
+            assert_eq!(folder, "/recordings/m1");
+            manager.pool.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_import_from_an_earlier_build_is_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("meeting_minutes.sqlite");
+        python_backend_database(&database).await;
+        let pool = SqlitePool::connect(&database.to_string_lossy()).await.unwrap();
+        // Earlier builds stopped here on every launch.
+        assert!(sqlx::migrate!("./migrations").run(&pool).await.is_err());
+        pool.close().await;
+
+        let manager = DatabaseManager::open(&database, "missing.db").await.unwrap();
+        assert_eq!(meeting_count(&manager).await, 1);
+        manager.pool.close().await;
     }
 
     #[tokio::test]
