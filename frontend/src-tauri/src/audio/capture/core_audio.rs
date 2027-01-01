@@ -1,7 +1,7 @@
 // Core Audio implementation for macOS system audio capture
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use anyhow::Result;
@@ -44,7 +44,8 @@ struct AudioContext {
     producer: HeapProd<f32>,
     waker_state: Arc<Mutex<WakerState>>,
     current_sample_rate: Arc<AtomicU32>,
-    consecutive_drops: Arc<AtomicU32>,
+    /// Samples lost because the reader stalled and the buffer was full.
+    dropped_samples: AtomicU64,
     should_terminate: Arc<AtomicBool>,
     recording_state: Option<Arc<crate::audio::recording_state::RecordingState>>,
 }
@@ -169,7 +170,7 @@ impl CoreAudioCapture {
                 .unwrap_or(ctx.format.absd().sample_rate) as u32;
             let before = ctx.current_sample_rate.load(Ordering::Acquire);
 
-            if before != after {
+            if after != 0 && before != after {
                 ctx.current_sample_rate.store(after, Ordering::Release);
             }
 
@@ -280,7 +281,7 @@ impl CoreAudioCapture {
             producer,
             waker_state: waker_state.clone(),
             current_sample_rate: current_sample_rate.clone(),
-            consecutive_drops: Arc::new(AtomicU32::new(0)),
+            dropped_samples: AtomicU64::new(0),
             should_terminate: Arc::new(AtomicBool::new(false)),
             recording_state,
         });
@@ -312,18 +313,12 @@ fn process_audio_data(ctx: &mut AudioContext, data: &[f32]) {
     }
     // Push raw samples directly to ring buffer
     // Let the pipeline handle all gain adjustments (post-mix 3x gain + mic normalization)
-    let buffer_size = data.len();
+    // A full buffer means that the reader stalled. Drop what does not fit and carry on,
+    // so capture recovers when the reader does. The reader logs the loss.
     let pushed = ctx.producer.push_slice(data);
-
-    if pushed < buffer_size {
-        let consecutive = ctx.consecutive_drops.fetch_add(1, Ordering::AcqRel) + 1;
-
-        if consecutive > 10 {
-            ctx.should_terminate.store(true, Ordering::Release);
-            return;
-        }
-    } else {
-        ctx.consecutive_drops.store(0, Ordering::Release);
+    if pushed < data.len() {
+        ctx.dropped_samples
+            .fetch_add((data.len() - pushed) as u64, Ordering::Relaxed);
     }
 
     if pushed > 0 {
@@ -378,13 +373,9 @@ impl Stream for CoreAudioStream {
             return Poll::Ready(None);
         }
 
-        // Check if we should terminate
-        if self._ctx.should_terminate.load(Ordering::Acquire) {
-            warn!("Stream terminating due to buffer pressure");
-            return match self.consumer.try_pop() {
-                Some(sample) => Poll::Ready(Some(sample)),
-                None => Poll::Ready(None),
-            };
+        let dropped = self._ctx.dropped_samples.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            warn!("System audio reader stalled, {} samples were lost", dropped);
         }
 
         // No data available, register waker and return pending
@@ -419,20 +410,40 @@ mod terminal_drain_tests {
         assert!(drain_samples(&mut consumer).is_empty());
     }
 
-    #[test]
-    fn producer_accepts_only_active_audio_and_keeps_it_after_stop() {
-        let state = RecordingState::new();
-        state.start_recording().unwrap();
-        let (producer, mut consumer) = HeapRb::<f32>::new(4096).split();
-        let mut context = AudioContext {
+    fn context_for_test(
+        capacity: usize,
+        recording_state: Option<Arc<RecordingState>>,
+    ) -> (AudioContext, HeapCons<f32>) {
+        let (producer, consumer) = HeapRb::<f32>::new(capacity).split();
+        let context = AudioContext {
             format: av::AudioFormat::standard_with_sample_rate_and_channels(48000.0, 1).unwrap(),
             producer,
             waker_state: Arc::new(Mutex::new(WakerState { waker: None, has_data: false })),
             current_sample_rate: Arc::new(AtomicU32::new(48000)),
-            consecutive_drops: Arc::new(AtomicU32::new(0)),
+            dropped_samples: AtomicU64::new(0),
             should_terminate: Arc::new(AtomicBool::new(false)),
-            recording_state: Some(state.clone()),
+            recording_state,
         };
+        (context, consumer)
+    }
+
+    #[test]
+    fn capture_resumes_after_the_reader_stalls() {
+        let (mut context, mut consumer) = context_for_test(1024, None);
+        for _ in 0..50 {
+            process_audio_data(&mut context, &[0.25; 512]);
+        }
+        assert_eq!(context.dropped_samples.load(Ordering::Relaxed), 48 * 512);
+        assert_eq!(drain_samples(&mut consumer), vec![0.25; 1024]);
+        process_audio_data(&mut context, &[0.5; 512]);
+        assert_eq!(drain_samples(&mut consumer), vec![0.5; 512]);
+    }
+
+    #[test]
+    fn producer_accepts_only_active_audio_and_keeps_it_after_stop() {
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        let (mut context, mut consumer) = context_for_test(4096, Some(state.clone()));
         process_audio_data(&mut context, &[0.25; 1024]);
         state.pause_recording().unwrap();
         process_audio_data(&mut context, &[0.75; 127]);
