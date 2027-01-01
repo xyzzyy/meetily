@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { invoke } from '@tauri-apps/api/core';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
@@ -143,21 +143,26 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   }, [isRecording, pathname, router]);
 
   // Function to search through meeting transcripts
+  // Only the newest search may publish, because an older one can finish later.
+  const searchRequestIdRef = useRef(0);
   const searchTranscripts = useCallback(async (query: string) => {
+    const requestId = ++searchRequestIdRef.current;
+    const isLatest = () => requestId === searchRequestIdRef.current;
     if (!query.trim()) {
       setSearchResults([]);
+      setIsSearching(false);
       return;
     }
 
     try {
       setIsSearching(true);
       const results = await invoke('api_search_transcripts', { query }) as TranscriptSearchResult[];
-      setSearchResults(results);
+      if (isLatest()) setSearchResults(results);
     } catch (error) {
       console.error('Error searching transcripts:', error);
-      setSearchResults([]);
+      if (isLatest()) setSearchResults([]);
     } finally {
-      setIsSearching(false);
+      if (isLatest()) setIsSearching(false);
     }
   }, []);
 
