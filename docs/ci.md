@@ -25,6 +25,8 @@ on pinned Apple Silicon runners (`macos-15`):
   `frontend-build` (with `.next/cache`). After `frontend-build` succeeds, a
   `[chromium, webkit]` matrix runs all Playwright release specs
   (`fullyParallel`, 4 CI workers), including the normal-usage walkthrough.
+  For `docs` scope, both matrix jobs still start and skip their steps, because
+  the required check names include the browser.
 - **Rust unit tests (Linux) (`ubuntu-24.04`):** runs `--lib` on all PRs,
   manual runs, and `staging` pushes that change Cargo/build dependencies,
   using lightweight `frontend/out` and sidecar stubs for `tauri_build` and a
