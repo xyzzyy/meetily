@@ -165,7 +165,9 @@ pub fn validate_audio_file(path: &Path) -> Result<AudioFileInfo> {
             duration
         }
         Err(e) => {
-            if let Some(duration) = super::decoder::probe_duration_with_ffmpeg(path) {
+            let header = super::decoder::probe_media_header(path);
+            ensure_audio_stream(header.as_ref())?;
+            if let Some(duration) = header.and_then(|header| header.audio_duration()) {
                 debug!("Got duration from FFmpeg header probe: {:.2}s", duration);
                 duration
             } else {
@@ -186,6 +188,15 @@ pub fn validate_audio_file(path: &Path) -> Result<AudioFileInfo> {
         size_bytes,
         format: extension.to_uppercase(),
     })
+}
+
+/// Reject a file that FFmpeg can open but that has no audio, such as a screen
+/// capture without sound. An unreadable header is left to the decoder.
+fn ensure_audio_stream(header: Option<&super::decoder::MediaHeader>) -> Result<()> {
+    if header.is_some_and(|header| !header.has_audio()) {
+        return Err(anyhow!("The file has no audio stream"));
+    }
+    Ok(())
 }
 
 /// Extract duration from audio file metadata without full decode
@@ -324,6 +335,13 @@ async fn run_import<R: Runtime>(
 
     info!("Starting import for '{title}' from {source_path} (lang={language:?}, model={model:?}, provider={provider:?})");
     let batch_engine = super::common::BatchEngine::from_provider(provider.as_deref());
+    // Fail before the meeting folder and the file copy exist.
+    let path_for_probe = source.clone();
+    let header = tokio::task::spawn_blocking(move || super::decoder::probe_media_header(&path_for_probe))
+        .await
+        .map_err(|e| anyhow!("Probe task join error: {e}"))?;
+    ensure_audio_stream(header.as_ref())?;
+
     emit_progress(&app, "copying", 5, "Creating meeting folder...");
     check_import_cancelled(None)?;
 
@@ -720,6 +738,34 @@ pub async fn is_import_in_progress_command() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_rejects_video_without_audio_and_reports_the_audio_length() {
+        let directory = tempfile::tempdir().unwrap();
+        let video = "color=size=32x32:duration=3:rate=5";
+        let create = |name: &str, extra: &[&str]| {
+            let path = directory.path().join(name);
+            let ffmpeg = crate::audio::ffmpeg::find_ffmpeg_path().expect("this test needs FFmpeg");
+            let status = std::process::Command::new(ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i", video])
+                .args(extra)
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            path
+        };
+
+        for name in ["silent.mp4", "silent.mkv"] {
+            let error = validate_audio_file(&create(name, &[])).unwrap_err();
+            assert!(error.to_string().contains("no audio stream"), "{error}");
+        }
+        for name in ["long-video.mp4", "long-video.mkv"] {
+            let path = create(name, &["-f", "lavfi", "-i", "sine=duration=1"]);
+            let info = validate_audio_file(&path).unwrap();
+            assert!((info.duration_seconds - 1.0).abs() < 0.15, "{name}: {}", info.duration_seconds);
+        }
+    }
 
     #[test]
     fn test_audio_extensions() {

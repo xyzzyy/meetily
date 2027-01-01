@@ -178,49 +178,70 @@ fn normalize_audio_samples(mut samples: Vec<f32>) -> Vec<f32> {
 
 /// Decode speaker sample sources on the recording timeline without a temporary WAV.
 pub(crate) fn speaker_samples(path: &Path) -> Result<Vec<f32>> {
-    use std::io::Read;
-    if !needs_ffmpeg_conversion(path) {
-        return Ok(decode_audio_file(path)?.to_whisper_format());
+    Ok(decode_audio_to_16k_mono(path, None)?.samples)
+}
+
+/// Read a piped WAV header up to the audio data and return the channel count.
+fn read_wav_channels(input: &mut impl std::io::Read) -> std::io::Result<u16> {
+    use std::io::{Error, ErrorKind, Read};
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid WAV header");
+    let mut riff = [0u8; 12];
+    input.read_exact(&mut riff)?;
+    if &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" {
+        return Err(invalid());
     }
-    let mut command = Command::new(find_ffmpeg_path().ok_or_else(|| anyhow!("FFmpeg not found"))?);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command
-        .args(["-v", "error", "-copyts", "-i"])
-        .arg(path)
-        .args(["-vn", "-af", "aresample=async=1000:first_pts=0", "-ac", "1",
-            "-ar", "16000", "-f", "f32le", "pipe:1"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut pipe = child.stdout.take().expect("piped FFmpeg output");
-    let mut samples = Vec::new();
-    let mut buf = [0u8; 16384];
-    let mut carry = 0;
+    let mut channels = 0;
     loop {
-        let read = match pipe.read(&mut buf[carry..]) {
+        let mut chunk = [0u8; 8];
+        input.read_exact(&mut chunk)?;
+        if &chunk[..4] == b"data" {
+            return if channels > 0 { Ok(channels) } else { Err(invalid()) };
+        }
+        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+        let mut body = Vec::new();
+        // Chunks have an even length in the file.
+        input.by_ref().take(size + size % 2).read_to_end(&mut body)?;
+        if &chunk[..4] == b"fmt " && body.len() >= 4 {
+            channels = u16::from_le_bytes([body[2], body[3]]);
+        }
+    }
+}
+
+/// Mix the WAV stream block by block with `audio_to_mono`, so that FFmpeg's
+/// own downmix weights never replace the app's channel policy.
+fn read_wav_as_mono(mut input: impl std::io::Read) -> std::io::Result<Vec<f32>> {
+    let channels = read_wav_channels(&mut input)?;
+    let frame = channels as usize * 4;
+    let mut buffer = vec![0u8; frame * 4096];
+    let mut block = Vec::with_capacity(channels as usize * 4096);
+    let mut mono = Vec::new();
+    let mut filled = 0;
+    loop {
+        match input.read(&mut buffer[filled..]) {
             Ok(0) => break,
-            Ok(n) => n,
+            Ok(read) => filled += read,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e.into());
-            }
-        };
-        let end = carry + read;
-        samples.extend(buf[..end].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
-        carry = end % 4;
-        buf.copy_within(end - carry..end, 0);
+            Err(e) => return Err(e),
+        }
+        let whole = filled - filled % frame;
+        block.clear();
+        block.extend(
+            buffer[..whole]
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        );
+        if channels > 1 {
+            mono.extend(audio_to_mono(&block, channels));
+        } else {
+            mono.extend_from_slice(&block);
+        }
+        buffer.copy_within(whole..filled, 0);
+        filled -= whole;
     }
-    if !child.wait()?.success() || carry != 0 || samples.is_empty() {
-        return Err(anyhow!("Could not decode audio for this speaker"));
+    if filled != 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
     }
-    Ok(normalize_audio_samples(samples))
+    Ok(mono)
 }
 
 /// Check if a file extension requires ffmpeg pre-conversion
@@ -309,34 +330,48 @@ pub fn decode_audio_to_16k_mono(
         cb(0, "Decoding audio with FFmpeg...");
     }
 
-    let input_str = path.to_str().ok_or_else(|| anyhow!("Invalid input path (non-UTF8)"))?;
     let mut command = ffmpeg_cmd(&ffmpeg_path);
     command
+        .args(["-hide_banner", "-loglevel", "error", "-copyts", "-i"])
+        .arg(path)
         .args([
-            "-hide_banner", "-loglevel", "error", "-copyts", "-i", input_str, "-vn",
-            "-af", "aresample=async=1000:first_pts=0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
+            "-vn", "-af", "aresample=async=1000:first_pts=0", "-ar", "16000",
+            "-acodec", "pcm_f32le", "-f", "wav", "pipe:1",
         ])
         .stdout(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| anyhow!("Failed to run ffmpeg decode: {}", e))?;
+    let pipe = child.stdout.take().expect("piped FFmpeg output");
+    let mut errors = child.stderr.take().expect("piped FFmpeg errors");
+    // Drain stderr at the same time, or a full pipe stops FFmpeg.
+    let errors = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut errors, &mut bytes);
+        String::from_utf8_lossy(&bytes).trim().to_string()
+    });
 
-    let output = command.output().map_err(|e| anyhow!("Failed to run ffmpeg decode: {}", e))?;
-    if !output.status.success() {
-        return Err(anyhow!(
-            "FFmpeg decode failed with exit code {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+    let mono = read_wav_as_mono(pipe);
+    if mono.is_err() {
+        let _ = child.kill();
     }
-
-    let raw = output.stdout;
-    if raw.len() < 4 {
+    let status = child.wait()?;
+    let errors = errors.join().unwrap_or_default();
+    let mono = match mono {
+        Ok(mono) if status.success() => mono,
+        _ => {
+            return Err(anyhow!(
+                "FFmpeg decode failed with {}. The input may contain no audio. {}",
+                status,
+                errors
+            ))
+        }
+    };
+    if mono.is_empty() {
         return Err(anyhow!("FFmpeg produced empty audio output. The input may contain no audio."));
     }
 
-    let samples = normalize_audio_samples(
-        raw.chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect(),
-    );
+    let samples = normalize_audio_samples(mono);
     let duration_seconds = samples.len() as f64 / 16000.0;
     if let Some(cb) = &progress_callback {
         cb(100, "FFmpeg decode complete");
@@ -344,18 +379,75 @@ pub fn decode_audio_to_16k_mono(
     Ok(DecodedAudio { samples, sample_rate: 16000, channels: 1, duration_seconds })
 }
 
-pub fn probe_duration_with_ffmpeg(path: &Path) -> Option<f64> {
+/// What the FFmpeg header says about a file, without a decode.
+#[derive(Debug, Default)]
+pub(crate) struct MediaHeader {
+    duration: Option<f64>,
+    start: f64,
+    audio_streams: usize,
+    other_streams: usize,
+    estimated: bool,
+}
+
+impl MediaHeader {
+    pub(crate) fn has_audio(&self) -> bool {
+        self.audio_streams > 0
+    }
+
+    /// The header duration, only when it is also the length of the decoded
+    /// audio. The header excludes a start delay that the decoder fills with
+    /// silence, covers the longest stream (video can outlast audio), and is a
+    /// guess when FFmpeg estimates it from the bit rate.
+    pub(crate) fn audio_duration(&self) -> Option<f64> {
+        (self.audio_streams == 1
+            && self.other_streams == 0
+            && self.start.abs() <= 0.05
+            && !self.estimated)
+            .then_some(self.duration)
+            .flatten()
+    }
+}
+
+fn parse_media_header(stderr: &str) -> Option<MediaHeader> {
+    let mut header = MediaHeader::default();
+    let mut opened = false;
+    for line in stderr.lines() {
+        let line = line.trim_start();
+        if line.starts_with("Input #") {
+            opened = true;
+        } else if line.contains("Estimating duration from bitrate") {
+            header.estimated = true;
+        } else if let Some(rest) = line.strip_prefix("Duration: ") {
+            let mut fields = rest.split(',').map(str::trim);
+            header.duration = fields.next().and_then(|time| {
+                let mut parts = time.split(':');
+                let total = parts.next()?.parse::<f64>().ok()? * 3600.0
+                    + parts.next()?.parse::<f64>().ok()? * 60.0
+                    + parts.next()?.parse::<f64>().ok()?;
+                (total.is_finite() && total > 0.0).then_some(total)
+            });
+            header.start = fields
+                .find_map(|field| field.strip_prefix("start: "))
+                .and_then(|start| start.parse().ok())
+                .unwrap_or(0.0);
+        } else if line.starts_with("Stream #") && !line.contains("(attached pic)") {
+            if line.contains(": Audio: ") {
+                header.audio_streams += 1;
+            } else {
+                header.other_streams += 1;
+            }
+        }
+    }
+    opened.then_some(header)
+}
+
+/// `None` when FFmpeg is missing or cannot open the file.
+pub(crate) fn probe_media_header(path: &Path) -> Option<MediaHeader> {
     let ffmpeg_path = find_ffmpeg_path()?;
     let mut command = ffmpeg_cmd(&ffmpeg_path);
     command.args(["-hide_banner", "-i"]).arg(path).stdout(Stdio::null());
     let output = command.output().ok()?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let rest = &stderr[stderr.find("Duration: ")? + 10..];
-    let mut parts = rest.split(',').next()?.trim().split(':');
-    let total = parts.next()?.parse::<f64>().ok()? * 3600.0
-        + parts.next()?.parse::<f64>().ok()? * 60.0
-        + parts.next()?.parse::<f64>().ok()?;
-    (total.is_finite() && total > 0.0).then_some(total)
+    parse_media_header(&String::from_utf8_lossy(&output.stderr))
 }
 
 /// Decode an audio file (MP4, M4A, WAV, etc.) to raw samples
@@ -548,6 +640,84 @@ pub fn decode_audio_file_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_ffmpeg(args: &[&str], output: &Path) {
+        let status = Command::new(find_ffmpeg_path().expect("these tests need FFmpeg"))
+            .args(["-v", "error"])
+            .args(args)
+            .arg(output)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn level(samples: &[f32]) -> f32 {
+        let middle = &samples[samples.len() / 4..samples.len() * 3 / 4];
+        middle.iter().map(|s| s.abs()).sum::<f32>() / middle.len() as f32
+    }
+
+    /// The FFmpeg paths must mix like `audio_to_mono`: the mean of the first
+    /// two channels, and mono unchanged.
+    #[test]
+    fn ffmpeg_decode_keeps_the_channel_mixing_policy() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, channels, expected) in [
+            ("mono", "0.4", 0.4),
+            ("stereo", "0.4|0.4", 0.4),
+            ("one-side", "0.4|0", 0.2),
+            ("surround-center-only", "0|0|0.4|0|0|0", 0.0),
+            ("surround-opposing-center", "0.4|0.4|-0.4|0|0|0", 0.4),
+        ] {
+            let path = directory.path().join(format!("{name}.mkv"));
+            let source = format!("aevalsrc={channels}:s=48000:d=1");
+            run_ffmpeg(&["-f", "lavfi", "-i", &source, "-c:a", "pcm_f32le"], &path);
+            let direct = decode_audio_to_16k_mono(&path, None).unwrap();
+            assert_eq!(direct.samples.len(), 16000, "{name}");
+            for samples in [
+                direct.samples,
+                speaker_samples(&path).unwrap(),
+                decode_audio_file(&path).unwrap().to_whisper_format(),
+            ] {
+                assert!((level(&samples) - expected).abs() < 0.005, "{name}: {}", level(&samples));
+            }
+        }
+    }
+
+    /// A delayed audio stream: the header excludes the delay that both decoders
+    /// fill with silence, and a video stream can outlast the audio.
+    #[test]
+    fn header_duration_is_used_only_when_it_matches_the_audio() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        let plain = path("plain.m4a");
+        run_ffmpeg(&["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac"], &plain);
+        let header = probe_media_header(&plain).unwrap();
+        assert!((header.audio_duration().unwrap() - 1.0).abs() < 0.15);
+
+        let delayed = path("delayed.m4a");
+        let input = plain.to_str().unwrap();
+        run_ffmpeg(&["-itsoffset", "0.5", "-i", input, "-c", "copy", "-copyts"], &delayed);
+        let header = probe_media_header(&delayed).unwrap();
+        assert!(header.has_audio());
+        assert_eq!(header.audio_duration(), None);
+        let decoded = decode_audio_to_16k_mono(&delayed, None).unwrap();
+        assert!(decoded.duration_seconds > 1.4, "{}", decoded.duration_seconds);
+
+        let adts = path("plain.aac");
+        run_ffmpeg(&["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac"], &adts);
+        assert_eq!(probe_media_header(&adts).unwrap().audio_duration(), None);
+
+        let video = "color=size=32x32:duration=3:rate=5";
+        let silent = path("silent.mp4");
+        run_ffmpeg(&["-f", "lavfi", "-i", video], &silent);
+        assert!(!probe_media_header(&silent).unwrap().has_audio());
+
+        let long_video = path("long-video.mp4");
+        run_ffmpeg(&["-f", "lavfi", "-i", video, "-i", input], &long_video);
+        let header = probe_media_header(&long_video).unwrap();
+        assert!(header.has_audio());
+        assert_eq!(header.audio_duration(), None);
+    }
 
     /// Imported files can sit on read-only media, so conversion must not write
     /// anything next to the source. Checked directly by watching the source

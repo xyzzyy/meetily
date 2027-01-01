@@ -1385,7 +1385,7 @@ async fn recognize_final_profiles<R: Runtime>(
     if crate::diarization::models::validate_model_file(&model_path).is_err() {
         return Ok(HashMap::new());
     }
-    let Ok(mut extractor) = crate::diarization::embedding::EmbeddingExtractor::new(&model_path)
+    let Ok(extractor) = crate::diarization::embedding::EmbeddingExtractor::new(&model_path)
     else {
         return Ok(HashMap::new());
     };
@@ -1399,27 +1399,23 @@ async fn recognize_final_profiles<R: Runtime>(
         .filter(|speaker_id| speaker_id != "local-you")
         .collect();
 
-    // Collect each speaker's bounded 30-second sample slices, then run ONNX
-    // extraction off the Tokio worker thread.
-    let mut speaker_samples: Vec<(String, Vec<f32>)> = Vec::with_capacity(speaker_ids.len());
-    for speaker_id in speaker_ids {
-        let samples =
-            load_profile_samples(&ffmpeg, sources, windows, &speaker_id, cancelled).await?;
-        if samples.len() >= 16_000 {
-            speaker_samples.push((speaker_id, samples));
-        }
-    }
-    let embeddings = tokio::task::spawn_blocking(move || {
-        let mut results = Vec::with_capacity(speaker_samples.len());
-        for (speaker_id, samples) in speaker_samples {
-            if let Ok(embedding) = extractor.compute(&samples) {
-                results.push((speaker_id, embedding));
+    let (ffmpeg, current) = (ffmpeg.as_path(), &*windows);
+    let embeddings = embed_speakers(
+        speaker_ids,
+        extractor,
+        |speaker_id: String| async move {
+            load_profile_samples(ffmpeg, sources, current, &speaker_id, cancelled).await
+        },
+        |extractor, samples| match extractor.compute(samples) {
+            Ok(embedding) => Some(embedding),
+            Err(error) => {
+                log::warn!("Could not compare one speaker with saved voices: {error}");
+                None
             }
-        }
-        results
-    })
-    .await
-    .unwrap_or_default();
+        },
+        cancelled,
+    )
+    .await?;
 
     let mut names = HashMap::new();
     let mut matches_by_speaker = HashMap::new();
@@ -1456,6 +1452,44 @@ async fn recognize_final_profiles<R: Runtime>(
         }
     }
     Ok(names)
+}
+
+/// Embed one speaker at a time off the async worker. Only that speaker's
+/// samples are held, cancellation stops before the next one, and a failed
+/// task is an error.
+async fn embed_speakers<M, Load, Loading>(
+    speaker_ids: BTreeSet<String>,
+    mut model: M,
+    mut load: Load,
+    compute: fn(&mut M, &[f32]) -> Option<Vec<f32>>,
+    cancelled: &AtomicBool,
+) -> Result<Vec<(String, Vec<f32>)>>
+where
+    M: Send + 'static,
+    Load: FnMut(String) -> Loading,
+    Loading: std::future::Future<Output = Result<Vec<f32>>>,
+{
+    let mut embeddings = Vec::with_capacity(speaker_ids.len());
+    for speaker_id in speaker_ids {
+        check_cancelled_flag(cancelled)?;
+        let samples = load(speaker_id.clone()).await?;
+        if samples.len() < PROFILE_SAMPLE_RATE {
+            continue;
+        }
+        check_cancelled_flag(cancelled)?;
+        let (returned, embedding) = tokio::task::spawn_blocking(move || {
+            let embedding = compute(&mut model, &samples);
+            (model, embedding)
+        })
+        .await
+        .context("Speaker embedding task failed")?;
+        model = returned;
+        check_cancelled_flag(cancelled)?;
+        if let Some(embedding) = embedding {
+            embeddings.push((speaker_id, embedding));
+        }
+    }
+    Ok(embeddings)
 }
 
 const PROFILE_SAMPLE_RATE: usize = 16_000;
@@ -2252,6 +2286,55 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn speaker_embedding_stops_on_cancel_and_reports_task_failures() {
+        let ids: BTreeSet<String> = ["a", "b"].map(String::from).into();
+        let cancelled = AtomicBool::new(false);
+        let mut loaded = Vec::new();
+        let result = embed_speakers(
+            ids.clone(),
+            (),
+            |id| {
+                loaded.push(id);
+                // The second check runs after this load, before the model.
+                async { Ok(vec![0.0; PROFILE_SAMPLE_RATE]) }
+            },
+            |_, _| Some(vec![1.0]),
+            &cancelled,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(loaded, ["a", "b"]);
+
+        let mut loaded = 0;
+        let result = embed_speakers(
+            ids.clone(),
+            (),
+            |_| {
+                loaded += 1;
+                cancelled.store(true, Ordering::SeqCst);
+                async { Ok(vec![0.0; PROFILE_SAMPLE_RATE]) }
+            },
+            |_, _| panic!("a cancelled run must not use the model"),
+            &cancelled,
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(loaded, 1);
+
+        cancelled.store(false, Ordering::SeqCst);
+        let result = embed_speakers(
+            ids,
+            (),
+            |_| async { Ok(vec![0.0; PROFILE_SAMPLE_RATE]) },
+            |_, _| panic!("synthetic model failure"),
+            &cancelled,
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("task failed"));
+    }
+
     #[tokio::test]
     async fn cancelling_profile_audio_does_not_wait_for_the_decoder() {
         use std::os::unix::fs::PermissionsExt;

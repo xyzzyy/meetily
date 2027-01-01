@@ -30,14 +30,10 @@ pub struct EmbeddingExtractor {
 
 impl EmbeddingExtractor {
     pub fn new(model_path: &Path) -> Result<Self, EmbeddingError> {
-        let intra_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 4))
-            .unwrap_or(2);
         let session = Session::builder()?
             .with_execution_providers(vec![CPUExecutionProvider::default().build()])?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
-            .with_parallel_execution(false)?
-            .with_intra_threads(intra_threads)?
+            .with_intra_threads(2)?
             .commit_from_file(model_path)?;
 
         // Resolve I/O names dynamically ("feats"/"embs" for WeSpeaker exports)
