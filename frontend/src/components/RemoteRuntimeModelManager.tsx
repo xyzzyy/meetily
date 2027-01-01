@@ -13,6 +13,7 @@ export interface RemoteRuntimeModel {
   size_mb: number;
   memory: string;
   supported: boolean;
+  has_partial_download?: boolean;
   status: 'Available' | 'Missing' | { Downloading: { progress: number } };
 }
 
@@ -94,7 +95,10 @@ export function RemoteRuntimeModelManager({
     try {
       await invoke(`${config.prefix}_download_model`, { model: model.name });
     } catch (e) {
-      setError(String(e));
+      const message = String(e);
+      if (!message.includes('Download cancelled')) {
+        setError(message);
+      }
     } finally {
       setProgress(undefined);
       setCancelling(false);
@@ -144,7 +148,7 @@ export function RemoteRuntimeModelManager({
             details={config.formatDetails(model)}
             status={active
               ? { kind: 'downloading', progress: progress.percent, label: progress.phase, cancelling }
-              : modelCardStatus(model.status)}
+              : modelCardStatus(model.status, { partial: model.has_partial_download })}
             onSelect={() => selectModel(model.name)}
             onDownload={() => {
               if (progress) toast.error(`Wait for the current ${config.label} download to finish`);

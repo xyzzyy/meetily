@@ -9,11 +9,10 @@
 
 use crate::audio::transcription::{TranscriptResult, TranscriptionError, TranscriptionProvider};
 use crate::gguf_server::{
-    emit_progress, file_ready, gguf, number, remove_model_files, resolve_configured_model,
-    unpack_runtime, wait_for, wav, words_on_timeline as map_words_on_timeline, DownloadGuard,
-    GgufServer, Word,
+    emit_progress, file_ready, gguf, has_partial_download, model_files_exist, number,
+    remove_model_files, resolve_configured_model, unpack_runtime, wait_for, wav,
+    words_on_timeline as map_words_on_timeline, DownloadGuard, GgufServer, Word,
 };
-use crate::http::partial;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{
@@ -117,15 +116,17 @@ pub async fn cohere_get_available_models<R: Runtime>(
 ) -> Result<Vec<Value>, String> {
     let path = root(&app)?;
     let downloading = DOWNLOADING.lock().unwrap().clone();
-    let runtime_size = current_runtime()
-        .map(|runtime| runtime.archive.size)
-        .unwrap_or(0);
+    let runtime = current_runtime();
+    let runtime_size = runtime.map_or(0, |runtime| runtime.archive.size);
+    let mut shared = vec![path.join("runtime")];
+    shared.extend(runtime.map(|runtime| path.join(runtime.archive.name)));
     Ok(MODELS
         .iter()
         .map(|model| {
+            let ready = supported() && ready(&path, model);
             let status = if downloading.as_deref() == Some(model.id) {
                 json!({"Downloading": {"progress": 0}})
-            } else if supported() && ready(&path, model) {
+            } else if ready {
                 json!("Available")
             } else {
                 json!("Missing")
@@ -136,6 +137,8 @@ pub async fn cohere_get_available_models<R: Runtime>(
                 "size_mb": (model.file.size + runtime_size) / 1_000_000,
                 "memory": model.memory,
                 "supported": supported(),
+                "has_partial_download": !ready
+                    && has_partial_download(&path, &model.file, MODELS.iter().map(|m| &m.file), &shared, downloading.is_some()),
                 "status": status,
             })
         })
@@ -223,10 +226,9 @@ pub async fn cohere_cancel_download() {
 }
 
 async fn delete(path: &Path, model: &ModelSpec) -> Result<(), String> {
-    let others = MODELS.iter().any(|other| {
-        let file = gguf(path, &other.file);
-        other.id != model.id && (file.exists() || partial(&file).exists())
-    });
+    let others = MODELS
+        .iter()
+        .any(|other| other.id != model.id && model_files_exist(path, &other.file));
     remove_model_files(path, &model.file, others).await
 }
 
