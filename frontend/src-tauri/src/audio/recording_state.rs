@@ -78,6 +78,8 @@ impl AudioError {
 
 /// Unified state management for audio recording
 pub struct RecordingState {
+    /// Names this recording. Its meeting is saved under the same ID.
+    meeting_id: String,
     #[cfg(target_os = "linux")]
     pub(crate) capture_cancel: Mutex<Arc<AtomicBool>>,
     is_recording: AtomicBool,
@@ -102,6 +104,7 @@ pub struct RecordingState {
 impl RecordingState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            meeting_id: format!("meeting-{}", uuid::Uuid::new_v4()),
             #[cfg(target_os = "linux")]
             capture_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             is_recording: AtomicBool::new(false),
@@ -118,6 +121,9 @@ impl RecordingState {
         })
     }
 
+    pub fn meeting_id(&self) -> &str {
+        &self.meeting_id
+    }
     pub fn start_recording(&self) -> Result<()> {
         self.is_recording.store(true, Ordering::SeqCst);
         *self.recording_start.lock().unwrap() = Some(Instant::now());

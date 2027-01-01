@@ -1,13 +1,23 @@
+/**
+ * useTranscriptRecovery Hook
+ *
+ * Orchestrates transcript recovery operations for interrupted meetings.
+ * Provides functionality to detect, preview, and recover meetings from IndexedDB.
+ */
+
 import { useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { indexedDBService, MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
+import { recordingService } from '@/services/recordingService';
 import { storageService } from '@/services/storageService';
 import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-preferences';
 import { toast } from 'sonner';
 
 interface AudioRecoveryStatus {
-  status: string; // "success" | "failed" | "none"
+  status: string; // "success" | "partial" | "failed" | "none"
   chunk_count: number;
+  estimated_duration_seconds: number;
+  audio_file_path?: string;
   message: string;
 }
 
@@ -26,22 +36,28 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   const [isLoading, setIsLoading] = useState(false);
   const [isRecovering, setIsRecovering] = useState(false);
 
+  /**
+   * Check for recoverable meetings in IndexedDB
+   */
   const checkForRecoverableTranscripts = useCallback(async () => {
     setIsLoading(true);
     try {
-      const meetings = await indexedDBService.getAllMeetings();
-
-      // Filter out meetings older than 7 days and newer than 15 seconds
-      // The 15 seconds threshold prevents showing meetings from the current session(jus in case)
-      // where recording just stopped but hasn't been fully saved yet
       const cutoffTime = Date.now() - (7 * 24 * 60 * 60 * 1000);
-      const secondsAgo = Date.now() - (15 * 1000);
+      const stored = (await indexedDBService.getAllMeetings()).filter(m => m.lastUpdated > cutoffTime);
 
-      const recentMeetings = meetings.filter(m => {
-        const isWithinRetention = m.lastUpdated > cutoffTime; // Not older than 7 days
-        const isOldEnough = m.lastUpdated < secondsAgo; // Older than 15 seconds
-        return isWithinRetention && isOldEnough;
-      });
+      // Rust saves a stopped recording before it stops reporting it. Read the
+      // active recording first, so that each stored one is active, saved, or lost.
+      const { meeting_id: activeId } = await recordingService.getRecordingState();
+      const savedIds = new Set((await storageService.getMeetings()).map(m => m.id));
+
+      // The app can quit after the save, before the stored copy is marked.
+      // A failed mark is retried at the next check and must not hide lost recordings.
+      await Promise.all(
+        stored.filter(m => savedIds.has(m.meetingId)).map(m =>
+          indexedDBService.markMeetingSaved(m.meetingId)
+            .catch(error => console.warn('Failed to mark the recovery copy as saved:', error)))
+      );
+      const recentMeetings = stored.filter(m => m.meetingId !== activeId && !savedIds.has(m.meetingId));
 
       // Verify audio checkpoint availability for each meeting
       const meetingsWithAudioStatus = await Promise.all(
@@ -67,6 +83,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         })
       );
 
+
       setRecoverableMeetings(meetingsWithAudioStatus);
     } catch (error) {
       console.error('Failed to check for recoverable transcripts:', error);
@@ -76,15 +93,19 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
     }
   }, []);
 
+  /**
+   * Load transcripts for preview or recovery. Rejects if storage cannot be read.
+   */
   const loadMeetingTranscripts = useCallback(async (meetingId: string): Promise<StoredTranscript[]> => {
-    try {
-      return await indexedDBService.getTranscripts(meetingId);
-    } catch (error) {
-      console.error('Failed to load meeting transcripts:', error);
-      return [];
-    }
+    const transcripts = await indexedDBService.getTranscripts(meetingId);
+    // Sort by sequence ID
+    transcripts.sort((a, b) => (a.sequenceId || 0) - (b.sequenceId || 0));
+    return transcripts;
   }, []);
 
+  /**
+   * Recover a meeting from IndexedDB
+   */
   const recoverMeeting = useCallback(async (meetingId: string): Promise<{ success: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string }> => {
     setIsRecovering(true);
     try {
@@ -110,13 +131,14 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         try {
           audioRecoveryStatus = await invoke<AudioRecoveryStatus>(
             'recover_audio_from_checkpoints',
-            { meetingFolder: folderPath }
+            { meetingFolder: folderPath, sampleRate: 48000 }
           );
         } catch (error) {
           console.error('Audio recovery failed:', error);
           audioRecoveryStatus = {
             status: 'failed',
             chunk_count: 0,
+            estimated_duration_seconds: 0,
             message: error instanceof Error ? error.message : 'Unknown error'
           };
         }
@@ -124,6 +146,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         audioRecoveryStatus = {
           status: 'none',
           chunk_count: 0,
+          estimated_duration_seconds: 0,
           message: 'No folder path available'
         };
       }
@@ -154,6 +177,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
 
       // 6. Save to backend database using existing save utilities
       const saveResponse = await storageService.saveMeeting(
+        meetingId,
         metadata.title,
         formattedTranscripts,
         folderPath ?? null
@@ -170,8 +194,13 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         });
       }
 
-      // 7. Mark as saved in IndexedDB
-      await indexedDBService.markMeetingSaved(meetingId);
+      // 7. Mark as saved in IndexedDB. The meeting is in the database, so a
+      // failure here must not report a failed recovery.
+      try {
+        await indexedDBService.markMeetingSaved(meetingId);
+      } catch (error) {
+        console.warn('Failed to mark the recovered meeting as saved:', error);
+      }
 
       // 8. Clean up checkpoint files only after audio recovery succeeded
       if (folderPath && audioRecoveryStatus?.status === 'success') {
@@ -199,6 +228,9 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
     }
   }, [loadMeetingTranscripts]);
 
+  /**
+   * Delete a recoverable meeting
+   */
   const deleteRecoverableMeeting = useCallback(async (meetingId: string): Promise<void> => {
     try {
       await indexedDBService.deleteMeeting(meetingId);

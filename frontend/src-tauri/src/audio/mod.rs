@@ -14,6 +14,7 @@ pub mod device_monitor; // Device disconnect/reconnect monitoring
 pub mod diarization_stems;
 pub mod hardware_detector;
 pub mod incremental_saver; // Incremental audio saving with checkpoints
+pub(crate) mod lifecycle;
 mod capture_resampler;
 pub mod pipeline;
 pub mod recording_commands;

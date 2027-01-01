@@ -1,3 +1,4 @@
+mod transcript;
 pub mod acceleration;
 pub mod commands;
 pub(crate) mod download;

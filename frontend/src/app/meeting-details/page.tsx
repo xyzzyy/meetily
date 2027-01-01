@@ -53,6 +53,7 @@ function MeetingDetailsContent() {
     loadedCount,
     loadMore,
     refetch,
+    retry,
     error: transcriptError,
   } = usePaginatedTranscripts({ meetingId: meetingId || '' });
 
@@ -196,7 +197,7 @@ function MeetingDetailsContent() {
       {transcriptError && (
         <div role="alert" className="flex items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-950 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
           <span>{transcriptError}. Try again.</span>
-          <button type="button" onClick={() => void refetch()} className="shrink-0 underline">Retry</button>
+          <button type="button" onClick={() => void retry()} className="shrink-0 underline">Retry</button>
         </div>
       )}
       <div className="min-h-0 flex-1">

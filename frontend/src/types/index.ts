@@ -28,6 +28,7 @@ export interface Transcript extends SpeakerMetadata {
 }
 
 export interface TranscriptUpdate extends SpeakerMetadata {
+  meeting_id: string; // The recording that this segment belongs to
   text: string;
   timestamp: string; // Wall-clock time for reference
   source: string;

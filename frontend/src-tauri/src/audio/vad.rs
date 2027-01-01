@@ -41,6 +41,21 @@ fn processor_config(redemption_time_ms: u32) -> VadConfig {
     config
 }
 
+/// VAD speech segments and active speech duration from a single Silero pass.
+pub(crate) struct SpeechAnalysis {
+    pub segments: Vec<SpeechSegment>,
+    pub speech_seconds: f64,
+}
+
+/// Analyze 16 kHz audio with Silero VAD to get speech segments and total active
+/// speech duration in one pass.
+pub(crate) fn analyze_speech(
+    samples_16k: &[f32],
+    redemption_time_ms: u32,
+) -> Result<SpeechAnalysis> {
+    analyze_speech_with_progress(samples_16k, redemption_time_ms, |_, _| true)
+}
+
 /// Silero v4 is specified for 512, 1024, or 1536-sample frames at 16 kHz.
 /// `VadSession::process` always uses 480-sample (30 ms) frames; on a recorded
 /// call that scored clear, loud speech below the start threshold, depending on
@@ -52,8 +67,16 @@ fn processor_config(redemption_time_ms: u32) -> VadConfig {
 pub(crate) fn batch_speech_segments(
     samples_16k: &[f32],
     redemption_time_ms: u32,
-    mut progress: impl FnMut(u32, usize) -> bool,
+    progress: impl FnMut(u32, usize) -> bool,
 ) -> Result<Vec<SpeechSegment>> {
+    Ok(analyze_speech_with_progress(samples_16k, redemption_time_ms, progress)?.segments)
+}
+
+fn analyze_speech_with_progress(
+    samples_16k: &[f32],
+    redemption_time_ms: u32,
+    mut progress: impl FnMut(u32, usize) -> bool,
+) -> Result<SpeechAnalysis> {
     const FRAME: usize = 512;
     crate::ensure_onnx_runtime_available()?;
     let config = processor_config(redemption_time_ms);
@@ -77,6 +100,7 @@ pub(crate) fn batch_speech_segments(
     // (start sample, speech samples so far, minimum length reached)
     let mut speech: Option<(usize, usize, bool)> = None;
     let mut silent = 0;
+    let mut active_speech_samples = 0usize;
     for (index, chunk) in samples_16k.chunks(FRAME).enumerate() {
         let mut frame: Vec<f32> = chunk
             .iter()
@@ -96,6 +120,7 @@ pub(crate) fn batch_speech_segments(
             silent += FRAME;
         } else {
             silent = 0;
+            active_speech_samples += chunk.len();
         }
         match speech.as_mut() {
             None => {
@@ -130,7 +155,10 @@ pub(crate) fn batch_speech_segments(
     if let Some((start, _, true)) = speech {
         segments.push(segment(start, samples_16k.len()));
     }
-    Ok(segments)
+    Ok(SpeechAnalysis {
+        segments,
+        speech_seconds: active_speech_samples as f64 / VAD_SAMPLE_RATE as f64,
+    })
 }
 
 /// Processes audio in 30ms chunks but returns complete speech segments

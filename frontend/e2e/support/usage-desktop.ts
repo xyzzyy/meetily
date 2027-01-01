@@ -35,7 +35,7 @@ export async function installUsageDesktop(page: Page, provider = 'localWhisper')
       emitTranscript() {
         if (!state.recording || state.paused) throw new Error('Recording must be active.');
         const segment = {
-          id: 'transcript-1', text: transcriptText, timestamp: '10:00:00',
+          meeting_id: meetingId, id: 'transcript-1', text: transcriptText, timestamp: '10:00:00',
           sequence_id: 1, chunk_start_time: 0, is_partial: false,
           audio_start_time: 0, audio_end_time: 4, duration: 4, confidence: 0.98,
         };
@@ -154,7 +154,6 @@ export async function installUsageDesktop(page: Page, provider = 'localWhisper')
             };
             case 'get_recording_meeting_name': return state.title;
             case 'get_transcript_history': return state.history;
-            case 'get_transcription_status': return { chunks_in_queue: 0, is_processing: false, last_activity_ms: 0 };
             // Builds without a seasonal icon URL have no icon to show.
             case 'doodle_sync': return null;
             case 'start_recording_with_devices_and_meeting':
@@ -162,14 +161,20 @@ export async function installUsageDesktop(page: Page, provider = 'localWhisper')
               state.title = args.meetingName;
               state.history = [];
               save();
-              emit('recording-started');
+              emit('recording-started', { meeting_id: meetingId });
               return null;
             case 'pause_recording': state.paused = true; save(); emit('recording-paused'); return null;
             case 'resume_recording': state.paused = false; save(); emit('recording-resumed'); return null;
             case 'stop_recording':
+              emit('recording-shutdown-progress', { stage: 'stopping_audio' });
               state.recording = false;
+              // Rust saves the meeting before it reports the stop.
+              state.meeting = { title: state.title, transcripts: state.history };
               save();
-              emit('recording-stopped', { message: 'Recording stopped', meeting_name: state.title });
+              emit('recording-stopped', {
+                meeting_id: meetingId, meeting_name: state.title, folder_path: '/recordings/call',
+                saved: true, segment_count: state.history.length, save_error: null, transcript_warning: null,
+              });
               return 'stopped';
             case 'api_save_transcript':
               state.meeting = { title: args.meetingTitle, transcripts: args.transcripts };

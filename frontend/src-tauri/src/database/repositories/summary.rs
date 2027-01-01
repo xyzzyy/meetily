@@ -179,6 +179,31 @@ impl SummaryProcessesRepository {
         .await?;
         Ok(update.rows_affected() == 1)
     }
+
+    /// End the jobs that an earlier run of the app left in progress, and restore
+    /// the summary each of them was replacing.
+    pub async fn cancel_interrupted(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+        let now = Utc::now();
+        sqlx::query(
+            r#"
+            UPDATE summary_processes
+            SET
+                status = 'cancelled',
+                updated_at = ?,
+                end_time = ?,
+                error = 'Generation was interrupted when Meetily closed',
+                result = COALESCE(result_backup, result),
+                result_backup = NULL,
+                result_backup_timestamp = NULL
+            WHERE LOWER(status) IN ('pending', 'processing')
+            "#,
+        )
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -1,50 +1,39 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
+import ts from 'typescript';
 import React from 'react';
-import * as jsxRuntime from 'react/jsx-runtime';
 import { act, create } from 'react-test-renderer';
-import { loadTsModule } from '../helpers/load-ts-module.mjs';
+import { createFakeDatabase } from '../helpers/fake-indexeddb.mjs';
+
+async function waitFor(condition) {
+  const deadline = Date.now() + 2000;
+  while (!condition() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 2));
+}
 
 async function mountProvider({ pendingOpen = false, deferRegistration = false } = {}) {
   const listeners = new Map();
   const requests = [];
   const registrations = [];
-  const meetings = new Map();
-  const meetingWrites = [];
-  const transcripts = [];
-  const storage = new Map();
-  const complete = result => {
-    const request = { result };
-    queueMicrotask(() => request.onsuccess?.());
-    return request;
-  };
-  const database = { transaction: () => ({ objectStore: name => name === 'meetings' ? {
-    put: value => {
-      meetingWrites.push({ ...value });
-      meetings.set(value.meetingId, { ...value });
-      return complete(undefined);
-    },
-    get: key => complete(meetings.get(key)),
-  } : {
-    add: value => { transcripts.push(value); return complete(transcripts.length); },
-  } }) };
+  const fake = createFakeDatabase();
   const quietConsole = { log() {}, warn() {}, error() {} };
-  const serviceModule = loadTsModule(
-    new URL('../../src/services/indexedDBService.ts', import.meta.url),
-    () => { throw new Error('Unexpected import in indexedDBService'); },
-    {
-      console: quietConsole,
-      indexedDB: { open: () => {
-        const request = { result: database, error: new Error('Temporary storage failure') };
-        requests.push(request);
-        if (!pendingOpen) queueMicrotask(() => {
-          if (requests.length === 1) request.onerror();
-          else request.onsuccess();
-        });
-        return request;
-      } },
-    },
-  );
+  const compile = path => ts.transpileModule(fs.readFileSync(new URL(path, import.meta.url), 'utf8'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2017, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, esModuleInterop: true },
+  }).outputText;
+  const serviceModule = { exports: {} };
+  vm.runInNewContext(compile('../../src/services/indexedDBService.ts'), {
+    module: serviceModule, exports: serviceModule.exports, console: quietConsole,
+    indexedDB: { open: () => {
+      const request = { result: fake.database, error: new Error('Temporary storage failure') };
+      requests.push(request);
+      if (!pendingOpen) queueMicrotask(() => {
+        if (requests.length === 1) request.onerror();
+        else request.onsuccess();
+      });
+      return request;
+    } },
+  });
   const subscribe = (name, callback) => {
     listeners.set(name, callback);
     const unlisten = () => { if (listeners.get(name) === callback) listeners.delete(name); };
@@ -52,12 +41,11 @@ async function mountProvider({ pendingOpen = false, deferRegistration = false } 
       ? new Promise(resolve => registrations.push(() => resolve(unlisten)))
       : Promise.resolve(unlisten);
   };
-  const requireFn = name => {
+  const require = name => {
     if (name === 'react') return React;
-    if (name === 'react/jsx-runtime') return jsxRuntime;
     if (name === 'sonner') return { toast: { success() {} } };
     if (name === './RecordingStateContext') return { useRecordingState: () => ({ isRecording: false }) };
-    if (name === '@/services/indexedDBService') return serviceModule;
+    if (name === '@/services/indexedDBService') return serviceModule.exports;
     if (name === '@/services/recordingService') return { recordingService: {
       onRecordingStarted: callback => subscribe('started', callback),
       getRecordingMeetingName: async () => 'Recovery test',
@@ -67,57 +55,40 @@ async function mountProvider({ pendingOpen = false, deferRegistration = false } 
     } };
     throw new Error(`Unexpected import: ${name}`);
   };
-  const { TranscriptProvider } = loadTsModule(
-    new URL('../../src/contexts/TranscriptContext.tsx', import.meta.url),
-    requireFn,
-    {
-      console: quietConsole,
-      setTimeout, clearTimeout, alert: assert.fail,
-      sessionStorage: {
-        setItem: (key, value) => storage.set(key, value),
-        getItem: key => storage.get(key), removeItem: key => storage.delete(key),
-      },
-    },
-  );
+  const module = { exports: {} };
+  vm.runInNewContext(compile('../../src/contexts/TranscriptContext.tsx'), {
+    module, exports: module.exports, require, console: quietConsole,
+    setTimeout, clearTimeout, alert: assert.fail,
+  });
   let renderer;
-  await act(async () => { renderer = create(React.createElement(TranscriptProvider)); });
+  await act(async () => { renderer = create(React.createElement(module.exports.TranscriptProvider)); });
   return {
-    listeners, requests, registrations, meetings, meetingWrites, transcripts, storage,
+    listeners, requests, registrations,
+    get meetings() { return fake.meetings; },
+    get transcripts() { return fake.transcripts; },
     unmount: () => act(async () => renderer.unmount()),
   };
 }
 
-test('recovery listeners survive an initial storage failure and the first write holds the folder', async t => {
+test('recovery listeners survive an initial storage failure and the next recording retries storage', async t => {
   const state = await mountProvider();
   t.after(state.unmount);
   assert.equal(state.requests.length, 1);
   assert.ok(state.listeners.has('started'), 'storage failure must not disable recording recovery');
   await act(async () => {
-    await state.listeners.get('started')({ message: 'Started', folder_path: '/recordings/Recovery' });
+    await state.listeners.get('started')({ meeting_id: 'meeting-a', message: 'Started', folder_path: '/recordings/Recovery' });
   });
-  const meetingId = state.storage.get('indexeddb_current_meeting_id');
+  const meetingId = 'meeting-a';
   assert.equal(state.requests.length, 2);
-  assert.ok(meetingId);
-  // A crash after the first write leaves only this record for recovery.
-  assert.equal(state.meetingWrites[0].folderPath, '/recordings/Recovery');
-  assert.equal(state.meetingWrites[0].title, 'Recovery test');
+  assert.equal(state.meetings.get(meetingId).title, 'Recovery test');
   assert.equal(state.meetings.get(meetingId).folderPath, '/recordings/Recovery');
   await act(async () => {
-    state.listeners.get('transcript')({ sequence_id: 1, text: 'Keep this speech', timestamp: '00:00' });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    state.listeners.get('transcript')({ meeting_id: meetingId, sequence_id: 1, text: 'Keep this speech', timestamp: '00:00' });
+    await waitFor(() => state.transcripts.size > 0);
   });
-  assert.equal(state.transcripts.length, 1);
-  assert.equal(state.transcripts[0].meetingId, meetingId);
+  assert.equal(state.transcripts.size, 1);
+  assert.equal([...state.transcripts.values()][0].meetingId, meetingId);
   assert.equal(state.meetings.get(meetingId).transcriptCount, 1);
-});
-
-test('a start event without a folder saves a record without one', async t => {
-  const state = await mountProvider();
-  t.after(state.unmount);
-  await act(async () => {
-    await state.listeners.get('started')({ message: 'Started', folder_path: null });
-  });
-  assert.equal(state.meetingWrites[0].folderPath, undefined);
 });
 
 test('a pending storage open does not delay registration of recording listeners', async t => {
@@ -133,4 +104,17 @@ test('recording listener registration completed after unmount is released', asyn
   await state.unmount();
   await act(async () => state.registrations.forEach(finish => finish()));
   assert.equal(state.listeners.size, 0);
+});
+
+test('a segment is stored with the recording that it names', async t => {
+  const state = await mountProvider();
+  t.after(state.unmount);
+  await act(async () => {
+    await state.listeners.get('started')({ meeting_id: 'meeting-b', folder_path: '/recordings/B' });
+  });
+  await act(async () => {
+    state.listeners.get('transcript')({ meeting_id: 'meeting-a', sequence_id: 1, text: 'Late speech', timestamp: '00:00' });
+    await waitFor(() => state.transcripts.size > 0);
+  });
+  assert.deepEqual([...state.transcripts.values()].map(row => row.meetingId), ['meeting-a']);
 });

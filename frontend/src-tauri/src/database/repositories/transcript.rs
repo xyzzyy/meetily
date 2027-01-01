@@ -1,30 +1,31 @@
 use crate::api::{TranscriptSearchResult, TranscriptSegment};
 use chrono::Utc;
 use futures_util::TryStreamExt;
+use log::info;
 use sqlx::{Error as SqlxError, SqlitePool};
 use uuid::Uuid;
 
 pub struct TranscriptsRepository;
 
 impl TranscriptsRepository {
-    /// Saves a new meeting and its associated transcript segments.
-    /// This function uses a transaction to ensure that either both the meeting
-    /// and all its transcripts are saved, or none of them are.
+    /// Saves a meeting and its transcript segments in one transaction.
+    /// Returns false, and changes nothing, when the meeting already exists.
     pub async fn save_transcript(
         pool: &SqlitePool,
+        meeting_id: &str,
         meeting_title: &str,
         transcripts: &[TranscriptSegment],
         folder_path: Option<String>,
-    ) -> Result<String, SqlxError> {
-        let meeting_id = format!("meeting-{}", Uuid::new_v4());
-
+    ) -> Result<bool, SqlxError> {
         let now = Utc::now();
         let mut transaction = pool.begin().await?;
 
-        sqlx::query(
-            "INSERT INTO meetings (id, title, created_at, updated_at, folder_path) VALUES (?, ?, ?, ?, ?)",
+        // 1. Create the new meeting
+        let result = sqlx::query(
+            "INSERT INTO meetings (id, title, created_at, updated_at, folder_path) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO NOTHING",
         )
-        .bind(&meeting_id)
+        .bind(meeting_id)
         .bind(meeting_title)
         .bind(now)
         .bind(now)
@@ -32,13 +33,22 @@ impl TranscriptsRepository {
         .execute(&mut *transaction)
         .await?;
 
+        if result.rows_affected() == 0 {
+            info!("Meeting {} is already saved", meeting_id);
+            transaction.rollback().await?;
+            return Ok(false);
+        }
+
+        info!("Successfully created meeting with id: {}", meeting_id);
+
+        // 2. Save each transcript segment with audio timing fields
         for segment in transcripts {
             sqlx::query(
                 "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
                  VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(format!("transcript-{}", Uuid::new_v4()))
-            .bind(&meeting_id)
+            .bind(meeting_id)
             .bind(&segment.text)
             .bind(&segment.timestamp)
             .bind(segment.audio_start_time)
@@ -49,7 +59,8 @@ impl TranscriptsRepository {
         }
 
         transaction.commit().await?;
-        Ok(meeting_id)
+
+        Ok(true)
     }
 
     /// Searches for a query string within the transcripts.
@@ -229,7 +240,7 @@ mod tests {
                 diarization_method: None,
                 diarization_confidence: None,
             };
-            TranscriptsRepository::save_transcript(&pool, text, &[segment], None).await.unwrap();
+            TranscriptsRepository::save_transcript(&pool, text, text, &[segment], None).await.unwrap();
         }
         for (query, expected) in [
             ("éric", "Éric prendra la parole"),
@@ -283,8 +294,10 @@ mod tests {
             diarization_confidence: Some(0.9),
         };
 
-        let meeting_id = TranscriptsRepository::save_transcript(
+        let meeting_id = "meeting-a";
+        TranscriptsRepository::save_transcript(
             &pool,
+            meeting_id,
             "Save regression test",
             &[segment],
             Some("/tmp/meeting".to_string()),
@@ -315,8 +328,10 @@ mod tests {
     #[tokio::test]
     async fn saves_meeting_without_transcript_rows() {
         let pool = migrated_test_pool().await;
-        let meeting_id = TranscriptsRepository::save_transcript(
+        let meeting_id = "meeting-a";
+        TranscriptsRepository::save_transcript(
             &pool,
+            meeting_id,
             "Empty meeting",
             &[],
             None,
@@ -336,6 +351,37 @@ mod tests {
                 .await
                 .expect("transcript count should be readable");
         assert_eq!((meeting_count, transcript_count), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_second_save_of_a_meeting_changes_nothing() {
+        let pool = migrated_test_pool().await;
+        let segment = |text: &str| TranscriptSegment {
+            id: text.into(),
+            text: text.into(),
+            timestamp: "00:01".into(),
+            ..Default::default()
+        };
+        let save = |title: &'static str, segments: Vec<TranscriptSegment>| {
+            let pool = pool.clone();
+            async move {
+                TranscriptsRepository::save_transcript(&pool, "meeting-a", title, &segments, None)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(save("First", vec![segment("first")]).await);
+        assert!(!save("Second", vec![segment("first"), segment("late")]).await);
+
+        let title: String = sqlx::query_scalar("SELECT title FROM meetings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let texts: Vec<String> = sqlx::query_scalar("SELECT transcript FROM transcripts")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!((title.as_str(), texts), ("First", vec!["first".to_string()]));
     }
 
     #[tokio::test]
@@ -368,7 +414,7 @@ mod tests {
             diarization_confidence: None,
         };
 
-        TranscriptsRepository::save_transcript(&pool, "Rollback meeting", &[segment], None)
+        TranscriptsRepository::save_transcript(&pool, "meeting-a", "Rollback meeting", &[segment], None)
             .await
             .expect_err("forced transcript failure should abort the transaction");
         let meeting_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meetings")

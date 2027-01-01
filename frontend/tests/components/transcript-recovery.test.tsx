@@ -64,7 +64,7 @@ test('cancelling Tauri confirm dialog does not delete the interrupted meeting', 
           recoverableMeetings={[meeting]}
           onRecover={async () => ({})}
           onDelete={onDelete}
-          onLoadPreview={async () => [{ meetingId: meeting.meetingId, text: 'Hello', timestamp: '2026-10-01T10:00:00Z', confidence: 0.9, storedAt: Date.now() }]}
+          onLoadPreview={async () => [{ meetingId: meeting.meetingId, text: 'Hello', timestamp: '2026-10-01T10:00:00Z', confidence: 0.9, sequenceId: 1, storedAt: Date.now() }]}
         />
       );
     });

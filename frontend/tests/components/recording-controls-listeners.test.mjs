@@ -1,32 +1,44 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
+import ts from 'typescript';
 import React from 'react';
-import * as jsxRuntime from 'react/jsx-runtime';
 import { act, create } from 'react-test-renderer';
-import { loadTsModule } from '../helpers/load-ts-module.mjs';
+
+function compile(file) {
+  const source = fs.readFileSync(new URL(`../../src/${file}`, import.meta.url), 'utf8');
+  return ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, esModuleInterop: true },
+  }).outputText;
+}
 
 /** Mount the real RecordingControls and its real useTauriEvent hook with a fake Tauri `listen`. */
 function load() {
   const live = new Map();
   const registered = [];
-  const calls = { stopped: [] };
+  const calls = { errors: [] };
   const listen = async (event, handler) => {
     registered.push(event);
     live.set(event, handler);
     return () => live.delete(event);
   };
-  const hook = loadTsModule(
-    new URL('../../src/hooks/useTauriEvent.ts', import.meta.url),
-    name => (name === 'react' ? React : { listen }),
-    { console },
-  );
+  const hook = { exports: {} };
+  vm.runInNewContext(compile('hooks/useTauriEvent.ts'), {
+    module: hook, exports: hook.exports, console,
+    require: name => (name === 'react' ? React : { listen }),
+  });
   const passthrough = ({ children }) => children ?? null;
-  const { RecordingControls } = loadTsModule(
-    new URL('../../src/components/RecordingControls.tsx', import.meta.url),
-    name => {
+  const module = { exports: {} };
+  vm.runInNewContext(compile('components/RecordingControls.tsx'), {
+    module, exports: module.exports, React, console: {
+      log() {}, warn() {},
+      error: (_, payload) => { if (payload) calls.errors.push(payload.userMessage || payload.error); },
+    },
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    require: name => {
       if (name === 'react') return React;
-      if (name === 'react/jsx-runtime') return jsxRuntime;
-      if (name === '@/hooks/useTauriEvent') return hook;
+      if (name === '@/hooks/useTauriEvent') return hook.exports;
       if (name === '@tauri-apps/api/core') return { invoke: async () => undefined };
       if (name === '@tauri-apps/api/path') return { appDataDir: async () => '/tmp' };
       if (name === 'lucide-react') return new Proxy({}, { get: () => () => null });
@@ -39,14 +51,13 @@ function load() {
       }
       return {};
     },
-    { console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout, setInterval, clearInterval },
-  );
+  });
   const props = () => ({
     isRecording: true, barHeights: [], onRecordingStart() {}, onTranscriptReceived() {},
-    isRecordingDisabled: false, isParentProcessing: false, onRecordingStop: value => calls.stopped.push(value),
+    isParentProcessing: false,
   });
   const flush = () => act(async () => { await new Promise(resolve => setImmediate(resolve)); });
-  return { live, registered, calls, props, flush, Controls: RecordingControls };
+  return { live, registered, calls, props, flush, Controls: module.exports.RecordingControls };
 }
 
 async function mount() {
@@ -61,17 +72,17 @@ test('listens once for transcription errors, however often the parent renders', 
   const app = await mount();
   for (let render = 0; render < 5; render++) await app.rerender();
   await app.flush();
-  assert.deepEqual([...app.registered], ['transcription-error']);
+  assert.deepEqual([...app.registered].sort(), ['transcription-error']);
   await app.unmount();
-  assert.equal(app.live.size, 0, 'unmounting removes the listener');
+  assert.equal(app.live.size, 0, 'unmounting removes both listeners');
 });
 
-test('a worker error waits for native stop completion before post-processing', async () => {
+test('a fatal worker error is logged with its user message', async () => {
   const app = await mount();
   await act(async () => app.live.get('transcription-error')({ payload: {
     phase: 'active', actionable: true, error: 'Engine initialization failed',
     userMessage: 'Speech recognition failed. Recording is stopping.',
   } }));
-  assert.deepEqual(app.calls.stopped, []);
+  assert.deepEqual(app.calls.errors, ['Speech recognition failed. Recording is stopping.']);
   await app.unmount();
 });

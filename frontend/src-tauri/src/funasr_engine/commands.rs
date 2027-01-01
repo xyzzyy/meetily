@@ -170,12 +170,12 @@ pub async fn funasr_cancel_download(model_name: String) -> Result<bool, String> 
 
 #[tauri::command]
 pub async fn funasr_delete_model(model_name: String) -> Result<String, String> {
-    use crate::audio::recording_commands::{exit_block_state, ExitBlockState};
+    use crate::audio::lifecycle::LIFECYCLE;
 
     let engine = engine()?;
     // Only a recording uses this engine, and it can still need the model while
     // it stops. A model left loaded after a failed start can be deleted.
-    if !matches!(exit_block_state(), ExitBlockState::Ready)
+    if LIFECYCLE.is_busy()
         && engine.get_current_model().await.as_deref() == Some(model_name.as_str())
     {
         return Err("The current recording uses this model. Stop the recording before you delete it.".into());

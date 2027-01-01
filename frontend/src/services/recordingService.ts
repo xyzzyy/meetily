@@ -5,6 +5,8 @@ export type StopOutcome = 'stopped' | 'already_stopping' | 'not_active';
 
 export interface RecordingState {
   is_recording: boolean;
+  /** The recording that is active or being saved. */
+  meeting_id: string | null;
   is_paused: boolean;
   is_active: boolean;
   recording_duration: number | null;
@@ -12,17 +14,21 @@ export interface RecordingState {
 }
 
 export interface RecordingStartedPayload {
+  meeting_id: string;
   message: string;
   folder_path?: string | null;
 }
 
+/** Sent once per stop, after the recording is saved or has failed to save. */
 export interface RecordingStoppedPayload {
-  message: string;
-  folder_path?: string;
-  meeting_name?: string;
-  save_error?: string | null;
-  transcript_warning?: string | null;
-  save_token?: string;
+  meeting_id: string | null;
+  meeting_name: string | null;
+  folder_path: string | null;
+  /** The meeting is in the database. */
+  saved: boolean;
+  segment_count: number;
+  save_error: string | null;
+  transcript_warning: string | null;
 }
 
 // Bound the start invoke: > ~40s Bluetooth mic cold-start and ~90s worst-case

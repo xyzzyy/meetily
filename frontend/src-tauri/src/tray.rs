@@ -111,7 +111,7 @@ fn stop_recording_handler<R: Runtime>(app: &AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
         log::info!("Tray: Stopping recording...");
 
-        match crate::audio::recording_commands::stop_recording_from_tray(app_clone.clone()).await {
+        match crate::audio::recording_commands::stop_recording(app_clone.clone()).await {
             Ok(StopOutcome::Stopped) => {
                 log::info!("Tray: Recording stopped successfully");
                 crate::notifications::commands::show_recording_stopped_notification(&app_clone).await;

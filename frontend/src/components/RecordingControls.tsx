@@ -1,7 +1,5 @@
 'use client';
 
-import type { StopOutcome } from '@/services/recordingService';
-
 import { invoke } from '@tauri-apps/api/core';
 import { appDataDir } from '@tauri-apps/api/path';
 import { useCallback, useState } from 'react';
@@ -15,22 +13,14 @@ import { useTauriEvent } from '@/hooks/useTauriEvent';
 interface RecordingControlsProps {
   isRecording: boolean;
   barHeights: string[];
-  onRecordingStop: (callApi?: boolean) => void;
   onRecordingStart: () => void;
-  onStopInitiated?: () => void; // Called immediately when stop button is clicked
-  onStopRequestFinished?: () => void;
-  isRecordingDisabled: boolean;
   isParentProcessing: boolean;
 }
 
 export const RecordingControls: React.FC<RecordingControlsProps> = ({
   isRecording,
   barHeights,
-  onRecordingStop,
   onRecordingStart,
-  onStopInitiated,
-  onStopRequestFinished,
-  isRecordingDisabled,
   isParentProcessing,
 }) => {
   const { isPaused, isStopping: isGloballyStopping, isStartingRecording } = useRecordingState();
@@ -78,27 +68,23 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       setIsProcessing(true);
       const dataDir = await appDataDir();
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-      const result = await invoke<StopOutcome>('stop_recording', {
+      // The recording-stopped event reports the result, for this and every other way to stop.
+      await invoke('stop_recording', {
         args: { save_path: `${dataDir}/recording-${timestamp}.wav` },
       });
-      if (result !== 'stopped') return;
-      onRecordingStop(true);
     } catch (error) {
       console.error('Failed to stop recording:', error);
-      onRecordingStop(false);
     } finally {
       setIsProcessing(false);
       setIsStopping(false);
-      onStopRequestFinished?.();
     }
-  }, [onRecordingStop, onStopRequestFinished]);
+  }, []);
 
   const handleStopRecording = useCallback(async () => {
     if (!isRecording || isStopping || isGloballyStopping || isStartingRecording) return;
-    onStopInitiated?.();
     setIsStopping(true);
     await stopRecordingAction();
-  }, [isRecording, isStopping, isGloballyStopping, isStartingRecording, stopRecordingAction, onStopInitiated]);
+  }, [isRecording, isStopping, isGloballyStopping, isStartingRecording, stopRecordingAction]);
 
   const togglePauseRecording = useCallback(async () => {
     if (!isRecording || pauseAction) return;
@@ -137,7 +123,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                   <TooltipTrigger asChild>
                     <button
                       onClick={() => handleStartRecording()}
-                      disabled={isProcessing || isRecordingDisabled || isStartingRecording}
+                      disabled={isProcessing || isStartingRecording}
                       className={`w-12 h-12 flex items-center justify-center ${
                         isProcessing || isStartingRecording ? 'bg-gray-400 dark:bg-ink-600' : 'bg-red-500 hover:bg-red-600'
                       } rounded-full text-white transition-colors relative`}

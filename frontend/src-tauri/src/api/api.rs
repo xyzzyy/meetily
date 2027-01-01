@@ -1,6 +1,8 @@
 use log::{error as log_error, info as log_info, warn as log_warn};
+use crate::audio::recording_saver::TranscriptSegment as RecordedSegment;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use tauri::{AppHandle, Runtime};
 
 use crate::{
     database::repositories::{
@@ -125,7 +127,7 @@ pub struct PaginatedTranscriptsResponse {
     pub has_more: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct TranscriptSegment {
     pub id: String,
     pub text: String,
@@ -149,6 +151,28 @@ pub struct TranscriptSegment {
     pub diarization_confidence: Option<f64>,
 }
 
+impl From<RecordedSegment> for TranscriptSegment {
+    fn from(segment: RecordedSegment) -> Self {
+        Self {
+            id: segment.id,
+            text: segment.text,
+            timestamp: segment.display_time,
+            audio_start_time: Some(segment.audio_start_time),
+            audio_end_time: Some(segment.audio_end_time),
+            duration: Some(segment.duration),
+            speaker_id: segment.speaker_id,
+            speaker_label: segment.speaker_label,
+            speaker_profile_id: segment.speaker_profile_id,
+            speaker_source: segment.speaker_source,
+            speaker_color: segment.speaker_color,
+            is_overlap: segment.is_overlap,
+            candidate_speaker_ids: segment.candidate_speaker_ids,
+            diarization_status: segment.diarization_status,
+            diarization_method: segment.diarization_method,
+            diarization_confidence: segment.diarization_confidence.map(f64::from),
+        }
+    }
+}
 fn reqwest_error_class(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() {
         "timeout"
@@ -613,6 +637,7 @@ pub async fn api_save_meeting_title(
 #[tauri::command]
 pub async fn api_save_transcript(
     state: tauri::State<'_, AppState>,
+    meeting_id: String,
     meeting_title: String,
     transcripts: Vec<TranscriptSegment>,
     folder_path: Option<String>,
@@ -623,45 +648,86 @@ pub async fn api_save_transcript(
         folder_path.is_some()
     );
 
-    let pool = state.db_manager.pool();
-
-    match TranscriptsRepository::save_transcript(
-        pool,
+    save_meeting(
+        state.db_manager.pool(),
+        state.speaker_store.pool(),
+        &meeting_id,
         &meeting_title,
         &transcripts,
         folder_path,
     )
     .await
-    {
-        Ok(meeting_id) => {
-            // Speaker metadata is a feature-layer hook after the upstream core
-            // transaction commits. A feature-store error never rolls back or
-            // duplicates the successfully saved meeting.
-            if let Err(error) = persist_committed_speaker_metadata(
-                state.speaker_store.pool(),
-                pool,
-                &meeting_id,
-                &transcripts,
-            )
-            .await
-            {
-                log_error!(
-                    "Meeting {} was saved, but provisional speaker metadata was not: {}",
-                    meeting_id,
-                    error
-                );
-            }
-            Ok(serde_json::json!({
-                "status": "success",
-                "message": "Transcript saved successfully",
-                "meeting_id": meeting_id
-            }))
-        }
-        Err(e) => {
-            log_error!("Transcript save failed");
-            Err(format!("Failed to save transcript: {}", e))
-        }
+    .map_err(|e| {
+        log_error!("Transcript save failed");
+        format!("Failed to save transcript: {}", e)
+    })?;
+    Ok(serde_json::json!({
+        "status": "success",
+        "message": "Transcript saved successfully",
+        "meeting_id": meeting_id
+    }))
+}
+
+/// Save a meeting under its recording's ID. A second save of the same
+/// recording, such as a later manual recovery, changes nothing.
+async fn save_meeting(
+    core_pool: &sqlx::SqlitePool,
+    feature_pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+    title: &str,
+    transcripts: &[TranscriptSegment],
+    folder_path: Option<String>,
+) -> Result<(), sqlx::Error> {
+    let created =
+        TranscriptsRepository::save_transcript(core_pool, meeting_id, title, transcripts, folder_path)
+            .await?;
+    if !created {
+        return Ok(());
     }
+    // Speaker metadata is a feature-layer hook after the upstream core
+    // transaction commits. A feature-store error never rolls back or
+    // duplicates the successfully saved meeting.
+    if let Err(error) =
+        persist_committed_speaker_metadata(feature_pool, core_pool, meeting_id, transcripts).await
+    {
+        log_error!(
+            "Meeting {} was saved, but provisional speaker metadata was not: {}",
+            meeting_id,
+            error
+        );
+    }
+    log_info!("Saved meeting {}", meeting_id);
+    Ok(())
+}
+
+/// Save the meeting of a recording that just stopped.
+pub(crate) async fn save_recorded_meeting<R: Runtime>(
+    app: &AppHandle<R>,
+    meeting_id: &str,
+    title: &str,
+    mut segments: Vec<RecordedSegment>,
+    folder_path: Option<String>,
+) -> Result<(), String> {
+    use tauri::Manager;
+    let state = app
+        .try_state::<AppState>()
+        .ok_or("The database is not ready")?;
+    segments.sort_by(|a, b| {
+        a.audio_start_time
+            .total_cmp(&b.audio_start_time)
+            .then(a.sequence_id.cmp(&b.sequence_id))
+    });
+    let transcripts: Vec<TranscriptSegment> = segments.into_iter().map(Into::into).collect();
+    save_meeting(
+        state.db_manager.pool(),
+        state.speaker_store.pool(),
+        meeting_id,
+        title,
+        &transcripts,
+        folder_path,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 async fn persist_committed_speaker_metadata(
@@ -1125,5 +1191,49 @@ mod external_url_tests {
         ] {
             assert!(parse_external_url(raw).is_err(), "accepted {raw:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod recorded_meeting_tests {
+    use super::*;
+
+    async fn pool(migrator: sqlx::migrate::Migrator) -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrator.run(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn a_later_recovery_keeps_the_saved_meeting_and_its_speaker_edits() {
+        let core = pool(sqlx::migrate!("./migrations")).await;
+        let feature = pool(sqlx::migrate!("./speaker-migrations")).await;
+        let segments: Vec<TranscriptSegment> = vec![RecordedSegment {
+            text: "Hello".into(),
+            speaker_id: Some("speaker-1".into()),
+            speaker_label: Some("Alice".into()),
+            diarization_status: Some("provisional".into()),
+            ..Default::default()
+        }
+        .into()];
+        let save = || save_meeting(&core, &feature, "meeting-a", "Meeting", &segments, None);
+
+        save().await.unwrap();
+        let updated = sqlx::query("UPDATE transcript_speakers SET speaker_label = 'Renamed'")
+            .execute(&feature)
+            .await
+            .unwrap();
+        assert_eq!(updated.rows_affected(), 1, "the first save stores speaker metadata");
+
+        save().await.unwrap();
+        let labels: Vec<String> = sqlx::query_scalar("SELECT speaker_label FROM transcript_speakers")
+            .fetch_all(&feature)
+            .await
+            .unwrap();
+        assert_eq!(labels, ["Renamed"]);
     }
 }
