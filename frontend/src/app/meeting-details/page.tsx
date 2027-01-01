@@ -72,24 +72,15 @@ function MeetingDetailsContent() {
         await refetch();
         if (!isCurrent()) return;
       }
-      const config = await invoke<{ model?: string } | null>('api_get_model_config');
+      const config = await invoke<{ model?: string | null } | null>('api_get_model_config');
       if (!isCurrent()) return;
-      if (!config?.model) {
-        const models = await invoke<{ name: string }[]>('get_ollama_models', { endpoint: null })
-          .catch(error => {
-            console.error('Failed to check Ollama models:', error);
-            return [];
-          });
-        if (!isCurrent() || !models.some(model => model.name === 'gemma3:1b')) return;
-        await invoke('api_save_model_config', {
-          provider: 'ollama',
-          model: 'gemma3:1b',
-          whisperModel: 'large-v3',
-          apiKey: null,
-          ollamaEndpoint: null,
+      if (config?.model) {
+        setShouldAutoGenerate(true);
+      } else {
+        toast.info('Choose a summary model to generate a summary', {
+          description: 'Open Summary settings to select a model for this meeting.',
         });
       }
-      if (isCurrent()) setShouldAutoGenerate(true);
     } catch (error) {
       console.error('❌ Failed to setup auto-generation:', error);
       if (isCurrent()) toast.error('Auto summary could not start', {
