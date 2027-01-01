@@ -11,7 +11,7 @@ import { indexedDBService } from '@/services/indexedDBService';
 interface TranscriptContextType {
   transcripts: Transcript[];
   addTranscript: (update: TranscriptUpdate) => void;
-  copyTranscript: () => void;
+  copyTranscript: () => Promise<void>;
   transcriptContainerRef: React.RefObject<HTMLDivElement>;
   meetingTitle: string;
   setMeetingTitle: (title: string) => void;
@@ -443,7 +443,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // Copy transcript to clipboard with recording-relative timestamps
-  const copyTranscript = useCallback(() => {
+  const copyTranscript = useCallback(async () => {
     // Format timestamps as recording-relative [MM:SS] instead of wall-clock time
     const formatTime = (seconds: number | undefined): string => {
       if (seconds === undefined) return '[--:--]';
@@ -462,9 +462,13 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         return `${formatTime(t.audio_start_time)}${speakerPrefix} ${t.text}`;
       })
       .join('\n');
-    navigator.clipboard.writeText(fullTranscript);
-
-    toast.success("Transcript copied to clipboard");
+    try {
+      await navigator.clipboard.writeText(fullTranscript);
+      toast.success("Transcript copied to clipboard");
+    } catch (error) {
+      console.error('Failed to copy transcript:', error);
+      toast.error("Failed to copy transcript");
+    }
   }, [transcripts]);
 
   // Clear transcripts (used when starting new recording)
