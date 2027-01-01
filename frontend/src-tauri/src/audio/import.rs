@@ -3,7 +3,6 @@
 use crate::api::TranscriptSegment;
 use crate::audio::decoder::{decode_audio_file, decode_audio_file_with_progress};
 use crate::audio::vad::get_speech_chunks_with_progress;
-use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_WHISPER_MODEL};
 use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
 use crate::whisper_engine::WhisperEngine;
@@ -253,7 +252,7 @@ pub async fn start_import<R: Runtime>(
     source_path: String,
     title: String,
     language: Option<String>,
-    model: Option<String>,
+    model: String,
     provider: Option<String>,
 ) -> Result<ImportResult> {
     // Acquire guard - ensures flag is cleared even on panic/early return
@@ -302,7 +301,7 @@ async fn run_import<R: Runtime>(
     source_path: String,
     title: String,
     language: Option<String>,
-    model: Option<String>,
+    model: String,
     provider: Option<String>,
 ) -> Result<ImportResult> {
     let source = PathBuf::from(&source_path);
@@ -313,7 +312,7 @@ async fn run_import<R: Runtime>(
     }
 
     info!(
-        "Starting import for '{}' from {} with language {:?}, model {:?}, provider {:?}",
+        "Starting import for '{}' from {} with language {:?}, model {}, provider {:?}",
         title, source_path, language, model, provider
     );
 
@@ -509,22 +508,22 @@ async fn run_import<R: Runtime>(
 
     // Initialize the appropriate engine
     let whisper_engine = if batch_engine == super::common::BatchEngine::Whisper && total_segments > 0 {
-        Some(get_or_init_whisper(&app, model.as_deref()).await?)
+        Some(get_or_init_whisper(&app, &model).await?)
     } else {
         None
     };
     let parakeet_engine = if batch_engine == super::common::BatchEngine::Parakeet && total_segments > 0 {
-        Some(get_or_init_parakeet(&app, model.as_deref()).await?)
+        Some(get_or_init_parakeet(&app, &model).await?)
     } else {
         None
     };
     let segment_provider = if batch_engine == super::common::BatchEngine::FunAsr && total_segments > 0 {
-        let engine = super::common::get_or_init_funasr(&app, model.as_deref(), language.as_deref()).await?;
+        let engine = super::common::get_or_init_funasr(&app, Some(&model), language.as_deref()).await?;
         Some(Box::new(crate::audio::transcription::FunAsrProvider::new(engine)) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
     } else if batch_engine == super::common::BatchEngine::Nemotron && total_segments > 0 {
-        Some(Box::new(crate::nemotron::configured_provider(&app, model.as_deref()).await.map_err(anyhow::Error::msg)?) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
+        Some(Box::new(crate::nemotron::configured_provider(&app, Some(&model)).await.map_err(anyhow::Error::msg)?) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
     } else if batch_engine == super::common::BatchEngine::Cohere && total_segments > 0 {
-        Some(Box::new(crate::cohere::configured_provider(&app, model.as_deref()).await.map_err(anyhow::Error::msg)?) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
+        Some(Box::new(crate::cohere::configured_provider(&app, Some(&model)).await.map_err(anyhow::Error::msg)?) as Box<dyn crate::audio::transcription::TranscriptionProvider>)
     } else {
         None
     };
@@ -786,8 +785,8 @@ async fn create_meeting_with_transcripts(
 
 /// Get or initialize the Whisper engine
 async fn get_or_init_whisper<R: Runtime>(
-    app: &AppHandle<R>,
-    requested_model: Option<&str>,
+    _app: &AppHandle<R>,
+    requested_model: &str,
 ) -> Result<Arc<WhisperEngine>> {
     use crate::whisper_engine::commands::WHISPER_ENGINE;
 
@@ -798,10 +797,7 @@ async fn get_or_init_whisper<R: Runtime>(
 
     match engine {
         Some(e) => {
-            let target_model = match requested_model {
-                Some(model) => model.to_string(),
-                None => get_configured_model(app, "whisper").await?,
-            };
+            let target_model = requested_model.to_string();
 
             let current_model = e.get_current_model().await;
             let needs_load = match &current_model {
@@ -832,8 +828,8 @@ async fn get_or_init_whisper<R: Runtime>(
 
 /// Get or initialize the Parakeet engine
 async fn get_or_init_parakeet<R: Runtime>(
-    app: &AppHandle<R>,
-    requested_model: Option<&str>,
+    _app: &AppHandle<R>,
+    requested_model: &str,
 ) -> Result<Arc<ParakeetEngine>> {
     use crate::parakeet_engine::commands::PARAKEET_ENGINE;
 
@@ -844,10 +840,7 @@ async fn get_or_init_parakeet<R: Runtime>(
 
     match engine {
         Some(e) => {
-            let target_model = match requested_model {
-                Some(model) => model.to_string(),
-                None => get_configured_model(app, "parakeet").await?,
-            };
+            let target_model = requested_model.to_string();
 
             let current_model = e.get_current_model().await;
             let needs_load = match &current_model {
@@ -873,44 +866,6 @@ async fn get_or_init_parakeet<R: Runtime>(
             Ok(e)
         }
         None => Err(anyhow!("Parakeet engine not initialized")),
-    }
-}
-
-/// Get the configured model from database
-async fn get_configured_model<R: Runtime>(
-    app: &AppHandle<R>,
-    provider_type: &str,
-) -> Result<String> {
-    let app_state = app
-        .try_state::<AppState>()
-        .ok_or_else(|| anyhow!("App state not available"))?;
-
-    let result: Option<(String, String)> =
-        sqlx::query_as("SELECT provider, model FROM transcript_settings WHERE id = '1'")
-            .fetch_optional(app_state.db_manager.pool())
-            .await
-            .map_err(|e| anyhow!("Failed to query config: {}", e))?;
-
-    match result {
-        Some((provider, model)) => {
-            if (provider_type == "whisper" && (provider == "localWhisper" || provider == "whisper"))
-                || (provider_type == "parakeet" && provider == "parakeet")
-            {
-                Ok(model)
-            } else {
-                // Return default model for the requested type
-                Ok(if provider_type == "parakeet" {
-                    DEFAULT_PARAKEET_MODEL.to_string()
-                } else {
-                    DEFAULT_WHISPER_MODEL.to_string()
-                })
-            }
-        }
-        None => Ok(if provider_type == "parakeet" {
-            DEFAULT_PARAKEET_MODEL.to_string()
-        } else {
-            DEFAULT_WHISPER_MODEL.to_string()
-        }),
     }
 }
 
@@ -1011,6 +966,10 @@ pub async fn start_import_audio_command<R: Runtime>(
     model: Option<String>,
     provider: Option<String>,
 ) -> Result<ImportStarted, String> {
+    let model = model
+        .filter(|model| !model.trim().is_empty())
+        .ok_or("Select a transcription model before importing audio.")?;
+
     // Check if import is already in progress (guard will be acquired in start_import)
     if IMPORT_IN_PROGRESS.load(Ordering::SeqCst) {
         return Err("Import already in progress".to_string());
