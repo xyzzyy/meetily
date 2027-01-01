@@ -15,7 +15,6 @@ pub struct ModelSpec {
 
 /// Platform-specific CrispASR runtime package.
 pub struct RuntimeSpec {
-    pub version: &'static str,
     pub url: &'static str,
     /// Folder name inside the downloaded archive.
     pub dir: &'static str,
@@ -68,7 +67,6 @@ pub const MODELS: &[ModelSpec] = &[
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const CURRENT_RUNTIME: Option<RuntimeSpec> = Some(RuntimeSpec {
-    version: RUNTIME_VERSION,
     url: "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.59/crispasr-macos-arm64.tar.gz",
     dir: "crispasr-macos-arm64",
     binary: "crispasr",
@@ -81,7 +79,6 @@ const CURRENT_RUNTIME: Option<RuntimeSpec> = Some(RuntimeSpec {
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 const CURRENT_RUNTIME: Option<RuntimeSpec> = Some(RuntimeSpec {
-    version: RUNTIME_VERSION,
     url: "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.59/crispasr-macos-x86_64.tar.gz",
     dir: "crispasr-macos-x86_64",
     binary: "crispasr",
@@ -94,7 +91,6 @@ const CURRENT_RUNTIME: Option<RuntimeSpec> = Some(RuntimeSpec {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const CURRENT_RUNTIME: Option<RuntimeSpec> = Some(RuntimeSpec {
-    version: RUNTIME_VERSION,
     url: "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.59/crispasr-linux-x86_64.tar.gz",
     dir: "crispasr-linux-x86_64",
     binary: "crispasr",
@@ -107,7 +103,6 @@ const CURRENT_RUNTIME: Option<RuntimeSpec> = Some(RuntimeSpec {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const CURRENT_RUNTIME: Option<RuntimeSpec> = Some(RuntimeSpec {
-    version: RUNTIME_VERSION,
     url: "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.59/crispasr-linux-arm64.tar.gz",
     dir: "crispasr-linux-arm64",
     binary: "crispasr",
@@ -120,7 +115,6 @@ const CURRENT_RUNTIME: Option<RuntimeSpec> = Some(RuntimeSpec {
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 const CURRENT_RUNTIME: Option<RuntimeSpec> = Some(RuntimeSpec {
-    version: RUNTIME_VERSION,
     url: "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.59/crispasr-windows-x86_64-cpu.zip",
     dir: "crispasr-windows-x86_64-cpu",
     binary: "crispasr.exe",

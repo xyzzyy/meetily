@@ -26,7 +26,7 @@ use tokio::{process::Command, sync::Mutex};
 
 #[path = "cohere_artifacts.rs"]
 mod artifacts;
-use artifacts::{current_runtime, ModelSpec, RuntimeSpec, MODELS};
+use artifacts::{current_runtime, ModelSpec, RuntimeSpec, MODELS, RUNTIME_VERSION};
 
 /// The model being downloaded, if any.
 static DOWNLOADING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -68,7 +68,7 @@ fn binary(path: &Path, runtime: &RuntimeSpec) -> PathBuf {
 
 fn runtime_ready(path: &Path, runtime: &RuntimeSpec) -> bool {
     std::fs::read_to_string(path.join("runtime/.version"))
-        .map(|version| version == runtime.version)
+        .map(|version| version == RUNTIME_VERSION)
         .unwrap_or(false)
         && binary(path, runtime).is_file()
 }
@@ -176,7 +176,7 @@ async fn install<R: Runtime>(
             emit("Downloading runtime", percent(b))
         })
         .await?;
-        unpack_runtime(path, &archive, runtime.dir, runtime.binary, runtime.version, "The runtime archive has no crispasr program.").await?;
+        unpack_runtime(path, &archive, runtime.dir, runtime.binary, RUNTIME_VERSION, "The runtime archive has no crispasr program.").await?;
     }
     let done = runtime.archive.size;
     if !file_ready(path, &model.file) {

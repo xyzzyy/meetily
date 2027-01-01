@@ -30,14 +30,6 @@ pub struct SidecarRequestError {
 }
 
 impl SidecarRequestError {
-    fn new(error: impl std::fmt::Display, response_received: bool) -> Self {
-        Self {
-            message: error.to_string(),
-            response_received,
-            stream_in_sync: false,
-        }
-    }
-
     /// An error raised before anything was written to the helper.
     fn before_send(error: impl std::fmt::Display) -> Self {
         Self {
@@ -123,12 +115,6 @@ impl FunAsrSidecar {
         self.request(OP_TRANSCRIBE, language, audio)
             .await
             .map(without_silence_marker)
-    }
-
-    #[cfg(test)]
-    pub(super) async fn terminate_for_test(&mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
     }
 
     pub async fn shutdown(&mut self) {
@@ -224,8 +210,9 @@ impl FunAsrSidecar {
         .and_then(|result| result);
 
         request_result.map_err(|error| SidecarRequestError {
+            message: error.to_string(),
+            response_received,
             stream_in_sync: frame_complete,
-            ..SidecarRequestError::new(error, response_received)
         })
     }
 }
@@ -263,14 +250,6 @@ fn build_request(
     Ok(request)
 }
 
-fn helper_filename() -> String {
-    if cfg!(windows) {
-        "funasr-helper.exe".to_string()
-    } else {
-        "funasr-helper".to_string()
-    }
-}
-
 fn target_helper_filename() -> String {
     helper_filename_for_target(env!("MEETILY_TARGET_TRIPLE"))
 }
@@ -296,7 +275,7 @@ fn resolve_helper_binary() -> Result<PathBuf> {
         ));
     }
 
-    let plain = helper_filename();
+    let plain = format!("funasr-helper{}", std::env::consts::EXE_SUFFIX);
     let target = target_helper_filename();
     let mut candidates = Vec::new();
     if let Ok(executable) = std::env::current_exe() {
@@ -406,11 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn bundled_filename_uses_the_exact_cargo_target() {
-        assert_eq!(
-            target_helper_filename(),
-            helper_filename_for_target(env!("MEETILY_TARGET_TRIPLE"))
-        );
+    fn bundled_filename_uses_the_exact_target() {
         for (target, expected) in [
             (
                 "aarch64-pc-windows-msvc",
@@ -529,6 +504,5 @@ mod tests {
             .unwrap_err();
         assert!(!error.response_received);
         assert!(error.to_string().contains("timed out"));
-        sidecar.terminate_for_test().await;
     }
 }
