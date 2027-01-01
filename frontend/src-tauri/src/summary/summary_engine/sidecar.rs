@@ -87,6 +87,46 @@ impl Drop for RequestGuard {
     }
 }
 
+/// Stops a process that still has the answer of a dropped request.
+struct UnfinishedRequestGuard {
+    is_healthy: Arc<AtomicBool>,
+    child_process: Arc<Mutex<Option<Child>>>,
+    armed: bool,
+}
+
+impl UnfinishedRequestGuard {
+    fn new(is_healthy: Arc<AtomicBool>, child_process: Arc<Mutex<Option<Child>>>) -> Self {
+        Self {
+            is_healthy,
+            child_process,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UnfinishedRequestGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.is_healthy.store(false, Ordering::SeqCst);
+        if let Ok(mut child_lock) = self.child_process.try_lock() {
+            if let Some(mut child) = child_lock.take() {
+                let _ = child.start_kill();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                }
+            }
+        }
+    }
+}
+
 impl SidecarManager {
     /// Create a new sidecar manager
     pub fn new(_app_data_dir: PathBuf) -> Result<Self> {
@@ -320,6 +360,15 @@ impl SidecarManager {
         let _guard = RequestGuard::new(self.active_request_count.clone());
         let io_guard = self.io_lock.lock().await;
 
+        if !self.is_healthy() {
+            let model = self.current_model_path.read().await.clone();
+            if let Some(model) = model {
+                self.ensure_running(model).await?;
+            }
+        }
+        let mut unfinished =
+            UnfinishedRequestGuard::new(self.is_healthy.clone(), self.child_process.clone());
+
         {
             let mut stdin_lock = self.stdin_writer.lock().await;
             let stdin = stdin_lock
@@ -338,15 +387,17 @@ impl SidecarManager {
         }
 
         let result = tokio::time::timeout(timeout, self.read_response()).await;
-        drop(io_guard);
 
         match result {
             Ok(Ok(response)) => {
+                unfinished.disarm();
+                drop(io_guard);
                 self.update_activity().await;
                 Ok(response)
             }
             Ok(Err(e)) => Err(e),
             Err(_) => {
+                drop(unfinished);
                 log::error!("Request timeout after {:?}, shutting down sidecar", timeout);
                 if let Err(shutdown_err) = self.shutdown().await {
                     log::error!("Failed to shutdown sidecar after timeout: {}", shutdown_err);
@@ -652,6 +703,30 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
         Arc::new(SidecarManager::new_with_helper(helper, 300))
+    }
+
+    #[tokio::test]
+    async fn a_dropped_request_does_not_leave_its_answer_for_the_next_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let helper = directory.path().join("slow-helper");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\nwhile read -r line; do\n  case \"$line\" in\n    first) sleep 0.2; echo first-answer ;;\n    *) echo second-answer ;;\n  esac\ndone\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = Arc::new(SidecarManager::new_with_helper(helper, 300));
+        let model = directory.path().join("model");
+        manager.ensure_running(model.clone()).await.unwrap();
+
+        // The caller drops the request while the helper still works on it.
+        let dropped = manager.send_request("first".into(), Duration::from_secs(20));
+        assert!(tokio::time::timeout(Duration::from_millis(50), dropped).await.is_err());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let response = manager.send_request("second".into(), Duration::from_secs(20)).await;
+        manager.shutdown().await.unwrap();
+        assert_eq!(response.unwrap(), "second-answer");
     }
 
     #[tokio::test]
