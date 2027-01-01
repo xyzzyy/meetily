@@ -168,7 +168,7 @@ pub struct TranscriptUpdate {
     /// The recording that this segment belongs to.
     pub meeting_id: String,
     pub text: String,
-    pub timestamp: String, // Wall-clock time for reference (e.g., "14:30:05")
+    pub timestamp: String, // Local wall-clock time (e.g., "14:30:05")
     pub source: String,
     pub sequence_id: u64,
     pub chunk_start_time: f64, // Legacy field, kept for compatibility
@@ -522,7 +522,7 @@ pub fn start_transcription_task<R: Runtime>(
                                     let update = TranscriptUpdate {
                                         meeting_id: meeting_id.clone(),
                                         text: transcript,
-                                        timestamp: format_current_timestamp(), // Wall-clock for reference
+                                        timestamp: format_current_timestamp(),
                                         source: "Audio".to_string(),
                                         sequence_id,
                                         chunk_start_time: audio_start_time, // Legacy compatibility
@@ -760,17 +760,9 @@ pub(crate) async fn transcribe_chunk_with_provider<R: Runtime>(
     }
 }
 
-/// Format current timestamp (wall-clock time)
+/// Format the current local wall-clock time (e.g., "14:30:05").
 fn format_current_timestamp() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-
-    let hours = (now.as_secs() / 3600) % 24;
-    let minutes = (now.as_secs() / 60) % 60;
-    let seconds = now.as_secs() % 60;
-
-    format!("{:02}:{:02}:{:02}", hours, minutes, seconds)
+    chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
 /// Format recording-relative time as [MM:SS]
@@ -970,5 +962,16 @@ fn format_recording_time(seconds: f64) -> String {
             assert_eq!(stats.unsupported_language_failures, 0);
             assert_eq!(stats.speech_detected_emit_failures, 0);
             assert_eq!(stats.transcript_update_emit_failures, 0);
+        }
+
+        #[test]
+        fn transcript_timestamp_uses_local_wall_clock() {
+            let before = chrono::Local::now().format("%H:%M:%S").to_string();
+            let value = format_current_timestamp();
+            let after = chrono::Local::now().format("%H:%M:%S").to_string();
+            assert!(
+                value == before || value == after,
+                "timestamp {value} is not local wall-clock time ({before} or {after})"
+            );
         }
     }
