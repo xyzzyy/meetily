@@ -1,3 +1,4 @@
+use crate::http_error::{request_error, status_error};
 use log::{info, warn};
 use reqwest::{header, Client};
 use serde::Deserialize;
@@ -316,7 +317,7 @@ pub(crate) async fn generate_summary(
                         REQUEST_TIMEOUT_DURATION.as_secs()
                     )
                 } else {
-                    format!("Failed to send {label} to LLM: {e}")
+                    format!("Failed to send {label} to LLM: {}", request_error(&e))
                 }
             })?;
         let status = response.status();
@@ -325,7 +326,7 @@ pub(crate) async fn generate_summary(
         }
         let body = await_or_cancel(response.text(), cancellation_token)
             .await?
-            .unwrap_or_else(|e| format!("Failed to read LLM error response body: {e}"));
+            .unwrap_or_default();
         if retry
             || *provider != LLMProvider::Ollama
             || !ollama_rejects_reasoning_effort(status, &body)
@@ -334,9 +335,8 @@ pub(crate) async fn generate_summary(
                 "{}",
                 llm_http_failure_log_message(provider, status, body.len())
             );
-            return Err(format!(
-                "LLM API request failed with status {status}: {body}"
-            ));
+            // A server can echo the request URL or credentials in the body.
+            return Err(format!("LLM API request failed: {}", status_error(status)));
         }
         warn!("Ollama rejected reasoning_effort; retrying once without it");
         request_body
@@ -349,14 +349,14 @@ pub(crate) async fn generate_summary(
     if provider == &LLMProvider::Claude {
         let parsed = await_or_cancel(response.json::<ClaudeChatResponse>(), cancellation_token)
             .await?
-            .map_err(|e| format!("Failed to parse LLM response: {e}"))?;
+            .map_err(|e| format!("Failed to parse LLM response: {}", request_error(&e)))?;
         parsed
             .completion()
             .ok_or_else(|| "No text content in LLM response".to_string())
     } else {
         let parsed = await_or_cancel(response.json::<ChatResponse>(), cancellation_token)
             .await?
-            .map_err(|e| format!("Failed to parse LLM response: {e}"))?;
+            .map_err(|e| format!("Failed to parse LLM response: {}", request_error(&e)))?;
         parsed.completion()
     }
 }
@@ -397,6 +397,66 @@ mod tests {
         sync::oneshot,
         time::{timeout, Duration},
     };
+
+    #[tokio::test]
+    async fn summary_request_errors_do_not_expose_endpoint_or_response_credentials() {
+        use crate::http_error::test_support::{assert_private, closed_endpoint, respond_once};
+        let client = Client::new();
+        for provider in [LLMProvider::Ollama, LLMProvider::CustomOpenAI] {
+            for cancellation in [None, Some(CancellationToken::new())] {
+                let endpoint = closed_endpoint();
+                let error = generate_summary(
+                    &client,
+                    &provider,
+                    "model",
+                    "review-header-secret",
+                    "system",
+                    "user",
+                    Some(&endpoint),
+                    Some(&endpoint),
+                    None,
+                    None,
+                    None,
+                    None,
+                    cancellation.as_ref(),
+                )
+                .await
+                .unwrap_err();
+                assert_private(&error);
+            }
+            for (status, body) in [
+                (
+                    "401 Unauthorized",
+                    "review-password review-query-secret review-header-secret",
+                ),
+                ("200 OK", r#"{"choices":"review-header-secret"}"#),
+            ] {
+                let (endpoint, server) = respond_once(status, body).await;
+                let error = generate_summary(
+                    &client,
+                    &provider,
+                    "model",
+                    "review-header-secret",
+                    "system",
+                    "user",
+                    Some(&endpoint),
+                    Some(&endpoint),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+                server.await.unwrap();
+                assert_private(&error);
+                if status.starts_with("401") {
+                    assert!(error.contains("HTTP 401"));
+                }
+            }
+        }
+    }
 
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
         let mut request = Vec::new();
@@ -555,10 +615,11 @@ mod tests {
             None,
         )
         .await
-        .expect_err("custom provider failure should preserve its response body");
+        .expect_err("custom provider failure should return a safe error");
         server.await.unwrap();
 
-        assert!(error.contains("REMOTE_BODY_SECRET"));
+        assert!(error.contains("HTTP 500"), "{error}");
+        assert!(!error.contains("REMOTE_BODY_SECRET"), "{error}");
     }
 
     #[tokio::test]

@@ -10,7 +10,6 @@ use crate::summary::processor::{
 };
 use crate::summary::templates::{self, Template};
 use crate::ollama::metadata::ModelMetadataCache;
-use crate::utils::url_origin_for_log;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -366,7 +365,7 @@ impl SummaryService {
                     .await
                     .map_err(|e| format!("Failed to retrieve custom OpenAI config: {}", e))?
                     .ok_or_else(|| "Custom OpenAI provider selected but no configuration found".to_string())?;
-                info!("Using custom OpenAI endpoint_origin={}", url_origin_for_log(&config.endpoint));
+                info!("✓ Using the custom OpenAI endpoint");
                 final_api_key = config.api_key.unwrap_or_default();
                 (Some(config.endpoint), config.max_tokens.map(|t| t as u32), config.temperature, config.top_p)
             } else {

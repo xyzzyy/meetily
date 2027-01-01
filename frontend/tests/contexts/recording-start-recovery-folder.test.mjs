@@ -24,7 +24,7 @@ async function startRecording(payload) {
   const records = new Map();
   let onStarted;
   const compiled = ts.transpileModule(
-    `let unlistenRecordingStarted, unlistenRecordingStopped, cancelled = false; const setup = ${initializer}; setup;`,
+    `let unlistenRecordingStarted, cancelled = false; const setup = ${initializer}; setup;`,
     { compilerOptions: { module: ts.ModuleKind.CommonJS } },
   ).outputText;
   const setup = vm.runInNewContext(compiled, {
@@ -38,7 +38,6 @@ async function startRecording(payload) {
     },
     recordingService: {
       onRecordingStarted: async callback => { onStarted = callback; return () => {}; },
-      onRecordingStopped: async () => () => {},
       getRecordingMeetingName: async () => 'Standup',
     },
     // Older code asked the backend for the active folder after the first write.
@@ -46,10 +45,7 @@ async function startRecording(payload) {
       assert.equal(name, '@tauri-apps/api/core');
       return { invoke: async command => (command === 'get_meeting_folder_path' ? folder : undefined) };
     },
-    setCurrentMeetingId: () => {},
     setMeetingTitle: () => {},
-    currentMeetingId: null,
-    sessionStorage: { setItem: () => {} },
     console: { log: () => {}, error: error => assert.fail(`Unexpected listener error: ${error}`) },
   });
   await setup();
@@ -59,14 +55,15 @@ async function startRecording(payload) {
 }
 
 test('the first recovery record already holds the recording folder', async () => {
-  const writes = await startRecording({ message: 'Started', folder_path: folder });
+  const writes = await startRecording({ meeting_id: 'meeting-a', message: 'Started', folder_path: folder });
   // A crash after the first write leaves only this record for recovery.
   assert.equal(writes[0].folderPath, folder, 'The first recovery record was saved without the recording folder');
   assert.equal(writes[0].title, 'Standup');
+  assert.equal(writes[0].meetingId, 'meeting-a');
   assert.equal(writes.every(write => write.folderPath === folder), true);
 });
 
 test('a start event without a folder saves a record without one', async () => {
-  const writes = await startRecording({ message: 'Started', folder_path: null });
+  const writes = await startRecording({ meeting_id: 'meeting-a', message: 'Started', folder_path: null });
   assert.equal(writes[0].folderPath, undefined);
 });

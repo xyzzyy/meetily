@@ -74,3 +74,9 @@ For audio changes, start in the relevant subsystem:
 Local speech recognition is implemented through the Whisper and Parakeet providers under [audio/transcription/](../frontend/src-tauri/src/audio/transcription/). Whisper model discovery, downloads, loading, and cached context are managed by [whisper_engine.rs](../frontend/src-tauri/src/whisper_engine/whisper_engine.rs).
 
 Model directories and acceleration behavior depend on application configuration and the compiled backend. Use the current initialization and loading code as the source of truth rather than hardcoding storage paths or assuming runtime GPU fallback. See the [build instructions](BUILDING.md) and [GPU acceleration guide](GPU_ACCELERATION.md) for platform setup.
+
+### Speaker labels
+
+On Apple Silicon with macOS 14.4 or later and the bundled speaker helper, choose a diarization model in **Speaker labels**. Select **Download and use** for a missing model. Meetily keeps the current selection until the download succeeds. The selection applies to automatic and manual post-call analysis and to new speaker analysis during enhancement. When Enhance uses Nemotron Transcribe, the transcription model supplies its own speaker turns.
+
+WeSpeaker CAM++ supplies temporary live labels and recognizes saved voices for all four choices. The default WeSpeaker option uses Meetily’s clustering threshold after recording. Pyannote Community-1 uses the same FluidAudio Core ML files with the Community-1 clustering defaults. Nemotron 3 INT8 and FP16 use separate Core ML files and support up to eight speakers per audio source. Other platforms keep live WeSpeaker labels and manual corrections.
