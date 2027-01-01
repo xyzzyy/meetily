@@ -280,7 +280,7 @@ impl AudioStream {
                         if batch.is_empty() && !ended {
                             return std::task::Poll::Pending;
                         }
-                        capture.process_captured_samples(&batch);
+                        capture.process_captured_samples(&batch, stream.sample_rate());
                         std::task::Poll::Ready(ended)
                     })
                     .await;
@@ -663,7 +663,7 @@ impl AudioStream {
                 }
                 let mut stream = lock_unpoisoned(&stream);
                 let samples = stream.stop_and_drain();
-                self.capture.process_captured_samples(&samples);
+                self.capture.process_captured_samples(&samples, stream.sample_rate());
                 // Finish before releasing the lock, even if the cancelled task is still running.
                 self.capture.finish()
             }
