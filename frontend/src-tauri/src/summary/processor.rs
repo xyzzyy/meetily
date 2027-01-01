@@ -264,89 +264,88 @@ fn build_final_report_system_prompt(
     )
 }
 
-/// Rough token count estimation using character count
-pub fn rough_token_count(s: &str) -> usize {
-    let char_count = s.chars().count();
-    (char_count as f64 * 0.35).ceil() as usize
+/// Estimated tokens for one character, in hundredths.
+///
+/// Set above what the Qwen tokenizer uses for each script, so that a chunk fits the
+/// model's context. Timestamps are why digits count in full.
+fn token_weight(c: char) -> usize {
+    match c {
+        '0'..='9' => 100,
+        '\u{0900}'..='\u{0DFF}' => 150, // Indic scripts
+        _ => match c.len_utf8() {
+            1 => 35,
+            2 => 50,
+            3 => 100,
+            _ => 200,
+        },
+    }
 }
 
-/// Chunks text into overlapping segments based on token count
-/// Uses character-based chunking for proper Unicode support
-///
-/// # Arguments
-/// * `text` - The text to chunk
-/// * `chunk_size_tokens` - Maximum tokens per chunk
-/// * `overlap_tokens` - Number of overlapping tokens between chunks
-///
-/// # Returns
-/// Vector of text chunks with smart word-boundary splitting
-pub fn chunk_text(text: &str, chunk_size_tokens: usize, overlap_tokens: usize) -> Vec<String> {
-    info!(
-        "Chunking text with token-based chunk_size: {} and overlap: {}",
-        chunk_size_tokens, overlap_tokens
-    );
+/// Rough token count estimation using the weight of each character
+pub fn rough_token_count(s: &str) -> usize {
+    s.chars().map(token_weight).sum::<usize>().div_ceil(100)
+}
 
+/// Splits text into overlapping chunks of at most `chunk_size_tokens` estimated tokens,
+/// at a sentence or word boundary where there is one.
+/// Works on characters for proper Unicode support.
+pub fn chunk_text(text: &str, chunk_size_tokens: usize, overlap_tokens: usize) -> Vec<String> {
     if text.is_empty() || chunk_size_tokens == 0 {
         return vec![];
     }
 
-    // Convert token-based sizes to character-based sizes
-    // Using ~2.85 chars per token (inverse of 0.35 tokens per char from rough_token_count)
-    let chars_per_token = 1.0 / 0.35;
-    let chunk_size_chars = (chunk_size_tokens as f64 * chars_per_token).ceil() as usize;
-    let overlap_chars = (overlap_tokens as f64 * chars_per_token).ceil() as usize;
-
-    // Precompute char -> byte offset table once in O(N) instead of rescanning from 0 per chunk.
-    let mut byte_offsets: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
-    let total_chars = byte_offsets.len();
-    byte_offsets.push(text.len());
-
-    if total_chars <= chunk_size_chars {
-        info!("Text is shorter than chunk size, returning as a single chunk.");
-        return vec![text.to_string()];
-    }
+    let max_weight = chunk_size_tokens * 100;
+    let overlap_weight = overlap_tokens * 100;
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let byte_index = |index: usize| chars.get(index).map_or(text.len(), |(byte, _)| *byte);
 
     let mut chunks = Vec::new();
-    let mut start_char = 0;
-
-    while start_char < total_chars {
-        let end_char = (start_char + chunk_size_chars).min(total_chars);
-        let mut emitted_end_char = end_char;
-
-        let start_byte = byte_offsets[start_char];
-        let mut end_byte = byte_offsets[end_char];
-
-        if end_char < total_chars {
-            let slice = &text[start_byte..end_byte];
-            let sentence_boundary = slice.rfind(". ").map(|index| index + 2);
-            let word_boundary = slice.rfind(' ').map(|index| index + 1);
-            let boundary = sentence_boundary
-                .filter(|end| slice[..*end].chars().count() > overlap_chars)
-                .or_else(|| {
-                    word_boundary.filter(|end| slice[..*end].chars().count() > overlap_chars)
-                });
-
-            if let Some(boundary) = boundary {
-                end_byte = start_byte + boundary;
-                emitted_end_char = byte_offsets
-                    .binary_search(&end_byte)
-                    .unwrap_or_else(|_| start_char + slice[..boundary].chars().count());
+    let mut start = 0;
+    loop {
+        let mut end = start;
+        let mut overlap_end = start;
+        let mut weight = 0;
+        while end < chars.len() {
+            weight += token_weight(chars[end].1);
+            if weight > max_weight && end > start {
+                break;
+            }
+            end += 1;
+            if weight <= overlap_weight {
+                overlap_end = end;
             }
         }
 
-        chunks.push(text[start_byte..end_byte].to_string());
-
-        if emitted_end_char >= total_chars {
-            break;
+        if end < chars.len() {
+            // A boundary inside the overlap would make the next chunk repeat this one.
+            let follows_space = |end: usize| chars[end - 1].1 == ' ';
+            let ends_sentence =
+                |end: usize| follows_space(end) && end >= start + 2 && chars[end - 2].1 == '.';
+            let boundaries = overlap_end + 1..=end;
+            end = boundaries
+                .clone()
+                .rev()
+                .find(|end| ends_sentence(*end))
+                .or_else(|| boundaries.rev().find(|end| follows_space(*end)))
+                .unwrap_or(end);
         }
 
-        start_char = emitted_end_char
-            .saturating_sub(overlap_chars)
-            .max(start_char + 1);
-    }
+        chunks.push(text[byte_index(start)..byte_index(end)].to_string());
+        if end == chars.len() {
+            return chunks;
+        }
 
-    info!("Created {} chunks from text", chunks.len());
-    chunks
+        let mut next_start = end;
+        let mut overlap = 0;
+        while next_start > start + 1 {
+            overlap += token_weight(chars[next_start - 1].1);
+            if overlap > overlap_weight {
+                break;
+            }
+            next_start -= 1;
+        }
+        start = next_start;
+    }
 }
 
 /// Only the leading H1 is a meeting title. Later headings belong to the notes.
@@ -599,7 +598,18 @@ mod tests {
 
     #[test]
     fn chunk_text_progresses_when_overlap_matches_window() {
-        assert_eq!(chunk_text("abcd", 1, 1), vec!["abc", "bcd"]);
+        assert_eq!(chunk_text("abcd", 1, 1), vec!["ab", "bc", "cd"]);
+    }
+
+    #[test]
+    fn chunks_stay_inside_the_token_limit_in_every_script() {
+        for text in ["会議の内容を確認します。", "Hello there. ", "[12:34] ", "வணக்கம்", "😀"] {
+            let text = text.repeat(100);
+            let chunks = chunk_text(&text, 50, 0);
+            assert!(chunks.iter().all(|chunk| rough_token_count(chunk) <= 50));
+            assert_eq!(chunks.concat(), text);
+        }
+        assert_eq!(rough_token_count("会議の内容"), 5);
     }
 
     #[test]
