@@ -3,9 +3,6 @@
 const fs = require('node:fs');
 
 const DOC_AND_META_FILES = new Set([
-  'AGENTS.md',
-  'LICENSE',
-  '.github/pull_request_template.md',
   '.github/scripts/issue-template.js',
   '.github/scripts/issue-workflows.js',
   '.github/scripts/issue-workflows.test.cjs',
@@ -74,7 +71,6 @@ function isFrontendOnly(filePath) {
   return (
     filePath.startsWith('frontend/') &&
     !filePath.startsWith('frontend/src-tauri/') &&
-    !filePath.startsWith('frontend/e2e/native/') &&
     !FRONTEND_NATIVE_PATHS.has(filePath)
   );
 }
