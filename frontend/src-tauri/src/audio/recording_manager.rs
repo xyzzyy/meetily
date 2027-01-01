@@ -456,30 +456,24 @@ impl RecordingManager {
         system_name: Option<String>,
     ) {
         self.stream_manager.set_mic_stream(stream);
-        // Notify the device monitor so it tracks the new mic (and updated
-        // system output) instead of the dead ones (M8 fix). BT devices like
-        // AirPods are often both mic AND speaker — when they disconnect, both
-        // monitor entries go stale. `system_name` is the *current* default
-        // output, resolved lock-free in Phase 2 by the caller (do_mic_swap)
-        // so a CoreAudio stall can't happen under the RECORDING_MANAGER lock;
-        // `state.get_system_device()` still holds the pre-swap
-        // reference (e.g. AirPods) because we don't mutate system_device
-        // during a mic-only hot-swap, which would leave the monitor tracking
-        // the dead name and spamming "missing for N checks".
+        // Notify the device monitor so it tracks the new mic instead of the dead
+        // one (M8 fix). BT devices like AirPods are often both mic AND speaker, so
+        // the system entry can go stale too. `system_name` is the *current* default
+        // output on macOS, where system capture is not bound to that device; the
+        // caller (do_mic_swap) resolves it without the RECORDING_MANAGER lock.
+        // Elsewhere it is None: system audio has its own recovery, which must keep
+        // getting events for the lost device.
         if let Some(ref monitor) = self.device_monitor {
-            #[cfg(not(target_os = "linux"))]
             monitor.notify_mic_swapped(device.name.clone(), system_name);
-            #[cfg(target_os = "linux")]
-            { let _ = system_name; monitor.notify_mic_swapped(device.name.clone(), None); }
         }
         self.state.set_microphone_device(device);
     }
 
-    #[cfg(target_os = "linux")]
     pub fn take_system_stream_for_swap(&mut self) -> Option<super::stream::AudioStream> {
         self.stream_manager.take_system_stream()
     }
-    #[cfg(target_os = "linux")]
+
+    /// Set the new system stream and make the monitor track its device.
     pub fn set_system_stream_after_swap(&mut self, stream: super::stream::AudioStream, device: Arc<AudioDevice>) {
         self.stream_manager.set_system_stream(stream);
         self.state.set_system_device(device.clone());
