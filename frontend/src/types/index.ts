@@ -33,7 +33,8 @@ export interface TranscriptUpdate extends SpeakerAttribution {
   sequence_id: number;
   chunk_start_time: number; // Legacy field
   is_partial: boolean;
-  confidence: number;
+  /** Omitted when the engine reports no confidence. */
+  confidence?: number;
   // NEW: Recording-relative timestamps for playback sync
   audio_start_time: number; // Seconds from recording start
   audio_end_time: number;   // Seconds from recording start

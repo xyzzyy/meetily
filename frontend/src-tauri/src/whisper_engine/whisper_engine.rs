@@ -356,23 +356,23 @@ impl WhisperEngine {
         self.current_context.read().await.is_some()
     }
     
-    /// Transcribe audio with streaming support for partial results and adaptive quality
-    pub async fn transcribe_audio_with_confidence(&self, audio_data: Vec<f32>, language: Option<String>) -> Result<(String, f32, bool)> {
+    /// Returns (text, confidence, is_partial). Confidence is None when there is no text.
+    pub async fn transcribe_audio_with_confidence(&self, audio_data: Vec<f32>, language: Option<String>) -> Result<(String, Option<f32>, bool)> {
         self.transcribe_with_options(audio_data, language, false).await
     }
 
     /// Saved recordings have no live latency limit. Use a broader beam search
     /// with a zero starting temperature; whisper.cpp can still use its fallback.
-    pub async fn transcribe_batch_audio_with_confidence(&self, audio_data: Vec<f32>, language: Option<String>) -> Result<(String, f32, bool)> {
+    pub async fn transcribe_batch_audio_with_confidence(&self, audio_data: Vec<f32>, language: Option<String>) -> Result<(String, Option<f32>, bool)> {
         self.transcribe_with_options(audio_data, language, true).await
     }
 
-    async fn transcribe_with_options(&self, audio_data: Vec<f32>, language: Option<String>, batch: bool) -> Result<(String, f32, bool)> {
+    async fn transcribe_with_options(&self, audio_data: Vec<f32>, language: Option<String>, batch: bool) -> Result<(String, Option<f32>, bool)> {
         self.transcribe_with_param_overrides(audio_data,language,batch,None,|_|{}).await
     }
 
     #[cfg(test)]
-    pub(crate) async fn transcribe_diagnostic(&self, audio: Vec<f32>,language: Option<String>,batch:bool,options:DiagnosticDecodeOptions) -> Result<(String,f32,bool)> {
+    pub(crate) async fn transcribe_diagnostic(&self, audio: Vec<f32>,language: Option<String>,batch:bool,options:DiagnosticDecodeOptions) -> Result<(String, Option<f32>, bool)> {
         self.transcribe_with_param_overrides(audio,language,batch,options.beam_size,move |params| {
             if let Some(value)=options.temperature {params.set_temperature(value);}
             if let Some(value)=options.temperature_increment {params.set_temperature_inc(value);}
@@ -383,7 +383,7 @@ impl WhisperEngine {
     }
 
     async fn transcribe_with_param_overrides(&self,audio_data:Vec<f32>,language:Option<String>,batch:bool,
-        beam_override:Option<i32>,configure:impl Fn(&mut FullParams<'_, '_>) + Send + 'static) -> Result<(String,f32,bool)> {
+        beam_override:Option<i32>,configure:impl Fn(&mut FullParams<'_, '_>) + Send + 'static) -> Result<(String, Option<f32>, bool)> {
         // The owned guard moves into the blocking task, so unload_model still
         // waits for an active transcription before it frees the model.
         let loaded = self.current_context.clone().read_owned().await;
@@ -397,11 +397,11 @@ impl WhisperEngine {
         let duration_seconds = audio_data.len() as f64 / 16000.0;
         let is_partial = duration_seconds < 15.0;
 
-        tokio::task::spawn_blocking(move || -> Result<(String, f32, bool)> {
+        tokio::task::spawn_blocking(move || -> Result<(String, Option<f32>, bool)> {
             // Digital silence has no speech. Do not set an amplitude floor
             // that could remove quiet speakers.
             if audio_data.iter().all(|&sample| sample == 0.0) {
-                return Ok((String::new(), 0.0, is_partial));
+                return Ok((String::new(), None, is_partial));
             }
             let (language_code, should_translate) = match language.as_deref() {
                 Some("auto") | None => (None, false),
@@ -519,6 +519,7 @@ impl WhisperEngine {
             }
 
             let (text, confidence) = transcript.finish_with_audio(audio_evidence.as_ref());
+            let confidence = (!text.trim().is_empty()).then_some(confidence);
             Ok((text, confidence, is_partial))
         })
         .await
