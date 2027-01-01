@@ -116,7 +116,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     const duration = endTime !== undefined && endTime >= timestamp
         ? endTime - timestamp
         : undefined;
-    const hasConfidence = confidence !== undefined && showConfidence;
+    const hasConfidence = confidence != null && showConfidence;
     const hasTooltip = duration !== undefined || hasConfidence;
     const timestampLabel = (
         // Focusable only as a tooltip trigger, so keyboard users can open it.

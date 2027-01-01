@@ -1,7 +1,7 @@
 'use client';
 
 interface ConfidenceIndicatorProps {
-  confidence: number;
+  confidence?: number | null;
   showIndicator?: boolean;
 }
 
@@ -9,8 +9,8 @@ export const ConfidenceIndicator: React.FC<ConfidenceIndicatorProps> = ({
   confidence,
   showIndicator = true,
 }) => {
-  // Don't render if preference is disabled
-  if (!showIndicator) {
+  // Don't render if preference is disabled or the engine gave no confidence.
+  if (!showIndicator || confidence == null) {
     return null;
   }
 

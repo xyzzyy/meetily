@@ -454,6 +454,7 @@ async fn run_retranscription<R: Runtime>(
     // Process each speech segment with progress updates
     let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new(); // (text, start_ms, end_ms)
     let mut total_confidence = 0.0f32;
+    let mut confidence_count = 0usize;
     let mut transcript_sources = Vec::new();
 
     for (i, segment) in processable_segments.iter().enumerate() {
@@ -488,7 +489,7 @@ async fn run_retranscription<R: Runtime>(
             continue;
         }
 
-        let (rows, confidence) = if let Some(provider) = nemotron_provider.as_ref() {
+        let (rows, confidence): (Vec<_>, Option<f32>) = if let Some(provider) = nemotron_provider.as_ref() {
             let words = provider
                 .transcribe_words(&segment.samples, language.as_deref())
                 .await
@@ -509,7 +510,7 @@ async fn run_retranscription<R: Runtime>(
                     speaker_analysis.as_ref(),
                     segment.source.as_deref(),
                 ),
-                0.9f32,
+                None,
             )
         } else if let Some(provider) = cohere_provider.as_ref() {
             let words = provider
@@ -536,7 +537,7 @@ async fn run_retranscription<R: Runtime>(
                     speaker_analysis.as_ref(),
                     segment.source.as_deref(),
                 ),
-                0.9f32,
+                None,
             )
         } else if let Some(provider) = funasr_provider.as_ref() {
             use crate::audio::transcription::TranscriptionProvider;
@@ -553,7 +554,7 @@ async fn run_retranscription<R: Runtime>(
             )
             .into_iter()
             .collect();
-            (rows, 0.9f32)
+            (rows, None)
         } else if use_parakeet {
             let result = parakeet_engine
                 .as_ref()
@@ -574,7 +575,7 @@ async fn run_retranscription<R: Runtime>(
                     segment.source.as_deref(),
                 )?
             };
-            (rows, 0.9f32)
+            (rows, None)
         } else {
             let (text, confidence, _) = whisper_engine
                 .as_ref()
@@ -591,7 +592,10 @@ async fn run_retranscription<R: Runtime>(
             .collect();
             (rows, confidence)
         };
-        total_confidence += confidence * rows.len() as f32;
+        if let Some(confidence) = confidence {
+            total_confidence += confidence * rows.len() as f32;
+            confidence_count += rows.len();
+        }
         transcript_sources.extend(std::iter::repeat(segment.source.clone()).take(rows.len()));
         all_transcripts.extend(rows);
     }
@@ -603,8 +607,8 @@ async fn run_retranscription<R: Runtime>(
     let (all_transcripts, transcript_sources): (Vec<_>, Vec<_>) = ordered.into_iter().unzip();
 
     let transcribed_count = all_transcripts.len();
-    let avg_confidence = if transcribed_count > 0 {
-        total_confidence / transcribed_count as f32
+    let avg_confidence = if confidence_count > 0 {
+        total_confidence / confidence_count as f32
     } else {
         0.0
     };

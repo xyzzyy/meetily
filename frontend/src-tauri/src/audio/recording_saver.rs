@@ -21,7 +21,9 @@ pub struct TranscriptSegment {
     pub audio_end_time: f64,   // Seconds from recording start
     pub duration: f64,          // Segment duration in seconds
     pub display_time: String,   // Formatted time for display like "[02:15]"
-    pub confidence: f32,
+    /// None when the engine gives no confidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
     pub sequence_id: u64,
     pub speaker_id: Option<String>,
     pub speaker_label: Option<String>,
@@ -754,6 +756,28 @@ mod tests {
             let restored: Vec<TranscriptSegment> = serde_json::from_value(disk["segments"].clone()).unwrap();
             assert_eq!(serde_json::to_value(restored).unwrap(), history);
         }
+    }
+
+    #[test]
+    fn transcript_without_confidence_omits_the_field_and_old_json_still_loads() {
+        let update: super::super::transcription::TranscriptUpdate = serde_json::from_value(serde_json::json!({
+            "meeting_id": "meeting-a", "text": "Hello", "timestamp": "14:30:05", "source": "Audio",
+            "sequence_id": 1, "chunk_start_time": 0.0, "is_partial": false,
+            "audio_start_time": 0.0, "audio_end_time": 1.0, "duration": 1.0,
+        })).unwrap();
+        assert!(update.confidence.is_none());
+        assert!(serde_json::to_value(&update).unwrap().get("confidence").is_none());
+        let directory = tempfile::tempdir().unwrap();
+        let transcript = RecordingTranscript::default();
+        transcript.folder.set(directory.path().into()).unwrap();
+        transcript.add(update.into());
+        let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.path().join("transcripts.json")).unwrap()).unwrap();
+        assert!(disk["segments"][0].get("confidence").is_none());
+        let old: TranscriptSegment = serde_json::from_value(serde_json::json!({
+            "id": "old", "text": "Hello", "audio_start_time": 0.0, "audio_end_time": 1.0,
+            "duration": 1.0, "display_time": "00:00", "confidence": 1.0, "sequence_id": 0,
+        })).unwrap();
+        assert_eq!(old.confidence, Some(1.0));
     }
 
     #[test]

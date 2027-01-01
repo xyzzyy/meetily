@@ -173,7 +173,9 @@ pub struct TranscriptUpdate {
     pub sequence_id: u64,
     pub chunk_start_time: f64, // Legacy field, kept for compatibility
     pub is_partial: bool,
-    pub confidence: f32,
+    /// Omitted when the engine reports no confidence, so the UI shows none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
     // NEW: Recording-relative timestamps for playback sync
     pub audio_start_time: f64, // Seconds from recording start (e.g., 125.3)
     pub audio_end_time: f64,   // Seconds from recording start (e.g., 128.6)
@@ -527,7 +529,7 @@ pub fn start_transcription_task<R: Runtime>(
                                         sequence_id,
                                         chunk_start_time: audio_start_time, // Legacy compatibility
                                         is_partial,
-                                        confidence: confidence_opt.unwrap_or(0.85), // Default for providers without confidence
+                                        confidence: confidence_opt,
                                         // Recording-relative timestamps for sync
                                         audio_start_time,
                                         audio_end_time,
@@ -700,7 +702,7 @@ pub(crate) async fn transcribe_chunk_with_provider<R: Runtime>(
                 .await
             {
                 Ok((text, confidence, is_partial)) => {
-                    Ok((text.trim().to_string(), Some(confidence), is_partial))
+                    Ok((text.trim().to_string(), confidence, is_partial))
                 }
                 Err(error) => {
                     let transcription_error = TranscriptionError::EngineFailed(error.to_string());

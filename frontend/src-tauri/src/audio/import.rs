@@ -560,6 +560,7 @@ async fn run_import<R: Runtime>(
     // Process each speech segment
     let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new();
     let mut total_confidence = 0.0f32;
+    let mut confidence_count = 0usize;
 
     for (i, segment) in processable_segments.iter().enumerate() {
         if IMPORT_CANCELLED.load(Ordering::SeqCst) {
@@ -591,20 +592,19 @@ async fn run_import<R: Runtime>(
             continue;
         }
 
-        // Transcribe
-        let (text, conf) = if let Some(provider) = segment_provider.as_ref() {
+        // Transcribe. Engines without confidence scores report None.
+        let (text, conf): (String, Option<f32>) = if let Some(provider) = segment_provider.as_ref() {
             let result = provider
                 .transcribe(segment.samples.clone(), language.clone())
                 .await
                 .map_err(|e| anyhow!("{} transcription failed on segment {}: {}", provider.provider_name(), i, e))?;
-            // FUN-ASR reports no confidence; use the same placeholder as Parakeet.
-            (result.text, 0.9f32)
+            (result.text, result.confidence)
         } else if let Some(engine) = parakeet_engine.as_ref() {
             let text = engine
                 .transcribe_audio(segment.samples.clone())
                 .await
                 .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?;
-            (text, 0.9f32)
+            (text, None)
         } else {
             let engine = whisper_engine.as_ref().unwrap();
             let (text, conf, _) = engine
@@ -617,7 +617,7 @@ async fn run_import<R: Runtime>(
         let trimmed = text.trim();
         if !trimmed.is_empty() {
             debug!(
-                "Segment {}/{}: {:.1}s, conf={:.2}, text='{}'",
+                "Segment {}/{}: {:.1}s, conf={:?}, text='{}'",
                 i + 1,
                 processable_count,
                 segment_duration_sec,
@@ -633,7 +633,10 @@ async fn run_import<R: Runtime>(
                 }
             );
             all_transcripts.push((text, segment.start_timestamp_ms, segment.end_timestamp_ms));
-            total_confidence += conf;
+            if let Some(conf) = conf {
+                total_confidence += conf;
+                confidence_count += 1;
+            }
         } else {
             debug!(
                 "Segment {}/{}: {:.1}s — empty transcription",
@@ -645,8 +648,8 @@ async fn run_import<R: Runtime>(
     }
 
     let transcribed_count = all_transcripts.len();
-    let avg_confidence = if transcribed_count > 0 {
-        total_confidence / transcribed_count as f32
+    let avg_confidence = if confidence_count > 0 {
+        total_confidence / confidence_count as f32
     } else {
         0.0
     };
