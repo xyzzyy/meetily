@@ -41,36 +41,39 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   // Refs for transcript management
   const isUserAtBottomRef = useRef<boolean>(true);
   const transcriptContainerRef = useRef<HTMLDivElement>(null);
+  const attachedContainerRef = useRef<HTMLDivElement | null>(null);
+  const handleScrollRef = useRef<(() => void) | null>(null);
 
-  // Smart auto-scroll: Track user scroll position
+  // Smart auto-scroll: attach once the scroll container actually mounts (layout gates
+  // children behind onboarding load, so a mount-only [] effect sees a null ref).
   useEffect(() => {
-    const handleScroll = () => {
-      const container = transcriptContainerRef.current;
-      if (!container) return;
-
-      const { scrollTop, scrollHeight, clientHeight } = container;
-      const isAtBottom = scrollTop + clientHeight >= scrollHeight - 10; // 10px tolerance
-      isUserAtBottomRef.current = isAtBottom;
-    };
-
     const container = transcriptContainerRef.current;
-    if (container) {
-      container.addEventListener('scroll', handleScroll);
-      return () => container.removeEventListener('scroll', handleScroll);
+    if (container !== attachedContainerRef.current) {
+      if (attachedContainerRef.current && handleScrollRef.current) {
+        attachedContainerRef.current.removeEventListener('scroll', handleScrollRef.current);
+      }
+      attachedContainerRef.current = container;
+      if (container) {
+        const handleScroll = () => {
+          isUserAtBottomRef.current = container.scrollTop + container.clientHeight >= container.scrollHeight - 10;
+        };
+        handleScrollRef.current = handleScroll;
+        container.addEventListener('scroll', handleScroll, { passive: true });
+        handleScroll();
+      } else {
+        handleScrollRef.current = null;
+      }
     }
-  }, []);
 
-  // Auto-scroll when transcripts change (only if user is at bottom)
-  useEffect(() => {
-    // Only auto-scroll if user was at the bottom before new content
-    if (isUserAtBottomRef.current && transcriptContainerRef.current) {
+    // Auto-scroll only if the user was at the bottom before the new content
+    if (isUserAtBottomRef.current && container) {
       // Wait for Framer Motion animation to complete (150ms) before scrolling
       // This ensures scrollHeight includes the full rendered height of the new transcript
       const scrollTimeout = setTimeout(() => {
-        const container = transcriptContainerRef.current;
-        if (container) {
-          container.scrollTo({
-            top: container.scrollHeight,
+        const current = transcriptContainerRef.current;
+        if (current) {
+          current.scrollTo({
+            top: current.scrollHeight,
             behavior: 'smooth'
           });
         }
@@ -79,6 +82,16 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       return () => clearTimeout(scrollTimeout);
     }
   }, [transcripts]);
+
+  useEffect(() => {
+    return () => {
+      if (attachedContainerRef.current && handleScrollRef.current) {
+        attachedContainerRef.current.removeEventListener('scroll', handleScrollRef.current);
+        attachedContainerRef.current = null;
+        handleScrollRef.current = null;
+      }
+    };
+  }, []);
 
   // Initialize IndexedDB and listen for recording-started events
   useEffect(() => {
