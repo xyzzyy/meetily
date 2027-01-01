@@ -104,6 +104,9 @@ pub struct ModelInfo {
 
     /// GGUF filename on disk
     pub gguf_file: String,
+
+    /// Deletion would remove only an unfinished download, not a model file
+    pub has_partial_download: bool,
 }
 
 // ============================================================================
@@ -190,6 +193,8 @@ impl ModelManager {
             }
         };
 
+        let owned_path = self.models_dir.join(&model_def.gguf_file);
+        let has_partial_download = partial(&owned_path).exists() && !owned_path.exists();
         lock(&self.available_models).insert(
             model_def.name.clone(),
             ModelInfo {
@@ -201,6 +206,7 @@ impl ModelManager {
                 context_size: model_def.context_size,
                 description: model_def.description.clone(),
                 gguf_file: model_def.gguf_file.clone(),
+                has_partial_download,
             },
         );
         Ok(())
@@ -637,5 +643,75 @@ mod tests {
             std::fs::metadata(&shared_model).unwrap().len(),
             expected_size
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_exposes_its_partial_file() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc")
+                .await
+                .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ModelManager::new(dir.path().to_path_buf(), None);
+        manager.init().await.unwrap();
+        assert!(!manager.get_model_info(MODEL).await.unwrap().has_partial_download);
+        let mut model = get_model_by_name(MODEL).unwrap();
+        model.download_url = format!("http://{endpoint}/model");
+        assert!(manager.download_model_from_definition(&model, None).await.is_err());
+        server.await.unwrap();
+
+        assert_eq!(std::fs::read(partial(&dir.path().join(&model.gguf_file))).unwrap(), b"abc");
+        let wire = serde_json::to_value(manager.get_model_info(MODEL).await.unwrap()).unwrap();
+        assert_eq!(wire["status"]["type"], "error");
+        assert_eq!(wire["has_partial_download"], true);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_partial_download_removes_the_file_and_the_indicator() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = partial(&dir.path().join(get_model_by_name(MODEL).unwrap().gguf_file));
+        std::fs::write(&part, b"abc").unwrap();
+        let manager = ModelManager::new(dir.path().to_path_buf(), None);
+        manager.init().await.unwrap();
+        assert!(manager.get_model_info(MODEL).await.unwrap().has_partial_download);
+
+        manager.delete_model(MODEL).await.unwrap();
+        assert!(!part.exists());
+        let info = manager.get_model_info(MODEL).await.unwrap();
+        assert_eq!(info.status, ModelStatus::NotDownloaded);
+        assert!(!info.has_partial_download);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_partial_download_keeps_the_shared_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (owned, shared) = (dir.path().join("owned"), dir.path().join("shared"));
+        std::fs::create_dir_all(&owned).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let model = get_model_by_name(MODEL).unwrap();
+        let shared_model = shared.join(&model.gguf_file);
+        create_sparse(&shared_model, model.official_size_bytes.unwrap());
+        let part = partial(&owned.join(&model.gguf_file));
+        std::fs::write(&part, b"abc").unwrap();
+        let manager = ModelManager::new(owned, Some(shared));
+        manager.init().await.unwrap();
+        let info = manager.get_model_info(MODEL).await.unwrap();
+        assert_eq!(info.status, ModelStatus::Available);
+        assert!(info.has_partial_download);
+
+        manager.delete_model(MODEL).await.unwrap();
+        assert!(!part.exists() && shared_model.exists());
+        let info = manager.get_model_info(MODEL).await.unwrap();
+        assert_eq!(info.status, ModelStatus::Available);
+        assert!(!info.has_partial_download);
+        assert!(manager.delete_model(MODEL).await.is_err());
+        assert!(shared_model.exists());
     }
 }
