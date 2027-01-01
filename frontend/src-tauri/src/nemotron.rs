@@ -6,9 +6,9 @@
 //! whole recordings and still split rows where the speaker changes.
 use crate::audio::transcription::{TranscriptResult, TranscriptionError, TranscriptionProvider};
 use crate::gguf_server::{
-    emit_progress, file_ready, gguf, number, remove_model_files, resolve_configured_model,
-    unpack_runtime, wait_for, wav, words_on_timeline as map_words_on_timeline, DownloadGuard,
-    GgufServer, Word,
+    file_ready, gguf, number, remove_model_files, resolve_configured_model, unpack_runtime,
+    wait_for, wav, words_on_timeline as map_words_on_timeline, ActiveUse, GgufServer,
+    ProviderState, Word,
 };
 use crate::http::{partial, Artifact};
 use async_trait::async_trait;
@@ -16,10 +16,10 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Runtime};
 use tokio::{process::Command, sync::Mutex};
 #[path = "nemotron_artifacts.rs"]
 mod artifacts;
@@ -27,11 +27,7 @@ use artifacts::{
     Decoder, DECODERS, ENCODER, REPO, REVISION, RUNTIME, RUNTIME_DIR, RUNTIME_URL, RUNTIME_VERSION,
 };
 
-/// The model being downloaded, if any.
-static DOWNLOADING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-static CANCEL: AtomicBool = AtomicBool::new(false);
-static INSTALL_LOCK: Mutex<()> = Mutex::const_new(());
+static STATE: ProviderState = ProviderState::new("Nemotron", "nemotron");
 
 /// Nemotron writes text nobody said on long requests. On a 17 minute meeting,
 /// one 5 minute piece came back as an invented talk about database sharding,
@@ -92,24 +88,17 @@ pub async fn nemotron_get_available_models<R: Runtime>(
 ) -> Result<Vec<Value>, String> {
     let path = root(&app)?;
     remove_retired_q2_l(&path).await;
-    let downloading = DOWNLOADING.lock().unwrap().clone();
     Ok(DECODERS
         .iter()
         .map(|decoder| {
-            let status = if downloading.as_deref() == Some(decoder.id) {
-                json!({"Downloading":{"progress":0}})
-            } else if supported() && ready(&path, decoder) {
-                json!("Available")
-            } else {
-                json!("Missing")
-            };
+            let ready = supported() && ready(&path, decoder);
             json!({
                 "name": decoder.id,
                 "display_name": decoder.display_name,
                 "size_mb": (decoder.file.size + ENCODER.size) / 1_000_000,
                 "memory": decoder.memory,
                 "supported": supported(),
-                "status": status,
+                "status": STATE.model_status(decoder.id, ready),
             })
         })
         .collect())
@@ -125,7 +114,7 @@ async fn fetch(
     artifact: &Artifact,
     on_progress: impl Fn(u64),
 ) -> Result<(), String> {
-    crate::http::fetch_verified_artifact(url, dest, artifact, &CANCEL, on_progress).await
+    crate::http::fetch_verified_artifact(url, dest, artifact, &STATE.cancel, on_progress).await
 }
 
 fn model_url(artifact: &Artifact) -> String {
@@ -136,22 +125,15 @@ async fn install<R: Runtime>(app: &AppHandle<R>, path: &Path, decoder: &Decoder)
     tokio::fs::create_dir_all(path).await.map_err(|e| e.to_string())?;
     let total = RUNTIME.size + ENCODER.size + decoder.file.size;
     let percent = |bytes: u64| (bytes * 100 / total).min(99);
-    let last_emitted = std::sync::Mutex::new(None::<(&'static str, u64)>);
-    let emit = |phase: &'static str, pct: u64| {
-        let mut last = last_emitted.lock().unwrap();
-        if *last != Some((phase, pct)) {
-            *last = Some((phase, pct));
-            emit_progress(app, "nemotron-download-progress", decoder.id, phase, pct);
-        }
-    };
+    let emit = STATE.progress_emitter(app, decoder.id);
     if !runtime_ready(path) {
         emit("Downloading runtime", 0);
         let archive = path.join(RUNTIME.name);
         fetch(RUNTIME_URL, &archive, &RUNTIME, |b| emit("Downloading runtime", percent(b))).await?;
         unpack_runtime(path, &archive, RUNTIME_DIR, "bin/nemo-speech", RUNTIME_VERSION, "The runtime archive has no nemo-speech program.").await?;
     }
-    let enc_done = std::sync::atomic::AtomicU64::new(if file_ready(path, &ENCODER) { ENCODER.size } else { 0 });
-    let dec_done = std::sync::atomic::AtomicU64::new(if file_ready(path, &decoder.file) { decoder.file.size } else { 0 });
+    let enc_done = AtomicU64::new(if file_ready(path, &ENCODER) { ENCODER.size } else { 0 });
+    let dec_done = AtomicU64::new(if file_ready(path, &decoder.file) { decoder.file.size } else { 0 });
     let report_models = || {
         emit("Downloading model", percent(RUNTIME.size + enc_done.load(Ordering::Relaxed) + dec_done.load(Ordering::Relaxed)));
     };
@@ -180,7 +162,7 @@ async fn install<R: Runtime>(app: &AppHandle<R>, path: &Path, decoder: &Decoder)
         Ok::<(), String>(())
     };
     tokio::try_join!(enc_fut, dec_fut)?;
-    emit_progress(app, "nemotron-download-progress", decoder.id, "Download complete", 100);
+    emit("Download complete", 100);
     Ok(())
 }
 
@@ -190,28 +172,13 @@ pub async fn nemotron_download_model<R: Runtime>(app: AppHandle<R>, model: Strin
         return Err("Nemotron Transcribe requires macOS on Apple silicon.".into());
     }
     let decoder = decoder(&model).ok_or("Unknown Nemotron model.")?;
-    {
-        let mut downloading = DOWNLOADING.lock().unwrap();
-        if downloading.is_some() {
-            return Err("A Nemotron download is already running.".into());
-        }
-        *downloading = Some(decoder.id.to_string());
-    }
-    let guard = DownloadGuard(&DOWNLOADING);
-    let _lock = INSTALL_LOCK.lock().await;
-    let _guard = guard;
-    if ACTIVE.load(Ordering::SeqCst) > 0 {
-        return Err("Stop transcription before downloading Nemotron.".into());
-    }
-    CANCEL.store(false, Ordering::SeqCst);
-    let result = install(&app, &root(&app)?, decoder).await;
-    let _ = app.emit("nemotron-download-finished", json!({"model":decoder.id,"error":result.as_ref().err()}));
-    result
+    let path = root(&app)?;
+    STATE.download(&app, decoder.id, install(&app, &path, decoder)).await
 }
 
 #[tauri::command]
 pub async fn nemotron_cancel_download() {
-    CANCEL.store(true, Ordering::SeqCst);
+    STATE.cancel.store(true, Ordering::SeqCst);
 }
 
 async fn remove_retired_q2_l(path: &Path) {
@@ -239,13 +206,7 @@ pub async fn nemotron_delete_model<R: Runtime>(
     model: String,
 ) -> Result<(), String> {
     let decoder = decoder(&model).ok_or("Unknown Nemotron model.")?;
-    let _lock = INSTALL_LOCK.lock().await;
-    if DOWNLOADING.lock().unwrap().is_some() {
-        return Err("Wait for the download to stop.".into());
-    }
-    if ACTIVE.load(Ordering::SeqCst) > 0 {
-        return Err("Stop transcription before deleting Nemotron.".into());
-    }
+    let _lock = STATE.lock_for_delete()?;
     delete(&root(&app)?, decoder).await
 }
 
@@ -579,27 +540,18 @@ pub struct NemotronProvider {
     decoder: &'static Decoder,
     /// Empty after a server failure. The next request starts a new server.
     server: Mutex<Option<Server>>,
+    /// Last, so the server stops before its files can change.
+    _active: ActiveUse,
 }
 impl NemotronProvider {
-    /// Counts as active until dropped, which blocks download and delete.
     fn new(path: PathBuf, decoder: &'static Decoder, server: Option<Server>) -> Self {
-        ACTIVE.fetch_add(1, Ordering::SeqCst);
         Self {
             path,
             decoder,
             server: Mutex::new(server),
+            _active: STATE.activate(),
         }
     }
-}
-impl Drop for NemotronProvider {
-    fn drop(&mut self) {
-        ACTIVE.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-fn lock_model_files_for_start(lock: &Mutex<()>) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
-    lock.try_lock().map_err(|_| {
-        "Nemotron is downloading or loading a model. Wait for it to finish, or cancel the download in Settings, then try again.".to_string()
-    })
 }
 
 pub async fn configured_provider<R: Runtime>(
@@ -609,10 +561,7 @@ pub async fn configured_provider<R: Runtime>(
     let selected = resolve_configured_model(app, requested, "nemotron", "Nemotron").await?;
     validate_install(app, &selected)?;
     let decoder = decoder(&selected).ok_or("Select a Nemotron model in Settings.")?;
-    let _lock = lock_model_files_for_start(&INSTALL_LOCK)?;
-    if ACTIVE.load(Ordering::SeqCst) > 0 {
-        return Err("Nemotron is in use. Stop the current transcription first.".into());
-    }
+    let _lock = STATE.lock_for_start()?;
     let path = root(app)?;
     let server = Server::spawn(&path, decoder).await?;
     Ok(NemotronProvider::new(path, decoder, Some(server)))
@@ -1103,16 +1052,6 @@ mod tests {
         std::fs::create_dir_all(path.join("runtime/bin")).unwrap();
         std::fs::write(binary(path), "").unwrap();
         std::fs::write(path.join("runtime/.version"), RUNTIME_VERSION).unwrap();
-    }
-
-    #[tokio::test]
-    async fn starting_during_a_download_returns_an_error_without_waiting() {
-        let lock = Mutex::new(());
-        let download = lock.lock().await;
-        let error = lock_model_files_for_start(&lock).unwrap_err();
-        assert!(error.contains("cancel the download in Settings"));
-        drop(download);
-        assert!(lock_model_files_for_start(&lock).is_ok());
     }
 
     #[test]
