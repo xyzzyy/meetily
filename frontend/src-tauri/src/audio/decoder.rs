@@ -58,7 +58,7 @@ impl DecodedAudio {
                 self.channels,
                 self.samples.len()
             );
-            audio_to_mono(&self.samples, self.channels)
+            file_to_mono(&self.samples, self.channels)
         } else {
             self.samples.clone()
         };
@@ -106,6 +106,21 @@ impl DecodedAudio {
             mono_samples
         }
     }
+}
+
+/// Convert audio from a file to mono.
+///
+/// Mono and stereo use the same average as live capture. With more channels, a
+/// surround mix keeps the dialogue in the centre channel, so every channel counts.
+/// Each one keeps the level it has in a stereo average. The caller scales the peaks.
+fn file_to_mono(samples: &[f32], channels: u16) -> Vec<f32> {
+    if channels <= 2 {
+        return audio_to_mono(samples, channels);
+    }
+    samples
+        .chunks(channels as usize)
+        .map(|frame| frame.iter().sum::<f32>() / 2.0)
+        .collect()
 }
 
 /// Resample large audio files in fixed-size chunks through the sinc resampler.
@@ -811,6 +826,19 @@ mod tests {
             "Max sample difference too large: {}",
             max_diff
         );
+    }
+
+    #[test]
+    fn surround_files_keep_the_centre_channel() {
+        // 5.1 order: front left, front right, centre, LFE, back left, back right.
+        let frame = [0.0, 0.0, 0.5, 0.0, 0.0, 0.0];
+        let audio = DecodedAudio {
+            samples: frame.repeat(100),
+            sample_rate: 16000,
+            channels: 6,
+            duration_seconds: 100.0 / 16000.0,
+        };
+        assert_eq!(audio.to_whisper_format(), vec![0.25; 100]);
     }
 
     #[test]
