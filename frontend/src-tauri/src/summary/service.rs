@@ -6,7 +6,7 @@ use crate::summary::language_detection::detect_summary_language;
 use crate::summary::metadata::read_detected_summary_language_from_metadata;
 use crate::summary::processor::{
     clean_llm_markdown_detailed, extract_meeting_name_from_markdown, generate_meeting_summary,
-    language_name_from_code, require_visible_markdown,
+    language_name_from_code, require_visible_markdown, usable_transcript_tokens,
 };
 use crate::summary::templates::{self, Template};
 use crate::ollama::metadata::ModelMetadataCache;
@@ -376,16 +376,16 @@ impl SummaryService {
             LLMProvider::Ollama => METADATA_CACHE
                 .get_or_fetch(model_name, ollama_endpoint.as_deref())
                 .await
-                .map(|m| m.context_size.saturating_sub(300))
+                .map(|m| usable_transcript_tokens(m.context_size))
                 .unwrap_or_else(|e| {
                     warn!("Failed to fetch context for {}: {}. Using default 4000", model_name, e);
-                    4000
+                    usable_transcript_tokens(4000)
                 }),
             LLMProvider::BuiltInAI => crate::summary::summary_engine::models::get_model_by_name(model_name)
-                .map(|m| m.context_size.saturating_sub(300) as usize)
+                .map(|m| usable_transcript_tokens(m.context_size as usize))
                 .unwrap_or_else(|| {
                     warn!("Unknown model: {}, using default 2048", model_name);
-                    1748
+                    usable_transcript_tokens(1748)
                 }),
             _ => 100000,
         };

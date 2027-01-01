@@ -67,6 +67,12 @@ pub fn require_visible_markdown(stage: &str, cleaned: &CleanedLlmMarkdown) -> Re
 }
 
 const MAX_CHUNK_ATTEMPTS: usize = 2;
+const CHUNK_OVERLAP_TOKENS: usize = 100;
+const MAX_SHORTEN_ATTEMPTS: usize = 2;
+const SUMMARY_SEPARATOR: &str = "\n---\n";
+const SUMMARIES_TOO_LONG_MESSAGE: &str = "Summary generation could not complete because the summaries of the transcript sections are too long for the context window of the selected model. Please retry, or select a model with a larger context window.";
+/// Context kept free for the instructions and the answer.
+pub(crate) const ANSWER_RESERVE_TOKENS: usize = 4096;
 
 fn should_retry_chunk_failure(
     attempt: usize,
@@ -237,6 +243,12 @@ fn build_combine_summary_user_prompt(combined_text: &str) -> String {
         "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\n{REFERENCE_INSTRUCTION}\n\nThe following are consecutive summaries of a meeting. Combine them into a single, coherent, and detailed narrative summary that retains all important details, organized logically. Preserve the transcript timestamp references from the individual summaries. Do not include reasoning, self-correction, or meta-commentary — output only the summary content.\n\n<summaries>\n{combined_text}\n</summaries>"
     )
 }
+fn build_shorten_summary_user_prompt(summary: &str, max_words: usize) -> String {
+    format!(
+        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nShorten the following part of a meeting summary to at most {max_words} words. Keep the decisions, action items, mentioned individuals, and the most important points. Keep the `[MM:SS-MM:SS]` timestamp references of the items that you keep; never invent a time. Do not include reasoning, self-correction, or meta-commentary — output only the shortened summary.\n\n<summary>\n{summary}\n</summary>"
+    )
+}
+
 fn build_final_report_system_prompt(
     section_instructions: &str,
     clean_template_markdown: &str,
@@ -284,6 +296,11 @@ fn token_weight(c: char) -> usize {
 /// Rough token count estimation using the weight of each character
 pub fn rough_token_count(s: &str) -> usize {
     s.chars().map(token_weight).sum::<usize>().div_ceil(100)
+}
+
+/// Transcript tokens that fit a context window next to the instructions and the answer.
+pub(crate) fn usable_transcript_tokens(context_size: usize) -> usize {
+    context_size - (context_size / 2).min(ANSWER_RESERVE_TOKENS)
 }
 
 /// Splits text into overlapping chunks of at most `chunk_size_tokens` estimated tokens,
@@ -346,6 +363,28 @@ pub fn chunk_text(text: &str, chunk_size_tokens: usize, overlap_tokens: usize) -
         }
         start = next_start;
     }
+}
+
+/// Splits summaries into consecutive groups whose joined text stays inside `token_threshold`.
+/// A summary that does not fit next to its neighbor gets a group of its own.
+fn group_summaries(summaries: Vec<String>, token_threshold: usize) -> Vec<Vec<String>> {
+    let separator_tokens = rough_token_count(SUMMARY_SEPARATOR);
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut group_tokens = 0;
+    for summary in summaries {
+        let tokens = rough_token_count(&summary);
+        match groups.last_mut() {
+            Some(group) if group_tokens + separator_tokens + tokens <= token_threshold => {
+                group_tokens += separator_tokens + tokens;
+                group.push(summary);
+            }
+            _ => {
+                group_tokens = tokens;
+                groups.push(vec![summary]);
+            }
+        }
+    }
+    groups
 }
 
 /// Only the leading H1 is a meeting title. Later headings belong to the notes.
@@ -417,6 +456,100 @@ impl LlmCall<'_> {
     }
 }
 
+/// Asks the model to shorten a summary until two of its size fit one combine request.
+/// Returns the shortest version, which can still be too long if the model does not comply.
+async fn shorten_summary(
+    llm: &LlmCall<'_>,
+    mut summary: String,
+    token_threshold: usize,
+    reasoning_stripped: &mut bool,
+) -> Result<String, String> {
+    let target_tokens =
+        token_threshold.saturating_sub(rough_token_count(SUMMARY_SEPARATOR)) / 2;
+    for _ in 0..MAX_SHORTEN_ATTEMPTS {
+        if rough_token_count(&summary) <= target_tokens {
+            break;
+        }
+        // The summary itself can be larger than one request.
+        let parts = chunk_text(&summary, token_threshold, 0);
+        // An English word with its space is at most about three estimated tokens.
+        let max_words = (target_tokens / parts.len().max(1) / 3).max(1);
+        let mut shortened = Vec::with_capacity(parts.len());
+        for part in &parts {
+            let cleaned = llm
+                .run_visible(
+                    "Shortened summary",
+                    "You are an expert at condensing meeting summaries.",
+                    &build_shorten_summary_user_prompt(part, max_words),
+                )
+                .await?;
+            *reasoning_stripped |= cleaned.reasoning_stripped;
+            shortened.push(cleaned.markdown);
+        }
+        let shortened = shortened.join("\n");
+        if rough_token_count(&shortened) < rough_token_count(&summary) {
+            summary = shortened;
+        }
+    }
+    Ok(summary)
+}
+
+/// Combines consecutive summaries into one that fits `token_threshold`.
+/// Every round leaves fewer summaries or returns an error, so the loop always ends.
+async fn combine_summaries(
+    llm: &LlmCall<'_>,
+    mut summaries: Vec<String>,
+    token_threshold: usize,
+    reasoning_stripped: &mut bool,
+) -> Result<String, String> {
+    while summaries.len() > 1 {
+        let count = summaries.len();
+        let mut groups = group_summaries(summaries, token_threshold);
+        if groups.len() == count {
+            warn!("No two of {count} summaries fit one combine request; shortening them");
+            let mut shortened = Vec::with_capacity(count);
+            for summary in groups.into_iter().flatten() {
+                shortened.push(
+                    shorten_summary(llm, summary, token_threshold, reasoning_stripped).await?,
+                );
+            }
+            groups = group_summaries(shortened, token_threshold);
+            if groups.len() == count {
+                return Err(SUMMARIES_TOO_LONG_MESSAGE.to_string());
+            }
+        }
+
+        let mut combined = Vec::with_capacity(groups.len());
+        for mut group in groups {
+            if group.len() == 1 {
+                combined.append(&mut group);
+                continue;
+            }
+            let cleaned = llm
+                .run_visible(
+                    "Combined summary",
+                    "You are an expert at synthesizing meeting summaries.",
+                    &build_combine_summary_user_prompt(&group.join(SUMMARY_SEPARATOR)),
+                )
+                .await?;
+            *reasoning_stripped |= cleaned.reasoning_stripped;
+            combined.push(cleaned.markdown);
+        }
+        summaries = combined;
+    }
+
+    let mut summary = summaries
+        .pop()
+        .ok_or("Multi-level summarization failed: No chunks were processed successfully.")?;
+    if rough_token_count(&summary) > token_threshold {
+        summary = shorten_summary(llm, summary, token_threshold, reasoning_stripped).await?;
+        if rough_token_count(&summary) > token_threshold {
+            return Err(SUMMARIES_TOO_LONG_MESSAGE.to_string());
+        }
+    }
+    Ok(summary)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn generate_meeting_summary(
     client: &Client,
@@ -448,7 +581,6 @@ pub(crate) async fn generate_meeting_summary(
     }
     info!("Starting summary generation with provider: {:?}, model: {}", provider, model_name);
 
-    let total_tokens = rough_token_count(text);
     let (mut english_markdown, successful_chunk_count, mut reasoning_stripped) =
         if let Some(cached) = resolve_cached_english(cached_english, summary_language) {
             (cached.to_string(), 1_i64, false)
@@ -458,9 +590,9 @@ pub(crate) async fn generate_meeting_summary(
             let mut stage_reasoning_stripped = false;
 
             if (provider == &LLMProvider::Ollama || provider == &LLMProvider::BuiltInAI)
-                && total_tokens >= token_threshold
+                && rough_token_count(text) + rough_token_count(custom_prompt) > token_threshold
             {
-                let chunks = chunk_text(text, token_threshold - 300, 100);
+                let chunks = chunk_text(text, token_threshold, CHUNK_OVERLAP_TOKENS);
                 let num_chunks = chunks.len();
                 let mut chunk_summaries = Vec::with_capacity(num_chunks);
                 for (index, chunk) in chunks.iter().enumerate() {
@@ -501,14 +633,13 @@ pub(crate) async fn generate_meeting_summary(
                     return Err("Multi-level summarization failed: No chunks were processed successfully.".to_string());
                 }
                 successful_chunk_count = chunk_summaries.len() as i64;
-                content_to_summarize = if chunk_summaries.len() == 1 {
-                    chunk_summaries.remove(0)
-                } else {
-                    let prompt = build_combine_summary_user_prompt(&chunk_summaries.join("\n---\n"));
-                    let cleaned = llm.run_visible("Combined summary", "You are an expert at synthesizing meeting summaries.", &prompt).await?;
-                    stage_reasoning_stripped |= cleaned.reasoning_stripped;
-                    cleaned.markdown
-                };
+                content_to_summarize = combine_summaries(
+                    &llm,
+                    chunk_summaries,
+                    token_threshold,
+                    &mut stage_reasoning_stripped,
+                )
+                .await?;
             } else {
                 successful_chunk_count = 1;
             }
@@ -577,6 +708,55 @@ pub(crate) async fn generate_meeting_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    /// Starts a local Ollama stand-in that answers each request with `answer(prompt)`.
+    /// Returns its endpoint and the user prompts that it received.
+    async fn ollama_stand_in(
+        answer: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let received = prompts.clone();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let prompt = body["messages"][1]["content"].as_str().unwrap().to_string();
+                let reply = serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": answer(&prompt)}}],
+                })
+                .to_string();
+                received.lock().unwrap().push(prompt);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (endpoint, prompts)
+    }
 
     #[test]
     fn chunk_text_preserves_content_after_early_sentence_boundary() {
@@ -610,6 +790,271 @@ mod tests {
             assert_eq!(chunks.concat(), text);
         }
         assert_eq!(rough_token_count("会議の内容"), 5);
+    }
+
+    #[tokio::test]
+    async fn combine_requests_stay_inside_the_token_threshold() {
+        let (endpoint, prompts) = ollama_stand_in(|prompt| {
+            if prompt.contains("<summary>") {
+                "short".to_string()
+            } else if prompt.contains("<summaries>") {
+                "combined".to_string()
+            } else if prompt.contains("<transcript_chunk>") {
+                "summary ".repeat(100)
+            } else {
+                "# Title\nBody".to_string()
+            }
+        })
+        .await;
+
+        let client = Client::new();
+        let template = crate::summary::templates::validate_and_parse_template(
+            include_str!("../../templates/standard_meeting.json"),
+        )
+        .expect("standard meeting template must be valid");
+        let threshold = 1000;
+        let text = "word ".repeat(2000);
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            generate_meeting_summary(
+                &client,
+                &LLMProvider::Ollama,
+                "model",
+                "",
+                &text,
+                "",
+                "standard_meeting",
+                &template,
+                threshold,
+                Some(&endpoint),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("summary generation must end");
+        let prompts = prompts.lock().unwrap().clone();
+        assert!(result.is_ok(), "summary generation failed: {result:?}");
+        assert!(prompts.iter().any(|prompt| prompt.contains("<summaries>")));
+
+        let overhead = rough_token_count(&build_combine_summary_user_prompt(""))
+            .max(rough_token_count(&build_shorten_summary_user_prompt("", 1000)));
+        for prompt in prompts
+            .iter()
+            .filter(|prompt| prompt.contains("<summaries>") || prompt.contains("<summary>"))
+        {
+            assert!(
+                rough_token_count(prompt) <= threshold + overhead,
+                "prompt has {} tokens, limit is {}: {}",
+                rough_token_count(prompt),
+                threshold + overhead,
+                &prompt[..prompt.len().min(200)]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_custom_prompt_makes_the_transcript_chunk() {
+        let (endpoint, prompts) = ollama_stand_in(|prompt| {
+            if prompt.contains("<summaries>") {
+                "combined".to_string()
+            } else if prompt.contains("<transcript_chunk>") {
+                "summary".to_string()
+            } else {
+                "# Title\nBody".to_string()
+            }
+        })
+        .await;
+
+        let client = Client::new();
+        let template = crate::summary::templates::validate_and_parse_template(
+            include_str!("../../templates/standard_meeting.json"),
+        )
+        .expect("standard meeting template must be valid");
+        let threshold = 1000;
+        let text = "word ".repeat(300);
+        let custom_prompt = "context ".repeat(500);
+        assert!(rough_token_count(&text) < threshold);
+        assert!(rough_token_count(&text) + rough_token_count(&custom_prompt) > threshold);
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            generate_meeting_summary(
+                &client,
+                &LLMProvider::Ollama,
+                "model",
+                "",
+                &text,
+                &custom_prompt,
+                "standard_meeting",
+                &template,
+                threshold,
+                Some(&endpoint),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("summary generation must end");
+        let prompts = prompts.lock().unwrap().clone();
+
+        assert!(result.is_ok(), "summary generation failed: {result:?}");
+        assert!(prompts.iter().any(|prompt| prompt.contains("<transcript_chunk>")));
+    }
+
+    #[test]
+    fn small_contexts_keep_half_for_the_answer() {
+        assert_eq!(usable_transcript_tokens(4096), 2048);
+        assert_eq!(usable_transcript_tokens(32768), 28672);
+    }
+
+    #[test]
+    fn summaries_are_combined_in_groups_that_fit() {
+        let summaries = vec!["会議".repeat(20); 5];
+        let sizes = |threshold| {
+            group_summaries(summaries.clone(), threshold)
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>()
+        };
+        // Each summary has 40 tokens and each separator has 2.
+        assert_eq!(rough_token_count(SUMMARY_SEPARATOR), 2);
+        assert_eq!(sizes(208), [5]);
+        assert_eq!(sizes(207), [4, 1]);
+        assert_eq!(sizes(124), [3, 2]);
+        assert_eq!(sizes(82), [2, 2, 1]);
+        assert_eq!(sizes(81), [1, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn oversized_summaries_are_never_grouped() {
+        let threshold = usable_transcript_tokens(4096);
+        let summaries = vec!["会議".repeat(1050); 2];
+        assert_eq!(
+            group_summaries(summaries.clone(), threshold),
+            [[summaries[0].clone()], [summaries[1].clone()]]
+        );
+    }
+
+    /// Runs `combine_summaries` against a local Ollama stand-in that answers with `answer`.
+    /// Also returns the user prompts that the server received.
+    async fn combine_with(
+        summaries: Vec<String>,
+        token_threshold: usize,
+        answer: fn(&str) -> String,
+    ) -> (Result<String, String>, Vec<String>) {
+        let (endpoint, prompts) = ollama_stand_in(answer).await;
+        let client = Client::new();
+        let llm = LlmCall {
+            client: &client,
+            provider: &LLMProvider::Ollama,
+            model_name: "model",
+            api_key: "",
+            ollama_endpoint: Some(&endpoint),
+            custom_openai_endpoint: None,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            app_data_dir: None,
+            cancellation_token: None,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            combine_summaries(&llm, summaries, token_threshold, &mut false),
+        )
+        .await
+        .expect("combining must end");
+        let prompts = prompts.lock().unwrap().clone();
+        (result, prompts)
+    }
+
+    fn assert_prompts_fit(prompts: &[String], token_threshold: usize) {
+        let overhead = rough_token_count(&build_combine_summary_user_prompt(""))
+            .max(rough_token_count(&build_shorten_summary_user_prompt("", 1000)));
+        for prompt in prompts {
+            assert!(rough_token_count(prompt) <= token_threshold + overhead);
+        }
+    }
+
+    fn is_shorten_prompt(prompt: &str) -> bool {
+        prompt.contains("<summary>")
+    }
+
+    #[tokio::test]
+    async fn oversized_summaries_are_shortened_before_they_are_combined() {
+        let threshold = usable_transcript_tokens(4096);
+        // The last summary does not fit one request by itself.
+        let summaries = vec!["会議".repeat(1050), "会議".repeat(900), "会議".repeat(2500)];
+        let (result, prompts) = combine_with(summaries, threshold, |prompt| {
+            if is_shorten_prompt(prompt) {
+                "short".to_string()
+            } else {
+                "combined".to_string()
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), "combined");
+        assert_prompts_fit(&prompts, threshold);
+        assert_eq!(prompts.iter().filter(|prompt| is_shorten_prompt(prompt)).count(), 6);
+        assert!(prompts.last().unwrap().contains("short\n---\nshort\n---\nshort\nshort"));
+    }
+
+    #[tokio::test]
+    async fn summaries_that_fit_are_combined_without_shortening() {
+        let (result, prompts) =
+            combine_with(vec!["note".to_string(); 3], 2048, |_| "combined".to_string()).await;
+
+        assert_eq!(result.unwrap(), "combined");
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("note\n---\nnote\n---\nnote"));
+    }
+
+    #[tokio::test]
+    async fn combining_ends_with_an_error_when_the_model_does_not_shorten() {
+        let threshold = usable_transcript_tokens(4096);
+        for count in [1, 2] {
+            let (result, prompts) =
+                combine_with(vec!["会議".repeat(1050); count], threshold, |_| {
+                    "会議".repeat(1050)
+                })
+                .await;
+
+            assert_eq!(result.unwrap_err(), SUMMARIES_TOO_LONG_MESSAGE);
+            assert!(prompts.iter().all(|prompt| is_shorten_prompt(prompt)));
+            assert_prompts_fit(&prompts, threshold);
+            // Each summary needs two requests per attempt.
+            assert_eq!(prompts.len(), count * 2 * MAX_SHORTEN_ATTEMPTS);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_combined_summary_is_shortened_for_the_final_report() {
+        let threshold = usable_transcript_tokens(4096);
+        let (result, prompts) = combine_with(vec!["note".to_string(); 2], threshold, |prompt| {
+            if is_shorten_prompt(prompt) {
+                "short".to_string()
+            } else {
+                "会議".repeat(1000) + &"x".repeat(1000)
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), "short\nshort");
+        assert_prompts_fit(&prompts, threshold);
     }
 
     #[test]
