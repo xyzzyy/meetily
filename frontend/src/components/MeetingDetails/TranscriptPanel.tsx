@@ -24,7 +24,7 @@ const ACTIVE_REFINEMENT_STATUSES = new Set([
   'processing', 'preparing_models', 'rebuilding_windows', 'transcribing_windows', 'saving',
 ]);
 const RETRYABLE_STATUSES = new Set(['fallback_to_live', 'needs_review', 'failed', 'cancelled']);
-const ATTENTION_STATUSES = new Set([...RETRYABLE_STATUSES, 'recovery_required']);
+const ATTENTION_STATUSES = new Set(['fallback_to_live', 'needs_review', 'failed', 'recovery_required']);
 
 interface TranscriptPanelProps {
   customPrompt: string;
@@ -227,7 +227,8 @@ export function TranscriptPanel({
             description: 'The saved transcript and labels were kept. Enhance can rebuild the text and timing from the recording.',
             ...(canEnhance ? { action: { label: 'Enhance', onClick: showEnhancement } } : {}),
           });
-        } else {
+        // The command rejects with this text when the user cancels the run.
+        } else if (!String(error).includes('speaker refinement was cancelled')) {
           toast.error('Speaker processing could not finish', { description: String(error) });
         }
       }
@@ -408,12 +409,16 @@ export function TranscriptPanel({
                   ? 'Transcript recovery is required'
                   : statusNeedsAttention
                     ? 'Speaker processing needs attention'
-                    : 'Refining speakers locally…'}
+                    : diarizationStatus.currentStatus === 'cancelled'
+                      ? 'Speaker processing was cancelled'
+                      : 'Refining speakers locally…'}
               </p>
               <p className="break-words text-xs opacity-80">
                 {timingMismatch
                   ? 'The saved transcript and labels were kept. Enhance can rebuild the text and timing from the recording.'
-                  : diarizationStatus.failureReason || `${diarizationStatus.progress}% complete`}
+                  : diarizationStatus.currentStatus === 'cancelled'
+                    ? 'The saved transcript and labels were kept.'
+                    : diarizationStatus.failureReason || `${diarizationStatus.progress}% complete`}
               </p>
             </div>
             {refinementActive ? (

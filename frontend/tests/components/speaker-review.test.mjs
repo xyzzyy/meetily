@@ -375,3 +375,32 @@ for (const currentStatus of ['none', 'completed', 'failed']) {
   assert.equal(attribute(tree).props.disabled, false);
 }
 console.log('Enhancement meter checks passed');
+
+// A cancelled refinement is not an attention state and shows no error toast.
+{
+  const panel = makePanel({ diarizationStatus: {
+    currentStatus: 'cancelled', progress: 100,
+    failureReason: 'Final speaker refinement was cancelled',
+  } });
+  const tree = panel.render();
+  const content = text(tree);
+  assert.ok(content.includes('Speaker processing was cancelled'));
+  assert.equal(content.includes('Speaker processing needs attention'), false);
+  assert.ok(content.includes('The saved transcript and labels were kept.'));
+  assert.equal(content.includes('Final speaker refinement was cancelled'), false);
+  assert.ok(button(tree, 'Retry'));
+}
+for (const [message, expectsError] of [
+  ['Final speaker refinement was cancelled', false],
+  ['Speaker processing failed', true],
+]) {
+  const panel = makePanel({ diarizationSettings: { enabled: true },
+    diarizationStatus: { currentStatus: 'completed', progress: 100 } }, async name => {
+    if (name === 'start_final_diarization' || name === 'retry_final_diarization') throw new Error(message);
+    return [];
+  });
+  button(panel.render(), 'Run again').props.onClick();
+  await settle();
+  assert.equal(panel.notices.some(notice => notice.kind === 'error'), expectsError, message);
+}
+console.log('Cancelled refinement checks passed');
