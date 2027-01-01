@@ -16,7 +16,6 @@ interface DownloadProgress {
   totalMb: number;
   speedMbps: number;
   status: DownloadStatus;
-  unitLabel?: string;
   error?: string;
 }
 
@@ -60,7 +59,6 @@ function DownloadToastContent({
   const isComplete = download.status === 'completed';
   const hasError = download.status === 'error';
   const isCancelled = download.status === 'cancelled';
-  const unitLabel = download.unitLabel ?? 'MiB';
   const percent = Number.isFinite(download.progress) ? Math.min(100, Math.max(0, download.progress)) : 0;
 
   return (
@@ -113,11 +111,11 @@ function DownloadToastContent({
             {/* Progress text */}
             <div className="flex items-center justify-between text-xs text-gray-500 dark:text-ink-400">
               <span>
-                {download.totalMb > 0 ? `${download.downloadedMb.toFixed(1)} / ${download.totalMb.toFixed(1)} ${unitLabel}` : 'Download in progress'}
+                {download.totalMb > 0 ? `${download.downloadedMb.toFixed(1)} / ${download.totalMb.toFixed(1)} MiB` : 'Download in progress'}
               </span>
               <span className="flex items-center gap-1">
                 {download.speedMbps > 0 && (
-                  <span>{download.speedMbps.toFixed(1)} {unitLabel}/s</span>
+                  <span>{download.speedMbps.toFixed(1)} MiB/s</span>
                 )}
                 <span className="text-gray-900 dark:text-ink-100 font-medium">
                   {Math.round(percent)}%
