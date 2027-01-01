@@ -1,5 +1,5 @@
 use super::defaults;
-use super::types::Template;
+use super::types::{Template, TemplateInfo};
 use log::{debug, info, warn};
 use once_cell::sync::Lazy;
 use std::path::PathBuf;
@@ -75,14 +75,18 @@ pub fn list_template_ids() -> Vec<String> {
     ids.into_iter().collect()
 }
 
-pub fn list_templates() -> Vec<(String, String, String)> {
+pub fn list_templates() -> Vec<TemplateInfo> {
     list_template_ids()
         .into_iter()
         .filter_map(|id| {
             get_template(&id)
                 .inspect_err(|e| warn!("Failed to load template '{id}': {e}"))
                 .ok()
-                .map(|template| (id, template.name, template.description))
+                .map(|template| TemplateInfo {
+                    id,
+                    name: template.name,
+                    description: template.description,
+                })
         })
         .collect()
 }
