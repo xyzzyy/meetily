@@ -538,6 +538,12 @@ pub async fn api_save_transcript<R: Runtime>(
     folder_path: Option<String>,
     _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    log_info!(
+        "Transcript save requested; transcript_count={}, folder_configured={}",
+        transcripts.len(),
+        folder_path.is_some()
+    );
+
     let transcripts_to_save: Vec<TranscriptSegment> = transcripts
         .into_iter()
         .map(serde_json::from_value)
