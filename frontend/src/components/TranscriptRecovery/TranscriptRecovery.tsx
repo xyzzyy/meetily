@@ -54,6 +54,7 @@ export function TranscriptRecovery({
   const [previewTranscripts, setPreviewTranscripts] = useState<StoredTranscript[]>([]);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
   const [busyAction, setBusyAction] = useState<'recover' | 'delete' | null>(null);
+  const [previewFailed, setPreviewFailed] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -64,11 +65,13 @@ export function TranscriptRecovery({
   const handleMeetingSelect = async (meetingId: string) => {
     setSelectedMeetingId(meetingId);
     setIsLoadingPreview(true);
+    setPreviewFailed(false);
     try {
       setPreviewTranscripts((await onLoadPreview(meetingId)).slice(0, 10));
     } catch (error) {
       console.error('Failed to load preview:', error);
       setPreviewTranscripts([]);
+      setPreviewFailed(true);
     } finally {
       setIsLoadingPreview(false);
     }
@@ -201,7 +204,11 @@ export function TranscriptRecovery({
                         )}
                       </div>
                     ) : (
-                      <div className="flex items-center justify-center h-full text-muted-foreground">No transcripts to preview</div>
+                      <div className="flex items-center justify-center h-full text-muted-foreground">
+                        {previewFailed
+                          ? 'Could not read the transcripts. They are not deleted. Try again later.'
+                          : 'No transcripts to preview'}
+                      </div>
                     )}
                   </ScrollArea>
                 </>

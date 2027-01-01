@@ -27,6 +27,7 @@ import { EnhancementRunProvider } from '@/contexts/EnhancementRunContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 import { ThemeProvider, useTheme } from '@/contexts/ThemeContext'
 import { themeInitScript } from '@/lib/theme'
+import { TrayNavigation } from '@/components/TrayNavigation'
 
 const OnboardingFlow = dynamic(() => import('@/components/onboarding').then(m => m.OnboardingFlow), { ssr: false })
 const ImportAudioDialog = dynamic(() => import('@/components/ImportAudio/ImportAudioDialog').then(m => m.ImportAudioDialog), { ssr: false })
@@ -181,6 +182,7 @@ export default function RootLayout({
                       <SidebarProvider>
                         <TooltipProvider>
                           <RecordingPostProcessingProvider>
+                            <TrayNavigation />
                             <ImportDialogProvider onOpen={handleOpenImportDialog}>
                               <EnhancementRunProvider>
                                 {/* Download progress toast provider - listens for background downloads */}

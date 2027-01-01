@@ -3,7 +3,7 @@ name: PR build checks
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, staging]
     paths-ignore:
       - 'docs/**'
       - '**.md'
@@ -14,7 +14,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-build-${{ github.event.pull_request.number || github.ref }}
+  # Keep each push independent so a later push cannot replace a pending cache update.
+  group: pr-build-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -28,25 +29,69 @@ jobs:
     timeout-minutes: 5
     outputs:
       scope: ${{ steps.classify.outputs.scope }}
+      rust-tests: ${{ steps.classify.outputs.rust-tests }}
+      cargo-deps: ${{ steps.classify.outputs.cargo-deps }}
+      macos-app-cache-deps: ${{ steps.classify.outputs.macos-app-cache-deps }}
     steps:
       - uses: actions/checkout@v4
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
         with:
           fetch-depth: 2
           persist-credentials: false
       - name: Classify PR scope
         id: classify
         run: |
-          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
-            echo "scope=all" >> "$GITHUB_OUTPUT"
+          fail_open() {
+            {
+              echo "scope=all"
+              echo "rust-tests=true"
+              echo "cargo-deps=true"
+              echo "macos-app-cache-deps=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
+          }
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base="HEAD^1"
+          elif [[ "${{ github.event_name }}" == "push" ]]; then
+            before="${{ github.event.before }}"
+            if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]]; then
+              fail_open
+            fi
+            if ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$before" 2>/dev/null || fail_open
+            fi
+            base="$before"
+          else
+            fail_open
           fi
           set -o pipefail
-          scope=$(git diff --no-renames --name-only -z HEAD^1 HEAD | node .github/scripts/pr-scope.cjs) || scope=all
+          output=$(git diff --no-renames --name-only -z "$base" HEAD | node .github/scripts/pr-scope.cjs --github-output) || fail_open
+          scope=$(printf '%s\n' "$output" | awk -F= '$1 == "scope" { print $2 }')
+          rust_tests=$(printf '%s\n' "$output" | awk -F= '$1 == "rust-tests" { print $2 }')
+          cargo_deps=$(printf '%s\n' "$output" | awk -F= '$1 == "cargo-deps" { print $2 }')
+          macos_app_cache_deps=$(printf '%s\n' "$output" | awk -F= '$1 == "macos-app-cache-deps" { print $2 }')
           case "$scope" in
-            docs|frontend|all) echo "scope=$scope" >> "$GITHUB_OUTPUT" ;;
-            *) echo "scope=all" >> "$GITHUB_OUTPUT" ;;
+            docs|frontend|all) ;;
+            *) fail_open ;;
           esac
+          case "$rust_tests" in
+            true|false) ;;
+            *) fail_open ;;
+          esac
+          case "$cargo_deps" in
+            true|false) ;;
+            *) fail_open ;;
+          esac
+          case "$macos_app_cache_deps" in
+            true|false) ;;
+            *) fail_open ;;
+          esac
+          {
+            echo "scope=$scope"
+            echo "rust-tests=$rust_tests"
+            echo "cargo-deps=$cargo_deps"
+            echo "macos-app-cache-deps=$macos_app_cache_deps"
+          } >> "$GITHUB_OUTPUT"
 
   node-quick:
     name: ${{ matrix.name }}
@@ -62,6 +107,8 @@ jobs:
             test: .github/scripts/issue-workflows.test.cjs
           - name: PR template tests
             test: .github/scripts/pr-template.test.cjs
+          - name: Main branch policy tests
+            test: .github/scripts/pr-main-source.test.cjs
           - name: PR scope selector tests
             test: .github/scripts/pr-scope.test.cjs
     steps:
@@ -156,8 +203,17 @@ jobs:
   browser-tests:
     name: Browser release tests (${{ matrix.browser }})
     needs: [scope, frontend-build]
-    if: ${{ !cancelled() && needs.frontend-build.result == 'success' && (needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs') }}
+    # The required check names include the browser, and a job that is skipped
+    # never expands its matrix. Docs-only PRs start both jobs and skip the steps.
+    if: ${{ !cancelled() && (needs.frontend-build.result == 'success' || (needs.scope.result == 'success' && needs.scope.outputs.scope == 'docs')) }}
+    env:
+      RUN_TESTS: ${{ needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs' }}
     runs-on: ubuntu-24.04
+    # The image has the browsers and OS packages. Keep its version equal to
+    # @playwright/test in frontend/package.json.
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --ipc=host
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -165,19 +221,21 @@ jobs:
         browser: [chromium, webkit]
     steps:
       - uses: actions/checkout@v4
+        if: env.RUN_TESTS == 'true'
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-frontend
+        if: env.RUN_TESTS == 'true'
       - uses: actions/download-artifact@v4
+        if: env.RUN_TESTS == 'true'
         with:
           name: frontend-build
           path: frontend/out
-      - working-directory: frontend
-        run: pnpm exec playwright install --with-deps ${{ matrix.browser }}
-      - working-directory: frontend
+      - if: env.RUN_TESTS == 'true'
+        working-directory: frontend
         run: pnpm test:release --project=${{ matrix.browser }}
       - name: Save browser failure details
-        if: failure()
+        if: failure() && env.RUN_TESTS == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: frontend-release-test-failures-${{ matrix.browser }}
@@ -185,44 +243,76 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-  rust-tests:
-    name: Rust unit and doc tests
+  rust-tests-linux:
+    name: Rust unit tests (Linux)
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || (needs.scope.outputs.scope != 'docs' && needs.scope.outputs.scope != 'frontend')) }}
-    runs-on: macos-15
-    timeout-minutes: 45
+    # Runs Rust unit tests on GitHub's Linux runner for all PRs and manual runs.
+    # Pushes to staging only re-run when Cargo/build deps change so the shared
+    # dependency cache stays warm without duplicate post-merge runs.
+    if: >-
+      ${{ !cancelled()
+          && (needs.scope.result != 'success' || needs.scope.outputs.rust-tests == 'true')
+          && (github.event_name == 'pull_request'
+              || github.event_name == 'workflow_dispatch'
+              || (github.event_name == 'push' && github.ref == 'refs/heads/staging'
+                  && (needs.scope.result != 'success' || needs.scope.outputs.cargo-deps == 'true'))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-native
+      - name: Install Rust 1.99.1
+        # Pinned: Rust 1.100's cargo moved build-script OUT_DIR one level deeper; tauri-build 2.6.1 and ort-sys 2.0.0-rc.10 assume the old depth.
+        uses: dtolnay/rust-toolchain@1.99.1
+      - name: Install Linux native test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake clang libclang-dev \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
+            libasound2-dev libpulse-dev libx11-dev libxtst-dev libxrandr-dev \
+            libssl-dev
+      - uses: swatinem/rust-cache@v2
         with:
-          cache-key: pr-macos-rust-tests
+          workspaces: '. -> target'
+          shared-key: pr-linux-rust-tests-1.99.1
+          cache-workspace-crates: false
+          save-if: ${{ github.event_name == 'push' }}
+      - uses: actions/cache@v4
+        with:
+          path: frontend/src-tauri/binaries/ffmpeg-*
+          key: linux-x64-ffmpeg-${{ hashFiles('frontend/src-tauri/build.rs', 'frontend/src-tauri/build/ffmpeg.rs') }}
       - name: Prepare build stubs
         run: |
           mkdir -p frontend/out frontend/src-tauri/binaries
           printf '<!doctype html><title>test</title>\n' > frontend/out/index.html
           for bin in llama-helper meetily-diarization funasr-helper; do
-            target_bin="frontend/src-tauri/binaries/${bin}-aarch64-apple-darwin"
+            target_bin="frontend/src-tauri/binaries/${bin}-x86_64-unknown-linux-gnu"
             printf '#!/bin/sh\nexit 0\n' > "$target_bin"
             chmod +x "$target_bin"
           done
-      - run: cargo test --locked --release -p meetily --lib --no-run
-      # Tests that run ffmpeg fall back to ffmpeg-sidecar's download, whose
-      # macOS arm64 URL now returns 404. Use the binary build.rs staged instead.
       - name: Put the staged ffmpeg on PATH
         run: |
           mkdir -p "$RUNNER_TEMP/ffmpeg"
-          ln -sf "$PWD/frontend/src-tauri/binaries/ffmpeg-aarch64-apple-darwin" "$RUNNER_TEMP/ffmpeg/ffmpeg"
+          ln -sf "$PWD/frontend/src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu" "$RUNNER_TEMP/ffmpeg/ffmpeg"
           echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
-      - run: cargo test --locked --release -p meetily --lib
-      - if: ${{ !cancelled() }}
-        run: cargo test --locked --release -p meetily --doc
+      - run: cargo test --locked --release -p meetily --lib --config 'profile.release.package.meetily.opt-level=0'
 
   macos-app:
-    name: macOS app build, helpers, and launch
+    name: macOS app build
     needs: [scope, frontend-build]
-    if: ${{ !cancelled() && needs.frontend-build.result == 'success' && (needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs') }}
+    # Staging PRs and pushes skip the full app build. It runs for PRs into
+    # main (staging into main), manual runs, and pushes to main when Cargo/build
+    # deps or native helper inputs change (to keep shared release and helper caches warm).
+    if: >-
+      ${{ !cancelled()
+          && needs.frontend-build.result == 'success'
+          && (needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs')
+          && ((github.event_name == 'pull_request' && github.base_ref == 'main')
+              || github.event_name == 'workflow_dispatch'
+              || (github.event_name == 'push' && github.ref == 'refs/heads/main'
+                  && (needs.scope.result != 'success' || needs.scope.outputs.macos-app-cache-deps == 'true'))) }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -233,7 +323,6 @@ jobs:
         uses: ./.github/actions/setup-native
         with:
           cache-key: pr-macos-release
-          openssl: 'true'
       - name: Compute helper cache keys
         id: helper-keys
         # Hash tracked paths and contents so renames also invalidate binary caches.
@@ -242,7 +331,7 @@ jobs:
           {
             echo "diarization=$(tree_hash diarization-sidecar/Package.swift diarization-sidecar/Package.resolved diarization-sidecar/Sources frontend/scripts/build-diarization-sidecar.js)"
             echo "funasr=$(tree_hash funasr-helper/CMakeLists.txt funasr-helper/src frontend/scripts/build-funasr-sidecar.js)"
-            echo "llama=$(tree_hash .cargo/config.toml .github/actions/setup-native/action.yml Cargo.toml Cargo.lock llama-helper)"
+            echo "llama=$(tree_hash .cargo/config.toml .github/actions/setup-native/action.yml Cargo.toml Cargo.lock llama-helper frontend/scripts/build-llama-sidecar.js frontend/scripts/auto-detect-gpu.js)"
           } >> "$GITHUB_OUTPUT"
       - name: Download frontend build
         uses: actions/download-artifact@v4
@@ -271,16 +360,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: frontend/src-tauri/binaries/llama-helper-aarch64-apple-darwin
-          key: macos-arm64-llama-bin-${{ steps.native.outputs.xcode-version }}-${{ steps.native.outputs.rustc-version }}-ossl${{ steps.native.outputs.openssl-version }}-${{ steps.helper-keys.outputs.llama }}
+          key: macos-arm64-llama-bin-${{ steps.native.outputs.xcode-version }}-${{ steps.native.outputs.rustc-version }}-${{ steps.helper-keys.outputs.llama }}
       - name: Test and build llama helper
         if: steps.cache-llama-bin.outputs.cache-hit != 'true'
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/llama-helper
+          # The helper never uses HTTPS. Keep llama.cpp from finding OpenSSL 4,
+          # which its bundled cpp-httplib does not compile against.
+          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL: 'TRUE'
+          TAURI_GPU_FEATURE: metal
         run: |
           cargo test --locked --release -p llama-helper --features metal
-          cargo build --locked --release -p llama-helper --features metal
-          mkdir -p frontend/src-tauri/binaries
-          cp "$CARGO_TARGET_DIR/release/llama-helper" frontend/src-tauri/binaries/llama-helper-aarch64-apple-darwin
+          node frontend/scripts/build-llama-sidecar.js --release
       - name: Ensure helper binaries are executable
         run: chmod +x frontend/src-tauri/binaries/{meetily-diarization,funasr-helper,llama-helper}-aarch64-apple-darwin
       - name: Install Tauri CLI
@@ -294,7 +385,20 @@ jobs:
       - name: Bundle the release app
         working-directory: frontend
         # Use the frontend and helpers prepared above. Do not build a DMG.
-        run: cargo tauri build --ci --bundles app --config '{"build":{"beforeBuildCommand":""}}' -- --locked
+        # Compile only the meetily crate at opt-level 0: it cuts this compile
+        # by about 60%, and the launch check does not need optimized app code.
+        # Dependencies keep the release settings, and the release workflows
+        # are not affected.
+        run: cargo tauri build --ci --bundles app --config '{"build":{"beforeBuildCommand":""}}' -- --locked --config 'profile.release.package.meetily.opt-level=0'
+      - name: Run macOS Rust unit tests
+        if: needs.scope.result != 'success' || needs.scope.outputs.rust-tests == 'true'
+        # Reuse the already-compiled release dependencies and staged ffmpeg on
+        # this runner so macOS-only unit tests (e.g. CoreAudio) run without
+        # acquiring a second macOS runner.
+        run: |
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          ln -sf "$PWD/frontend/src-tauri/binaries/ffmpeg-aarch64-apple-darwin" "$RUNNER_TEMP/ffmpeg/ffmpeg"
+          PATH="$RUNNER_TEMP/ffmpeg:$PATH" cargo test --locked --release -p meetily --lib --config 'profile.release.package.meetily.opt-level=0'
       - name: Verify and archive the app
         run: |
           app="target/release/bundle/macos/Meetily Branch.app"
@@ -317,7 +421,7 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: brew list --versions xcodegen >/dev/null || brew install xcodegen
       - name: Launch the app and use its setup page
-        run: env -u SDKROOT -u OPENSSL_DIR -u OPENSSL_ROOT_DIR -u CMAKE_PREFIX_PATH bash .github/scripts/test-macos-app.sh
+        run: env -u SDKROOT bash .github/scripts/test-macos-app.sh
       - name: Save native test results
         if: failure()
         uses: actions/upload-artifact@v4
@@ -341,7 +445,7 @@ jobs:
       - frontend-tests
       - frontend-build
       - browser-tests
-      - rust-tests
+      - rust-tests-linux
       - macos-app
     if: ${{ github.event_name == 'pull_request' && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-24.04

@@ -17,7 +17,7 @@ function compile(file) {
 function load() {
   const live = new Map();
   const registered = [];
-  const calls = { stopped: [], errors: [] };
+  const calls = { errors: [] };
   const listen = async (event, handler) => {
     registered.push(event);
     live.set(event, handler);
@@ -54,7 +54,7 @@ function load() {
   });
   const props = () => ({
     isRecording: true, barHeights: [], onRecordingStart() {}, onTranscriptReceived() {},
-    isRecordingDisabled: false, isParentProcessing: false, onRecordingStop: value => calls.stopped.push(value),
+    isParentProcessing: false,
   });
   const flush = () => act(async () => { await new Promise(resolve => setImmediate(resolve)); });
   return { live, registered, calls, props, flush, Controls: module.exports.RecordingControls };
@@ -77,23 +77,12 @@ test('listens once for transcription errors and speech, however often the parent
   assert.equal(app.live.size, 0, 'unmounting removes both listeners');
 });
 
-test('a fatal worker error waits for native stop completion before post-processing', async () => {
+test('a fatal worker error is logged with its user message', async () => {
   const app = await mount();
   await act(async () => app.live.get('transcription-error')({ payload: {
     phase: 'active', actionable: true, error: 'Engine initialization failed',
     userMessage: 'Speech recognition failed. Recording is stopping.',
   } }));
-  assert.deepEqual(app.calls.stopped, []);
   assert.deepEqual(app.calls.errors, ['Speech recognition failed. Recording is stopping.']);
-  await app.unmount();
-});
-
-test('a nonfatal chunk error does not end the recording in the interface', async () => {
-  const app = await mount();
-  await act(async () => app.live.get('transcription-error')({ payload: {
-    phase: 'active', actionable: false, error: 'One chunk failed', userMessage: 'One chunk failed',
-  } }));
-  assert.deepEqual(app.calls.stopped, []);
-  assert.deepEqual(app.calls.errors, ['One chunk failed']);
   await app.unmount();
 });

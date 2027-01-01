@@ -1,6 +1,7 @@
 import { useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { indexedDBService, MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
+import { recordingService } from '@/services/recordingService';
 import { storageService } from '@/services/storageService';
 import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-preferences';
 import { toast } from 'sonner';
@@ -17,11 +18,24 @@ export function useTranscriptRecovery() {
   const [recoverableMeetings, setRecoverableMeetings] = useState<MeetingMetadata[]>([]);
   const checkForRecoverableTranscripts = useCallback(async () => {
     try {
-      const meetings = await indexedDBService.getAllMeetings();
-      const now = Date.now();
-      const recent = meetings.filter(m => m.lastUpdated > now - 7 * 24 * 60 * 60 * 1000 && m.lastUpdated < now - 15 * 1000);
+      const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      const stored = (await indexedDBService.getAllMeetings()).filter(m => m.lastUpdated > cutoff);
+
+      // Rust saves a stopped recording before it stops reporting it. Read the
+      // active recording first, so that each stored one is active, saved, or lost.
+      const { meeting_id: activeId } = await recordingService.getRecordingState();
+      const savedIds = new Set((await storageService.getMeetings()).map(m => m.id));
+
+      // The app can quit after the save, before the stored copy is marked.
+      // A failed mark is retried at the next check and must not hide lost recordings.
+      await Promise.all(
+        stored.filter(m => savedIds.has(m.meetingId)).map(m =>
+          indexedDBService.markMeetingSaved(m.meetingId)
+            .catch(error => console.warn('Failed to mark the recovery copy as saved:', error)))
+      );
+
       const withAudio = await Promise.all(
-        recent.map(async (meeting) => {
+        stored.filter(m => m.meetingId !== activeId && !savedIds.has(m.meetingId)).map(async (meeting) => {
           if (!meeting.folderPath) return meeting;
           try {
             const hasAudio = await invoke<boolean>('has_audio_checkpoints', { meetingFolder: meeting.folderPath });
@@ -39,14 +53,10 @@ export function useTranscriptRecovery() {
     }
   }, []);
 
+  /** Load transcripts for preview or recovery. Rejects if storage cannot be read. */
   const loadMeetingTranscripts = useCallback(async (meetingId: string): Promise<StoredTranscript[]> => {
-    try {
-      const transcripts = await indexedDBService.getTranscripts(meetingId);
-      return transcripts.sort((a, b) => (a.sequenceId || 0) - (b.sequenceId || 0));
-    } catch (error) {
-      console.error('Failed to load meeting transcripts:', error);
-      return [];
-    }
+    const transcripts = await indexedDBService.getTranscripts(meetingId);
+    return transcripts.sort((a, b) => (a.sequenceId || 0) - (b.sequenceId || 0));
   }, []);
 
   const recoverMeeting = useCallback(async (meetingId: string) => {
@@ -78,7 +88,7 @@ export function useTranscriptRecovery() {
       is_partial: (t as any).is_partial || false,
     }));
 
-    const { meeting_id: savedMeetingId } = await storageService.saveMeeting(metadata.title, formatted, folderPath ?? null);
+    const { meeting_id: savedMeetingId } = await storageService.saveMeeting(meetingId, metadata.title, formatted, folderPath ?? null);
     try {
       await applyPinnedSummaryLanguageToMeeting(savedMeetingId);
     } catch (error) {
@@ -88,7 +98,12 @@ export function useTranscriptRecovery() {
       });
     }
 
-    await indexedDBService.markMeetingSaved(meetingId);
+    // The meeting is in the database, so a failure here must not report a failed recovery.
+    try {
+      await indexedDBService.markMeetingSaved(meetingId);
+    } catch (error) {
+      console.warn('Failed to mark the recovered meeting as saved:', error);
+    }
     if (folderPath && audioRecoveryStatus.status === 'success') {
       invoke('cleanup_checkpoints', { meetingFolder: folderPath }).catch((e) => console.warn('Checkpoint cleanup failed:', e));
     }

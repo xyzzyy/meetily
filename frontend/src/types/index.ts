@@ -26,6 +26,7 @@ export interface Transcript extends SpeakerAttribution {
 }
 
 export interface TranscriptUpdate extends SpeakerAttribution {
+  meeting_id: string; // The recording that this segment belongs to
   text: string;
   timestamp: string; // Wall-clock time for reference
   source: string;

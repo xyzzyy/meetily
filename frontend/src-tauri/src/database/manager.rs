@@ -1,8 +1,9 @@
-use sqlx::{migrate::MigrateDatabase, Result, Sqlite, SqlitePool, Transaction};
+use sqlx::{migrate::MigrateDatabase, Result, Sqlite, SqlitePool};
 use std::fs;
 use std::path::Path;
 
 use super::recovery;
+use super::repositories::summary::SummaryProcessesRepository;
 
 #[derive(Clone)]
 pub struct DatabaseManager {
@@ -47,11 +48,18 @@ impl DatabaseManager {
 
         let pool = SqlitePool::connect(tauri_db_path).await?;
 
-        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+        if let Err(error) = super::indexes::core(&pool).await {
             // Close before returning so no connection still has the file open if
             // the caller goes on to inspect or repair it.
             pool.close().await;
-            return Err(error.into());
+            return Err(error);
+        }
+
+        // Summary jobs live only in the process that started them, so a row that
+        // is still in progress has no job left to finish or cancel it.
+        if let Err(error) = SummaryProcessesRepository::cancel_interrupted(&pool).await {
+            pool.close().await;
+            return Err(error);
         }
 
         Ok(DatabaseManager { pool })
@@ -84,70 +92,28 @@ impl DatabaseManager {
         }
     }
 
-    // NOTE: So for the first time users they needs to start the application
-    // after they can just delete the existing .sqlite file and then copy the existing .db file to
-    // the current app dir, So the system detects legacy db and copy it and starts with that data
-    // (Newly created .sqlite with the copied content from .db)
+    fn app_directory(app: &tauri::AppHandle) -> Result<std::path::PathBuf> {
+        crate::storage_safety::branch_app_data_dir(app).map_err(sqlx::Error::Protocol)
+    }
+
     pub async fn new_from_app_handle(app_handle: &tauri::AppHandle) -> Result<Self> {
-        // Resolve the app's data directory
-        let app_data_dir = crate::storage_safety::branch_app_data_dir(app_handle)
-            .map_err(|message| sqlx::Error::Protocol(message))?;
-        if !app_data_dir.exists() {
-            fs::create_dir_all(&app_data_dir).map_err(|e| sqlx::Error::Io(e))?;
-        }
-
-        // Define database paths
-        let tauri_db_path = app_data_dir
-            .join("meeting_minutes.sqlite")
-            .to_string_lossy()
-            .to_string();
-        // Legacy backend DB path (for auto-migration if exists)
-        let backend_db_path = app_data_dir
-            .join("meeting_minutes.db")
-            .to_string_lossy()
-            .to_string();
-
-        log::info!("Tauri DB path: {}", tauri_db_path);
-        log::info!("Legacy backend DB path: {}", backend_db_path);
-
-        let manager = Self::open(Path::new(&tauri_db_path), &backend_db_path).await?;
-        log::info!("Database opened successfully");
-        Ok(manager)
+        let dir = Self::app_directory(app_handle)?;
+        let database = dir.join("meeting_minutes.sqlite");
+        let legacy = dir.join("meeting_minutes.db");
+        Self::open(&database, &legacy.to_string_lossy()).await
     }
 
-    /// Check if this is the first launch (sqlite database doesn't exist yet)
     pub async fn is_first_launch(app_handle: &tauri::AppHandle) -> Result<bool> {
-        let app_data_dir = crate::storage_safety::branch_app_data_dir(app_handle)
-            .map_err(|message| sqlx::Error::Protocol(message))?;
-
-        let tauri_db_path = app_data_dir.join("meeting_minutes.sqlite");
-
-        Ok(!tauri_db_path.exists())
+        Ok(!Self::app_directory(app_handle)?.join("meeting_minutes.sqlite").exists())
     }
 
-    /// Import a legacy database from the specified path and initialize
     pub async fn import_legacy_database(
         app_handle: &tauri::AppHandle,
         legacy_db_path: &str,
     ) -> Result<Self> {
-        let app_data_dir = crate::storage_safety::branch_app_data_dir(app_handle)
-            .map_err(|message| sqlx::Error::Protocol(message))?;
-
-        if !app_data_dir.exists() {
-            fs::create_dir_all(&app_data_dir).map_err(|e| sqlx::Error::Io(e))?;
-        }
-
-        // Copy legacy database to app data directory as meeting_minutes.db
-        let target_legacy_path = app_data_dir.join("meeting_minutes.db");
-        log::info!(
-            "Copying legacy database from {} to {}",
-            legacy_db_path,
-            target_legacy_path.display()
-        );
-
-        fs::copy(legacy_db_path, &target_legacy_path).map_err(|e| sqlx::Error::Io(e))?;
-
-        // Now use the standard initialization which will detect and migrate the legacy db
+        let dir = Self::app_directory(app_handle)?;
+        fs::create_dir_all(&dir).map_err(sqlx::Error::Io)?;
+        fs::copy(legacy_db_path, dir.join("meeting_minutes.db")).map_err(sqlx::Error::Io)?;
         Self::new_from_app_handle(app_handle).await
     }
 
@@ -155,31 +121,6 @@ impl DatabaseManager {
         &self.pool
     }
 
-    pub async fn with_transaction<T, F, Fut>(&self, f: F) -> Result<T>
-    where
-        F: FnOnce(&mut Transaction<'_, Sqlite>) -> Fut,
-        Fut: std::future::Future<Output = Result<T>>,
-    {
-        let mut tx = self.pool.begin().await?;
-        let result = f(&mut tx).await;
-
-        match result {
-            Ok(val) => {
-                tx.commit().await?;
-                Ok(val)
-            }
-            Err(err) => {
-                tx.rollback().await?;
-                Err(err)
-            }
-        }
-    }
-
-    /// Cleanup database connection and checkpoint WAL
-    /// This should be called on application shutdown to ensure:
-    /// - All WAL changes are written to the main database file
-    /// - The .wal and .shm files are deleted
-    /// - Connection pool is gracefully closed
     pub async fn cleanup(&self) -> Result<()> {
         log::info!("Starting database cleanup...");
 
@@ -368,5 +309,57 @@ mod tests {
         assert!(!error.to_string().contains("damaged"), "{error}");
         assert_eq!(fs::read(&database).unwrap(), main);
         assert_eq!(file_names(dir.path()), before);
+    }
+}
+
+#[cfg(test)]
+mod interrupted_summary_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn opening_the_database_ends_summary_jobs_left_by_the_last_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("meeting_minutes.sqlite");
+        let path = path.to_string_lossy();
+        let missing = directory.path().join("missing.db");
+        let missing = missing.to_string_lossy();
+
+        let first = DatabaseManager::new(&path, &missing).await.unwrap();
+        sqlx::query(
+            "INSERT INTO meetings (id, title, created_at, updated_at) VALUES
+             ('new', 'a', 0, 0), ('again', 'b', 0, 0), ('done', 'c', 0, 0)",
+        )
+        .execute(first.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result, result_backup) VALUES
+             ('new', 'PENDING', 0, 0, NULL, NULL),
+             ('again', 'processing', 0, 0, 'partial', 'previous'),
+             ('done', 'completed', 0, 0, 'kept', NULL)",
+        )
+        .execute(first.pool())
+        .await
+        .unwrap();
+        first.pool().close().await;
+
+        let second = DatabaseManager::new(&path, &missing).await.unwrap();
+        let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT meeting_id, status, result, result_backup FROM summary_processes ORDER BY meeting_id",
+        )
+        .fetch_all(second.pool())
+        .await
+        .unwrap();
+        let row = |id: &str, status: &str, result: Option<&str>| {
+            (id.to_string(), status.to_string(), result.map(str::to_string), None)
+        };
+        assert_eq!(
+            rows,
+            vec![
+                row("again", "cancelled", Some("previous")),
+                row("done", "completed", Some("kept")),
+                row("new", "cancelled", None),
+            ]
+        );
     }
 }

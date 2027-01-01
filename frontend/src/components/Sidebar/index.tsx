@@ -18,7 +18,6 @@ import { useConfig } from '@/contexts/ConfigContext';
 import { Dialog, DialogContent, DialogFooter, DialogTitle } from '@/components/ui/dialog';
 import { VisuallyHidden } from '@/components/ui/visually-hidden';
 import Logo from '../Logo';
-import FeedbackLink from '../FeedbackLink';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '../ui/input-group';
 
 function IconTooltipButton({
@@ -59,7 +58,7 @@ const Sidebar: React.FC = () => {
     return () => { delete (window as any).openSettings; };
   }, [router]);
 
-  const openSettingsRoute = () => (pathname === '/feedback' ? router.replace('/settings') : router.push('/settings'));
+  const openSettingsRoute = () => router.push('/settings');
 
   const handleSearchChange = useCallback((value: string) => {
     setSearchQuery(value);
@@ -187,7 +186,6 @@ const Sidebar: React.FC = () => {
                   <IconTooltipButton label="Settings" onClick={openSettingsRoute} className={navBtn(pathname === '/settings')}>
                     <Settings className="w-5 h-5 text-gray-600 dark:text-ink-300" />
                   </IconTooltipButton>
-                  <FeedbackLink isCollapsed={isCollapsed} />
                 </div>
               </TooltipProvider>
             ) : (
@@ -275,13 +273,12 @@ const Sidebar: React.FC = () => {
               </button>
             )}
             <button
-              onClick={openSettingsRoute}
+              onClick={() => router.push('/settings')}
               className="w-full flex items-center justify-center px-3 py-1.5 mt-1 mb-1 text-sm font-medium text-gray-700 dark:text-ink-200 bg-gray-200 dark:bg-ink-800 hover:bg-gray-300 dark:hover:bg-ink-700 rounded-lg transition-colors shadow-sm"
             >
               <Settings className="w-4 h-4 mr-2" />
               <span>Settings</span>
             </button>
-            <FeedbackLink isCollapsed={isCollapsed} />
             <div className="w-full flex items-center justify-center px-3 py-1 text-xs text-gray-400">v0.5.0</div>
           </div>
         )}
