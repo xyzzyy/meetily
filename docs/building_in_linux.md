@@ -54,7 +54,7 @@ The build scripts (`dev-gpu.sh` and `build-gpu.sh`) orchestrate the entire build
 | -------- | --------------- | ------------------------------------------------------------ | ----------------------- |
 | 1️⃣       | **NVIDIA CUDA** | `nvidia-smi` exists + (`CUDA_PATH` or `nvcc` found)          | `--features cuda`       |
 | 2️⃣       | **AMD ROCm**    | `rocm-smi` exists + (`ROCM_PATH` or `hipcc` found)           | `--features hipblas`    |
-| 3️⃣       | **Vulkan**      | `vulkaninfo` exists + `VULKAN_SDK` + `BLAS_INCLUDE_DIRS` set | `--features vulkan`     |
+| 3️⃣       | **Vulkan**      | `vulkaninfo` exists + `VULKAN_SDK` set                       | `--features vulkan`     |
 | 4️⃣       | **OpenBLAS**    | `BLAS_INCLUDE_DIRS` set                                      | `--features openblas`   |
 | 5️⃣       | **CPU-only**    | None of the above                                            | (no features, pure CPU) |
 
@@ -66,7 +66,7 @@ The build scripts (`dev-gpu.sh` and `build-gpu.sh`) orchestrate the entire build
 | NVIDIA GPU + drivers only | CPU-only                    | CUDA toolkit not installed   |
 | NVIDIA GPU + CUDA toolkit | **CUDA acceleration** ✅    | Full detection successful    |
 | AMD GPU + ROCm            | **HIPBlas acceleration** ✅ | Full detection successful    |
-| Vulkan drivers only       | CPU-only                    | Vulkan SDK + env vars needed |
+| Vulkan drivers only       | CPU-only                    | Vulkan SDK + env var needed  |
 | Vulkan SDK configured     | **Vulkan acceleration** ✅  | All requirements met         |
 
 > 💡 **Key Insight:** Having GPU drivers alone isn't enough. You need the **development SDK** (CUDA toolkit, ROCm, or Vulkan SDK) for acceleration.
@@ -125,17 +125,17 @@ CMAKE_POSITION_INDEPENDENT_CODE=ON \
 
 Vulkan works on NVIDIA, AMD, and Intel GPUs. Good choice if CUDA/ROCm don't work.
 
-#### Step 1: Install Vulkan SDK and BLAS
+#### Step 1: Install Vulkan SDK
 
 ```bash
-# Ubuntu/Debian
-sudo apt install vulkan-sdk libopenblas-dev
+# Ubuntu/Debian (vulkan-sdk comes from the LunarG repository, https://packages.lunarg.com)
+sudo apt install vulkan-sdk
 
 # Fedora
-sudo dnf install vulkan-devel openblas-devel
+sudo dnf install vulkan-devel vulkan-tools glslc
 
 # Arch Linux
-sudo pacman -S vulkan-devel openblas
+sudo pacman -S vulkan-devel shaderc
 ```
 
 #### Step 2: Configure Environment
@@ -143,7 +143,6 @@ sudo pacman -S vulkan-devel openblas
 ```bash
 # Add to ~/.bashrc or ~/.zshrc
 export VULKAN_SDK=/usr
-export BLAS_INCLUDE_DIRS=/usr/include/x86_64-linux-gnu
 
 # Apply changes
 source ~/.bashrc
@@ -279,14 +278,9 @@ require restarting system-audio capture.
 - **Fix:** Install `nvidia-cuda-toolkit` or set `CUDA_PATH` environment variable
 - **Check:** `nvcc --version` should work
 
-### "Vulkan detected but missing dependencies"
+### "Vulkan detected but the VULKAN_SDK environment variable is not set"
 
-- **Fix:** Set both `VULKAN_SDK` and `BLAS_INCLUDE_DIRS` environment variables
-- **Example:**
-  ```bash
-  export VULKAN_SDK=/usr
-  export BLAS_INCLUDE_DIRS=/usr/include/x86_64-linux-gnu
-  ```
+- **Fix:** Install the Vulkan SDK and set `VULKAN_SDK`, for example `export VULKAN_SDK=/usr`
 
 ### "AppImage build stripping symbols"
 
@@ -309,7 +303,7 @@ require restarting system-audio capture.
 | -------- | --------------------- | ------------------------------------------------- | ------------- | ------------- |
 | CUDA     | `--features cuda`     | `nvidia-smi` + (`CUDA_PATH` or `nvcc`)            | GPU           | 5-10x         |
 | ROCm     | `--features hipblas`  | `rocm-smi` + (`ROCM_PATH` or `hipcc`)             | GPU           | 4-8x          |
-| Vulkan   | `--features vulkan`   | `vulkaninfo` + `VULKAN_SDK` + `BLAS_INCLUDE_DIRS` | GPU           | 3-6x          |
+| Vulkan   | `--features vulkan`   | `vulkaninfo` + `VULKAN_SDK`                       | GPU           | 3-6x          |
 | OpenBLAS | `--features openblas` | `BLAS_INCLUDE_DIRS`                               | CPU-optimized | 1.5-2x        |
 | CPU      | (none)                | (none)                                            | CPU-only      | 1x (baseline) |
 
