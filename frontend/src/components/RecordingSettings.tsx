@@ -76,12 +76,16 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   }, []);
 
   const handleAutoSaveToggle = async (enabled: boolean) => {
+    const previousPreferences = preferences;
     const newPreferences = { ...preferences, auto_save: enabled };
     setPreferences(newPreferences);
-    await savePreferences(newPreferences);
+    if (!(await savePreferences(newPreferences))) {
+      setPreferences(previousPreferences);
+    }
   };
 
   const handleDeviceChange = async (devices: SelectedDevices) => {
+    const previousPreferences = preferences;
     const newPreferences: RecordingPreferences = {
       ...preferences,
       device_selection_version: [
@@ -97,7 +101,13 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     // app mount), so a newly-chosen mic isn't honored until the next launch —
     // start keeps sending the stale launch-time device.
     setSelectedDevices(devices);
-    await savePreferences(newPreferences);
+    if (!(await savePreferences(newPreferences))) {
+      setPreferences(previousPreferences);
+      setSelectedDevices({
+        micDevice: previousPreferences.preferred_mic_device,
+        systemDevice: previousPreferences.preferred_system_device,
+      });
+    }
   };
 
   const handleOpenFolder = async () => {
@@ -109,6 +119,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   };
 
   const handleNotificationToggle = async (enabled: boolean) => {
+    const previous = showRecordingNotification;
     try {
       setShowRecordingNotification(enabled);
       const { Store } = await import('@tauri-apps/plugin-store');
@@ -117,12 +128,13 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       await store.save();
       toast.success('Preference saved');
     } catch (error) {
+      setShowRecordingNotification(previous);
       console.error('Failed to save notification preference:', error);
       toast.error('Failed to save preference');
     }
   };
 
-  const savePreferences = async (prefs: RecordingPreferences) => {
+  const savePreferences = async (prefs: RecordingPreferences): Promise<boolean> => {
     setSaving(true);
     try {
       await invoke('set_recording_preferences', { preferences: prefs });
@@ -137,11 +149,13 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       toast.success("Device preferences saved", {
         description: `Microphone: ${micDevice}, System Audio: ${systemDevice}`
       });
+      return true;
     } catch (error) {
       console.error('Failed to save recording preferences:', error);
       toast.error("Failed to save device preferences", {
         description: error instanceof Error ? error.message : String(error)
       });
+      return false;
     } finally {
       setSaving(false);
     }
