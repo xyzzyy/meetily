@@ -37,7 +37,7 @@ export default function Home() {
   const permissions = usePermissionCheck();
   const { setIsMeetingActive, isCollapsed: sidebarCollapsed, refetchMeetings } = useSidebar();
   const { modals, messages, showModal, hideModal } = useModalState(transcriptModelConfig);
-  const { handleRecordingStart } = useRecordingStart(isRecording, setIsRecordingState, showModal);
+  const { handleRecordingStart } = useRecordingStart(recordingState.isRecording, setIsRecordingState, showModal);
 
   // Sync local recording state and sidebar active flag from the event-driven RecordingStateContext
   useEffect(() => {
