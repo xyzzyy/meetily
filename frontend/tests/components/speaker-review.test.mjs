@@ -250,7 +250,7 @@ for (const currentStatus of ['processing', 'preparing_models', 'rebuilding_windo
   assert.equal(text(completed).includes('100% complete'), false);
   button(completed, 'Run again').props.onClick();
   await settle();
-  assert.ok(panel.calls.some(call => call.name === 'retry_final_diarization'));
+  assert.ok(panel.calls.some(call => call.name === 'start_final_diarization'));
 }
 {
   const panel = makePanel({ speakers: [alice], diarizationStatus: { currentStatus: 'recovery_required', progress: 100, failureReason: 'Recovery failed' } });
@@ -326,12 +326,12 @@ console.log('Speaker review controls: all checks passed');
   const message = 'Speaker analysis did not cover enough of the existing transcript';
   const panel = makePanel({ diarizationSettings: { enabled: true },
     diarizationStatus: { currentStatus: 'completed', progress: 100 } }, async name => {
-    if (name === 'retry_final_diarization') throw new Error(message);
+    if (name === 'start_final_diarization') throw new Error(message);
     return [];
   });
   button(panel.render(), 'Run again').props.onClick();
   await settle();
-  assert.deepEqual(panel.calls.map(call => call.name), ['retry_final_diarization']);
+  assert.deepEqual(panel.calls.map(call => call.name), ['start_final_diarization']);
   assert.equal(panel.opened.length, 0);
   assert.ok(text(panel.render()).includes('The saved transcript and labels were kept.'));
   button(panel.render(), 'Enhance').props.onClick();
