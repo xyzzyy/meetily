@@ -1,3 +1,4 @@
+use std::ffi::CString;
 use std::io::{self, BufRead, Write};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -106,115 +107,55 @@ impl SamplingConfig {
     }
 }
 
-/// Detect available VRAM in GB
-fn detect_vram_gb() -> f32 {
-    #[cfg(feature = "metal")]
-    {
-        // macOS Metal: Query recommended max working set size
-        if let Some(vram) = detect_metal_vram() {
-            eprintln!("Metal VRAM detected: {:.2} GB", vram);
-            return vram;
+/// Memory left free on each GPU for the system and other apps.
+const GPU_MEMORY_MARGIN: usize = 1 << 30;
+
+fn thread_count() -> i32 {
+    // Conservative default, so the UI thread is not starved.
+    std::thread::available_parallelism()
+        .map(|n| ((n.get() as i32 / 2) + 2).max(1))
+        .unwrap_or(2)
+}
+
+fn context_params(n_ctx: u32) -> LlamaContextParams {
+    let n_batch = n_ctx.min(2048);
+    let threads = thread_count();
+    LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(n_ctx))
+        .with_n_batch(n_batch)
+        .with_n_ubatch(n_batch.min(512))
+        .with_n_threads(threads)
+        .with_n_threads_batch(threads)
+}
+
+/// Context size for one request: the next power of two, at least 2048 and not
+/// more than the configured size.
+fn request_context_size(prompt_tokens: usize, max_tokens: i32, configured: u32) -> u32 {
+    (prompt_tokens as u32)
+        .saturating_add(max_tokens.max(1) as u32)
+        .saturating_add(64)
+        .checked_next_power_of_two()
+        .unwrap_or(configured)
+        .max(2048)
+        .min(configured)
+}
+
+/// Cuts `output` at the first stop token that ends in the newest piece.
+fn truncate_at_stop(output: &mut String, piece_len: usize, stop_tokens: &[String]) -> bool {
+    for stop_token in stop_tokens.iter().filter(|token| !token.is_empty()) {
+        // Search only the end, where a stop token split across pieces can be.
+        let mut start = output.len().saturating_sub(stop_token.len() + piece_len);
+        while !output.is_char_boundary(start) {
+            start -= 1;
+        }
+        if let Some(found) = output[start..].find(stop_token.as_str()) {
+            eprintln!("✓ Stop token '{}' detected", stop_token);
+            output.truncate(start + found);
+            output.truncate(output.trim_end().len());
+            return true;
         }
     }
-
-    #[cfg(feature = "cuda")]
-    {
-        // NVIDIA CUDA: Query device memory
-        if let Some(vram) = detect_cuda_vram() {
-            eprintln!("CUDA VRAM detected: {:.2} GB", vram);
-            return vram;
-        }
-    }
-
-    eprintln!("VRAM detection not available, using conservative estimate");
-    4.0 // Conservative fallback
-}
-
-#[cfg(feature = "metal")]
-fn detect_metal_vram() -> Option<f32> {
-    let output = std::process::Command::new("sysctl")
-        .arg("hw.memsize")
-        .output()
-        .ok()?;
-    let stdout = std::str::from_utf8(&output.stdout).ok()?;
-    let bytes = stdout.split(':').nth(1)?.trim().parse::<u64>().ok()?;
-    // Reserve 35% of unified memory for other uses.
-    Some(bytes as f32 / (1024.0 * 1024.0 * 1024.0) * 0.65)
-}
-
-#[cfg(feature = "cuda")]
-fn detect_cuda_vram() -> Option<f32> {
-    // Use nvidia-smi to query VRAM
-    if let Ok(output) = std::process::Command::new("nvidia-smi")
-        .args(&["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
-        .output()
-    {
-        if let Ok(stdout) = String::from_utf8(output.stdout) {
-            if let Ok(mb) = stdout.trim().parse::<f32>() {
-                return Some(mb / 1024.0); // Convert MB to GB
-            }
-        }
-    }
-    None
-}
-
-/// Calculate safe GPU layer count based on VRAM, model file size, and context size.
-/// Returns `999` (full offload; llama.cpp clamps to actual layer count) when weights + KV fit.
-fn calculate_gpu_layers_for_size(file_size_gb: f32, vram_gb: f32, context_size: u32) -> u32 {
-    if file_size_gb <= 0.0 {
-        eprintln!("⚠️ Could not determine model file size, using conservative default");
-        return 0;
-    }
-
-    // Modern GQA models (Qwen3.5/Gemma3/Llama3) use 4-8 KV heads:
-    // ~0.04-0.12 GB per 1k context in F16 (much smaller than legacy MHA 0.25 GB/1k).
-    let kv_per_1k_gb = if file_size_gb > 4.0 {
-        0.12
-    } else if file_size_gb > 2.0 {
-        0.06
-    } else {
-        0.04
-    };
-    let total_kv_gb = (context_size as f32 / 1000.0) * kv_per_1k_gb;
-
-    // Safety buffer (500MB) for OS/Display
-    let safe_vram = vram_gb - 0.5;
-    if safe_vram <= 0.0 {
-        eprintln!("⚠️ No safe VRAM available, using CPU only");
-        return 0;
-    }
-
-    if file_size_gb + total_kv_gb <= safe_vram {
-        eprintln!(
-            "✅ Full GPU offload ({:.2} GB weights + {:.2} GB KV <= {:.2} GB safe VRAM)",
-            file_size_gb, total_kv_gb, safe_vram
-        );
-        return 999;
-    }
-
-    let estimated_layers: u32 = if file_size_gb > 4.0 {
-        40
-    } else if file_size_gb > 2.0 {
-        36
-    } else {
-        28
-    };
-    let total_per_layer = (file_size_gb + total_kv_gb) / estimated_layers as f32;
-    let layers = ((safe_vram / total_per_layer).floor() as u32).min(estimated_layers);
-    eprintln!(
-        "⚠️ Memory constrained ({:.2} GB safe VRAM). Offloading {}/{} estimated layers",
-        safe_vram, layers, estimated_layers
-    );
-    layers
-}
-
-/// Get default GPU layer count with smart detection
-fn get_default_gpu_layers(model_path: &PathBuf, context_size: u32) -> u32 {
-    let vram = detect_vram_gb();
-    let file_size_gb = std::fs::metadata(model_path)
-        .map(|m| m.len() as f32 / 1024.0 / 1024.0 / 1024.0)
-        .unwrap_or(0.0);
-    calculate_gpu_layers_for_size(file_size_gb, vram, context_size)
+    false
 }
 
 struct ModelState {
@@ -265,12 +206,22 @@ impl ModelState {
 
         eprintln!("📥 Loading model: {}", model_path.display());
 
-        // Detect GPU layers
-        let gpu_layers = get_default_gpu_layers(&model_path, context_size);
-
-        // Configure model parameters with GPU offload
-        let model_params = LlamaModelParams::default().with_n_gpu_layers(gpu_layers);
-        let model_params = pin!(model_params);
+        // llama.cpp measures the memory that this model needs with the largest
+        // context, and puts as many layers on the GPU as fit.
+        let path = CString::new(model_path.to_str().context("model path is not UTF-8")?)?;
+        let mut model_params = pin!(LlamaModelParams::default());
+        let mut margins = vec![GPU_MEMORY_MARGIN; llama_cpp_2::max_devices()];
+        let fit = model_params.as_mut().fit_params(
+            &path,
+            &mut context_params(context_size),
+            &mut margins,
+            context_size,
+            3, // GGML_LOG_LEVEL_WARN
+        );
+        if let Err(e) = fit {
+            eprintln!("⚠️ Could not fit the model on the GPU ({e}), using CPU only");
+            model_params.set(LlamaModelParams::default().with_n_gpu_layers(0));
+        }
 
         let model = LlamaModel::load_from_file(&self.backend, model_path.clone(), &model_params)
             .with_context(|| format!("unable to load model at {:?}", model_path))?;
@@ -294,15 +245,6 @@ impl ModelState {
         let start_time = Instant::now();
         let model = self.model.as_ref().context("Model not loaded")?;
 
-        // Calculate thread count (conservative default: max(1, (Cores / 2) + 2))
-        // This ensures the UI thread is never starved
-        let threads: i32 = std::thread::available_parallelism()
-            .map(|n| {
-                let cores = n.get() as i32;
-                ((cores / 2) + 2).max(1)
-            })
-            .unwrap_or(2);
-
         let tokens_list = model
             .str_to_token(&prompt, AddBos::Always)
             .with_context(|| "failed to tokenize prompt")?;
@@ -312,26 +254,21 @@ impl ModelState {
 
         eprintln!("📝 Tokenized prompt: {} tokens", tokens_list.len());
 
-        // Size context dynamically to what this request needs (bounded by configured max)
-        // so short/medium prompts do not allocate a 32k KV cache on every call.
-        let required_tokens = (tokens_list.len() as u32)
-            .saturating_add(max_tokens.max(1) as u32)
-            .saturating_add(64);
-        let effective_ctx = required_tokens
-            .checked_next_power_of_two()
-            .unwrap_or(self.context_size)
-            .clamp(2048.min(self.context_size), self.context_size)
-            .max(required_tokens.min(self.context_size));
-        let n_batch = effective_ctx.min(2048);
+        // Reject before any decoding. No token can be generated for a prompt
+        // that fills the whole context.
+        if tokens_list.len() >= self.context_size as usize {
+            anyhow::bail!(
+                "Prompt is too long: {} tokens, and the context holds {}",
+                tokens_list.len(),
+                self.context_size
+            );
+        }
 
-        let ctx_params = LlamaContextParams::default()
-            .with_n_ctx(Some(
-                NonZeroU32::new(effective_ctx).context("Invalid ctx size")?,
-            ))
-            .with_n_batch(n_batch)
-            .with_n_ubatch(n_batch.min(512))
-            .with_n_threads(threads)
-            .with_n_threads_batch(threads);
+        // Size the context to this request, so a short transcript does not
+        // allocate the largest cache.
+        let effective_ctx = request_context_size(tokens_list.len(), max_tokens, self.context_size);
+        let n_batch = effective_ctx.min(2048);
+        let ctx_params = context_params(effective_ctx);
 
         let mut ctx = model
             .new_context(&self.backend, ctx_params)
@@ -442,34 +379,7 @@ impl ModelState {
             let _ = decoder.decode_to_string(&output_bytes, &mut token_text, false);
             output.push_str(&token_text);
 
-            // Check stop tokens only in the trailing window (O(1) per token instead of O(N^2)).
-            let mut should_stop = false;
-            for stop_token in &stop_tokens {
-                if stop_token.is_empty() {
-                    continue;
-                }
-                let raw_start = output
-                    .len()
-                    .saturating_sub(stop_token.len() + token_text.len());
-                let mut scan_start = raw_start;
-                while scan_start > 0 && !output.is_char_boundary(scan_start) {
-                    scan_start -= 1;
-                }
-                if let Some(rel) = output[scan_start..].find(stop_token.as_str()) {
-                    let cut = scan_start + rel;
-                    eprintln!(
-                        "✓ Stop token '{}' detected (generated {} chars)",
-                        stop_token,
-                        output.len()
-                    );
-                    output.truncate(cut);
-                    let trimmed_len = output.trim_end().len();
-                    output.truncate(trimmed_len);
-                    should_stop = true;
-                    break;
-                }
-            }
-            if should_stop {
+            if truncate_at_stop(&mut output, token_text.len(), &stop_tokens) {
                 break;
             }
 
@@ -617,12 +527,21 @@ mod tests {
     }
 
     #[test]
-    fn gpu_layers_fully_offload_builtin_4b_models_on_16gb_mac() {
-        // 16 GB Apple Silicon unified memory (~10.4 GB Metal budget) with 32k context
-        assert_eq!(calculate_gpu_layers_for_size(2.55, 10.4, 32768), 999);
-        assert_eq!(calculate_gpu_layers_for_size(2.32, 10.4, 32768), 999);
-        // Tight VRAM falls back to partial offload without crashing
-        let partial = calculate_gpu_layers_for_size(4.5, 4.0, 32768);
-        assert!(partial > 0 && partial < 40);
+    fn context_size_follows_the_request_within_limits() {
+        assert_eq!(request_context_size(10, 512, 32768), 2048);
+        assert_eq!(request_context_size(1985, 0, 32768), 4096);
+        assert_eq!(request_context_size(1983, 1, 32768), 2048);
+        assert_eq!(request_context_size(30_000, 4096, 32768), 32768);
+        assert_eq!(request_context_size(10, 512, 1024), 1024);
+    }
+
+    #[test]
+    fn stop_token_split_across_pieces_is_removed() {
+        let stops = vec![String::new(), "<end_of_turn>".to_string()];
+        let mut output = "Réunion terminée \n<end_of".to_string();
+        assert!(!truncate_at_stop(&mut output, 7, &stops));
+        output.push_str("_turn>");
+        assert!(truncate_at_stop(&mut output, 6, &stops));
+        assert_eq!(output, "Réunion terminée");
     }
 }
