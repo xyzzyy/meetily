@@ -27,6 +27,15 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
   // Sidebar context
   const { setCurrentMeeting, setMeetings, meetings: sidebarMeetings } = useSidebar();
 
+  // Follow a rename made in the sidebar. The list can be older than this meeting's
+  // own record when the page opens, so only a later change replaces the title.
+  const sidebarTitle = sidebarMeetings.find((m: CurrentMeeting) => m.id === meeting.id)?.title;
+  const lastSidebarTitleRef = useRef(sidebarTitle);
+  useEffect(() => {
+    if (sidebarTitle && sidebarTitle !== lastSidebarTitleRef.current) setMeetingTitle(sidebarTitle);
+    lastSidebarTitleRef.current = sidebarTitle;
+  }, [sidebarTitle]);
+
   // Backend replacements are saved content. User edits use handleSummaryChange.
   const setAiSummary = useCallback((summary: MeetingSummary | null) => {
     legacyEditVersionRef.current += 1;
