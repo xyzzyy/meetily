@@ -51,10 +51,31 @@ pub fn build_openai_compat_chat_body(
         if let Some(value) = top_p {
             body["top_p"] = json!(value);
         }
-    } else if *provider == LLMProvider::Ollama {
-        body["reasoning_effort"] = json!("none");
     }
     body
+}
+
+/// Ollama's OpenAI-compatible endpoint cannot set the context window. It cuts
+/// prompts above the server default (often 4096 tokens) without an error.
+/// `truncate` and `shift` make newer servers report an overflow instead.
+fn build_ollama_chat_body(
+    model_name: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    num_ctx: Option<usize>,
+) -> serde_json::Value {
+    json!({
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "stream": false,
+        "think": false,
+        "truncate": false,
+        "shift": false,
+        "options": { "num_ctx": num_ctx },
+    })
 }
 
 #[derive(Deserialize, Debug)]
@@ -157,33 +178,32 @@ impl ChatResponse {
     }
 }
 
-pub(crate) fn ollama_rejects_reasoning_effort(status: reqwest::StatusCode, body: &str) -> bool {
-    if !matches!(status.as_u16(), 400 | 422) {
-        return false;
-    }
+#[derive(Deserialize, Debug)]
+pub struct OllamaChatResponse {
+    pub message: OllamaMessage,
+    #[serde(default)]
+    pub done_reason: Option<String>,
+}
 
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return false;
-    };
-    let rejects_option = |entry: &serde_json::Value| {
-        let rejected_field = ["param", "field"].iter().any(|&key| {
-            entry[key]
-                .as_str()
-                .is_some_and(|field| field.eq_ignore_ascii_case("reasoning_effort"))
-        });
-        rejected_field
-            || [entry, &entry["message"]]
-                .into_iter()
-                .filter_map(|v| v.as_str())
-                .any(|message| {
-                    let message = message.to_ascii_lowercase();
-                    message.contains("reasoning_effort")
-                        || (message.contains("think value")
-                            && message.contains("none")
-                            && (message.contains("not supported") || message.contains("invalid")))
-                })
-    };
-    rejects_option(&value) || rejects_option(&value["error"])
+#[derive(Deserialize, Debug)]
+pub struct OllamaMessage {
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<String>,
+}
+
+impl OllamaChatResponse {
+    fn completion(&self) -> Result<LlmCompletion, String> {
+        LlmCompletion::new(
+            self.message.content.as_deref(),
+            self.message
+                .thinking
+                .as_deref()
+                .is_some_and(|thinking| !thinking.trim().is_empty()),
+            self.done_reason.as_deref(),
+        )
+    }
 }
 
 /// LLM Provider enumeration for multi-provider support
@@ -222,6 +242,7 @@ pub(crate) async fn generate_summary(
     system_prompt: &str,
     user_prompt: &str,
     ollama_endpoint: Option<&str>,
+    ollama_context_size: Option<usize>,
     custom_openai_endpoint: Option<&str>,
     max_tokens: Option<u32>,
     temperature: Option<f32>,
@@ -260,7 +281,7 @@ pub(crate) async fn generate_summary(
         LLMProvider::OpenRouter => "https://openrouter.ai/api/v1/chat/completions".into(),
         LLMProvider::Ollama => {
             let host = ollama_endpoint.unwrap_or("http://localhost:11434");
-            format!("{host}/v1/chat/completions")
+            format!("{host}/api/chat")
         }
         LLMProvider::CustomOpenAI => {
             let endpoint = custom_openai_endpoint.ok_or("Custom OpenAI endpoint not configured")?;
@@ -290,7 +311,14 @@ pub(crate) async fn generate_summary(
         );
     }
     // Build request body based on provider
-    let mut request_body = if provider != &LLMProvider::Claude {
+    let request_body = if provider == &LLMProvider::Ollama {
+        build_ollama_chat_body(
+            model_name,
+            system_prompt,
+            user_prompt,
+            ollama_context_size,
+        )
+    } else if provider != &LLMProvider::Claude {
         build_openai_compat_chat_body(
             provider,
             model_name,
@@ -316,55 +344,44 @@ pub(crate) async fn generate_summary(
         model_name
     );
 
-    let mut retry = false;
-    let response = loop {
-        let label = if retry { "retry request" } else { "request" };
-        let request = client
-            .post(&api_url)
-            .headers(headers.clone())
-            .json(&request_body)
-            .timeout(REQUEST_TIMEOUT_DURATION)
-            .send();
-        let response = await_or_cancel(request, cancellation_token)
-            .await?
-            .map_err(|e| {
-                if e.is_timeout() {
-                    format!(
-                        "LLM {label} timed out after {} seconds",
-                        REQUEST_TIMEOUT_DURATION.as_secs()
-                    )
-                } else {
-                    format!("Failed to send {label} to LLM: {}", request_error(&e))
-                }
-            })?;
-        let status = response.status();
-        if status.is_success() {
-            break response;
-        }
+    let request = client
+        .post(&api_url)
+        .headers(headers)
+        .json(&request_body)
+        .timeout(REQUEST_TIMEOUT_DURATION)
+        .send();
+    let response = await_or_cancel(request, cancellation_token)
+        .await?
+        .map_err(|e| {
+            if e.is_timeout() {
+                format!(
+                    "LLM request timed out after {} seconds",
+                    REQUEST_TIMEOUT_DURATION.as_secs()
+                )
+            } else {
+                format!("Failed to send request to LLM: {}", request_error(&e))
+            }
+        })?;
+    let status = response.status();
+    if !status.is_success() {
         let body = await_or_cancel(response.text(), cancellation_token)
             .await?
             .unwrap_or_default();
-        if retry
-            || *provider != LLMProvider::Ollama
-            || !ollama_rejects_reasoning_effort(status, &body)
-        {
-            warn!(
-                "{}",
-                llm_http_failure_log_message(provider, status, body.len())
-            );
-            // A server can echo the request URL or credentials in the body.
-            return Err(format!("LLM API request failed: {}", status_error(status)));
-        }
-        warn!("Ollama rejected reasoning_effort; retrying once without it");
-        request_body
-            .as_object_mut()
-            .ok_or("Failed to prepare Ollama compatibility retry")?
-            .remove("reasoning_effort");
-        retry = true;
-    };
+        warn!(
+            "{}",
+            llm_http_failure_log_message(provider, status, body.len())
+        );
+        // A server can echo the request URL or credentials in the body.
+        return Err(format!("LLM API request failed: {}", status_error(status)));
+    }
 
     if provider == &LLMProvider::Claude {
         let parsed = await_or_cancel(response.json::<ClaudeChatResponse>(), cancellation_token)
+            .await?
+            .map_err(|e| format!("Failed to parse LLM response: {}", request_error(&e)))?;
+        parsed.completion()
+    } else if provider == &LLMProvider::Ollama {
+        let parsed = await_or_cancel(response.json::<OllamaChatResponse>(), cancellation_token)
             .await?
             .map_err(|e| format!("Failed to parse LLM response: {}", request_error(&e)))?;
         parsed.completion()
@@ -409,8 +426,6 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
-        sync::oneshot,
-        time::{timeout, Duration},
     };
 
     #[tokio::test]
@@ -428,6 +443,7 @@ mod tests {
                     "system",
                     "user",
                     Some(&endpoint),
+                    Some(8192),
                     Some(&endpoint),
                     None,
                     None,
@@ -455,6 +471,7 @@ mod tests {
                     "system",
                     "user",
                     Some(&endpoint),
+                    Some(8192),
                     Some(&endpoint),
                     None,
                     None,
@@ -471,6 +488,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ollama_requests_use_the_native_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let body = br#"{"message":{"role":"assistant","content":" Meeting summary. ","thinking":"private"}}"#;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            stream.flush().await.unwrap();
+            request
+        });
+
+        let endpoint = format!("http://{address}");
+        let completion = generate_summary(
+            &Client::new(),
+            &LLMProvider::Ollama,
+            "model",
+            "",
+            "system",
+            "user",
+            Some(&endpoint),
+            Some(8192),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            completion,
+            LlmCompletion {
+                content: "Meeting summary.".to_string(),
+                reasoning_stripped: true,
+            }
+        );
+
+        let request = String::from_utf8(server.await.unwrap()).unwrap();
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /api/chat HTTP/1.1"), "{head}");
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["options"]["num_ctx"], 8192);
+        assert_eq!(body["truncate"], false);
+        assert_eq!(body["shift"], false);
+        assert_eq!(body["think"], false);
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["messages"][1]["content"], "user");
     }
 
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
@@ -504,17 +578,8 @@ mod tests {
         }
     }
 
-    fn request_json(request: &[u8]) -> serde_json::Value {
-        let headers_end = request
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .map(|position| position + 4)
-            .expect("request should contain complete headers");
-        serde_json::from_slice(&request[headers_end..]).expect("request body should be valid JSON")
-    }
-
     #[test]
-    fn only_ollama_disables_reasoning_and_custom_sampling_is_preserved() {
+    fn custom_sampling_is_preserved_and_ollama_sets_its_options() {
         for provider in [
             LLMProvider::OpenAI,
             LLMProvider::Groq,
@@ -525,10 +590,12 @@ mod tests {
                 .get("reasoning_effort")
                 .is_none());
         }
-        let ollama = build_openai_compat_chat_body(
-            &LLMProvider::Ollama, "model", "sys", "user", None, None, None,
-        );
-        assert_eq!(ollama["reasoning_effort"], "none");
+        let ollama = build_ollama_chat_body("model", "sys", "user", Some(8192));
+        assert_eq!(ollama["options"]["num_ctx"], 8192);
+        assert_eq!(ollama["truncate"], false);
+        assert_eq!(ollama["shift"], false);
+        assert_eq!(ollama["think"], false);
+        assert_eq!(ollama["stream"], false);
         let custom = build_openai_compat_chat_body(
             &LLMProvider::CustomOpenAI, "model", "sys", "user", Some(12), Some(0.3), Some(0.8),
         );
@@ -573,34 +640,29 @@ mod tests {
             .unwrap();
             assert_eq!(claude.completion(), Err(expected.to_string()));
         }
+        let ollama: OllamaChatResponse = serde_json::from_value(json!({
+            "message": {"content": "# Half a report"},
+            "done_reason": "length"
+        }))
+        .unwrap();
+        assert_eq!(ollama.completion(), Err(expected.to_string()));
     }
 
     #[test]
-    fn legacy_ollama_rejection_requires_compatible_error() {
-        assert!(ollama_rejects_reasoning_effort(
-            reqwest::StatusCode::BAD_REQUEST,
-            r#"{"error":{"param":"reasoning_effort"}}"#,
-        ));
-        assert!(ollama_rejects_reasoning_effort(
-            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
-            r#"{"message":"Unsupported parameter 'ReAsOnInG_EfFoRt'."}"#,
-        ));
-        assert!(ollama_rejects_reasoning_effort(
-            reqwest::StatusCode::BAD_REQUEST,
-            r#"{"error":"think value \"none\" is not supported for this model"}"#,
-        ));
-        assert!(!ollama_rejects_reasoning_effort(
-            reqwest::StatusCode::BAD_REQUEST,
-            r#"{"message":"invalid model"}"#,
-        ));
-        assert!(!ollama_rejects_reasoning_effort(
-            reqwest::StatusCode::UNAUTHORIZED,
-            r#"{"error":{"param":"reasoning_effort"}}"#,
-        ));
-        assert!(!ollama_rejects_reasoning_effort(
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-            r#"{"error":"think value \"none\" is not supported"}"#,
-        ));
+    fn ollama_reasoning_is_separate_from_visible_content() {
+        let response: OllamaChatResponse = serde_json::from_value(json!({
+            "message": {"role": "assistant", "content": " Meeting summary. ", "thinking": "private"},
+            "done": true,
+            "done_reason": "stop"
+        }))
+        .unwrap();
+        assert_eq!(
+            response.completion().unwrap(),
+            LlmCompletion {
+                content: "Meeting summary.".to_string(),
+                reasoning_stripped: true,
+            }
+        );
     }
 
     #[tokio::test]
@@ -640,6 +702,7 @@ mod tests {
             "system",
             "user",
             None,
+            None,
             Some(&endpoint),
             None,
             None,
@@ -672,243 +735,6 @@ mod tests {
 
         assert_eq!(result, Err("Summary generation was cancelled".to_string()));
         assert!(!polled.get());
-    }
-
-    #[tokio::test]
-    async fn cancellation_during_failed_legacy_ollama_retry_body_returns_promptly() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (retry_headers_sent, mut retry_headers_ready) = oneshot::channel();
-        let (release_retry_body, retry_body_released) = oneshot::channel();
-
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let request = read_http_request(&mut stream).await;
-            let body = request_json(&request);
-            assert_eq!(body["reasoning_effort"], "none");
-
-            let rejection_body = br#"{"error":{"param":"reasoning_effort"}}"#;
-            let rejection_headers = format!(
-                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                rejection_body.len()
-            );
-            stream.write_all(rejection_headers.as_bytes()).await.unwrap();
-            stream.write_all(rejection_body).await.unwrap();
-            stream.flush().await.unwrap();
-            drop(stream);
-
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let request = read_http_request(&mut stream).await;
-            let body = request_json(&request);
-            assert!(body.get("reasoning_effort").is_none());
-
-            stream
-                .write_all(
-                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap();
-            stream.flush().await.unwrap();
-            let _ = retry_headers_sent.send(());
-            let _ = retry_body_released.await;
-            let _ = stream.write_all(b"fail").await;
-        });
-
-        let client = Client::new();
-        let cancellation_token = CancellationToken::new();
-        let endpoint = format!("http://{address}");
-        let generation = generate_summary(
-            &client,
-            &LLMProvider::Ollama,
-            "model",
-            "",
-            "system",
-            "user",
-            Some(&endpoint),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&cancellation_token),
-        );
-        tokio::pin!(generation);
-
-        tokio::select! {
-            biased;
-            result = &mut generation => panic!("generation ended before retry headers: {result:?}"),
-            _ = &mut retry_headers_ready => {}
-        }
-
-        cancellation_token.cancel();
-        let completion = timeout(Duration::from_secs(1), &mut generation).await;
-        let _ = release_retry_body.send(());
-        let released_completion = if completion.is_err() {
-            Some(timeout(Duration::from_secs(1), &mut generation).await)
-        } else {
-            None
-        };
-        server.await.unwrap();
-
-        let result = completion.unwrap_or_else(|_| {
-            released_completion
-                .expect("generation should be awaited after releasing the retry body")
-                .expect("generation should finish after releasing the retry body")
-        });
-        assert_eq!(result, Err("Summary generation was cancelled".to_string()));
-    }
-
-    #[tokio::test]
-    async fn cancellation_during_successful_legacy_ollama_retry_body_returns_promptly() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (retry_headers_sent, mut retry_headers_ready) = oneshot::channel();
-        let (release_retry_body, retry_body_released) = oneshot::channel();
-
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let request = read_http_request(&mut stream).await;
-            let body = request_json(&request);
-            assert_eq!(body["reasoning_effort"], "none");
-
-            let rejection_body = br#"{"error":{"param":"reasoning_effort"}}"#;
-            let rejection_headers = format!(
-                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                rejection_body.len()
-            );
-            stream.write_all(rejection_headers.as_bytes()).await.unwrap();
-            stream.write_all(rejection_body).await.unwrap();
-            stream.flush().await.unwrap();
-            drop(stream);
-
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let request = read_http_request(&mut stream).await;
-            let body = request_json(&request);
-            assert!(body.get("reasoning_effort").is_none());
-
-            let completion_body =
-                br#"{"choices":[{"message":{"content":"Meeting summary."}}]}"#;
-            let completion_headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                completion_body.len()
-            );
-            stream.write_all(completion_headers.as_bytes()).await.unwrap();
-            stream.flush().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let _ = retry_headers_sent.send(());
-            let _ = retry_body_released.await;
-            let _ = stream.write_all(completion_body).await;
-        });
-
-        let client = Client::new();
-        let cancellation_token = CancellationToken::new();
-        let endpoint = format!("http://{address}");
-        let generation = generate_summary(
-            &client,
-            &LLMProvider::Ollama,
-            "model",
-            "",
-            "system",
-            "user",
-            Some(&endpoint),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&cancellation_token),
-        );
-        tokio::pin!(generation);
-
-        tokio::select! {
-            biased;
-            result = &mut generation => panic!("generation ended before retry headers: {result:?}"),
-            _ = &mut retry_headers_ready => {}
-        }
-
-        cancellation_token.cancel();
-        let completion = timeout(Duration::from_secs(1), &mut generation).await;
-        let _ = release_retry_body.send(());
-        if completion.is_err() {
-            let _ = timeout(Duration::from_secs(1), &mut generation).await;
-        }
-        server.await.unwrap();
-
-        let result =
-            completion.expect("generation should observe cancellation before retry body release");
-        assert_eq!(result, Err("Summary generation was cancelled".to_string()));
-    }
-
-    #[tokio::test]
-    async fn legacy_ollama_retry_without_reasoning_effort_returns_completion() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let request = read_http_request(&mut stream).await;
-            let body = request_json(&request);
-            assert_eq!(body["reasoning_effort"], "none");
-
-            let rejection_body = br#"{"error":{"param":"reasoning_effort"}}"#;
-            let rejection_headers = format!(
-                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                rejection_body.len()
-            );
-            stream.write_all(rejection_headers.as_bytes()).await.unwrap();
-            stream.write_all(rejection_body).await.unwrap();
-            stream.flush().await.unwrap();
-            drop(stream);
-
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let request = read_http_request(&mut stream).await;
-            let body = request_json(&request);
-            assert!(body.get("reasoning_effort").is_none());
-
-            let completion_body =
-                br#"{"choices":[{"message":{"content":"Meeting summary."}}]}"#;
-            let completion_headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                completion_body.len()
-            );
-            stream.write_all(completion_headers.as_bytes()).await.unwrap();
-            stream.write_all(completion_body).await.unwrap();
-            stream.flush().await.unwrap();
-        });
-
-        let client = Client::new();
-        let cancellation_token = CancellationToken::new();
-        let endpoint = format!("http://{address}");
-        let completion = timeout(
-            Duration::from_secs(1),
-            generate_summary(
-                &client,
-                &LLMProvider::Ollama,
-                "model",
-                "",
-                "system",
-                "user",
-                Some(&endpoint),
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(&cancellation_token),
-            ),
-        )
-        .await;
-        server.await.unwrap();
-
-        assert_eq!(
-            completion
-                .expect("generation should finish after the compatibility retry")
-                .unwrap(),
-            LlmCompletion {
-                content: "Meeting summary.".to_string(),
-                reasoning_stripped: false,
-            }
-        );
     }
 
     #[test]
@@ -947,9 +773,10 @@ mod tests {
         assert_eq!(custom["top_p"], 0.5);
         assert!(custom.get("temperature").is_none());
         assert!(custom.get("reasoning_effort").is_none());
-        let ollama = body(LLMProvider::Ollama);
-        assert_eq!(ollama["reasoning_effort"], "none");
+        let ollama = build_ollama_chat_body("model", "system", "user", Some(4096));
+        assert_eq!(ollama["options"]["num_ctx"], 4096);
         assert!(ollama.get("max_tokens").is_none());
+        assert!(ollama.get("reasoning_effort").is_none());
         assert!(body(LLMProvider::OpenAI).get("reasoning_effort").is_none());
     }
 }
