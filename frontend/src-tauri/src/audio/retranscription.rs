@@ -1336,7 +1336,7 @@ mod tests {
         ).await.unwrap_err();
         assert!(error.contains("Wait for audio processing"));
         let error = super::super::import::start_import_audio_command(
-            app.handle().clone(), "/unused".into(), "Import".into(), None, None, None,
+            app.handle().clone(), "/unused".into(), "Import".into(), None, Some("model".into()), None,
         ).await.unwrap_err();
         assert!(error.contains("Another audio processing job"));
         drop(guard);
