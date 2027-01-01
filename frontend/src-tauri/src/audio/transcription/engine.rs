@@ -58,12 +58,7 @@ impl TranscriptionEngine {
 async fn get_transcript_config_or_error<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<crate::api::api::TranscriptConfig, String> {
-    let result = crate::api::api::api_get_transcript_config(
-        app.clone(),
-        app.clone().state(),
-        None,
-    )
-    .await;
+    let result = crate::api::api::api_get_transcript_config(app.state()).await;
     let config = require_transcript_config(result)?;
     info!(
         "📝 Transcript config - provider: {}, model: {}",
@@ -277,9 +272,7 @@ pub async fn get_or_init_whisper<R: Runtime>(
 
             // NEW: Check if loaded model matches saved config
             let configured_model = match crate::api::api::api_get_transcript_config(
-                app.clone(),
                 app.clone().state(),
-                None,
             )
             .await
             {
@@ -356,7 +349,7 @@ pub async fn get_or_init_whisper<R: Runtime>(
 
     // Get model configuration from API
     let model_to_load =
-        match crate::api::api::api_get_transcript_config(app.clone(), app.clone().state(), None)
+        match crate::api::api::api_get_transcript_config(app.clone().state())
             .await
         {
             Ok(Some(config)) => {

@@ -234,10 +234,8 @@ fn reqwest_error_class(error: &reqwest::Error) -> &'static str {
 // API Commands for Tauri
 
 #[tauri::command]
-pub async fn api_get_meetings<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_get_meetings(
     state: tauri::State<'_, AppState>,
-    _auth_token: Option<String>,
 ) -> Result<Vec<Meeting>, String> {
     let meeting_models = MeetingsRepository::get_meetings(state.db_manager.pool())
         .await
@@ -252,11 +250,9 @@ pub async fn api_get_meetings<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_search_transcripts<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_search_transcripts(
     state: tauri::State<'_, AppState>,
     query: String,
-    _auth_token: Option<String>,
 ) -> Result<Vec<TranscriptSearchResult>, String> {
     TranscriptsRepository::search_transcripts(state.db_manager.pool(), &query)
         .await
@@ -264,10 +260,8 @@ pub async fn api_search_transcripts<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_get_model_config<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_get_model_config(
     state: tauri::State<'_, AppState>,
-    _auth_token: Option<String>,
 ) -> Result<Option<ModelConfig>, String> {
     let pool = state.db_manager.pool();
     let Some(config) = SettingsRepository::get_model_config(pool)
@@ -289,15 +283,13 @@ pub async fn api_get_model_config<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_save_model_config<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_save_model_config(
     state: tauri::State<'_, AppState>,
     provider: String,
     model: String,
     whisper_model: String,
     api_key: Option<String>,
     ollama_endpoint: Option<String>,
-    _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let pool = state.db_manager.pool();
     SettingsRepository::save_model_config(
@@ -324,11 +316,9 @@ pub async fn api_save_model_config<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_get_api_key<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_get_api_key(
     state: tauri::State<'_, AppState>,
     provider: String,
-    _auth_token: Option<String>,
 ) -> Result<String, String> {
     SettingsRepository::get_api_key(state.db_manager.pool(), &provider)
         .await
@@ -337,10 +327,8 @@ pub async fn api_get_api_key<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_get_transcript_config<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_get_transcript_config(
     state: tauri::State<'_, AppState>,
-    _auth_token: Option<String>,
 ) -> Result<Option<TranscriptConfig>, String> {
     let pool = state.db_manager.pool();
     let Some(config) = SettingsRepository::get_transcript_config(pool)
@@ -360,13 +348,11 @@ pub async fn api_get_transcript_config<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_save_transcript_config<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_save_transcript_config(
     state: tauri::State<'_, AppState>,
     provider: String,
     model: String,
     api_key: Option<String>,
-    _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     if provider.trim().is_empty() || model.trim().is_empty() {
         return Err("Select a transcription provider and model before saving.".to_string());
@@ -386,11 +372,9 @@ pub async fn api_save_transcript_config<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_get_transcript_api_key<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_get_transcript_api_key(
     state: tauri::State<'_, AppState>,
     provider: String,
-    _auth_token: Option<String>,
 ) -> Result<String, String> {
     SettingsRepository::get_transcript_api_key(state.db_manager.pool(), &provider)
         .await
@@ -399,11 +383,9 @@ pub async fn api_get_transcript_api_key<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_delete_api_key<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_delete_api_key(
     state: tauri::State<'_, AppState>,
     provider: String,
-    _auth_token: Option<String>,
 ) -> Result<(), String> {
     SettingsRepository::delete_api_key(state.db_manager.pool(), &provider)
         .await
@@ -439,11 +421,9 @@ async fn delete_meeting_and_cleanup(
 }
 
 #[tauri::command]
-pub async fn api_delete_meeting<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_delete_meeting(
     state: tauri::State<'_, AppState>,
     meeting_id: String,
-    _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     match delete_meeting_and_cleanup(state.db_manager.pool(), state.speaker_store.pool(), &meeting_id).await {
         Ok(true) => Ok(serde_json::json!({ "status": "success", "message": "Meeting deleted successfully" })),
@@ -456,11 +436,9 @@ pub async fn api_delete_meeting<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_get_meeting<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_get_meeting(
     meeting_id: String,
     state: tauri::State<'_, AppState>,
-    _auth_token: Option<String>,
 ) -> Result<MeetingDetails, String> {
     let mut meeting = MeetingsRepository::get_meeting(state.db_manager.pool(), &meeting_id)
         .await
@@ -474,8 +452,7 @@ pub async fn api_get_meeting<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_get_meeting_metadata<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_get_meeting_metadata(
     meeting_id: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<MeetingMetadata, String> {
@@ -493,8 +470,7 @@ pub async fn api_get_meeting_metadata<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_get_meeting_transcripts<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_get_meeting_transcripts(
     meeting_id: String,
     limit: i64,
     offset: i64,
@@ -512,12 +488,10 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_save_meeting_title<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_save_meeting_title(
     state: tauri::State<'_, AppState>,
     meeting_id: String,
     title: String,
-    _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let updated = MeetingsRepository::update_meeting_title(state.db_manager.pool(), &meeting_id, &title)
         .await
@@ -529,14 +503,12 @@ pub async fn api_save_meeting_title<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_save_transcript<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_save_transcript(
     state: tauri::State<'_, AppState>,
     meeting_id: String,
     meeting_title: String,
     transcripts: Vec<serde_json::Value>,
     folder_path: Option<String>,
-    _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "Transcript save requested; transcript_count={}, folder_configured={}",
@@ -688,8 +660,7 @@ async fn persist_committed_speaker_metadata(
 }
 
 #[tauri::command]
-pub async fn open_meeting_folder<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn open_meeting_folder(
     state: tauri::State<'_, AppState>,
     meeting_id: String,
 ) -> Result<(), String> {
@@ -737,8 +708,7 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn api_save_custom_openai_config<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_save_custom_openai_config(
     state: tauri::State<'_, AppState>,
     endpoint: String,
     api_key: Option<String>,
@@ -796,8 +766,7 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_get_custom_openai_config<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_get_custom_openai_config(
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<CustomOpenAIConfig>, String> {
     log_info!("api_get_custom_openai_config called");
@@ -821,8 +790,7 @@ pub async fn api_get_custom_openai_config<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_test_custom_openai_connection<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_test_custom_openai_connection(
     endpoint: String,
     api_key: Option<String>,
     model: String,
