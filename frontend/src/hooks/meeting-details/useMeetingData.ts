@@ -64,7 +64,6 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
     try {
       // Save BlockNote editor changes if dirty
       if (blockNoteSummaryRef.current?.isDirty) {
-        console.log('💾 Saving BlockNote editor changes...');
         await blockNoteSummaryRef.current.saveSummary();
       } else if (aiSummary) {
         await handleSaveSummary(aiSummary);
@@ -103,7 +102,6 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
     blockNoteSummaryRef,
 
     // Setters
-    setMeetingTitle,
     setAiSummary,
     setIsSummaryDirty,
 
