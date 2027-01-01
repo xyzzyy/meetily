@@ -550,9 +550,10 @@ impl Server {
         if !status.is_success() {
             let message = reply.pointer("/error/message").and_then(Value::as_str).unwrap_or("no details");
             let error = format!("Nemotron ({status}): {message}");
-            return Err(match self.0.child.try_wait() {
-                Ok(None) => RequestError::Segment(error),
-                _ => RequestError::Server(error),
+            return Err(if self.0.is_running() {
+                RequestError::Segment(error)
+            } else {
+                RequestError::Server(error)
             });
         }
         match job {

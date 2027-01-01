@@ -5,7 +5,10 @@ use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -132,8 +135,59 @@ pub(crate) async fn resolve_configured_model<R: Runtime>(
     }
 }
 
+/// The model servers this app started.
+struct ServerRegistry {
+    closed: bool,
+    servers: Vec<Weak<Mutex<Child>>>,
+}
+
+static SERVERS: Mutex<ServerRegistry> = Mutex::new(ServerRegistry::new());
+
+impl ServerRegistry {
+    const fn new() -> Self {
+        Self {
+            closed: false,
+            servers: Vec::new(),
+        }
+    }
+
+    fn start(&mut self, command: &mut Command) -> Result<Arc<Mutex<Child>>, String> {
+        if self.closed {
+            return Err("Meetily is closing.".into());
+        }
+        let child = Arc::new(Mutex::new(command.spawn().map_err(|e| e.to_string())?));
+        self.servers.retain(|server| server.strong_count() > 0);
+        self.servers.push(Arc::downgrade(&child));
+        Ok(child)
+    }
+
+    fn stop_all(&mut self) {
+        self.closed = true;
+        for child in self.servers.drain(..).filter_map(|server| server.upgrade()) {
+            kill(&child);
+        }
+    }
+}
+
+fn kill(child: &Mutex<Child>) {
+    let _ = child
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .start_kill();
+}
+
+/// Stops every running model server and blocks new ones. Call this when the app
+/// exits: the process ends without dropping its providers, so a server that is
+/// loading or transcribing would keep its memory (up to 20 GB) and port.
+pub(crate) fn shutdown_servers() {
+    SERVERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .stop_all();
+}
+
 pub(crate) struct GgufServer {
-    pub(crate) child: Child,
+    child: Arc<Mutex<Child>>,
     pub(crate) base: String,
     pub(crate) key: String,
     pub(crate) client: reqwest::Client,
@@ -141,7 +195,7 @@ pub(crate) struct GgufServer {
 
 impl Drop for GgufServer {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        kill(&self.child);
     }
 }
 
@@ -171,8 +225,11 @@ impl GgufServer {
             .kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        let child = command.spawn().map_err(|e| e.to_string())?;
-        let mut server = Self {
+        let child = SERVERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .start(&mut command)?;
+        let server = Self {
             child,
             base: format!("http://127.0.0.1:{port}"),
             key,
@@ -180,7 +237,7 @@ impl GgufServer {
         };
         let started = tokio::time::Instant::now();
         loop {
-            if let Ok(Some(status)) = server.child.try_wait() {
+            if let Ok(Some(status)) = server.exit_status() {
                 return Err(format!(
                     "{label} stopped while loading ({status}): {}. See {log_hint}.",
                     last_log_line(&log_path)
@@ -202,6 +259,17 @@ impl GgufServer {
             }
             tokio::time::sleep(poll_interval).await;
         }
+    }
+
+    fn exit_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_wait()
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        matches!(self.exit_status(), Ok(None))
     }
 }
 
@@ -270,4 +338,33 @@ pub(crate) fn words_on_timeline(
         }
     }
     words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_stops_running_servers_and_blocks_new_ones() {
+        let mut registry = ServerRegistry::new();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("60").kill_on_drop(true);
+        let child = registry.start(&mut command).unwrap();
+        assert!(child.lock().unwrap().try_wait().unwrap().is_none());
+
+        registry.stop_all();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = child.lock().unwrap().try_wait().unwrap();
+                if status.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("exit must stop a running server");
+        assert!(registry.start(&mut command).is_err(), "a retry must not start a new server");
+    }
 }
