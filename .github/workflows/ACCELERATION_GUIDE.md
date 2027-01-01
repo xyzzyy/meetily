@@ -4,13 +4,13 @@ This document explains the hardware acceleration and CPU-portability configurati
 
 ## Overview
 
-CI chooses acceleration by platform while keeping Windows release assets portable across the supported CPU baseline:
+CI chooses acceleration by platform while keeping Windows and Linux release assets portable across the supported CPU baseline:
 
 | Platform | Acceleration | Technology | Distribution baseline |
 | --- | --- | --- | --- |
 | **macOS** | GPU | Metal by default; CoreML available on Apple Silicon | Apple Silicon build target |
 | **Windows** | GPU | Vulkan | AVX2-capable x64 CPU; AVX-512 disabled |
-| **Linux** | CPU optimized in CI | OpenBLAS | Source-build configuration |
+| **Linux** | GPU | Vulkan (OpenBLAS CPU in test builds) | AVX2-capable x64 CPU; AVX-512 disabled |
 
 Windows release packages use Vulkan-enabled Whisper. They do not automatically select CUDA. CUDA requires NVIDIA hardware, the CUDA toolkit, and an appropriately configured source build. The Vulkan SDK is a native-build prerequisite and is separate from frontend dependency installation with pnpm.
 
@@ -56,19 +56,13 @@ Windows portable builds use the `windows-portable-v1` Rust-cache prefix, prevent
 
 Before bundling, `verify-portable-ggml.cjs` reads Whisper's generated CMake cache. It fails the build if native-build evidence is missing, `GGML_NATIVE` is enabled, or any of the four AVX-512 options is enabled. This prevents an unverified native library from becoming an installer asset.
 
-## Linux Builds (OpenBLAS CPU)
+## Linux Builds
 
-```yaml
-args: --target x86_64-unknown-linux-gnu --features openblas
-```
+`build.yml` builds the DEB and AppImage release packages on Ubuntu 22.04 with Vulkan for Whisper and `llama-helper`. `build-linux.yml` (without **release-clone**) and `build-devtest.yml` use OpenBLAS for Whisper and the CPU for `llama-helper`.
 
-**Why OpenBLAS in CI:**
+All of them use the same portable CMake hook, `x86-64-v2` Rust target, and pre-bundle verification as Windows, with the `linux-portable-v1` cache prefix. `build.yml` also verifies `llama-helper`.
 
-- GitHub Actions Linux runners do not provide a GPU for release-style acceleration tests.
-- OpenBLAS provides optimized CPU operations without a GPU dependency.
-- Linux installation remains source-built, so local acceleration should match the configured source environment.
-
-Linux source builds can use a CUDA, Vulkan, ROCm, OpenBLAS, or CPU configuration when the required hardware and toolchain are available. See the source-build guide for local setup.
+Keep the portability safeguards the same in the shared `build.yml`, `build-devtest.yml`, and the standalone `build-windows.yml` and `build-linux.yml`. A change is incomplete if it updates only the shared workflow or only a standalone one.
 
 ## macOS Builds (Metal GPU)
 
