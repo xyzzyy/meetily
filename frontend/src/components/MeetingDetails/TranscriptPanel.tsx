@@ -202,13 +202,12 @@ export function TranscriptPanel({
     return () => { disposed = true; unlisten?.(); };
   }, [loadSpeakers, meetingId]);
 
-  const runDiarization = (retry: boolean) => {
+  const runDiarization = () => {
     if (!meetingId || !diarizationEnabled || !refinementSupported) return;
-    const command = retry ? 'retry_final_diarization' : 'start_final_diarization';
     return runMutation(setIsStartingDiarization, async () => {
       try {
         try {
-          await invoke(command, { request: { meetingId, overwriteManualEdits: false } });
+          await invoke('start_final_diarization', { request: { meetingId, overwriteManualEdits: false } });
         } catch (error) {
           if (!String(error).includes('manual speaker edits')) throw error;
           const overwrite = await confirm(
@@ -216,7 +215,7 @@ export function TranscriptPanel({
             { title: 'Replace manual speaker edits?', kind: 'warning' }
           );
           if (!overwrite) return;
-          await invoke(command, { request: { meetingId, overwriteManualEdits: true } });
+          await invoke('start_final_diarization', { request: { meetingId, overwriteManualEdits: true } });
         }
         await onRefetchTranscripts?.();
         await loadSpeakers();
@@ -431,7 +430,7 @@ export function TranscriptPanel({
             ) : timingMismatch && canEnhance ? (
               <Button size="sm" variant="outline" disabled={editsDisabled} onClick={showEnhancement}>Enhance</Button>
             ) : RETRYABLE_STATUSES.has(diarizationStatus.currentStatus) ? (
-              <Button size="sm" variant="outline" disabled={editsDisabled || !diarizationEnabled || !refinementSupported} title={unavailableReason || undefined} onClick={() => void runDiarization(true)}>
+              <Button size="sm" variant="outline" disabled={editsDisabled || !diarizationEnabled || !refinementSupported} title={unavailableReason || undefined} onClick={() => void runDiarization()}>
                 Retry
               </Button>
             ) : null}
@@ -474,7 +473,7 @@ export function TranscriptPanel({
                 <Button size="sm" variant="ghost" className="h-7 px-2"
                   title={unavailableReason || "Analyze this meeting locally and update speaker labels. Transcript text stays the same."}
                   disabled={editsDisabled || !refinementSupported}
-                  onClick={() => void runDiarization(diarizationStatus?.currentStatus === 'completed')}>
+                  onClick={() => void runDiarization()}>
                   {isStartingDiarization ? 'Starting…' : diarizationStatus?.currentStatus === 'completed' ? 'Run again' : 'Identify speakers'}
                 </Button>
               )}

@@ -736,7 +736,6 @@ pub fn run() {
             diarization::commands::download_diarization_model,
             diarization::commands::delete_diarization_model,
             diarization::commands::start_final_diarization,
-            diarization::commands::retry_final_diarization,
             diarization::commands::cancel_final_diarization,
             diarization::commands::get_meeting_diarization_status,
             diarization::commands::get_meeting_speakers,
