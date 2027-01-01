@@ -86,7 +86,7 @@ On Windows, use `dev-gpu.bat` / `build-gpu.bat` instead. The `.ps1` versions alw
 
 These scripts pick a GPU backend for your hardware. `pnpm run tauri:dev` and `pnpm run tauri:build` work too. Before each run, Tauri builds the `llama-helper` sidecar that runs the built-in summary model and copies it into `src-tauri/binaries/`, so the first run takes a minute or two longer.
 
-> **AMD ROCm or OpenBLAS-only systems:** auto-detection picks `hipblas` or `openblas`, but the sidecar only supports `metal`, `cuda`, and `vulkan`, so its build fails before Tauri starts. Force a supported backend instead with `TAURI_GPU_FEATURE=vulkan ./build-gpu.sh` (needs the Vulkan SDK); `TAURI_GPU_FEATURE=metal` or `cuda` work the same way on hardware that supports them. `none` is not a sidecar feature: `build-gpu.sh` passes it straight through to `cargo build --features none`, which cargo rejects, so it can't force a CPU-only production build. `dev-gpu.sh` does handle `none` and builds the sidecar with no features, so `TAURI_GPU_FEATURE=none ./dev-gpu.sh` is a valid CPU-only dev build. The Windows `.bat` scripts always re-run detection and overwrite a pre-set value, so this workaround applies to the shell scripts. `pnpm run tauri:dev` and `pnpm run tauri:build` do not have this problem: they build the sidecar for the CPU on these systems.
+> **Choosing the backend yourself:** set `TAURI_GPU_FEATURE` to `cuda`, `vulkan`, `hipblas`, `openblas`, or `none` (CPU only) before any of these commands, for example `TAURI_GPU_FEATURE=vulkan ./build-gpu.sh`. The sidecar supports only `metal`, `cuda`, and `vulkan`, so with AMD ROCm (`hipblas`) or OpenBLAS it is built for the CPU.
 
 The repository root is a Cargo workspace, so the finished bundle is written to `target/release/bundle/` at the **repository root**, not under `frontend/`.
 
@@ -102,7 +102,7 @@ All app behavior lives in the Tauri app under `frontend/`. The Next.js UI calls 
 
 ### Picking a GPU backend
 
-`dev-gpu.sh`, `build-gpu.sh`, `tauri:dev`, and `tauri:build` detect your hardware. To force a specific backend (after the sidecar has been built once):
+`dev-gpu.sh`, `build-gpu.sh`, `tauri:dev`, and `tauri:build` detect your hardware. To force a specific backend:
 
 ```bash
 pnpm run tauri:dev:metal    # macOS
