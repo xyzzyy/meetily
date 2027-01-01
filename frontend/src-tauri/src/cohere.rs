@@ -450,9 +450,10 @@ impl Server {
                 .or_else(|| reply.get("error").and_then(Value::as_str))
                 .unwrap_or("no details");
             let error = format!("Cohere Transcribe 2 ({status}): {message}");
-            return Err(match self.0.child.try_wait() {
-                Ok(None) => RequestError::Segment(error),
-                _ => RequestError::Server(error),
+            return Err(if self.0.is_running() {
+                RequestError::Segment(error)
+            } else {
+                RequestError::Server(error)
             });
         }
         match job {
