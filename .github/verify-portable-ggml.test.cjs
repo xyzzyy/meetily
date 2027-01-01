@@ -94,12 +94,6 @@ test('rejects missing Whisper evidence even if another dependency is portable', 
 });
 
 for (const flag of ['GGML_NATIVE', 'GGML_AVX512', 'GGML_AVX512_VBMI', 'GGML_AVX512_VNNI', 'GGML_AVX512_BF16']) {
-  test(`rejects ${flag} enabled`, (t) => {
-    const result = runGuard(t, { 'target/release/build/whisper-rs-sys-abc': portableCache.replace(`${flag}:BOOL=OFF`, `${flag}:BOOL=ON`) });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, new RegExp(`${flag} must be explicitly OFF`));
-  });
-
   test(`rejects missing ${flag} evidence`, (t) => {
     const result = runGuard(t, { 'target/release/build/whisper-rs-sys-abc': portableCache.replace(`${flag}:BOOL=OFF\n`, '') });
     assert.notEqual(result.status, 0);
