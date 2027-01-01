@@ -1,20 +1,11 @@
 use anyhow::Context;
-use super::ffmpeg::find_ffmpeg_path; // Correct path to encode module
-use super::AudioDevice;
+use super::ffmpeg::find_ffmpeg_path;
 use std::io::Write;
-use std::sync::Arc;
 use std::{
     path::PathBuf,
     process::{Command, Stdio},
 };
 use log::{debug, error};
-
-pub struct AudioInput {
-    pub data: Arc<Vec<f32>>,
-    pub sample_rate: u32,
-    pub channels: u16,
-    pub device: Arc<AudioDevice>,
-}
 
 /// Encode mono or multichannel PCM samples as AAC in an MP4 file. Return
 /// process and write errors, and wait for the encoder before returning.
