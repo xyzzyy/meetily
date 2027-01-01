@@ -31,14 +31,17 @@ def get_default_db_path() -> Path:
     system = platform.system()
 
     if system == "Darwin":  # macOS
-        base_path = Path.home() / "Library" / "Application Support"
+        base_path = Path.home() / "Library" / "Application Support" / "Meetily"
     elif system == "Windows":
-        base_path = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            base_path = Path(appdata) / "Meetily"
+        else:
+            base_path = Path.home() / "AppData" / "Roaming" / "Meetily"
     else:  # Linux and others
-        base_path = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+        base_path = Path.home() / ".config" / "Meetily"
 
-    # The identifier in frontend/src-tauri/tauri.conf.json names the app data folder.
-    return base_path / "com.meetily.ai.branch" / "meeting_minutes.sqlite"
+    return base_path / "meeting_minutes.sqlite"
 
 
 def estimate_duration(text: str) -> float:
