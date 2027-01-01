@@ -113,6 +113,8 @@ pub struct RecordingStats {
 
 /// Unified state management for audio recording
 pub struct RecordingState {
+    /// Names this recording. Its meeting is saved under the same ID.
+    meeting_id: String,
     #[cfg(target_os = "linux")]
     pub(crate) capture_cancel: Mutex<Arc<AtomicBool>>,
     // Core recording state
@@ -148,6 +150,7 @@ pub struct RecordingState {
 impl RecordingState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            meeting_id: format!("meeting-{}", uuid::Uuid::new_v4()),
             #[cfg(target_os = "linux")]
             capture_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             is_recording: AtomicBool::new(false),
@@ -165,6 +168,10 @@ impl RecordingState {
             pause_start: Mutex::new(None),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
         })
+    }
+
+    pub fn meeting_id(&self) -> &str {
+        &self.meeting_id
     }
 
     // Recording control
@@ -431,29 +438,6 @@ impl RecordingState {
 
         // Clear buffer pool to free memory
         self.buffer_pool.clear();
-    }
-}
-
-impl Default for RecordingState {
-    fn default() -> Self {
-        Self {
-            #[cfg(target_os = "linux")]
-            capture_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
-            is_recording: AtomicBool::new(false),
-            is_paused: AtomicBool::new(false),
-            microphone_device: Mutex::new(None),
-            system_device: Mutex::new(None),
-            audio_sender: Mutex::new(None),
-            buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
-            error_count: AtomicU32::new(0),
-            recoverable_error_count: AtomicU32::new(0),
-            last_error: Mutex::new(None),
-            error_callback: Mutex::new(None),
-            stats: Mutex::new(RecordingStats::default()),
-            recording_start: Mutex::new(None),
-            pause_start: Mutex::new(None),
-            total_pause_duration: Mutex::new(std::time::Duration::ZERO),
-        }
     }
 }
 

@@ -18,27 +18,33 @@ mock.module('@tauri-apps/api/event', () => ({ listen: async (name: string, handl
 } }));
 const { RecordingStateProvider, useRecordingState, RecordingStatus } = await import('../../src/contexts/RecordingStateContext');
 for (const recovered of [false, true]) {
-test(`admitted shutdown preserves later processing, recovered=${recovered}`, async () => {
+test(`the status follows the stop stages that Rust reports, recovered=${recovered}`, async () => {
   backendActive = recovered;
   let state: ReturnType<typeof useRecordingState>;
   function Status() { state = useRecordingState(); return <span>{state.status}</span>; }
   let view: ReturnType<typeof create>;
+  const emit = (name: string, payload: object) => act(async () => { handlers.get(name)!({ payload }); });
   try {
     await act(async () => { view = create(<RecordingStateProvider><Status /></RecordingStateProvider>); });
-    if (!recovered) await act(async () => { handlers.get('recording-started')!({ payload: {} }); });
-    const initialStatus = recovered ? RecordingStatus.IDLE : RecordingStatus.RECORDING;
-    expect(state!.status).toBe(initialStatus);
-    const progress = handlers.get('recording-shutdown-progress');
-    expect(progress).toBeDefined();
-    await act(async () => { progress!({ payload: { stage: 'processing_transcripts' } }); });
-    expect(state!.status).toBe(initialStatus);
-    await act(async () => { progress!({ payload: { stage: 'stopping_audio' } }); });
-    expect(state!.isStopping).toBe(true);
-    await act(async () => { progress!({ payload: { stage: 'stopping_audio' } }); });
-    expect(state!.isStopping).toBe(true);
-    await act(async () => { state!.setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS); });
-    await act(async () => { progress!({ payload: { stage: 'stopping_audio' } }); });
-    expect(state!.status).toBe(RecordingStatus.PROCESSING_TRANSCRIPTS);
+    if (!recovered) {
+      backendActive = true;
+      await emit('recording-started', {});
+    }
+    for (const [stage, status] of [
+      ['stopping_audio', RecordingStatus.STOPPING],
+      ['processing_transcripts', RecordingStatus.PROCESSING_TRANSCRIPTS],
+      ['unloading_model', RecordingStatus.PROCESSING_TRANSCRIPTS],
+      ['finalizing', RecordingStatus.SAVING],
+      ['complete', RecordingStatus.SAVING],
+    ] as const) {
+      await emit('recording-shutdown-progress', { stage, message: stage });
+      expect(state!.status).toBe(status);
+      expect(state!.isRecording).toBe(true);
+    }
+    await emit('recording-stopped', { saved: true, save_error: null });
+    expect(state!).toMatchObject({ status: RecordingStatus.IDLE, isRecording: false });
+    await emit('recording-stopped', { saved: false, save_error: 'Disk full' });
+    expect(state!).toMatchObject({ status: RecordingStatus.ERROR, statusMessage: 'Disk full' });
   } finally {
     await act(async () => { view!.unmount(); });
   }

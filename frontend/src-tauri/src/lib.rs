@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex as StdMutex;
@@ -45,9 +45,12 @@ pub mod console_utils;
 pub mod database;
 pub mod diarization;
 pub mod groq;
+pub(crate) mod http_error;
 pub mod model_storage;
 pub mod doodle;
 pub mod notifications;
+pub mod http;
+mod gguf_server;
 pub mod ollama;
 pub mod onboarding;
 pub mod openai;
@@ -193,7 +196,6 @@ fn split_startup_logger<R: Runtime>(
         Ok((level, logger))
     })
 }
-static RECORDING_FLAG: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "windows")]
 static ONNX_RUNTIME_INIT_ERROR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -252,6 +254,16 @@ mod onnx_runtime_tests {
     }
 }
 
+fn show_startup_error<R: Runtime>(app: &AppHandle<R>, title: &str, message: &str) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    app.dialog()
+        .message(message)
+        .title(title)
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::Ok)
+        .blocking_show();
+}
+
 // Global language preference storage (default to "auto-translate" for automatic translation to English)
 static LANGUAGE_PREFERENCE: std::sync::LazyLock<StdMutex<String>> =
     std::sync::LazyLock::new(|| StdMutex::new("auto-translate".to_string()));
@@ -259,13 +271,6 @@ static LANGUAGE_PREFERENCE: std::sync::LazyLock<StdMutex<String>> =
 #[derive(Debug, Deserialize)]
 struct RecordingArgs {
     save_path: String,
-}
-
-#[derive(Debug, Serialize, Clone)]
-struct TranscriptionStatus {
-    chunks_in_queue: usize,
-    is_processing: bool,
-    last_activity_ms: u64,
 }
 
 #[tauri::command]
@@ -296,7 +301,6 @@ async fn start_recording<R: Runtime>(
     .await
     {
         Ok(_) => {
-            RECORDING_FLAG.store(true, Ordering::SeqCst);
             tray::update_tray_menu(&app);
 
             log_info!("Recording started successfully");
@@ -341,7 +345,6 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
     .await
     {
         Ok(audio::recording_commands::StopOutcome::Stopped) => {
-            RECORDING_FLAG.store(false, Ordering::SeqCst);
             tray::update_tray_menu(&app);
 
             // Create the save directory if it doesn't exist
@@ -375,8 +378,6 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
         Ok(outcome) => Ok(outcome),
         Err(e) => {
             log_error!("Failed to stop audio recording: {}", e);
-            // Still update the flag even if stopping failed
-            RECORDING_FLAG.store(false, Ordering::SeqCst);
             tray::update_tray_menu(&app);
             Err(format!("Failed to stop recording: {}", e))
         }
@@ -386,15 +387,6 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
 #[tauri::command]
 async fn is_recording() -> bool {
     audio::recording_commands::is_recording().await
-}
-
-#[tauri::command]
-fn get_transcription_status() -> TranscriptionStatus {
-    TranscriptionStatus {
-        chunks_in_queue: 0,
-        is_processing: false,
-        last_activity_ms: 0,
-    }
 }
 
 #[tauri::command]
@@ -576,212 +568,120 @@ pub fn run() {
         .plugin(tauri_plugin_log::Builder::new().skip_logger().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
-        .manage(whisper_engine::parallel_commands::ParallelProcessorState::new())
         .manage(Arc::new(RwLock::new(
             None::<notifications::manager::NotificationManager<tauri::Wry>>,
         )) as NotificationManagerState<tauri::Wry>)
-        .manage(audio::init_system_audio_state())
         .manage(summary::summary_engine::ModelManagerState(Arc::new(
             tokio::sync::Mutex::new(None),
         )))
-        .setup(|_app| {
+        .setup(|app| {
             // This is the first operation in setup. Do not move any app-data,
             // database, settings, notification, recovery, or model work above it.
-            if let Err(message) = storage_safety::validate_runtime_identity(_app.handle()) {
-                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-                _app.dialog()
-                    .message(&message)
-                    .title("Meetily Branch safety check")
-                    .kind(MessageDialogKind::Error)
-                    .buttons(MessageDialogButtons::Ok)
-                    .blocking_show();
+            if let Err(message) = storage_safety::validate_runtime_identity(app.handle()) {
+                show_startup_error(app.handle(), "Meetily Branch safety check", &message);
                 return Err(message.into());
             }
-
-            if let Err(message) =
-                storage_safety::adopt_legacy_speaker_test_installation(_app.handle())
-            {
-                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-                _app.dialog()
-                    .message(&message)
-                    .title("Meetily Branch storage needs attention")
-                    .kind(MessageDialogKind::Error)
-                    .buttons(MessageDialogButtons::Ok)
-                    .blocking_show();
+            if let Err(message) = storage_safety::adopt_legacy_speaker_test_installation(app.handle()) {
+                show_startup_error(app.handle(), "Meetily Branch storage needs attention", &message);
                 return Err(message.into());
             }
 
             let verbose = cfg!(debug_assertions)
                 || std::env::var("MEETILY_DEBUG_LOG")
-                    .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false);
-            let app_data_dir = _app.path().app_data_dir().ok();
-            match split_startup_logger(_app.handle(), app_data_dir, verbose) {
-                Ok(((level, logger), persistent)) => {
-                    if tauri_plugin_log::attach_logger(level, logger).is_err() || !persistent {
-                        eprintln!("Meetily logging is unavailable or degraded.");
-                    }
-                }
-                Err(_) => eprintln!("Meetily logging is unavailable or degraded."),
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let app_data_dir = app.path().app_data_dir().ok();
+            let ok = split_startup_logger(app.handle(), app_data_dir, verbose)
+                .ok()
+                .is_some_and(|((level, logger), persistent)| {
+                    tauri_plugin_log::attach_logger(level, logger).is_ok() && persistent
+                });
+            if !ok {
+                eprintln!("Meetily logging is unavailable or degraded.");
             }
 
             log::info!("Starting application...");
 
             #[cfg(target_os = "windows")]
-            match _app.path().resolve(
-                "onnxruntime.dll",
-                tauri::path::BaseDirectory::Resource,
-            ) {
-                Ok(runtime_path) => {
-                    match catch_onnx_runtime_init(|| {
-                        ort::init_from(runtime_path.to_string_lossy().into_owned())
-                            .with_telemetry(false)
-                            .commit()
-                            .map(|_| ())
-                    }) {
-                        Ok(()) => log::info!(
-                            "Initialized bundled ONNX Runtime from {}",
-                            runtime_path.display()
-                        ),
-                        Err(error) => record_onnx_runtime_failure(format!(
-                            "Failed to initialize bundled ONNX Runtime from {}: {}",
-                            runtime_path.display(),
-                            error
-                        )),
-                    }
-                }
+            match app.path().resolve("onnxruntime.dll", tauri::path::BaseDirectory::Resource) {
+                Ok(runtime_path) => match catch_onnx_runtime_init(|| {
+                    ort::init_from(runtime_path.to_string_lossy().into_owned())
+                        .with_telemetry(false)
+                        .commit()
+                        .map(|_| ())
+                }) {
+                    Ok(()) => log::info!("Initialized bundled ONNX Runtime from {}", runtime_path.display()),
+                    Err(error) => record_onnx_runtime_failure(format!(
+                        "Failed to initialize bundled ONNX Runtime from {}: {error}",
+                        runtime_path.display()
+                    )),
+                },
                 Err(error) => record_onnx_runtime_failure(format!(
-                    "Failed to resolve bundled ONNX Runtime resource: {}",
-                    error
+                    "Failed to resolve bundled ONNX Runtime resource: {error}"
                 )),
-            };
-            log::info!("Application setup complete");
-
-            // Initialize system tray
-            if let Err(e) = tray::create_tray(_app.handle()) {
-                log::error!("Failed to create system tray: {}", e);
             }
 
-            // Initialize notification system with proper defaults
-            log::info!("Initializing notification system...");
-            let app_for_notif = _app.handle().clone();
+            if let Err(e) = tray::create_tray(app.handle()) {
+                log::error!("Failed to create system tray: {e}");
+            }
+
+            let app_for_notif = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let notif_state = app_for_notif.state::<NotificationManagerState<tauri::Wry>>();
-                match notifications::commands::initialize_notification_manager(
-                    app_for_notif.clone(),
-                )
-                .await
-                {
+                match notifications::commands::initialize_notification_manager(app_for_notif.clone()).await {
                     Ok(manager) => {
-                        // Set default consent and permissions on first launch
                         if let Err(e) = manager.set_consent(true).await {
-                            log::error!("Failed to set initial consent: {}", e);
+                            log::error!("Failed to set initial notification consent: {e}");
                         }
                         if let Err(e) = manager.request_permission().await {
-                            log::error!("Failed to request initial permission: {}", e);
+                            log::error!("Failed to request initial notification permission: {e}");
                         }
-
-                        // Store the initialized manager
-                        let mut state_lock = notif_state.write().await;
-                        *state_lock = Some(manager);
-                        log::info!("Notification system initialized with default permissions");
+                        *notif_state.write().await = Some(manager);
                     }
-                    Err(e) => {
-                        log::error!("Failed to initialize notification manager: {}", e);
-                    }
+                    Err(e) => log::error!("Failed to initialize notification manager: {e}"),
                 }
             });
 
-            // Set Whisper, Parakeet and FUN-ASR models directories. These resolve
-            // branch storage again, so a failure stops startup like the checks above.
-            if let Err(message) = whisper_engine::commands::set_models_directory(_app.handle())
-                .and_then(|()| parakeet_engine::commands::set_models_directory(_app.handle()))
-                .and_then(|()| funasr_engine::commands::set_models_directory(_app.handle()))
+            if let Err(message) = whisper_engine::commands::set_models_directory(app.handle())
+                .and_then(|()| parakeet_engine::commands::set_models_directory(app.handle()))
+                .and_then(|()| funasr_engine::commands::set_models_directory(app.handle()))
             {
-                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-                _app.dialog()
-                    .message(&message)
-                    .title("Meetily Branch storage needs attention")
-                    .kind(MessageDialogKind::Error)
-                    .buttons(MessageDialogButtons::Ok)
-                    .blocking_show();
+                show_startup_error(app.handle(), "Meetily Branch storage needs attention", &message);
                 return Err(message.into());
             }
 
-            // Initialize Whisper engine on startup
             tauri::async_runtime::spawn(async {
                 if let Err(e) = whisper_engine::commands::whisper_init().await {
-                    log::error!("Failed to initialize Whisper engine on startup: {}", e);
+                    log::error!("Failed to initialize Whisper engine on startup: {e}");
                 }
             });
-
-            // Initialize Parakeet engine on startup
             tauri::async_runtime::spawn(async {
                 if let Err(e) = parakeet_engine::commands::parakeet_init().await {
-                    log::error!("Failed to initialize Parakeet engine on startup: {}", e);
+                    log::error!("Failed to initialize Parakeet engine on startup: {e}");
                 }
             });
-
-            // Initialize the FUN-ASR engine. It only starts its helper process
-            // when a model is loaded.
             tauri::async_runtime::spawn(async {
                 if let Err(e) = funasr_engine::commands::funasr_init().await {
-                    log::error!("Failed to initialize FUN-ASR engine on startup: {}", e);
+                    log::error!("Failed to initialize FUN-ASR engine on startup: {e}");
                 }
             });
-
-            // Initialize ModelManager for summary engine (async, non-blocking)
-            let app_handle_for_model_manager = _app.handle().clone();
+            let app_for_models = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                match summary::summary_engine::commands::init_model_manager_at_startup(
-                    &app_handle_for_model_manager,
-                )
-                .await
-                {
-                    Ok(_) => log::info!("ModelManager initialized successfully at startup"),
-                    Err(e) => {
-                        log::warn!("Failed to initialize ModelManager at startup: {}", e);
-                        log::warn!("ModelManager will be lazy-initialized on first use");
-                    }
+                if let Err(e) = summary::summary_engine::commands::init_model_manager_at_startup(&app_for_models).await {
+                    log::warn!("Failed to initialize ModelManager at startup: {e}");
                 }
             });
 
-            // Trigger system audio permission request on startup (similar to microphone permission)
-            // #[cfg(target_os = "macos")]
-            // {
-            //     tauri::async_runtime::spawn(async {
-            //         if let Err(e) = audio::permissions::trigger_system_audio_permission() {
-            //             log::warn!("Failed to trigger system audio permission: {}", e);
-            //         }
-            //     });
-            // }
+            if let Err(message) = tauri::async_runtime::block_on(
+                database::setup::initialize_database_on_startup(app.handle()),
+            ) {
+                show_startup_error(app.handle(), "Meetily Branch could not open its data", &message);
+                // Tauri panics on a setup error. Request normal shutdown instead.
+                app.handle().exit(1);
+                return Ok(());
+            }
 
-            // Initialize database (handles first launch detection and conditional setup)
-            tauri::async_runtime::block_on(async {
-                database::setup::initialize_database_on_startup(&_app.handle()).await
-            })
-            .map_err(|message| {
-                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-                _app.dialog()
-                    .message(&message)
-                    .title("Meetily Branch could not open its data")
-                    .kind(MessageDialogKind::Error)
-                    .buttons(MessageDialogButtons::Ok)
-                    .blocking_show();
-                message
-            })?;
-
-            // Initialize bundled templates directory for dynamic template discovery
-            log::info!("Initializing bundled templates directory...");
-            if let Ok(resource_path) = _app.handle().path().resource_dir() {
-                let templates_dir = resource_path.join("templates");
-                log::info!(
-                    "Setting bundled templates directory to: {:?}",
-                    templates_dir
-                );
-                summary::templates::set_bundled_templates_dir(templates_dir);
-            } else {
-                log::warn!("Failed to resolve resource directory for templates");
+            if let Ok(resource_path) = app.handle().path().resource_dir() {
+                summary::templates::set_bundled_templates_dir(resource_path.join("templates"));
             }
 
             Ok(())
@@ -802,7 +702,6 @@ pub fn run() {
             start_recording,
             stop_recording,
             is_recording,
-            get_transcription_status,
             save_transcript,
             doodle::doodle_sync,
             whisper_engine::commands::whisper_init,
@@ -860,18 +759,6 @@ pub fn run() {
             funasr_engine::commands::funasr_cancel_download,
             funasr_engine::commands::funasr_delete_model,
             funasr_engine::commands::funasr_transcribe_audio,
-            // Parallel processing commands
-            whisper_engine::parallel_commands::initialize_parallel_processor,
-            whisper_engine::parallel_commands::start_parallel_processing,
-            whisper_engine::parallel_commands::pause_parallel_processing,
-            whisper_engine::parallel_commands::resume_parallel_processing,
-            whisper_engine::parallel_commands::stop_parallel_processing,
-            whisper_engine::parallel_commands::get_parallel_processing_status,
-            whisper_engine::parallel_commands::get_system_resources,
-            whisper_engine::parallel_commands::check_resource_constraints,
-            whisper_engine::parallel_commands::calculate_optimal_workers,
-            whisper_engine::parallel_commands::prepare_audio_chunks,
-            whisper_engine::parallel_commands::test_parallel_processing_setup,
             get_audio_devices,
             trigger_microphone_permission,
             start_recording_with_devices,
@@ -907,9 +794,6 @@ pub fn run() {
             groq::groq::get_groq_models,
             api::api_get_meetings,
             api::api_search_transcripts,
-            api::api_get_profile,
-            api::api_save_profile,
-            api::api_update_profile,
             api::api_get_model_config,
             api::api_save_model_config,
             api::api_get_api_key,
@@ -949,8 +833,6 @@ pub fn run() {
             api::api_save_meeting_title,
             api::api_save_transcript,
             api::open_meeting_folder,
-            api::test_backend_connection,
-            api::debug_backend_connection,
             api::open_external_url,
             // Custom OpenAI commands
             api::api_save_custom_openai_config,
@@ -1007,13 +889,6 @@ pub fn run() {
             notifications::commands::initialize_notification_manager_manual,
             notifications::commands::test_notification_with_auto_consent,
             notifications::commands::get_notification_stats,
-            // System audio capture commands
-            audio::system_audio_commands::start_system_audio_capture_command,
-            audio::system_audio_commands::list_system_audio_devices_command,
-            audio::system_audio_commands::check_system_audio_permissions_command,
-            audio::system_audio_commands::start_system_audio_monitoring,
-            audio::system_audio_commands::stop_system_audio_monitoring,
-            audio::system_audio_commands::get_system_audio_monitoring_status,
             // Screen Recording permission commands
             audio::permissions::check_screen_recording_permission_command,
             audio::permissions::request_screen_recording_permission_command,
@@ -1059,8 +934,19 @@ pub fn run() {
         .run(|_app_handle, event| {
             match event {
                 #[cfg(target_os = "macos")]
+                tauri::RunEvent::Ready => {
+                    macos_quit_guard::install(_app_handle.clone());
+                }
+                #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => {
                     tray::focus_main_window(_app_handle);
+                }
+                tauri::RunEvent::ExitRequested { api, .. } => {
+                    if block_exit_if_recording(_app_handle) {
+                        // Tray Quit passes through ExitRequested; macOS Cmd+Q, menu bar Quit,
+                        // and Dock Quit are intercepted by macos_quit_guard.
+                        api.prevent_exit();
+                    }
                 }
                 tauri::RunEvent::Exit => {
                     log::info!("Application exiting, cleaning up resources...");
@@ -1104,6 +990,125 @@ pub fn run() {
                 _ => {}
             }
         });
+}
+
+/// Handle app exit requests while a recording is active, stopping, or saving.
+/// Returns `true` when exit was deferred so recording or saving can finish safely.
+fn block_exit_if_recording<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) -> bool {
+    use audio::lifecycle::{QuitRequest, LIFECYCLE};
+    match LIFECYCLE.request_quit() {
+        QuitRequest::ExitNow => false,
+        QuitRequest::Deferred => true,
+        QuitRequest::Confirm(session) => {
+            tray::focus_main_window(app_handle);
+            static WARNING_VISIBLE: AtomicBool = AtomicBool::new(false);
+            if !WARNING_VISIBLE.swap(true, Ordering::SeqCst) {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+                const STOP_AND_QUIT_LABEL: &str = "Stop, Save & Quit";
+                let handle = app_handle.clone();
+                app_handle
+                    .dialog()
+                    .message("Stop and save this recording before quitting?")
+                    .title("Recording in progress")
+                    .kind(MessageDialogKind::Warning)
+                    .buttons(MessageDialogButtons::OkCancelCustom(
+                        STOP_AND_QUIT_LABEL.to_string(),
+                        "Cancel".to_string(),
+                    ))
+                    .show(move |should_stop_and_quit| {
+                        WARNING_VISIBLE.store(false, Ordering::SeqCst);
+                        if !should_stop_and_quit {
+                            LIFECYCLE.cancel_quit();
+                            return;
+                        }
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(error) =
+                                audio::recording_commands::stop_recording_for_quit(handle, session).await
+                            {
+                                log::error!("Failed to stop recording before quit: {error}");
+                            }
+                        });
+                    });
+            }
+            true
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_quit_guard {
+    use objc::runtime::{
+        class_addMethod, class_getInstanceMethod, object_getClass, Imp, Method, Object, Sel, NO,
+    };
+    use objc::{class, msg_send, sel, sel_impl};
+    use std::ffi::CStr;
+    use std::sync::OnceLock;
+    use tauri::AppHandle;
+
+    const NS_TERMINATE_CANCEL: usize = 0;
+    const NS_TERMINATE_NOW: usize = 1;
+
+    static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+    extern "C" fn application_should_terminate(
+        _this: &Object,
+        _sel: Sel,
+        _sender: *mut Object,
+    ) -> usize {
+        if let Some(app_handle) = APP_HANDLE.get() {
+            if super::block_exit_if_recording(app_handle) {
+                return NS_TERMINATE_CANCEL;
+            }
+        }
+        NS_TERMINATE_NOW
+    }
+
+    /// Install `applicationShouldTerminate:` on Tao's NSApplication delegate.
+    /// On macOS, Cmd+Q, menu bar Quit, and Dock Quit call `NSApplication.terminate:`
+    /// and bypass Tauri's `RunEvent::ExitRequested`.
+    #[allow(unexpected_cfgs)]
+    pub(super) fn install(app_handle: AppHandle) {
+        if APP_HANDLE.set(app_handle).is_err() {
+            return;
+        }
+        unsafe {
+            let ns_app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+            if ns_app.is_null() {
+                log::warn!("Could not install macOS quit guard: NSApplication is null");
+                return;
+            }
+            let delegate: *mut Object = msg_send![ns_app, delegate];
+            if delegate.is_null() {
+                log::warn!("Could not install macOS quit guard: NSApplication delegate is null");
+                return;
+            }
+            let cls = object_getClass(delegate);
+            if cls.is_null() {
+                log::warn!("Could not install macOS quit guard: delegate class is null");
+                return;
+            }
+            let selector = sel!(applicationShouldTerminate:);
+            let existing: *const Method = class_getInstanceMethod(cls, selector);
+            if !existing.is_null() {
+                log::warn!(
+                    "Could not install macOS quit guard: applicationShouldTerminate: already exists"
+                );
+                return;
+            }
+            let imp: extern "C" fn(&Object, Sel, *mut Object) -> usize =
+                application_should_terminate;
+            let types = CStr::from_bytes_with_nul(b"Q@:@\0").unwrap();
+            let added = class_addMethod(
+                cls as *mut _,
+                selector,
+                std::mem::transmute::<_, Imp>(imp),
+                types.as_ptr(),
+            );
+            if added == NO {
+                log::warn!("Could not install macOS quit guard: class_addMethod returned NO");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

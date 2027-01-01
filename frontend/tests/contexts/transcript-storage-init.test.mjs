@@ -5,34 +5,27 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import React from 'react';
 import { act, create } from 'react-test-renderer';
+import { createFakeDatabase } from '../helpers/fake-indexeddb.mjs';
+
+async function waitFor(condition) {
+  const deadline = Date.now() + 2000;
+  while (!condition() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 2));
+}
 
 async function mountProvider({ pendingOpen = false, deferRegistration = false } = {}) {
   const listeners = new Map();
   const requests = [];
   const registrations = [];
-  const meetings = new Map();
-  const transcripts = [];
-  const storage = new Map();
-  const complete = result => {
-    const request = { result };
-    queueMicrotask(() => request.onsuccess?.());
-    return request;
-  };
-  const database = { transaction: () => ({ objectStore: name => name === 'meetings' ? {
-    put: value => { meetings.set(value.meetingId, { ...value }); return complete(undefined); },
-    get: key => complete(meetings.get(key)),
-  } : {
-    add: value => { transcripts.push(value); return complete(transcripts.length); },
-  } }) };
+  const fake = createFakeDatabase();
   const quietConsole = { log() {}, warn() {}, error() {} };
   const compile = path => ts.transpileModule(fs.readFileSync(new URL(path, import.meta.url), 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, esModuleInterop: true },
+    compilerOptions: { target: ts.ScriptTarget.ES2017, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, esModuleInterop: true },
   }).outputText;
   const serviceModule = { exports: {} };
   vm.runInNewContext(compile('../../src/services/indexedDBService.ts'), {
     module: serviceModule, exports: serviceModule.exports, console: quietConsole,
     indexedDB: { open: () => {
-      const request = { result: database, error: new Error('Temporary storage failure') };
+      const request = { result: fake.database, error: new Error('Temporary storage failure') };
       requests.push(request);
       if (!pendingOpen) queueMicrotask(() => {
         if (requests.length === 1) request.onerror();
@@ -55,7 +48,6 @@ async function mountProvider({ pendingOpen = false, deferRegistration = false } 
     if (name === '@/services/indexedDBService') return serviceModule.exports;
     if (name === '@/services/recordingService') return { recordingService: {
       onRecordingStarted: callback => subscribe('started', callback),
-      onRecordingStopped: callback => subscribe('stopped', callback),
       getRecordingMeetingName: async () => 'Recovery test',
     } };
     if (name === '@/services/transcriptService') return { transcriptService: {
@@ -67,15 +59,13 @@ async function mountProvider({ pendingOpen = false, deferRegistration = false } 
   vm.runInNewContext(compile('../../src/contexts/TranscriptContext.tsx'), {
     module, exports: module.exports, require, console: quietConsole,
     setTimeout, clearTimeout, alert: assert.fail,
-    sessionStorage: {
-      setItem: (key, value) => storage.set(key, value),
-      getItem: key => storage.get(key), removeItem: key => storage.delete(key),
-    },
   });
   let renderer;
   await act(async () => { renderer = create(React.createElement(module.exports.TranscriptProvider)); });
   return {
-    listeners, requests, registrations, meetings, transcripts, storage,
+    listeners, requests, registrations,
+    get meetings() { return fake.meetings; },
+    get transcripts() { return fake.transcripts; },
     unmount: () => act(async () => renderer.unmount()),
   };
 }
@@ -85,21 +75,19 @@ test('recovery listeners survive an initial storage failure and the next recordi
   t.after(state.unmount);
   assert.equal(state.requests.length, 1);
   assert.ok(state.listeners.has('started'), 'storage failure must not disable recording recovery');
-  assert.ok(state.listeners.has('stopped'));
   await act(async () => {
-    await state.listeners.get('started')({ message: 'Started', folder_path: '/recordings/Recovery' });
+    await state.listeners.get('started')({ meeting_id: 'meeting-a', message: 'Started', folder_path: '/recordings/Recovery' });
   });
-  const meetingId = state.storage.get('indexeddb_current_meeting_id');
+  const meetingId = 'meeting-a';
   assert.equal(state.requests.length, 2);
-  assert.ok(meetingId);
   assert.equal(state.meetings.get(meetingId).title, 'Recovery test');
   assert.equal(state.meetings.get(meetingId).folderPath, '/recordings/Recovery');
   await act(async () => {
-    state.listeners.get('transcript')({ sequence_id: 1, text: 'Keep this speech', timestamp: '00:00' });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    state.listeners.get('transcript')({ meeting_id: meetingId, sequence_id: 1, text: 'Keep this speech', timestamp: '00:00' });
+    await waitFor(() => state.transcripts.size > 0);
   });
-  assert.equal(state.transcripts.length, 1);
-  assert.equal(state.transcripts[0].meetingId, meetingId);
+  assert.equal(state.transcripts.size, 1);
+  assert.equal([...state.transcripts.values()][0].meetingId, meetingId);
   assert.equal(state.meetings.get(meetingId).transcriptCount, 1);
 });
 
@@ -107,7 +95,6 @@ test('a pending storage open does not delay registration of recording listeners'
   const state = await mountProvider({ pendingOpen: true });
   t.after(state.unmount);
   assert.ok(state.listeners.has('started'));
-  assert.ok(state.listeners.has('stopped'));
   await act(async () => state.requests[0].onerror());
 });
 
@@ -117,4 +104,17 @@ test('recording listener registration completed after unmount is released', asyn
   await state.unmount();
   await act(async () => state.registrations.forEach(finish => finish()));
   assert.equal(state.listeners.size, 0);
+});
+
+test('a segment is stored with the recording that it names', async t => {
+  const state = await mountProvider();
+  t.after(state.unmount);
+  await act(async () => {
+    await state.listeners.get('started')({ meeting_id: 'meeting-b', folder_path: '/recordings/B' });
+  });
+  await act(async () => {
+    state.listeners.get('transcript')({ meeting_id: 'meeting-a', sequence_id: 1, text: 'Late speech', timestamp: '00:00' });
+    await waitFor(() => state.transcripts.size > 0);
+  });
+  assert.deepEqual([...state.transcripts.values()].map(row => row.meetingId), ['meeting-a']);
 });

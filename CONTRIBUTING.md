@@ -27,9 +27,11 @@ Thank you for contributing to Meetily! Current application work belongs in `fron
 
 ### Branch Strategy
 
-- `main` - Production branch
-- `devtest` - Development and testing branch
-- Feature branches should be created from `devtest`
+- `main` - Release branch. It changes only when a maintainer merges `staging` into it with a PR.
+- `staging` - Integration branch. All feature and fix PRs go here.
+- Create feature branches from `staging`.
+
+PRs into `staging` run the PR checks except the macOS app build. The `staging` → `main` PR also builds, signs and launches the macOS app, and it cannot merge until that build passes.
 
 ### Getting Started
 
@@ -41,23 +43,22 @@ Thank you for contributing to Meetily! Current application work belongs in `fron
    cd meetily
    ```
 
-3. Add the original repository as upstream:
+3. Add this repository as upstream:
 
    ```bash
-   git remote add upstream https://github.com/Zackriya-Solutions/meetily.git
+   git remote add upstream https://github.com/xyzzyy/meetily.git
    ```
 
-4. Create a new branch from `devtest`:
+4. Create a new branch from `staging`:
 
    ```bash
-   git checkout devtest
-   git pull upstream devtest
-   git checkout -b feature/your-feature-name
+   git fetch upstream
+   git checkout -b feature/your-feature-name upstream/staging
    ```
 
 ### Development Process
 
-1. Always start your work from the `devtest` branch
+1. Always start your work from the `staging` branch
 2. Create a new branch for each feature/fix
 3. Make your changes
 4. Write or update tests as needed
@@ -75,12 +76,12 @@ For bugs, provide the app version, OS and architecture, installation method, rep
 
 ### Pull Request Process
 
-1. Open a focused PR from your feature branch to `devtest`.
+1. Open a focused PR from your feature branch to `staging`.
 2. Link related issues or discussions when applicable. Link overlapping PRs and explain any distinct approach; do not create duplicate work silently.
 3. Complete the [PR template](.github/pull_request_template.md), including your duplicate search and verification results.
 4. Review your own changes, run relevant local checks, and report their results.
 5. Request maintainer review and address feedback.
-6. Keep the PR up to date with `devtest`. A maintainer merges it after approval.
+6. Keep the PR up to date with `staging`. A maintainer merges it after approval.
 
 ### Submission Templates
 
@@ -133,7 +134,7 @@ Types:
 
 1. PRs require at least one review
 2. Address all review comments
-3. Keep the PR up to date with `devtest`
+3. Keep the PR up to date with `staging`
 4. Squash commits if requested
 
 ## Getting Help

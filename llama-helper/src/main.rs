@@ -1,3 +1,4 @@
+use std::ffi::CString;
 use std::io::{self, BufRead, Write};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -15,30 +16,28 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaModel};
 use serde::{Deserialize, Serialize};
 
-// ============================================================================
-// Protocol Messages (JSON over stdin/stdout)
-// ============================================================================
-
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Request {
-    Generate {
-        prompt: String,
-        max_tokens: Option<i32>,
-        context_size: Option<u32>,
-        model_path: Option<String>,
-        // Sampling parameters
-        temperature: Option<f32>,
-        top_k: Option<i32>,
-        top_p: Option<f32>,
-        presence_penalty: Option<f32>,
-        frequency_penalty: Option<f32>,
-        repeat_penalty: Option<f32>,
-        penalty_last_n: Option<i32>,
-        stop_tokens: Option<Vec<String>>,
-    },
+    Generate(GenerateRequest),
     Ping,
     Shutdown,
+}
+
+#[derive(Debug, Deserialize)]
+struct GenerateRequest {
+    prompt: String,
+    max_tokens: Option<i32>,
+    context_size: Option<u32>,
+    model_path: Option<String>,
+    temperature: Option<f32>,
+    top_k: Option<i32>,
+    top_p: Option<f32>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    repeat_penalty: Option<f32>,
+    penalty_last_n: Option<i32>,
+    stop_tokens: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,60 +60,45 @@ struct SamplingConfig {
     penalty_last_n: i32,
 }
 
-impl SamplingConfig {
-    fn from_request(
-        temperature: Option<f32>,
-        top_k: Option<i32>,
-        top_p: Option<f32>,
-        presence_penalty: Option<f32>,
-        frequency_penalty: Option<f32>,
-        repeat_penalty: Option<f32>,
-        penalty_last_n: Option<i32>,
-    ) -> Self {
-        let temperature = temperature.unwrap_or(1.0);
-        let temperature = if temperature.is_finite() {
-            temperature.max(0.0)
-        } else {
-            0.0
-        };
-        let top_k = top_k.unwrap_or(64).max(1);
-        let top_p = top_p.unwrap_or(0.95);
-        let top_p = if top_p.is_finite() && top_p > 0.0 && top_p <= 1.0 {
-            top_p
-        } else {
-            1.0
-        };
-        let presence_penalty = presence_penalty.unwrap_or(0.0);
-        let presence_penalty = if presence_penalty.is_finite() {
-            presence_penalty.max(0.0)
-        } else {
-            0.0
-        };
-        let frequency_penalty = frequency_penalty.unwrap_or(0.0);
-        let frequency_penalty = if frequency_penalty.is_finite() {
-            frequency_penalty.max(0.0)
-        } else {
-            0.0
-        };
-        let repeat_penalty = repeat_penalty.unwrap_or(1.0);
-        let repeat_penalty = if repeat_penalty.is_finite() && repeat_penalty > 0.0 {
-            repeat_penalty
-        } else {
-            1.0
-        };
-        let penalty_last_n = penalty_last_n.unwrap_or(0).max(0);
-
-        Self {
-            temperature,
-            top_k,
-            top_p,
-            presence_penalty,
-            frequency_penalty,
-            repeat_penalty,
-            penalty_last_n,
+impl GenerateRequest {
+    fn sampling(&self) -> SamplingConfig {
+        let nonnegative = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        SamplingConfig {
+            temperature: nonnegative(self.temperature.unwrap_or(1.0)),
+            top_k: self.top_k.unwrap_or(64).max(1),
+            top_p: match self.top_p.unwrap_or(0.95) {
+                p if p > 0.0 && p <= 1.0 => p,
+                _ => 1.0,
+            },
+            presence_penalty: nonnegative(self.presence_penalty.unwrap_or_default()),
+            frequency_penalty: nonnegative(self.frequency_penalty.unwrap_or_default()),
+            repeat_penalty: self
+                .repeat_penalty
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(1.0),
+            penalty_last_n: self.penalty_last_n.unwrap_or_default().max(0),
         }
     }
 
+    fn run(self, state: &mut ModelState) -> Result<String, String> {
+        let sampling = self.sampling();
+        if let Some(path) = self.model_path {
+            state
+                .load_model_if_needed(path.into(), self.context_size.unwrap_or(2048))
+                .map_err(|e| format!("Failed to load model: {e}"))?;
+        }
+        state
+            .generate(
+                self.prompt,
+                self.max_tokens.unwrap_or(512),
+                sampling,
+                self.stop_tokens.unwrap_or_default(),
+            )
+            .map_err(|e| format!("Generation failed: {e}"))
+    }
+}
+
+impl SamplingConfig {
     fn uses_penalties(&self) -> bool {
         self.penalty_last_n > 0
             && (self.presence_penalty > 0.0
@@ -123,160 +107,74 @@ impl SamplingConfig {
     }
 }
 
-// ============================================================================
-// VRAM Detection and GPU Layer Calculation
-// ============================================================================
+/// Memory left free on each GPU for the system and other apps.
+const GPU_MEMORY_MARGIN: usize = 1 << 30;
 
-/// Detect available VRAM in GB
-fn detect_vram_gb() -> f32 {
-    #[cfg(feature = "metal")]
-    {
-        // macOS Metal: Query recommended max working set size
-        if let Some(vram) = detect_metal_vram() {
-            eprintln!("Metal VRAM detected: {:.2} GB", vram);
-            return vram;
-        }
-    }
-
-    #[cfg(feature = "cuda")]
-    {
-        // NVIDIA CUDA: Query device memory
-        if let Some(vram) = detect_cuda_vram() {
-            eprintln!("CUDA VRAM detected: {:.2} GB", vram);
-            return vram;
-        }
-    }
-
-    /// TODO: Vulkan VRAM detection
-
-    eprintln!("VRAM detection not available, using conservative estimate");
-    4.0 // Conservative fallback
+fn thread_count() -> i32 {
+    // Conservative default, so the UI thread is not starved.
+    std::thread::available_parallelism()
+        .map(|n| ((n.get() as i32 / 2) + 2).max(1))
+        .unwrap_or(2)
 }
 
-#[cfg(feature = "metal")]
-fn detect_metal_vram() -> Option<f32> {
-    if let Ok(output) = std::process::Command::new("sysctl")
-        .arg("hw.memsize")
-        .output()
-    {
-        if let Ok(stdout) = String::from_utf8(output.stdout) {
-            if let Some(bytes_str) = stdout.split(':').nth(1) {
-                if let Ok(bytes) = bytes_str.trim().parse::<u64>() {
-                    let gb = bytes as f32 / (1024.0 * 1024.0 * 1024.0);
-                    // Assume GPU can use ~60% of system memory on Apple Silicon
-                    return Some(gb * 0.6);
-                }
-            }
-        }
-    }
-    None
+fn context_params(n_ctx: u32) -> LlamaContextParams {
+    let n_batch = n_ctx.min(2048);
+    let threads = thread_count();
+    LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(n_ctx))
+        .with_n_batch(n_batch)
+        .with_n_ubatch(n_batch.min(512))
+        .with_n_threads(threads)
+        .with_n_threads_batch(threads)
 }
 
-#[cfg(feature = "cuda")]
-fn detect_cuda_vram() -> Option<f32> {
-    // Use nvidia-smi to query VRAM
-    if let Ok(output) = std::process::Command::new("nvidia-smi")
-        .args(&["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
-        .output()
-    {
-        if let Ok(stdout) = String::from_utf8(output.stdout) {
-            if let Ok(mb) = stdout.trim().parse::<f32>() {
-                return Some(mb / 1024.0); // Convert MB to GB
-            }
-        }
-    }
-    None
+/// Parameters that use no GPU. Zero layers is not sufficient, because llama.cpp
+/// still starts the GPU and can send work to it.
+fn cpu_only_params() -> Result<LlamaModelParams> {
+    Ok(LlamaModelParams::default()
+        .with_devices(&[])?
+        .with_n_gpu_layers(0))
 }
 
-/// Calculate safe GPU layer count based on VRAM, model file size, and context size
-fn calculate_gpu_layers(
-    model_path: &PathBuf,
-    model_layers: u32,
-    vram_gb: f32,
-    context_size: u32,
-) -> u32 {
-    let file_size_gb = std::fs::metadata(model_path)
-        .map(|m| m.len() as f32 / 1024.0 / 1024.0 / 1024.0)
-        .unwrap_or(0.0);
-
-    if file_size_gb == 0.0 {
-        eprintln!("⚠️ Could not determine model file size, using conservative default");
-        return 0;
-    }
-
-    // Heuristic: Estimate KV cache size
-    // 7B models (approx > 2.5GB) usually have 4096 hidden dim -> ~256MB per 1k context
-    // 1B models (approx < 2.5GB) usually have 2048 hidden dim -> ~128MB per 1k context
-    let kv_per_1k_gb = if file_size_gb > 2.5 { 0.25 } else { 0.12 };
-    let total_kv_gb = (context_size as f32 / 1000.0) * kv_per_1k_gb;
-
-    // Safety buffer (500MB) for OS/Display
-    let safe_vram = vram_gb - 0.5;
-
-    // For debugging
-    eprintln!("📊 VRAM Analysis:");
-    eprintln!("   • Available: {:.2} GB", vram_gb);
-    eprintln!("   • Safe Limit: {:.2} GB", safe_vram);
-    eprintln!("   • Model Weights: {:.2} GB", file_size_gb);
-    eprintln!(
-        "   • KV Cache ({} ctx): {:.2} GB",
-        context_size, total_kv_gb
-    );
-
-    if safe_vram <= 0.0 {
-        eprintln!("⚠️ No safe VRAM available, using CPU only");
-        return 0;
-    }
-
-    // Calculate cost per layer
-    let weight_per_layer = file_size_gb / model_layers as f32;
-    let kv_per_layer = total_kv_gb / model_layers as f32;
-    let total_per_layer = weight_per_layer + kv_per_layer;
-
-    // Calculate how many layers fit
-    let safe_layers = (safe_vram / total_per_layer).floor() as u32;
-    let layers = safe_layers.min(model_layers);
-
-    eprintln!(
-        "   • Cost per layer: {:.2} MB (Weights) + {:.2} MB (KV) = {:.2} MB",
-        weight_per_layer * 1024.0,
-        kv_per_layer * 1024.0,
-        total_per_layer * 1024.0
-    );
-
-    if layers < model_layers {
-        eprintln!(
-            "⚠️ Memory constrained. Offloading {}/{} layers ({:.1}%)",
-            layers,
-            model_layers,
-            (layers as f32 / model_layers as f32) * 100.0
+/// Rejects a prompt that leaves no space in the context for output.
+fn ensure_prompt_fits(prompt_tokens: usize, context_size: u32) -> Result<()> {
+    if prompt_tokens >= context_size as usize {
+        anyhow::bail!(
+            "Prompt is too long: {prompt_tokens} tokens, and the context holds {context_size}"
         );
-    } else {
-        eprintln!("✅ Full offload possible ({} layers)", layers);
     }
-
-    layers
+    Ok(())
 }
 
-/// Get default GPU layer count with smart detection
-fn get_default_gpu_layers(model_path: &PathBuf, context_size: u32) -> u32 {
-    let vram = detect_vram_gb();
-    // TODO: Use actual model metadata instead of heuristics
-    // Heuristic: Estimate total layers based on file size
-    // 7B models (Q4) are ~4.1GB and have ~32-35 layers
-    // 1B models (Q4) are ~1.1GB and have ~20-28 layers
-    let file_size_gb = std::fs::metadata(model_path)
-        .map(|m| m.len() as f32 / 1024.0 / 1024.0 / 1024.0)
-        .unwrap_or(0.0);
-
-    let estimated_layers = if file_size_gb > 2.5 { 33 } else { 28 };
-
-    calculate_gpu_layers(model_path, estimated_layers, vram, context_size)
+/// Context size for one request: the next power of two, at least 2048 and not
+/// more than the configured size.
+fn request_context_size(prompt_tokens: usize, max_tokens: i32, configured: u32) -> u32 {
+    (prompt_tokens as u32)
+        .saturating_add(max_tokens.max(1) as u32)
+        .saturating_add(64)
+        .checked_next_power_of_two()
+        .unwrap_or(configured)
+        .max(2048)
+        .min(configured)
 }
 
-// ============================================================================
-// Model State Management
-// ============================================================================
+/// Cuts `output` at the first stop token that ends in the newest piece.
+fn truncate_at_stop(output: &mut String, piece_len: usize, stop_tokens: &[String]) -> bool {
+    for stop_token in stop_tokens.iter().filter(|token| !token.is_empty()) {
+        // Search only the end, where a stop token split across pieces can be.
+        let mut start = output.len().saturating_sub(stop_token.len() + piece_len);
+        while !output.is_char_boundary(start) {
+            start -= 1;
+        }
+        if let Some(found) = output[start..].find(stop_token.as_str()) {
+            eprintln!("✓ Stop token '{}' detected", stop_token);
+            output.truncate(start + found);
+            output.truncate(output.trim_end().len());
+            return true;
+        }
+    }
+    false
+}
 
 struct ModelState {
     backend: LlamaBackend,
@@ -326,12 +224,22 @@ impl ModelState {
 
         eprintln!("📥 Loading model: {}", model_path.display());
 
-        // Detect GPU layers
-        let gpu_layers = get_default_gpu_layers(&model_path, context_size);
-
-        // Configure model parameters with GPU offload
-        let model_params = LlamaModelParams::default().with_n_gpu_layers(gpu_layers);
-        let model_params = pin!(model_params);
+        // llama.cpp measures the memory that this model needs with the largest
+        // context, and puts as many layers on the GPU as fit.
+        let path = CString::new(model_path.to_str().context("model path is not UTF-8")?)?;
+        let mut model_params = pin!(LlamaModelParams::default());
+        let mut margins = vec![GPU_MEMORY_MARGIN; llama_cpp_2::max_devices()];
+        let fit = model_params.as_mut().fit_params(
+            &path,
+            &mut context_params(context_size),
+            &mut margins,
+            context_size,
+            3, // GGML_LOG_LEVEL_WARN
+        );
+        if let Err(e) = fit {
+            eprintln!("⚠️ Could not fit the model on the GPU ({e}), using CPU only");
+            model_params.set(cpu_only_params()?);
+        }
 
         let model = LlamaModel::load_from_file(&self.backend, model_path.clone(), &model_params)
             .with_context(|| format!("unable to load model at {:?}", model_path))?;
@@ -355,52 +263,52 @@ impl ModelState {
         let start_time = Instant::now();
         let model = self.model.as_ref().context("Model not loaded")?;
 
-        // Calculate thread count (conservative default: max(1, (Cores / 2) + 2))
-        // This ensures the UI thread is never starved
-        let threads: i32 = std::thread::available_parallelism()
-            .map(|n| {
-                let cores = n.get() as i32;
-                ((cores / 2) + 2).max(1)
-            })
-            .unwrap_or(2);
+        let tokens_list = model
+            .str_to_token(&prompt, AddBos::Always)
+            .with_context(|| "failed to tokenize prompt")?;
+        if tokens_list.is_empty() {
+            anyhow::bail!("Prompt tokenized to zero tokens");
+        }
 
-        let ctx_params = LlamaContextParams::default()
-            .with_n_ctx(Some(
-                NonZeroU32::new(self.context_size).context("Invalid ctx size")?,
-            ))
-            .with_n_batch(self.context_size)
-            .with_n_threads(threads)
-            .with_n_threads_batch(threads);
+        eprintln!("📝 Tokenized prompt: {} tokens", tokens_list.len());
+
+        // Reject before any decoding.
+        ensure_prompt_fits(tokens_list.len(), self.context_size)?;
+
+        // Size the context to this request, so a short transcript does not
+        // allocate the largest cache.
+        let effective_ctx = request_context_size(tokens_list.len(), max_tokens, self.context_size);
+        let n_batch = effective_ctx.min(2048);
+        let ctx_params = context_params(effective_ctx);
 
         let mut ctx = model
             .new_context(&self.backend, ctx_params)
             .context("unable to create the llama_context")?;
 
-        let tokens_list = model
-            .str_to_token(&prompt, AddBos::Always)
-            .with_context(|| "failed to tokenize prompt")?;
+        let mut batch = LlamaBatch::new(n_batch as usize, 1);
 
-        eprintln!("📝 Tokenized prompt: {} tokens", tokens_list.len());
-
-        // Use context size for batch capacity to handle long prompts
-        let batch_size = self.context_size as usize;
-        let mut batch = LlamaBatch::new(batch_size, 1);
-
-        let last_index: i32 = (tokens_list.len() - 1) as i32;
-        for (i, token) in (0_i32..).zip(tokens_list.into_iter()) {
-            let is_last = i == last_index;
-            batch
-                .add(token, i, &[0], is_last)
-                .context("Failed to add token to batch")?;
+        // Decode prompt in n_batch chunks; only request logits on the very last prompt token.
+        let total_prompt = tokens_list.len();
+        let mut pos: i32 = 0;
+        for chunk in tokens_list.chunks(n_batch as usize) {
+            batch.clear();
+            let chunk_start = pos as usize;
+            for (offset, &token) in chunk.iter().enumerate() {
+                let is_last = chunk_start + offset + 1 == total_prompt;
+                batch
+                    .add(token, pos, &[0], is_last)
+                    .context("Failed to add token to batch")?;
+                pos += 1;
+            }
+            ctx.decode(&mut batch).context("llama_decode() failed")?;
         }
-
-        ctx.decode(&mut batch).context("llama_decode() failed")?;
         let prompt_time = start_time.elapsed();
 
-        let n_prompt_tokens = batch.n_tokens();
+        let n_prompt_tokens = total_prompt as i32;
         let mut n_cur = n_prompt_tokens;
         let mut decoder = encoding_rs::UTF_8.new_decoder();
-        let mut output = String::new();
+        let mut output = String::with_capacity((max_tokens.max(0) as usize).min(4096) * 4);
+        let mut token_text = String::with_capacity(64);
 
         eprintln!("🔄 Starting generation (max_tokens: {})", max_tokens);
 
@@ -478,26 +386,17 @@ impl ModelState {
             }
             .context("Failed to convert token to bytes")?;
 
-            let mut token_text = String::with_capacity(32);
+            token_text.clear();
             let _ = decoder.decode_to_string(&output_bytes, &mut token_text, false);
             output.push_str(&token_text);
 
-            // Check for model-specific stop tokens
-            let mut should_stop = false;
-            for stop_token in &stop_tokens {
-                if output.contains(stop_token) {
-                    eprintln!(
-                        "✓ Stop token '{}' detected (generated {} chars)",
-                        stop_token,
-                        output.len()
-                    );
-                    // Remove the stop token from output
-                    output = output.replace(stop_token, "").trim_end().to_string();
-                    should_stop = true;
-                    break;
-                }
+            if truncate_at_stop(&mut output, token_text.len(), &stop_tokens) {
+                break;
             }
-            if should_stop {
+
+            // Keep the output when the context is full. One more decode fails.
+            if n_cur as u32 >= ctx.n_ctx() {
+                eprintln!("✓ Reached the context limit");
                 break;
             }
 
@@ -534,10 +433,6 @@ impl ModelState {
     }
 }
 
-// ============================================================================
-// Main Loop with Keep-Alive Protocol
-// ============================================================================
-
 fn send_response(response: &Response) -> Result<()> {
     let json = serde_json::to_string(response)?;
     println!("{}", json);
@@ -571,102 +466,41 @@ fn main() -> Result<()> {
             break;
         }
 
-        // Read line from stdin
         buffer.clear();
         match stdin_lock.read_line(&mut buffer) {
-            Ok(0) => {
-                // EOF reached
-                eprintln!("📪 EOF received, shutting down");
-                break;
-            }
-            Ok(_) => {
-                let line = buffer.trim();
-                if line.is_empty() {
-                    continue;
-                }
-
-                // Parse request
-                match serde_json::from_str::<Request>(line) {
-                    Ok(Request::Generate {
-                        prompt,
-                        max_tokens,
-                        context_size,
-                        model_path,
-                        temperature,
-                        top_k,
-                        top_p,
-                        presence_penalty,
-                        frequency_penalty,
-                        repeat_penalty,
-                        penalty_last_n,
-                        stop_tokens,
-                    }) => {
-                        let max_tokens = max_tokens.unwrap_or(512);
-                        let context_size = context_size.unwrap_or(2048);
-
-                        let sampling = SamplingConfig::from_request(
-                            temperature,
-                            top_k,
-                            top_p,
-                            presence_penalty,
-                            frequency_penalty,
-                            repeat_penalty,
-                            penalty_last_n,
-                        );
-                        let stop_tokens = stop_tokens.unwrap_or_else(Vec::new);
-
-                        // Load model if path provided
-                        if let Some(path_str) = model_path {
-                            let path = PathBuf::from(path_str);
-                            if let Err(e) = state.load_model_if_needed(path, context_size) {
-                                send_response(&Response::Response {
-                                    text: String::new(),
-                                    error: Some(format!("Failed to load model: {}", e)),
-                                })?;
-                                continue;
-                            }
-                        }
-
-                        // Generate response with sampling parameters
-                        match state.generate(
-                            prompt,
-                            max_tokens,
-                            sampling,
-                            stop_tokens,
-                        ) {
-                            Ok(text) => {
-                                send_response(&Response::Response { text, error: None })?;
-                            }
-                            Err(e) => {
-                                send_response(&Response::Response {
-                                    text: String::new(),
-                                    error: Some(format!("Generation failed: {}", e)),
-                                })?;
-                            }
-                        }
-                    }
-                    Ok(Request::Ping) => {
-                        state.update_activity();
-                        send_response(&Response::Pong)?;
-                    }
-                    Ok(Request::Shutdown) => {
-                        eprintln!("🛑 Shutdown requested");
-                        send_response(&Response::Goodbye)?;
-                        break;
-                    }
-                    Err(e) => {
-                        eprintln!("❌ Failed to parse request: {}", e);
-                        send_response(&Response::Error {
-                            message: format!("Invalid request: {}", e),
-                        })?;
-                    }
-                }
-            }
+            Ok(0) => break,
+            Ok(_) if buffer.trim().is_empty() => continue,
+            Ok(_) => {}
             Err(e) => {
-                eprintln!("❌ Error reading stdin: {}", e);
+                eprintln!("❌ Error reading stdin: {e}");
                 break;
             }
         }
+
+        let response = match serde_json::from_str(buffer.trim()) {
+            Ok(Request::Generate(request)) => match request.run(&mut state) {
+                Ok(text) => Response::Response { text, error: None },
+                Err(error) => Response::Response {
+                    text: String::new(),
+                    error: Some(error),
+                },
+            },
+            Ok(Request::Ping) => {
+                state.update_activity();
+                Response::Pong
+            }
+            Ok(Request::Shutdown) => {
+                send_response(&Response::Goodbye)?;
+                break;
+            }
+            Err(e) => {
+                eprintln!("❌ Failed to parse request: {e}");
+                Response::Error {
+                    message: format!("Invalid request: {e}"),
+                }
+            }
+        };
+        send_response(&response)?;
     }
 
     eprintln!("👋 llama-helper exiting");
@@ -679,31 +513,12 @@ mod tests {
 
     #[test]
     fn generate_request_defaults_penalties_when_omitted() {
-        let json = r#"{"type":"generate","prompt":"summarize","temperature":0.5,"top_k":20,"top_p":0.8}"#;
-        let request: Request = serde_json::from_str(json).unwrap();
-        let Request::Generate {
-            temperature,
-            top_k,
-            top_p,
-            presence_penalty,
-            frequency_penalty,
-            repeat_penalty,
-            penalty_last_n,
-            ..
-        } = request else {
+        let json =
+            r#"{"type":"generate","prompt":"summarize","temperature":0.5,"top_k":20,"top_p":0.8}"#;
+        let Request::Generate(request) = serde_json::from_str(json).unwrap() else {
             panic!("expected generate request");
         };
-
-        let sampling = SamplingConfig::from_request(
-            temperature,
-            top_k,
-            top_p,
-            presence_penalty,
-            frequency_penalty,
-            repeat_penalty,
-            penalty_last_n,
-        );
-
+        let sampling = request.sampling();
         assert_eq!(sampling.presence_penalty, 0.0);
         assert_eq!(sampling.frequency_penalty, 0.0);
         assert_eq!(sampling.repeat_penalty, 1.0);
@@ -714,30 +529,10 @@ mod tests {
     #[test]
     fn generate_request_deserializes_qwen_penalties() {
         let json = r#"{"type":"generate","prompt":"summarize","temperature":0.5,"top_k":20,"top_p":0.8,"presence_penalty":0.3,"frequency_penalty":0.0,"repeat_penalty":1.05,"penalty_last_n":256}"#;
-        let request: Request = serde_json::from_str(json).unwrap();
-        let Request::Generate {
-            temperature,
-            top_k,
-            top_p,
-            presence_penalty,
-            frequency_penalty,
-            repeat_penalty,
-            penalty_last_n,
-            ..
-        } = request else {
+        let Request::Generate(request) = serde_json::from_str(json).unwrap() else {
             panic!("expected generate request");
         };
-
-        let sampling = SamplingConfig::from_request(
-            temperature,
-            top_k,
-            top_p,
-            presence_penalty,
-            frequency_penalty,
-            repeat_penalty,
-            penalty_last_n,
-        );
-
+        let sampling = request.sampling();
         assert_eq!(sampling.temperature, 0.5);
         assert_eq!(sampling.top_k, 20);
         assert_eq!(sampling.top_p, 0.8);
@@ -746,5 +541,38 @@ mod tests {
         assert_eq!(sampling.repeat_penalty, 1.05);
         assert_eq!(sampling.penalty_last_n, 256);
         assert!(sampling.uses_penalties());
+    }
+
+    #[test]
+    fn context_size_follows_the_request_within_limits() {
+        assert_eq!(request_context_size(10, 512, 32768), 2048);
+        assert_eq!(request_context_size(1985, 0, 32768), 4096);
+        assert_eq!(request_context_size(1983, 1, 32768), 2048);
+        assert_eq!(request_context_size(30_000, 4096, 32768), 32768);
+        assert_eq!(request_context_size(10, 512, 1024), 1024);
+    }
+
+    #[test]
+    fn prompt_must_leave_space_for_output() {
+        assert!(ensure_prompt_fits(32767, 32768).is_ok());
+        let error = ensure_prompt_fits(32768, 32768).unwrap_err();
+        assert!(error.to_string().starts_with("Prompt is too long"));
+    }
+
+    #[test]
+    fn cpu_fallback_selects_no_gpu() {
+        let params = cpu_only_params().unwrap();
+        assert_eq!(params.n_gpu_layers(), 0);
+        assert!(params.devices().is_empty());
+    }
+
+    #[test]
+    fn stop_token_split_across_pieces_is_removed() {
+        let stops = vec![String::new(), "<end_of_turn>".to_string()];
+        let mut output = "Réunion terminée \n<end_of".to_string();
+        assert!(!truncate_at_stop(&mut output, 7, &stops));
+        output.push_str("_turn>");
+        assert!(truncate_at_stop(&mut output, 6, &stops));
+        assert_eq!(output, "Réunion terminée");
     }
 }

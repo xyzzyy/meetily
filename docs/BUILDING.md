@@ -20,33 +20,16 @@ Frozen installation keeps the lockfile and installed dependency set aligned. Whe
 
 ## Development Commands and Debugging
 
-### First-run sidecar setup
+### Native helpers
 
-Installing frontend dependencies does not prepare `llama-helper`. The desktop dev/build commands expect this sidecar to be staged first. Repeat preparation if the staged binary is removed or the build target changes.
+`pnpm run tauri:dev` and `pnpm run tauri:build` build the native helpers before Tauri starts, so no manual step is needed after `pnpm install`:
 
-From the repository root, build the helper and inspect the native host target:
+- **`llama-helper`** runs the built-in summary model. [build-llama-sidecar.js](../frontend/scripts/build-llama-sidecar.js) builds it with Cargo (debug for `tauri:dev`, release for `tauri:build`) and copies it to `frontend/src-tauri/binaries/llama-helper-<target-triple>`. It uses `metal`, `cuda` or `vulkan` when the GPU detection or `TAURI_GPU_FEATURE` picks one of them, Metal for `coreml`, and the CPU for any other choice. It builds without OpenSSL, which the helper does not use. Later runs rebuild only what changed.
+- **Speaker recognition** (Apple Silicon) and **FunASR** helpers are built by [build-diarization-sidecar.js](../frontend/scripts/build-diarization-sidecar.js) and [build-funasr-sidecar.js](../frontend/scripts/build-funasr-sidecar.js).
 
-```bash
-cargo build -p llama-helper
-rustc -vV
-```
+When `CI` is set, a `llama-helper` binary that the workflow already staged is kept.
 
-Use the value printed after `host:` as `<host-triple>` below. If the helper build fails, stop: do not copy a binary or launch Tauri.
-
-Create `frontend/src-tauri/binaries/`, then copy the built executable using the paths for your platform, relative to the repository root. Replace `<host-triple>` with the actual value printed by `rustc`, not the literal placeholder:
-
-| Platform | Built executable | Staged destination |
-| --- | --- | --- |
-| macOS/Linux | `target/debug/llama-helper` | `frontend/src-tauri/binaries/llama-helper-<host-triple>` |
-| Windows | `target/debug/llama-helper.exe` | `frontend/src-tauri/binaries/llama-helper-<host-triple>.exe` |
-
-For a production build, run `cargo build -p llama-helper --release` and copy the executable from `target/release/` to the same target-suffixed destination, only after the build succeeds.
-
-These commands build the helper without an explicit GPU backend. Its optional acceleration features are `metal`, `cuda`, and `vulkan`, each requiring a compatible platform and toolchain. Do not forward Whisper's `coreml`, `hipblas`, or `openblas` flags to the helper.
-
-These paths assume an ordinary native-host workspace build. With a custom Cargo output directory or cross-compilation, copy from the actual configured output and use the actual build target as the suffix instead of the `rustc` host.
-
-After staging the helper, run application commands from `frontend/` with dependencies installed:
+Run application commands from `frontend/` with dependencies installed:
 
 | Command | Purpose |
 | --- | --- |
