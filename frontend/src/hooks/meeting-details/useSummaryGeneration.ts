@@ -44,6 +44,13 @@ async function resolveSummaryLanguage(meetingId: string, transcriptTexts: string
   }
 }
 
+export function formatMmSs(seconds: number): string {
+  const totalSecs = Math.floor(seconds);
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+}
+
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
 
 const STATUS_MESSAGES: Record<SummaryStatus, string> = {
@@ -66,7 +73,6 @@ function restoredSummaryStatus(response?: SummaryProcessResponse | null): Summar
 interface UseSummaryGenerationProps {
   initialSummary?: SummaryProcessResponse | null;
   meeting: { id: string; created_at: string };
-  transcripts: Transcript[];
   modelConfig: ModelConfig;
   isModelConfigLoading: boolean;
   selectedTemplate: string;
@@ -272,8 +278,6 @@ export function useSummaryGeneration({
         model: modelConfig.provider,
         modelName: modelConfig.model,
         meetingId: meeting.id,
-        chunkSize: 40000,
-        overlap: 1000,
         customPrompt,
         templateId: selectedTemplate,
         summaryLanguage,
@@ -302,14 +306,10 @@ export function useSummaryGeneration({
   }, []);
 
   const buildSummaryTranscriptPayload = useCallback((allTranscripts: Transcript[]) => {
-    const fmt = (sec: number) => {
-      const s = Math.floor(sec);
-      return `${Math.floor(s / 60).toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
-    };
     const lines = allTranscripts.map(t => {
       const start = Number.isFinite(t.audio_start_time) ? (t.audio_start_time as number) : null;
       const end = Number.isFinite(t.audio_end_time) ? (t.audio_end_time as number) : start;
-      const ts = start === null ? '' : `[${fmt(start)}–${fmt(end as number)}] `;
+      const ts = start === null ? '' : `[${formatMmSs(start)}–${formatMmSs(end as number)}] `;
       const canTrust = t.diarization_status === 'final' || t.diarization_method === 'manual';
       const speaker = canTrust ? (t.is_overlap ? 'Multiple speakers' : t.speaker_label?.trim()) : undefined;
       return `${ts}${speaker ? `${speaker}: ` : ''}${t.text}`;

@@ -69,7 +69,7 @@ function SummaryView(props: any) {
   meetingData = data;
   summaryState = useSummaryGeneration({
     isSummaryDirty: data.isSummaryDirty,
-    meeting: props.meeting, initialSummary: props.initialSummary, transcripts: data.transcripts,
+    meeting: props.meeting, initialSummary: props.initialSummary,
     modelConfig: { provider: 'ollama', model: 'test', whisperModel: 'base' }, isModelConfigLoading: false,
     selectedTemplate: 'daily_standup', setAiSummary: data.setAiSummary, updateMeetingTitle: data.updateMeetingTitle,
   });

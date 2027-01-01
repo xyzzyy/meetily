@@ -106,7 +106,6 @@ export default function PageContent({
     isSummaryDirty: meetingData.isSummaryDirty,
     initialSummary,
     meeting,
-    transcripts: meetingData.transcripts,
     modelConfig: modelConfig,
     isModelConfigLoading,
     selectedTemplate: templates.selectedTemplate,
