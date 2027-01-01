@@ -1,6 +1,5 @@
 use log::{error as log_error, info as log_info, warn as log_warn};
 use crate::audio::recording_saver::TranscriptSegment as RecordedSegment;
-use crate::utils::url_origin_for_log;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tauri::{AppHandle, Runtime};
