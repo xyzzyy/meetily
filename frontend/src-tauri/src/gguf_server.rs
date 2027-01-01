@@ -48,6 +48,28 @@ pub(crate) fn file_ready(path: &Path, artifact: &Artifact) -> bool {
         .unwrap_or(false)
 }
 
+/// The model file or its partial download exists.
+pub(crate) fn model_files_exist(path: &Path, artifact: &Artifact) -> bool {
+    let file = gguf(path, artifact);
+    file.exists() || partial(&file).exists()
+}
+
+/// Whether deleting this model would free files of an unfinished download.
+/// Deletion removes `shared` files only when no model file is left, so they
+/// count only then, and never while a download is writing them.
+pub(crate) fn has_partial_download<'a>(
+    path: &Path,
+    artifact: &Artifact,
+    mut all_models: impl Iterator<Item = &'a Artifact>,
+    shared: &[PathBuf],
+    downloading: bool,
+) -> bool {
+    model_files_exist(path, artifact)
+        || (!downloading
+            && !all_models.any(|other| model_files_exist(path, other))
+            && shared.iter().any(|file| file.exists() || partial(file).exists()))
+}
+
 pub(crate) async fn run(command: &mut Command) -> Result<(), String> {
     let status = command
         .kill_on_drop(true)
@@ -270,4 +292,36 @@ pub(crate) fn words_on_timeline(
         }
     }
     words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_cancelled_download_is_reported_as_partial_until_deleted() {
+        const FIRST: Artifact = Artifact { name: "first.gguf", size: 8, sha256: "" };
+        const SECOND: Artifact = Artifact { name: "second.gguf", size: 8, sha256: "" };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("provider");
+        let shared = [path.join("runtime.zip"), path.join("runtime")];
+        let has_partial = |artifact: &Artifact, downloading: bool| {
+            has_partial_download(&path, artifact, [&FIRST, &SECOND].into_iter(), &shared, downloading)
+        };
+        assert!(!has_partial(&FIRST, false));
+
+        // Cancelled while the shared runtime was downloading.
+        std::fs::create_dir_all(path.join("gguf")).unwrap();
+        std::fs::write(partial(&shared[0]), "part").unwrap();
+        assert!(has_partial(&FIRST, false) && has_partial(&SECOND, false));
+        assert!(!has_partial(&SECOND, true), "the running download still writes the file");
+
+        // Cancelled later. Deleting the other model would keep the runtime.
+        std::fs::write(partial(&gguf(&path, &FIRST)), "part").unwrap();
+        assert!(has_partial(&FIRST, false));
+        assert!(!has_partial(&SECOND, false));
+        remove_model_files(&path, &FIRST, false).await.unwrap();
+        assert!(!has_partial(&FIRST, false));
+        assert!(!path.exists());
+    }
 }

@@ -6,9 +6,9 @@
 //! whole recordings and still split rows where the speaker changes.
 use crate::audio::transcription::{TranscriptResult, TranscriptionError, TranscriptionProvider};
 use crate::gguf_server::{
-    emit_progress, file_ready, gguf, number, remove_model_files, resolve_configured_model,
-    unpack_runtime, wait_for, wav, words_on_timeline as map_words_on_timeline, DownloadGuard,
-    GgufServer, Word,
+    emit_progress, file_ready, gguf, has_partial_download, model_files_exist, number,
+    remove_model_files, resolve_configured_model, unpack_runtime, wait_for, wav,
+    words_on_timeline as map_words_on_timeline, DownloadGuard, GgufServer, Word,
 };
 use crate::http::{partial, Artifact};
 use async_trait::async_trait;
@@ -93,12 +93,18 @@ pub async fn nemotron_get_available_models<R: Runtime>(
     let path = root(&app)?;
     remove_retired_q2_l(&path).await;
     let downloading = DOWNLOADING.lock().unwrap().clone();
+    let shared = [
+        path.join("runtime"),
+        path.join(RUNTIME.name),
+        gguf(&path, &ENCODER),
+    ];
     Ok(DECODERS
         .iter()
         .map(|decoder| {
+            let ready = supported() && ready(&path, decoder);
             let status = if downloading.as_deref() == Some(decoder.id) {
                 json!({"Downloading":{"progress":0}})
-            } else if supported() && ready(&path, decoder) {
+            } else if ready {
                 json!("Available")
             } else {
                 json!("Missing")
@@ -109,6 +115,8 @@ pub async fn nemotron_get_available_models<R: Runtime>(
                 "size_mb": (decoder.file.size + ENCODER.size) / 1_000_000,
                 "memory": decoder.memory,
                 "supported": supported(),
+                "has_partial_download": !ready
+                    && has_partial_download(&path, &decoder.file, DECODERS.iter().map(|d| &d.file), &shared, downloading.is_some()),
                 "status": status,
             })
         })
@@ -227,10 +235,9 @@ async fn remove_retired_q2_l(path: &Path) {
 
 async fn delete(path: &Path, decoder: &Decoder) -> Result<(), String> {
     remove_retired_q2_l(path).await;
-    let others = DECODERS.iter().any(|other| {
-        let file = gguf(path, &other.file);
-        other.id != decoder.id && (file.exists() || partial(&file).exists())
-    });
+    let others = DECODERS
+        .iter()
+        .any(|other| other.id != decoder.id && model_files_exist(path, &other.file));
     remove_model_files(path, &decoder.file, others).await
 }
 #[tauri::command]
