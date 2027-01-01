@@ -19,15 +19,7 @@ interface TranscriptModelConfig {
   model?: string;
 }
 
-/**
- * Custom hook for fetching and managing transcription models (Whisper, Parakeet and FUN-ASR).
- *
- * This hook centralizes the model fetching logic that was previously duplicated
- * in ImportAudioDialog and RetranscribeDialog components.
- *
- * @param transcriptModelConfig - User's saved model configuration from context
- * @returns Object containing available models, selected model key, loading state, and fetch function
- */
+// Lists available transcription models across all configured local engines.
 export function useTranscriptionModels(transcriptModelConfig: TranscriptModelConfig | undefined) {
   const [availableModels, setAvailableModels] = useState<ModelOption[]>([]);
   const [selectedModelKey, setSelectedModelKey] = useState<string>('');
