@@ -1,24 +1,12 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import test from 'node:test';
-import vm from 'node:vm';
-import ts from 'typescript';
 import React from 'react';
+import * as jsxRuntime from 'react/jsx-runtime';
 import { act, create } from 'react-test-renderer';
+import { loadTsModule } from '../helpers/load-ts-module.mjs';
 
-const compilerOptions = {
-  module: ts.ModuleKind.CommonJS,
-  jsx: ts.JsxEmit.React,
-  esModuleInterop: true,
-};
-
-function compile(relativePath) {
-  const source = fs.readFileSync(new URL(relativePath, import.meta.url), 'utf8');
-  return ts.transpileModule(source, { compilerOptions }).outputText;
-}
-
-const rowCode = compile('../../src/components/onboarding/shared/PermissionRow.tsx');
-const stepCode = compile('../../src/components/onboarding/steps/PermissionsStep.tsx');
+const rowPath = new URL('../../src/components/onboarding/shared/PermissionRow.tsx', import.meta.url);
+const stepPath = new URL('../../src/components/onboarding/steps/PermissionsStep.tsx', import.meta.url);
 
 async function mount() {
   const calls = [];
@@ -50,6 +38,7 @@ async function mount() {
   const Button = ({ variant, size, ...props }) => React.createElement('button', props);
   const dependencies = {
     react: React,
+    'react/jsx-runtime': jsxRuntime,
     'lucide-react': new Proxy({}, { get: () => () => null }),
     '@tauri-apps/api/core': { invoke: async (...args) => waitFor(...args) },
     '@/components/ui/button': { Button },
@@ -58,25 +47,19 @@ async function mount() {
     '../OnboardingContainer': { OnboardingContainer: ({ children }) => children },
   };
 
-  function load(code) {
-    const module = { exports: {} };
-    vm.runInNewContext(code, {
-      module,
-      exports: module.exports,
-      require: name => {
-        assert.ok(name in dependencies, `Unexpected import: ${name}`);
-        return dependencies[name];
-      },
-      console,
-      window: { location: { reload() { reloaded = true; } } },
-      alert: message => assert.fail(message),
-    });
-    return module.exports;
-  }
+  const globals = {
+    console,
+    window: { location: { reload() { reloaded = true; } } },
+    alert: message => assert.fail(message),
+  };
+  const requireFn = name => {
+    assert.ok(name in dependencies, `Unexpected import: ${name}`);
+    return dependencies[name];
+  };
 
-  const { PermissionRow } = load(rowCode);
+  const { PermissionRow } = loadTsModule(rowPath, requireFn, globals);
   dependencies['../shared'] = { PermissionRow };
-  const { PermissionsStep } = load(stepCode);
+  const { PermissionsStep } = loadTsModule(stepPath, requireFn, globals);
   let renderer;
   await act(async () => { renderer = create(React.createElement(PermissionsStep)); });
 
