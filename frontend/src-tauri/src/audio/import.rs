@@ -226,25 +226,31 @@ fn extract_duration_from_metadata(path: &Path) -> Result<f64> {
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| anyhow!("No audio track found in file"))?;
 
-    // Extract duration from metadata
-    let sample_rate = track
-        .codec_params
-        .sample_rate
-        .ok_or_else(|| anyhow!("Unknown sample rate"))?;
-
-    let n_frames = track
-        .codec_params
+    let params = &track.codec_params;
+    let n_frames = params
         .n_frames
         .ok_or_else(|| anyhow!("Frame count not available in metadata"))?;
+    let duration_seconds = metadata_seconds(n_frames, params.time_base, params.sample_rate)
+        .ok_or_else(|| anyhow!("Time base not available in metadata"))?;
 
-    let duration_seconds = n_frames as f64 / sample_rate as f64;
-
-    debug!(
-        "Extracted metadata: {}Hz, {} frames, {:.2}s",
-        sample_rate, n_frames, duration_seconds
-    );
+    debug!("Extracted metadata: {} ticks, {:.2}s", n_frames, duration_seconds);
 
     Ok(duration_seconds)
+}
+
+/// Containers such as WebM count time base ticks in `n_frames`, not audio samples.
+fn metadata_seconds(
+    n_frames: u64,
+    time_base: Option<symphonia::core::units::TimeBase>,
+    sample_rate: Option<u32>,
+) -> Option<f64> {
+    match (time_base, sample_rate) {
+        (Some(base), _) => {
+            Some(n_frames as f64 * f64::from(base.numer) / f64::from(base.denom))
+        }
+        (None, Some(sample_rate)) => Some(n_frames as f64 / f64::from(sample_rate)),
+        (None, None) => None,
+    }
 }
 
 /// Start import of an audio file
@@ -1096,6 +1102,17 @@ mod tests {
 
         // Reset
         IMPORT_CANCELLED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn metadata_duration_counts_time_base_ticks() {
+        use symphonia::core::units::TimeBase;
+        // A one-hour 48 kHz WebM counts milliseconds.
+        let webm = metadata_seconds(3_600_000, Some(TimeBase::new(1, 1000)), Some(48_000));
+        assert_eq!(webm, Some(3600.0));
+        let samples_only = metadata_seconds(96_000, None, Some(48_000));
+        assert_eq!(samples_only, Some(2.0));
+        assert_eq!(metadata_seconds(96_000, None, None), None);
     }
 
     #[test]
