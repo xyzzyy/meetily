@@ -57,48 +57,12 @@ static OPENAI_CACHE: Lazy<ModelCache<OpenAIModel>> = Lazy::new(Default::default)
 static ANTHROPIC_CACHE: Lazy<ModelCache<AnthropicModel>> = Lazy::new(Default::default);
 static GROQ_CACHE: Lazy<ModelCache<GroqModel>> = Lazy::new(Default::default);
 
-const OPENAI_FALLBACK: &[&str] = &[
-    "gpt-5",
-    "gpt-5-mini",
-    "gpt-4o",
-    "gpt-4.1",
-    "gpt-4-turbo",
-    "gpt-3.5-turbo",
-    "gpt-4o-2024-11-20",
-    "gpt-4o-2024-08-06",
-    "gpt-4o-mini-2024-07-18",
-    "gpt-4.1-2025-04-14",
-    "gpt-4.1-nano-2025-04-14",
-    "gpt-4.1-mini-2025-04-14",
-    "o4-mini-2025-04-16",
-    "o3-2025-04-16",
-    "o3-mini-2025-01-31",
-    "o1-2024-12-17",
-    "o1-mini-2024-09-12",
-    "gpt-4-turbo-2024-04-09",
-    "gpt-4-0125-Preview",
-    "gpt-4-vision-preview",
-    "gpt-4-1106-Preview",
-    "gpt-3.5-turbo-0125",
-    "gpt-3.5-turbo-1106",
-];
-
-const ANTHROPIC_FALLBACK: &[(&str, &str)] = &[
-    ("claude-sonnet-4-5-20250929", "Claude 4.5 Sonnet"),
-    ("claude-haiku-4-5-20251001", "Claude 4.5 Haiku"),
-    ("claude-opus-4-1-20250805", "Claude 4.1 Opus"),
-    ("claude-sonnet-4-20250514", "Claude 4 Sonnet"),
-];
-
-const GROQ_FALLBACK: &[&str] = &["llama-3.3-70b-versatile"];
-
 async fn fetch_cached_models<T, F>(
     provider: &str,
     url: &str,
     api_key: Option<String>,
     authorize: impl FnOnce(reqwest::RequestBuilder, &str) -> reqwest::RequestBuilder,
     cache: &ModelCache<T>,
-    fallback: impl Fn() -> Vec<T>,
     map_item: F,
 ) -> Result<Vec<T>, String>
 where
@@ -109,7 +73,7 @@ where
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty())
     else {
-        return Ok(fallback());
+        return Err(format!("Enter an API key to load the {provider} models."));
     };
     let key_hash = Sha256::digest(key.as_bytes()).into();
     if let Some(cached) = cached(cache, &key_hash) {
@@ -120,33 +84,24 @@ where
         .get(url)
         .timeout(Duration::from_secs(5));
     let req = authorize(req, &key);
-    let resp = match req.send().await {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            log::warn!(
-                "{provider} API returned status {}. Using fallback models.",
-                r.status()
-            );
-            return Ok(fallback());
-        }
-        Err(e) => {
-            log::warn!("Failed to fetch {provider} models: {e}. Using fallback.");
-            return Ok(fallback());
-        }
-    };
+    let response = req.send().await.map_err(|error| {
+        let message = crate::http_error::request_error(&error);
+        log::warn!("Could not load the {provider} models: {message}");
+        message.to_string()
+    })?;
+    if !response.status().is_success() {
+        let message = crate::http_error::status_error(response.status());
+        log::warn!("Could not load the {provider} models: {message}");
+        return Err(message);
+    }
 
-    let parsed: ApiListResponse<BasicApiModel> = match resp.json().await {
-        Ok(data) => data,
-        Err(e) => {
-            log::warn!("Failed to parse {provider} response: {e}. Using fallback.");
-            return Ok(fallback());
-        }
-    };
+    let parsed: ApiListResponse<BasicApiModel> = response.json().await.map_err(|error| {
+        let message = crate::http_error::request_error(&error);
+        log::warn!("Could not load the {provider} models: {message}");
+        message.to_string()
+    })?;
 
     let models: Vec<T> = parsed.data.into_iter().filter_map(map_item).collect();
-    if models.is_empty() {
-        return Ok(fallback());
-    }
     if let Ok(mut guard) = cache.write() {
         *guard = Some(CachedList {
             key_hash,
@@ -160,19 +115,11 @@ where
 #[command]
 pub async fn get_openai_models(api_key: Option<String>) -> Result<Vec<OpenAIModel>, String> {
     fetch_cached_models(
-        "openai",
+        "OpenAI",
         "https://api.openai.com/v1/models",
         api_key,
         |req, key| req.bearer_auth(key),
         &OPENAI_CACHE,
-        || {
-            OPENAI_FALLBACK
-                .iter()
-                .map(|id| OpenAIModel {
-                    id: (*id).to_string(),
-                })
-                .collect()
-        },
         |m| {
             let id = m.id.to_lowercase();
             let ok = (id.starts_with("gpt-")
@@ -202,7 +149,7 @@ pub async fn get_openai_models(api_key: Option<String>) -> Result<Vec<OpenAIMode
 #[command]
 pub async fn get_anthropic_models(api_key: Option<String>) -> Result<Vec<AnthropicModel>, String> {
     fetch_cached_models(
-        "anthropic",
+        "Anthropic",
         "https://api.anthropic.com/v1/models",
         api_key,
         |req, key| {
@@ -210,15 +157,6 @@ pub async fn get_anthropic_models(api_key: Option<String>) -> Result<Vec<Anthrop
                 .header("anthropic-version", "2023-06-01")
         },
         &ANTHROPIC_CACHE,
-        || {
-            ANTHROPIC_FALLBACK
-                .iter()
-                .map(|(id, name)| AnthropicModel {
-                    id: (*id).to_string(),
-                    display_name: Some((*name).to_string()),
-                })
-                .collect()
-        },
         |m| {
             m.id.to_lowercase()
                 .starts_with("claude-")
@@ -234,20 +172,11 @@ pub async fn get_anthropic_models(api_key: Option<String>) -> Result<Vec<Anthrop
 #[command]
 pub async fn get_groq_models(api_key: Option<String>) -> Result<Vec<GroqModel>, String> {
     fetch_cached_models(
-        "groq",
+        "Groq",
         "https://api.groq.com/openai/v1/models",
         api_key,
         |req, key| req.bearer_auth(key),
         &GROQ_CACHE,
-        || {
-            GROQ_FALLBACK
-                .iter()
-                .map(|id| GroqModel {
-                    id: (*id).to_string(),
-                    owned_by: None,
-                })
-                .collect()
-        },
         |m| {
             let id = m.id.to_lowercase();
             let ok = !["whisper", "embed", "guard", "tool-use"]
@@ -391,21 +320,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_credentials_use_provider_fallbacks() {
-        assert_eq!(
-            get_openai_models(None).await.unwrap()[0].id,
-            OPENAI_FALLBACK[0]
-        );
-        assert_eq!(
-            get_groq_models(Some(" ".into())).await.unwrap()[0].id,
-            GROQ_FALLBACK[0]
-        );
-        assert_eq!(
-            get_anthropic_models(None).await.unwrap()[0]
-                .display_name
-                .as_deref(),
-            Some(ANTHROPIC_FALLBACK[0].1)
-        );
+    async fn missing_credentials_are_errors() {
+        assert!(get_openai_models(None).await.is_err());
+        assert!(get_groq_models(Some(" ".into())).await.is_err());
+        assert!(get_anthropic_models(None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn provider_failures_return_errors() {
+        use crate::http_error::test_support::{assert_private, closed_endpoint, respond_once};
+
+        let (url, server) =
+            respond_once("401 Unauthorized", r#"{"error":"invalid key"}"#).await;
+        let cache: ModelCache<OpenAIModel> = RwLock::new(None);
+        let result = fetch_cached_models(
+            "OpenAI",
+            &url,
+            Some("rejected key".into()),
+            |request, key| request.bearer_auth(key),
+            &cache,
+            |model| Some(OpenAIModel { id: model.id }),
+        )
+        .await;
+        server.await.unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains("HTTP 401"), "{error}");
+        assert_private(&error);
+
+        let cache: ModelCache<OpenAIModel> = RwLock::new(None);
+        let error = fetch_cached_models(
+            "OpenAI",
+            &closed_endpoint(),
+            Some("rejected key".into()),
+            |request, key| request.bearer_auth(key),
+            &cache,
+            |model| Some(OpenAIModel { id: model.id }),
+        )
+        .await
+        .unwrap_err();
+        assert_private(&error);
     }
 
     #[test]
