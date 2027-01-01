@@ -20,26 +20,21 @@ const SettingsModals = dynamic(() => import('./_components/SettingsModal').then(
 const TranscriptRecovery = dynamic(() => import('@/components/TranscriptRecovery').then(m => m.TranscriptRecovery), { ssr: false });
 
 export default function Home() {
-  // Local page state (not moved to contexts)
   const [isRecording, setIsRecordingState] = useState(false);
   const [barHeights, setBarHeights] = useState(['58%', '76%', '58%']);
   const [showRecoveryDialog, setShowRecoveryDialog] = useState(false);
   const recoveryCheckStartedRef = useRef(false);
 
-  // Use contexts for state management
   const { transcriptModelConfig } = useConfig();
   const recordingState = useRecordingState();
 
-  // Extract status from global state
   const { status, isStopping, isProcessing } = recordingState;
 
-  // Hooks
   const permissions = usePermissionCheck();
   const { setIsMeetingActive, isCollapsed: sidebarCollapsed, refetchMeetings } = useSidebar();
   const { modals, messages, showModal, hideModal } = useModalState(transcriptModelConfig);
   const { handleRecordingStart } = useRecordingStart(isRecording, setIsRecordingState, showModal);
 
-  // Sync local recording state and sidebar active flag from the event-driven RecordingStateContext
   useEffect(() => {
     setIsRecordingState(recordingState.isRecording);
     if (recordingState.isRecording) {
@@ -58,13 +53,10 @@ export default function Home() {
 
   const router = useRouter();
 
-  // Startup recovery check
   useEffect(() => {
     const performStartupChecks = async () => {
       if (recoveryCheckStartedRef.current) return;
       try {
-        // Skip recovery check if currently recording or processing stop
-        // This prevents the recovery dialog from showing when:
         if (recordingState.isRecording ||
           status === RecordingStatus.STOPPING ||
           status === RecordingStatus.PROCESSING_TRANSCRIPTS ||
@@ -185,14 +177,12 @@ export default function Home() {
 
   return (
     <div className="flex flex-col h-screen bg-gray-50 dark:bg-ink-950">
-      {/* All Modals supported*/}
       <SettingsModals
         modals={modals}
         messages={messages}
         onClose={hideModal}
       />
 
-      {/* Recovery Dialog */}
       {showRecoveryDialog && (
         <TranscriptRecovery
           isOpen={showRecoveryDialog}
