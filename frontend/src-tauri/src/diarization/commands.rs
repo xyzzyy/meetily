@@ -945,6 +945,17 @@ async fn apply_attribution(
     }
     transaction.commit().await.map_err(|error| error.to_string())?;
 
+    // A correction must also take this speech out of the person it was wrongly
+    // attributed to, or later meetings confuse the two voices.
+    if let Err(error) =
+        SpeakerProfilesRepository::remove_other_samples(pool, profile_id.as_deref(), source()).await
+    {
+        log::warn!("Could not remove a corrected voice sample: {error}");
+        voice_note.get_or_insert_with(|| {
+            "This speech could not be removed from the voice it was attributed to before.".into()
+        });
+    }
+
     Ok(AttributeSpeakerResponse {
         profile_id,
         name,
@@ -1344,6 +1355,60 @@ mod tests {
                 assert_eq!(seconds, 10.0);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn correcting_an_attribution_moves_the_voice_to_the_right_person() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO transcript_speakers (transcript_id, meeting_id, speaker_id, speaker_label)
+             VALUES ('row', 'meeting', 'speaker', 'Speaker 1')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let model = crate::diarization::models::EMBEDDING_MODEL_VERSION;
+        let mut people = Vec::new();
+        for (name, embedding) in [("Bob", [1.0, 0.0]), ("Alice", [0.0, 1.0])] {
+            let id = SpeakerProfilesRepository::create_from_sample(
+                &pool, name, &embedding, model, 1, 10.0,
+                SampleSource { meeting_id: "earlier", speaker_id: name },
+            )
+            .await
+            .unwrap();
+            people.push(id);
+        }
+        for id in &people {
+            let existing = SpeakerProfilesRepository::get(&pool, id).await.unwrap();
+            let request = AttributeSpeakerRequest {
+                meeting_id: "meeting".into(),
+                speaker_id: "speaker".into(),
+                profile_id: Some(id.clone()),
+                name: None,
+            };
+            let name = existing.as_ref().unwrap().name.clone();
+            let voice = Some((vec![0.0, 1.0], 10.0, 1));
+            let response =
+                apply_attribution(&pool, &request, name, existing, voice, None).await.unwrap();
+            assert!(matches!(response.outcome, AttributionOutcome::Added));
+            assert_eq!(response.profile_id.as_ref(), Some(id));
+            assert_eq!(response.voice_note, None);
+        }
+
+        let bob = SpeakerProfilesRepository::get(&pool, &people[0]).await.unwrap().unwrap();
+        assert_eq!(bob.embedding, vec![1.0, 0.0]);
+        assert_eq!(bob.speech_seconds, 10.0);
+        let alice = SpeakerProfilesRepository::get(&pool, &people[1]).await.unwrap().unwrap();
+        assert_eq!(alice.speech_seconds, 20.0);
+        let linked: Option<String> = sqlx::query_scalar(
+            "SELECT speaker_profile_id FROM transcript_speakers WHERE transcript_id = 'row'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(linked.as_ref(), Some(&people[1]));
     }
 
     #[test]
