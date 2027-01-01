@@ -61,11 +61,12 @@ function formatRecordingTime(seconds: number | undefined): string {
     return `[${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}]`;
 }
 
-const STOP_WORDS_RE = /\b(?:uh|um|er|ah|hmm|hm|eh|oh)\b[,\s]*/gi;
+// Only sounds that are not words in any supported language. "um" and "er" are ordinary
+// words in German, Portuguese and Dutch, and capitals such as "UH" can be a name.
+const FILLER_SOUNDS_RE = /\b(?:[Uu]h|[Hh]mm)\b[,\s]*/g;
 
-// Helper function to remove filler words and repetitions
-function cleanStopWords(text: string): string {
-    return text.replace(STOP_WORDS_RE, ' ').replace(/\s+/g, ' ').trim();
+function removeFillerSounds(text: string): string {
+    return text.replace(FILLER_SOUNDS_RE, ' ').replace(/\s+/g, ' ').trim();
 }
 
 type VisibleDiarizationStatus = Exclude<DiarizationStatus, 'none'>;
@@ -112,7 +113,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     onToggle?: (id: string) => void;
     highlighted?: boolean;
 }) {
-    const displayText = cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
+    const displayText = removeFillerSounds(text) || (text.trim() === '' ? '[Silence]' : text);
     const duration = endTime !== undefined && endTime >= timestamp
         ? endTime - timestamp
         : undefined;
