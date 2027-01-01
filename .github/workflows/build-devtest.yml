@@ -363,8 +363,9 @@ jobs:
         shell: bash
         env:
           TAURI_ENV_TARGET_TRIPLE: ${{ matrix.target }}
-          # Metal on macOS, Vulkan on Windows, CPU on Linux.
-          TAURI_GPU_FEATURE: ${{ contains(matrix.platform, 'macos') && 'metal' || contains(matrix.platform, 'windows') && 'vulkan' || 'none' }}
+          # Metal on macOS, CPU elsewhere: the Vulkan build of llama-cpp-sys-2 has
+          # CMake race condition issues on Windows.
+          TAURI_GPU_FEATURE: ${{ contains(matrix.platform, 'macos') && 'metal' || 'none' }}
         run: node frontend/scripts/build-llama-sidecar.js --release
 
       - name: Build FUN-ASR helper sidecar
