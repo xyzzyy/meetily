@@ -120,7 +120,9 @@ impl FunAsrSidecar {
         language: &str,
         audio: &[f32],
     ) -> std::result::Result<String, SidecarRequestError> {
-        self.request(OP_TRANSCRIBE, language, audio).await
+        self.request(OP_TRANSCRIBE, language, audio)
+            .await
+            .map(without_silence_marker)
     }
 
     #[cfg(test)]
@@ -330,8 +332,35 @@ fn resolve_helper_binary() -> Result<PathBuf> {
         })
 }
 
+/// FUN-ASR returns its silence token as text when an input holds no speech.
+/// It is not a word, so it must not reach a transcript.
+fn without_silence_marker(text: String) -> String {
+    if !text.contains(SILENCE_MARKER) {
+        return text;
+    }
+    text.replace(SILENCE_MARKER, "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const SILENCE_MARKER: &str = "/sil";
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_silence_marker_is_not_transcript_text() {
+        use super::without_silence_marker as clean;
+        assert_eq!(clean("/sil".into()), "");
+        assert_eq!(clean(" /sil ".into()), "");
+        assert_eq!(clean("okay /sil thanks".into()), "okay thanks");
+        assert_eq!(clean("hello/sil".into()), "hello");
+        assert_eq!(clean("你好/sil世界".into()), "你好世界");
+        assert_eq!(clean("/sil/sil".into()), "");
+        assert_eq!(clean("Sure, thanks.".into()), "Sure, thanks.");
+        assert_eq!(clean("嗯。".into()), "嗯。");
+    }
+
     use super::*;
     use std::io::Write;
 
@@ -361,7 +390,18 @@ mod tests {
         response_file.write_all(response).unwrap();
         response_file.flush().unwrap();
         let path = response_file.path().to_str().unwrap().to_string();
-        let sidecar = sidecar_with_command("/bin/cat", &[&path]).await;
+        // Read the 26-byte request header from stdin before replying so the child
+        // does not exit and trigger EPIPE before `sidecar.request` finishes writing.
+        let sidecar = sidecar_with_command(
+            "/bin/sh",
+            &[
+                "-c",
+                "dd bs=1 count=26 >/dev/null 2>&1; exec /bin/cat \"$1\"",
+                "sh",
+                &path,
+            ],
+        )
+        .await;
         (response_file, sidecar)
     }
 

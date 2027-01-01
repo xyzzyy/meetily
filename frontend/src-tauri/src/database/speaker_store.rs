@@ -1,4 +1,4 @@
-use sqlx::{migrate::MigrateDatabase, Sqlite, SqlitePool};
+use sqlx::{migrate::MigrateDatabase, sqlite::SqlitePoolOptions, Sqlite, SqlitePool};
 use std::path::Path;
 
 #[derive(Clone)]
@@ -8,6 +8,16 @@ pub struct SpeakerFeatureStore {
 
 impl SpeakerFeatureStore {
     pub async fn new(path: &Path) -> Result<Self, sqlx::Error> {
+        Self::open(path, SqlitePoolOptions::new()).await
+    }
+
+    /// Open a temporary migration store with a single pooled connection so
+    /// leaving WAL mode before close cannot be blocked by an idle sibling connection.
+    pub(crate) async fn new_temporary(path: &Path) -> Result<Self, sqlx::Error> {
+        Self::open(path, SqlitePoolOptions::new().max_connections(1)).await
+    }
+
+    async fn open(path: &Path, options: SqlitePoolOptions) -> Result<Self, sqlx::Error> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(sqlx::Error::Io)?;
         }
@@ -15,8 +25,11 @@ impl SpeakerFeatureStore {
         if !path.exists() {
             Sqlite::create_database(&url).await?;
         }
-        let pool = SqlitePool::connect(&url).await?;
-        sqlx::migrate!("./speaker-migrations").run(&pool).await?;
+        let pool = options.connect(&url).await?;
+        if let Err(error) = super::indexes::speakers(&pool).await {
+            pool.close().await;
+            return Err(error);
+        }
         Ok(Self { pool })
     }
 

@@ -3,7 +3,7 @@
     <h1>Meetily Branch</h1>
     <p><strong>A privacy-first AI meeting assistant that runs entirely on your machine.</strong></p>
     <p>
-        <img src="https://img.shields.io/badge/version-0.4.1-yellow" alt="Version 0.4.1" />
+        <img src="https://img.shields.io/badge/version-0.5.0-yellow" alt="Version 0.5.0" />
         <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
         <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="Platforms" />
         <img src="https://img.shields.io/badge/built%20with-Tauri%202%20%2B%20Rust-orange" alt="Tauri and Rust" />
@@ -47,7 +47,7 @@ Meetily records your meetings, transcribes them live, and writes summaries witho
 
 ## How Meetily Branch differs from upstream
 
-Meetily Branch tracks upstream Meetily 0.4.1. It adds a few protections so you can run it on the same machine as the official app without risk to the official app's data:
+Meetily Branch tracks upstream Meetily 0.5.0. It adds a few protections so you can run it on the same machine as the official app without risk to the official app's data:
 
 - **Separate identity.** The app is named `Meetily Branch` and uses the bundle identifier `com.meetily.ai.branch`, so the operating system treats it as a different application from `com.meetily.ai`.
 - **Read-only model sharing.** If official Meetily has already downloaded models, Branch can **read** them so you don't download them twice. Downloads and deletions are confined to Branch's own models folder. Absolute paths and paths containing a `..` component are rejected, so a lookup can't escape the models directories.
@@ -82,11 +82,11 @@ pnpm install --frozen-lockfile
 ./build-gpu.sh
 ```
 
-On Windows, use `dev-gpu.bat` / `build-gpu.bat` instead. The `.ps1` versions always use Vulkan and don't build the sidecar, so avoid them on a fresh clone.
+On Windows, use `dev-gpu.bat` / `build-gpu.bat` instead. The `.ps1` versions always use Vulkan.
 
-These scripts pick a GPU backend for your hardware. They also build the `llama-helper` sidecar that runs the built-in summary model and copy it into `src-tauri/binaries/`. Running `pnpm run tauri:build` on its own skips that step, so on a fresh clone the bundle fails because the sidecar binary is missing. Run one of the GPU scripts at least once first.
+These scripts pick a GPU backend for your hardware. `pnpm run tauri:dev` and `pnpm run tauri:build` work too. Before each run, Tauri builds the `llama-helper` sidecar that runs the built-in summary model and copies it into `src-tauri/binaries/`, so the first run takes a minute or two longer.
 
-> **AMD ROCm or OpenBLAS-only systems:** auto-detection picks `hipblas` or `openblas`, but the sidecar only supports `metal`, `cuda`, and `vulkan`, so its build fails before Tauri starts. Force a supported backend instead with `TAURI_GPU_FEATURE=vulkan ./build-gpu.sh` (needs the Vulkan SDK); `TAURI_GPU_FEATURE=metal` or `cuda` work the same way on hardware that supports them. `none` is not a sidecar feature: `build-gpu.sh` passes it straight through to `cargo build --features none`, which cargo rejects, so it can't force a CPU-only production build. `dev-gpu.sh` does handle `none` and builds the sidecar with no features, so `TAURI_GPU_FEATURE=none ./dev-gpu.sh` is a valid CPU-only dev build. The Windows `.bat` scripts always re-run detection and overwrite a pre-set value, so this workaround applies to the shell scripts.
+> **AMD ROCm or OpenBLAS-only systems:** auto-detection picks `hipblas` or `openblas`, but the sidecar only supports `metal`, `cuda`, and `vulkan`, so its build fails before Tauri starts. Force a supported backend instead with `TAURI_GPU_FEATURE=vulkan ./build-gpu.sh` (needs the Vulkan SDK); `TAURI_GPU_FEATURE=metal` or `cuda` work the same way on hardware that supports them. `none` is not a sidecar feature: `build-gpu.sh` passes it straight through to `cargo build --features none`, which cargo rejects, so it can't force a CPU-only production build. `dev-gpu.sh` does handle `none` and builds the sidecar with no features, so `TAURI_GPU_FEATURE=none ./dev-gpu.sh` is a valid CPU-only dev build. The Windows `.bat` scripts always re-run detection and overwrite a pre-set value, so this workaround applies to the shell scripts. `pnpm run tauri:dev` and `pnpm run tauri:build` do not have this problem: they build the sidecar for the CPU on these systems.
 
 The repository root is a Cargo workspace, so the finished bundle is written to `target/release/bundle/` at the **repository root**, not under `frontend/`.
 
@@ -155,7 +155,7 @@ The audio pipeline splits into two paths. The **recording path** mixes microphon
 
 For more detail, see [docs/architecture.md](docs/architecture.md).
 
-> **Note:** The `backend/` directory holds the old Python/FastAPI server. It is archived and **not supported**. The current app doesn't use it, so don't run or deploy it.
+> **Note:** The retired Python/FastAPI server is available in Git history. The desktop app runs without it.
 
 ## Where data lives
 

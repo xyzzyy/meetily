@@ -1,13 +1,13 @@
 {
     "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
     "productName": "Meetily Branch",
-    "version": "0.4.1",
+    "version": "0.5.0",
     "identifier": "com.meetily.ai.branch",
     "build": {
         "frontendDist": "../out",
         "devUrl": "http://localhost:3118",
-        "beforeDevCommand": "node scripts/build-diarization-sidecar.js && node scripts/build-funasr-sidecar.js && node node_modules/next/dist/bin/next dev -p 3118",
-        "beforeBuildCommand": "node scripts/build-diarization-sidecar.js && node scripts/build-funasr-sidecar.js && node node_modules/next/dist/bin/next build"
+        "beforeDevCommand": "node scripts/build-llama-sidecar.js && node scripts/build-diarization-sidecar.js && node scripts/build-funasr-sidecar.js && node node_modules/next/dist/bin/next dev -p 3118",
+        "beforeBuildCommand": "node scripts/build-llama-sidecar.js --release && node scripts/build-diarization-sidecar.js && node scripts/build-funasr-sidecar.js && node node_modules/next/dist/bin/next build"
     },
     "app": {
         "windows": [
@@ -15,6 +15,7 @@
                 "title": "Meetily Branch",
                 "width": 1100,
                 "height": 700,
+                "preventOverflow": true,
                 "resizable": true,
                 "fullscreen": false,
                 "decorations": true
@@ -25,13 +26,13 @@
             "csp": {
                 "default-src": "'self'",
                 "style-src": "'self' 'unsafe-inline'",
-                "img-src": "'self' asset: https://asset.localhost data:",
+                "img-src": "'self' asset: http://asset.localhost https://asset.localhost data:",
                 "connect-src": "'self' http://localhost:11434 http://localhost:5167 http://localhost:8178 https://api.ollama.ai"
             },
             "assetProtocol": {
                 "enable": true,
                 "scope": [
-                    "$APPDATA/**"
+                    "$APPDATA/doodle/*"
                 ]
             },
             "capabilities": [
@@ -42,15 +43,6 @@
                         "main"
                     ],
                     "permissions": [
-                        "fs:default",
-                        "fs:allow-read-file",
-                        "fs:read-all",
-                        "fs:write-all",
-                        "fs:allow-app-read",
-                        "fs:allow-app-write",
-                        "fs:allow-download-write",
-                        "fs:allow-download-read",
-                        "fs:scope-download",
                         "core:path:default",
                         "core:event:default",
                         "core:window:default",
@@ -64,15 +56,7 @@
                         "dialog:allow-message",
                         "notification:default",
                         "notification:allow-is-permission-granted",
-                        "process:default",
-                        {
-                            "identifier": "fs:scope",
-                            "allow": [
-                                {
-                                    "path": "$APPDATA/*"
-                                }
-                            ]
-                        }
+                        "process:default"
                     ]
                 }
             ]
@@ -80,6 +64,11 @@
     },
     "bundle": {
         "active": true,
+        "shortDescription": "Privacy-first AI meeting note taker",
+        "longDescription": "Meetily Community Edition is a free, open-source AI meeting assistant. Record meetings, transcribe audio locally and create AI summaries using local models or a provider you choose. Your recordings and transcripts stay on your device.",
+        "category": "Productivity",
+        "publisher": "Meetily",
+        "homepage": "https://meetily.ai",
         "targets": [
             "deb",
             "appimage",
@@ -91,6 +80,11 @@
         "createUpdaterArtifacts": false,
         "icon": [
             "icons/icon.png",
+            "icons/icon_512x512.png",
+            "icons/icon_256x256.png",
+            "icons/128x128.png",
+            "icons/32x32.png",
+            "icons/icon_16x16.png",
             "icons/app_icon.icns",
             "icons/app_icon.ico"
         ],
@@ -102,6 +96,11 @@
             "binaries/ffmpeg",
             "binaries/funasr-helper"
         ],
+        "linux": {
+            "deb": {
+                "depends": ["libvulkan1", "libpulse0", "libasound2"]
+            }
+        },
         "macOS": {
             "entitlements": "entitlements.plist",
             "signingIdentity": "-",

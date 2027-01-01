@@ -67,7 +67,7 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 9.15.9
+          package_json_file: frontend/package.json
           run_install: false
 
       - name: Setup Node
@@ -88,8 +88,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust 1.99.1
+        # Pinned: Rust 1.100's cargo moved build-script OUT_DIR one level deeper; tauri-build 2.6.1 and ort-sys 2.0.0-rc.10 assume the old depth. Unpin after upgrading to tauri-build >= 2.7 and ort >= 2.0.0-rc.14.
+        uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
 
@@ -360,36 +361,12 @@ jobs:
 
       - name: Build llama-helper sidecar
         shell: bash
-        run: |
-          echo "Building llama-helper sidecar..."
+        env:
+          TAURI_ENV_TARGET_TRIPLE: ${{ matrix.target }}
+          # Metal on macOS, Vulkan on Windows, CPU on Linux.
+          TAURI_GPU_FEATURE: ${{ contains(matrix.platform, 'macos') && 'metal' || contains(matrix.platform, 'windows') && 'vulkan' || 'none' }}
+        run: node frontend/scripts/build-llama-sidecar.js --release
 
-          # Determine llama-helper features based on platform
-          LLAMA_FEATURES=""
-          if [[ "${{ matrix.platform }}" == *"macos"* ]]; then
-            LLAMA_FEATURES="--features metal"
-            echo "Using Metal GPU acceleration for macOS"
-          elif [[ "${{ matrix.platform }}" == *"windows"* ]]; then
-            LLAMA_FEATURES="--features vulkan"
-            echo "Using Vulkan GPU acceleration for Windows"
-          else
-            echo "Using CPU-only mode for Linux"
-          fi
-
-          # Build llama-helper from workspace root
-          cargo build --release -p llama-helper $LLAMA_FEATURES
-
-          # Determine binary extension
-          EXT=""
-          if [[ "${{ matrix.platform }}" == *"windows"* ]]; then
-            EXT=".exe"
-          fi
-
-          # Copy binary to binaries directory
-          mkdir -p frontend/src-tauri/binaries
-          cp target/release/llama-helper${EXT} frontend/src-tauri/binaries/llama-helper-${{ matrix.target }}${EXT}
-
-          echo "Copied llama-helper to frontend/src-tauri/binaries/llama-helper-${{ matrix.target }}${EXT}"
-          ls -la frontend/src-tauri/binaries/
       - name: Build FUN-ASR helper sidecar
         shell: bash
         run: |
@@ -462,10 +439,14 @@ jobs:
             APPIMAGE_NAME=$(basename "$APPIMAGE_PATH")
             "./$APPIMAGE_NAME" --appimage-extract
             find squashfs-root -name "libwayland-client.so*" -type f -delete
-            wget -q https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+            # AppImageKit's runtime dlopens libfuse.so.2, which stock Ubuntu 22.04+ lacks; the type2 runtime is static.
+            wget -q https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+            wget -q https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+            echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool-x86_64.AppImage" | sha256sum -c -
+            echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64" | sha256sum -c -
             chmod +x appimagetool-x86_64.AppImage
-            ARCH=x86_64 ./appimagetool-x86_64.AppImage --no-appstream squashfs-root "$APPIMAGE_NAME"
-            rm -rf squashfs-root appimagetool-x86_64.AppImage
+            ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool-x86_64.AppImage --no-appstream --runtime-file runtime-x86_64 squashfs-root "$APPIMAGE_NAME"
+            rm -rf squashfs-root appimagetool-x86_64.AppImage runtime-x86_64
             echo "AppImage processed successfully"
           fi
 

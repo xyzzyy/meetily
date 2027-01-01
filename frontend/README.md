@@ -7,7 +7,6 @@ A modern desktop application for recording, transcribing, and analyzing meetings
 - Real-time audio recording from both microphone and system audio
 - Live transcription using Whisper ASR (locally running)
 - Native desktop integration using Tauri
-- Speaker diarization support
 - Rich text editor for note-taking
 - Privacy-focused: All processing happens locally
 
@@ -155,6 +154,15 @@ pnpm exec playwright install chromium webkit
 pnpm build
 pnpm test:release
 ```
+
+To compare model download notices with the base branch, run:
+
+```bash
+bun scripts/benchmark-download-notices.tsx --base=origin/main --out=/tmp/download-notices.json
+```
+
+The benchmark runs the real React hooks with a test clock and a mocked desktop boundary. It records notice update counts, idle polling, and recovery when a completion event is lost. Its timings exclude browser layout, native IPC, model transfers, and transcription. Add `--prior=<commit>` to compare another revision. The release tests check real notice rendering in Chromium and WebKit, with desktop replies replaced by test data.
+
 
 On Linux, add `--with-deps` to the browser installation command. CI saves screenshots and traces when a release test fails.
 

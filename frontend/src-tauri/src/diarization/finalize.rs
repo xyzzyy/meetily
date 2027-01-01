@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::Connection;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::Command};
 use uuid::Uuid;
 
-use crate::{audio::decoder::decode_audio_file, database::models::Transcript, state::AppState};
+use crate::{audio::ffmpeg::find_ffmpeg_path, database::models::{SpeakerModel, Transcript}, state::AppState};
 
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -39,6 +39,7 @@ pub struct FinalDiarizationResult {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SidecarRequest {
+    model: SpeakerModel,
     action: String,
     meeting_id: String,
     model_cache_path: String,
@@ -158,7 +159,10 @@ fn macos_version_at_least(major: u32, minor: u32) -> bool {
 }
 
 /// Parse `sw_vers -productVersion` output such as `14.4.1` or `15`.
-#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 fn parse_macos_version(text: &str) -> Option<(u32, u32)> {
     let mut parts = text.trim().split('.');
     let major = parts.next()?.parse().ok()?;
@@ -166,36 +170,60 @@ fn parse_macos_version(text: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-pub fn offline_models_present<R: Runtime>(app: &AppHandle<R>) -> bool {
-    fn contains_nonempty_model(path: &Path) -> bool {
-        let Ok(entries) = std::fs::read_dir(path) else {
-            return false;
-        };
-        entries.filter_map(Result::ok).any(|entry| {
-            let path = entry.path();
-            if path.is_dir() {
-                contains_nonempty_model(&path)
-            } else {
-                path.metadata()
-                    .map(|metadata| metadata.len() > 0)
-                    .unwrap_or(false)
-                    && path
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .is_some_and(|extension| {
-                            matches!(extension, "mlmodelc" | "mlmodel" | "bin" | "npy")
-                        })
-            }
-        })
-    }
-    fluid_model_cache(app)
-        .map(|path| contains_nonempty_model(&path))
-        .unwrap_or(false)
+pub(super) async fn selected_model<R: Runtime>(app: &AppHandle<R>) -> Result<SpeakerModel> {
+    // Model status is queried during onboarding, before the databases exist.
+    let Some(state) = app.try_state::<AppState>() else {
+        return Ok(SpeakerModel::default());
+    };
+    Ok(crate::database::repositories::diarization::DiarizationRepository::get_settings(
+        state.speaker_store.pool(),
+    ).await?.model)
 }
 
-pub async fn prepare_offline_models<R: Runtime>(app: &AppHandle<R>) -> Result<()> {
-    let cache = fluid_model_cache(app)?;
+fn model_cache<R: Runtime>(app: &AppHandle<R>, model: SpeakerModel) -> Result<PathBuf> {
+    let root = fluid_model_cache(app)?;
+    // The two clustering presets share the same Core ML weights. Keep each
+    // Nemotron bundle isolated so an interrupted install cannot evict another.
+    Ok(match model {
+        SpeakerModel::Wespeaker | SpeakerModel::Pyannote => root,
+        SpeakerModel::NemotronInt8 => root.join("int8"),
+        SpeakerModel::NemotronFp16 => root.join("fp16"),
+    })
+}
+
+pub fn offline_models_present<R: Runtime>(app: &AppHandle<R>, model: SpeakerModel) -> bool {
+    let Ok(cache) = model_cache(app, model) else { return false };
+    let bundle_present = |path: &Path| {
+        path.join("coremldata.bin").is_file()
+            && path.join("weights/weight.bin").metadata().is_ok_and(|m| m.len() > 0)
+    };
+    match model {
+        SpeakerModel::Wespeaker | SpeakerModel::Pyannote => {
+            let dir = cache.join("speaker-diarization");
+            dir.join("plda-parameters.json").is_file()
+                && ["Embedding", "FBank", "PldaRho", "Segmentation"].iter()
+                    .all(|name| bundle_present(&dir.join(format!("{name}.mlmodelc"))))
+        }
+        SpeakerModel::NemotronInt8 | SpeakerModel::NemotronFp16 => {
+            let dir = cache.join("nemotron-3-diarization");
+            let int8 = model == SpeakerModel::NemotronInt8;
+            let bundle = if int8 {
+                "split/Nemotron3Diarizer_c128_split_w8a8.mlmodelc"
+            } else {
+                "monolithic/v2/Nemotron3Diarizer_fast128.mlmodelc"
+            };
+            dir.join(".fluidaudio-nemotron3-weights").is_file()
+                && dir.join("learnable_sil_emb.bin").is_file()
+                && (!int8 || dir.join("pre_encode_proj_t.bin").is_file())
+                && bundle_present(&dir.join(bundle))
+        }
+    }
+}
+
+pub async fn prepare_offline_models<R: Runtime>(app: &AppHandle<R>, model: SpeakerModel) -> Result<()> {
+    let cache = model_cache(app, model)?;
     let request = SidecarRequest {
+        model,
         action: "prepare".to_string(),
         meeting_id: "model-preparation".to_string(),
         model_cache_path: cache.to_string_lossy().into_owned(),
@@ -285,7 +313,7 @@ pub async fn run<R: Runtime>(
         "INSERT INTO diarization_runs (
             id, meeting_id, status, method, progress, quality_flags, transcript_backup,
             live_rows_hash
-         ) VALUES (?, ?, 'prepared', 'fluid_audio_offline_0.12.4', 1, ?, ?, ?)",
+         ) VALUES (?, ?, 'prepared', 'fluid_audio_offline_0.18.7', 1, ?, ?, ?)",
     )
     .bind(&run_id)
     .bind(&request.meeting_id)
@@ -313,6 +341,7 @@ pub async fn run<R: Runtime>(
         &request.meeting_id,
         &run_id,
         &folder,
+        settings.model,
         sources,
         &live_transcripts,
         &live_speakers,
@@ -368,17 +397,19 @@ async fn run_inner<R: Runtime>(
     meeting_id: &str,
     run_id: &str,
     folder: &Path,
+    model: SpeakerModel,
     sources: Vec<SidecarSource>,
     live_transcripts: &[Transcript],
     live_speakers: &[crate::database::repositories::diarization::TranscriptSpeakerMetadata],
     mut quality_flags: Vec<String>,
 ) -> Result<FinalDiarizationResult> {
     check_cancelled()?;
-    let cache = fluid_model_cache(app)?;
+    let cache = model_cache(app, model)?;
     let diarization_dir = folder.join(".diarization");
     std::fs::create_dir_all(&diarization_dir)?;
     let output_path = diarization_dir.join("final-intervals.json");
     let sidecar_request = SidecarRequest {
+        model,
         action: "process".to_string(),
         meeting_id: meeting_id.to_string(),
         model_cache_path: cache.to_string_lossy().into_owned(),
@@ -399,7 +430,7 @@ async fn run_inner<R: Runtime>(
     }
 
     emit_progress(app, meeting_id, "rebuilding_windows", 45, None);
-    let mut windows = rebuild_windows(&response.intervals);
+    let mut windows = rebuild_windows(&drop_microphone_echo(&response.intervals));
     stabilize_speaker_ids(&mut windows, live_speakers);
     let assigned_coverage = assignment_coverage(&windows, live_transcripts);
     if windows.iter().any(|window| window.is_overlap) {
@@ -407,8 +438,9 @@ async fn run_inner<R: Runtime>(
     }
 
     check_cancelled()?;
-    let audio = load_source_audio(&sidecar_request.sources).await?;
-    let profile_labels = recognize_final_profiles(app, &mut windows, &audio).await;
+    let profile_labels = recognize_final_profiles(
+        app, &mut windows, &sidecar_request.sources, &CANCEL_REQUESTED,
+    ).await?;
     let labels = speaker_labels(&windows, live_speakers, &profile_labels);
     // Speaker identification must not rewrite, remove, or renumber transcript text.
     let transcripts = label_existing_transcripts(live_transcripts, &windows, &labels);
@@ -466,6 +498,7 @@ pub(crate) async fn prepare_enhancement<R: Runtime>(
     app: &AppHandle<R>,
     meeting_id: &str,
     folder: &Path,
+    mixed_capture: bool,
     cancelled: &AtomicBool,
 ) -> Result<EnhancementSpeakerAnalysis> {
     check_cancelled_flag(cancelled)?;
@@ -481,13 +514,15 @@ pub(crate) async fn prepare_enhancement<R: Runtime>(
             &ids,
         )
         .await?;
-    let (sources, mut quality_flags) = discover_sources(folder)?;
+    let (sources, quality_flags) = discover_sources(folder)?;
     let directory = folder.join(".diarization");
     std::fs::create_dir_all(&directory)?;
+    let model = selected_model(app).await?;
     let request = SidecarRequest {
+        model,
         action: "process".into(),
         meeting_id: meeting_id.into(),
-        model_cache_path: fluid_model_cache(app)?.to_string_lossy().into_owned(),
+        model_cache_path: model_cache(app, model)?.to_string_lossy().into_owned(),
         output_path: directory
             .join("final-intervals.json")
             .to_string_lossy()
@@ -502,17 +537,102 @@ pub(crate) async fn prepare_enhancement<R: Runtime>(
             response.error.unwrap_or_else(|| "no speech found".into())
         ));
     }
-    let mut windows = rebuild_windows(&response.intervals);
-    stabilize_speaker_ids(&mut windows, &old_speakers);
+    let intervals = response.intervals;
+    analysis_from_intervals(
+        app,
+        &old_speakers,
+        &request.sources,
+        &intervals,
+        mixed_capture,
+        quality_flags,
+        cancelled,
+    )
+    .await
+}
+
+/// Speaker analysis from turns the transcription model found in the mixed
+/// recording (speaker key, start and end in seconds). Remembered voices are
+/// still matched against those turns.
+pub(crate) async fn prepare_enhancement_from_turns<R: Runtime>(
+    app: &AppHandle<R>,
+    meeting_id: &str,
+    folder: &Path,
+    turns: &[(String, f64, f64)],
+    cancelled: &AtomicBool,
+) -> Result<EnhancementSpeakerAnalysis> {
+    check_cancelled_flag(cancelled)?;
+    if turns.is_empty() {
+        return Err(anyhow!("Speaker analysis failed: no speech found"));
+    }
+    let state = app.state::<AppState>();
+    let old_rows = load_transcripts(state.db_manager.pool(), meeting_id).await?;
+    let ids = old_rows
+        .iter()
+        .map(|row| row.id.clone())
+        .collect::<Vec<_>>();
+    let old_speakers =
+        crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
+            state.speaker_store.pool(),
+            &ids,
+        )
+        .await?;
+    let sources = vec![SidecarSource {
+        kind: "mixed".to_string(),
+        path: find_meeting_audio(folder)?.to_string_lossy().into_owned(),
+        forced_speaker_id: None,
+    }];
+    let intervals = turns
+        .iter()
+        .map(|(speaker, start, end)| SidecarInterval {
+            speaker_id: speaker.clone(),
+            source: "mixed".to_string(),
+            start: *start,
+            end: *end,
+            confidence: 1.0,
+            is_overlap: false,
+            candidate_speaker_ids: Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    analysis_from_intervals(
+        app,
+        &old_speakers,
+        &sources,
+        &intervals,
+        false,
+        vec!["mixed_audio".to_string(), "model_speakers".to_string()],
+        cancelled,
+    )
+    .await
+}
+
+// The mixed recognition path has no capture-source tags to disambiguate echo.
+// Use the same echo rule as final speaker refinement before building overlaps.
+fn enhancement_windows(intervals: &[SidecarInterval], mixed_capture: bool) -> Vec<FinalWindow> {
+    if mixed_capture {
+        rebuild_windows(&drop_microphone_echo(intervals))
+    } else {
+        rebuild_windows(intervals)
+    }
+}
+
+async fn analysis_from_intervals<R: Runtime>(
+    app: &AppHandle<R>,
+    old_speakers: &[crate::database::repositories::diarization::TranscriptSpeakerMetadata],
+    sources: &[SidecarSource],
+    intervals: &[SidecarInterval],
+    mixed_capture: bool,
+    mut quality_flags: Vec<String>,
+    cancelled: &AtomicBool,
+) -> Result<EnhancementSpeakerAnalysis> {
+    let mut windows = enhancement_windows(intervals, mixed_capture);
+    stabilize_speaker_ids(&mut windows, old_speakers);
     if windows.iter().any(|window| window.is_overlap) {
         quality_flags.push("overlap_detected".into());
     }
     check_cancelled_flag(cancelled)?;
-    let audio = load_source_audio(&request.sources).await?;
+    let names = recognize_final_profiles(app, &mut windows, sources, cancelled).await?;
     check_cancelled_flag(cancelled)?;
-    let names = recognize_final_profiles(app, &mut windows, &audio).await;
-    check_cancelled_flag(cancelled)?;
-    let labels = speaker_labels(&windows, &old_speakers, &names);
+    let labels = speaker_labels(&windows, old_speakers, &names);
     Ok(EnhancementSpeakerAnalysis {
         windows,
         labels,
@@ -521,15 +641,16 @@ pub(crate) async fn prepare_enhancement<R: Runtime>(
 }
 
 impl EnhancementSpeakerAnalysis {
-    pub(crate) fn speaker_key(&self, start: f64, end: f64) -> Option<String> {
+    pub(crate) fn speaker_key(&self, start: f64, end: f64, source: Option<&str>) -> Option<String> {
         self.windows
             .iter()
+            .filter(|window| source.map_or(true, |source| window.source == source))
             .filter_map(|window| {
                 let overlap = (end.min(window.end) - start.max(window.start)).max(0.0);
                 (overlap > 0.0).then(|| {
                     (
                         overlap,
-                        if window.is_overlap {
+                        if window.is_overlap && (source.is_none() || window.speaker_id.is_none()) {
                             format!("overlap:{}", window.candidate_speaker_ids.join(","))
                         } else {
                             window.speaker_id.clone().unwrap_or_default()
@@ -565,8 +686,80 @@ impl EnhancementSpeakerAnalysis {
         cuts
     }
 
+    /// The recognizer knows which capture track supplied each row. Do not
+    /// assign a system row to a microphone speaker at an overlapping time.
+    pub(crate) fn label_with_sources(
+        self,
+        rows: &[Transcript],
+        sources: &[Option<String>],
+    ) -> Result<EnhancementSpeakerLabels> {
+        if rows.len() != sources.len() {
+            return Err(anyhow!("Transcript source metadata is incomplete"));
+        }
+        if sources.iter().all(Option::is_none) {
+            return self.label(rows);
+        }
+        let mut transcripts = Vec::new();
+        let mut covered = 0.0;
+        let mut duration = 0.0;
+        for (row, source) in rows.iter().zip(sources) {
+            let windows: Vec<_> = self
+                .windows
+                .iter()
+                .filter(|w| source.as_deref().map_or(true, |s| w.source == s))
+                .cloned()
+                .collect();
+            let source_overlap = source.is_some()
+                && windows.iter().any(|w| {
+                    w.is_overlap
+                        && w.end > row.audio_start_time.unwrap_or(0.0)
+                        && w.start < row.audio_end_time.unwrap_or(0.0)
+                });
+            let windows: Vec<_> = windows
+                .into_iter()
+                .map(|mut w| {
+                    // A different capture input can overlap this input without
+                    // making the isolated text ambiguous. Within-input overlap
+                    // still has no single speaker ID and remains ambiguous.
+                    if source.is_some() && w.speaker_id.is_some() {
+                        w.is_overlap = false;
+                        w.candidate_speaker_ids = w.speaker_id.iter().cloned().collect();
+                    }
+                    w
+                })
+                .collect();
+            let seconds =
+                (row.audio_end_time.unwrap_or(0.0) - row.audio_start_time.unwrap_or(0.0)).max(0.0);
+            covered += enhancement_coverage(&windows, std::slice::from_ref(row)) * seconds;
+            duration += seconds;
+            let mut labeled =
+                label_existing_transcripts(std::slice::from_ref(row), &windows, &self.labels);
+            if source_overlap {
+                // Keep the existing restriction on automatic voice enrollment.
+                for label in &mut labeled {
+                    label.confidence = 0.0;
+                }
+            }
+            transcripts.extend(labeled);
+        }
+        let coverage = if duration > 0.0 {
+            covered / duration
+        } else {
+            0.0
+        };
+        if !passes_quality_gates(coverage, 1.0) {
+            return Err(anyhow!("Speaker analysis covered {:.1}% of the new transcript; at least 75% is required. The saved transcript was kept.",coverage*100.0));
+        }
+        Ok(EnhancementSpeakerLabels {
+            windows: self.windows,
+            transcripts,
+            quality_flags: self.quality_flags,
+            coverage,
+        })
+    }
+
     pub(crate) fn label(self, rows: &[Transcript]) -> Result<EnhancementSpeakerLabels> {
-        let coverage = assignment_coverage(&self.windows, rows);
+        let coverage = enhancement_coverage(&self.windows, rows);
         if !passes_quality_gates(coverage, 1.0) {
             return Err(anyhow!("Speaker analysis covered {:.1}% of the new transcript; at least 75% is required. The saved transcript was kept.", coverage * 100.0));
         }
@@ -587,9 +780,14 @@ impl EnhancementSpeakerLabels {
         meeting_id: &str,
     ) -> Result<()> {
         let run_id = format!("diarization-run-{}", Uuid::new_v4());
-        sqlx::query("INSERT INTO main.diarization_runs (id, meeting_id, status, method, progress)
-            VALUES (?, ?, 'prepared', 'fluid_audio_offline_0.12.4', 95)")
-            .bind(&run_id).bind(meeting_id).execute(&mut *connection).await?;
+        sqlx::query(
+            "INSERT INTO main.diarization_runs (id, meeting_id, status, method, progress)
+            VALUES (?, ?, 'prepared', 'fluid_audio_offline_0.18.7', 95)",
+        )
+        .bind(&run_id)
+        .bind(meeting_id)
+        .execute(&mut *connection)
+        .await?;
         write_speaker_rows(
             connection,
             "main",
@@ -639,23 +837,24 @@ fn label_existing_transcripts(
                     speakers.entry(id).or_insert((0.0, window)).0 += overlap;
                 }
             }
-            overlap_ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut overlap_seconds = 0.0;
-            let mut cursor = start;
-            for (a, b) in overlap_ranges {
-                overlap_seconds += (b - cursor.max(a)).max(0.0);
-                cursor = cursor.max(b);
-            }
+            let overlap_seconds = covered_seconds(start, overlap_ranges);
             let is_overlap = duration > 0.0 && overlap_seconds / duration >= 0.5;
             let best = speakers
                 .into_iter()
                 .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0).then_with(|| b.0.cmp(a.0)))
                 .filter(|(_, (seconds, _))| duration > 0.0 && seconds / duration >= 0.5);
-            let window = best.as_ref().map(|(_, (_, window))| *window);
+            let nearby = if is_overlap || best.is_some() {
+                None
+            } else if row.audio_start_time.is_some() && row.audio_end_time.is_some() {
+                nearby_speaker(start, end, windows)
+            } else {
+                None
+            };
+            let window = best.as_ref().map(|(_, (_, window))| *window).or(nearby);
             let speaker_id = if is_overlap {
                 None
             } else {
-                best.as_ref().map(|(id, _)| (*id).to_string())
+                window.and_then(|window| window.speaker_id.clone())
             };
             let speaker_label = if is_overlap {
                 "Multiple speakers".to_string()
@@ -708,6 +907,52 @@ fn label_existing_transcripts(
             }
         })
         .collect()
+}
+
+/// Recognizer word times can run past the voice that speaker analysis found,
+/// so a short row such as a sentence's last word can fall just outside its
+/// speaker's window. Such a row takes the speaker when every window within
+/// this distance belongs to that one speaker and does not overlap another.
+const NEARBY_SPEAKER_SECONDS: f64 = 0.5;
+
+fn nearby_speaker(start: f64, end: f64, windows: &[FinalWindow]) -> Option<&FinalWindow> {
+    let pad = NEARBY_SPEAKER_SECONDS;
+    let distance = |window: &FinalWindow| (window.start - end).max(start - window.end).max(0.0);
+    let near = windows
+        .iter()
+        .filter(|window| distance(window) <= pad)
+        .collect::<Vec<_>>();
+    let nearest = near
+        .iter()
+        .copied()
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+    nearest.speaker_id.as_ref()?;
+    if near
+        .iter()
+        .any(|window| window.is_overlap || window.speaker_id != nearest.speaker_id)
+    {
+        return None;
+    }
+    // The padded windows must still cover half the row, so a long row with
+    // little voice near its edge stays unknown.
+    let duration = end - start;
+    let ranges = near
+        .iter()
+        .map(|window| (start.max(window.start - pad), end.min(window.end + pad)))
+        .collect();
+    (duration <= 0.0 || covered_seconds(start, ranges) / duration >= 0.5).then_some(nearest)
+}
+
+/// Total length of `ranges`, counting shared time once.
+fn covered_seconds(start: f64, mut ranges: Vec<(f64, f64)>) -> f64 {
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut covered = 0.0;
+    let mut cursor = start;
+    for (a, b) in ranges {
+        covered += (b - cursor.max(a)).max(0.0);
+        cursor = cursor.max(b);
+    }
+    covered
 }
 
 fn passes_quality_gates(assigned_coverage: f64, transcription_success_rate: f64) -> bool {
@@ -788,7 +1033,9 @@ async fn invoke_sidecar_with_cancellation(
     request: &SidecarRequest,
     cancelled: &AtomicBool,
 ) -> Result<SidecarResponse> {
-    if request.action == "process" { check_cancelled_flag(cancelled)?; }
+    if request.action == "process" {
+        check_cancelled_flag(cancelled)?;
+    }
     let binary = resolve_sidecar_binary()?;
     invoke_sidecar_process(&binary, request, cancelled).await
 }
@@ -798,7 +1045,9 @@ async fn invoke_sidecar_process(
     request: &SidecarRequest,
     cancelled: &AtomicBool,
 ) -> Result<SidecarResponse> {
-    if request.action == "process" { check_cancelled_flag(cancelled)?; }
+    if request.action == "process" {
+        check_cancelled_flag(cancelled)?;
+    }
     let mut child = Command::new(binary)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -866,6 +1115,84 @@ fn resolve_sidecar_binary() -> Result<PathBuf> {
         .into_iter()
         .find(|path| path.exists())
         .ok_or_else(|| anyhow!("Bundled diarization sidecar is missing"))
+}
+
+/// Laptop speakers play the other side of a call into the microphone. The
+/// microphone track then has a voice that talks almost only while the system
+/// track talks, and every remote turn looks like two people speaking. For such
+/// a voice, drop its microphone speech while the system track has speech; the
+/// system track already holds that speech. Its remaining speech is kept.
+fn drop_microphone_echo(intervals: &[SidecarInterval]) -> Vec<SidecarInterval> {
+    const ECHO_SHARE: f64 = 0.8;
+    let valid = |interval: &&SidecarInterval| {
+        interval.start.is_finite() && interval.end.is_finite() && interval.end > interval.start
+    };
+    let mut system = intervals
+        .iter()
+        .filter(valid)
+        .filter(|interval| interval.source == "system")
+        .map(|interval| (interval.start, interval.end))
+        .collect::<Vec<_>>();
+    system.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut system_speech: Vec<(f64, f64)> = Vec::new();
+    for (start, end) in system {
+        match system_speech.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => system_speech.push((start, end)),
+        }
+    }
+    let outside_system = |start: f64, end: f64| {
+        let mut pieces = Vec::new();
+        let mut cursor = start;
+        for &(speech_start, speech_end) in &system_speech {
+            if speech_end <= cursor || speech_start >= end {
+                continue;
+            }
+            if speech_start > cursor {
+                pieces.push((cursor, speech_start));
+            }
+            cursor = cursor.max(speech_end);
+        }
+        if cursor < end {
+            pieces.push((cursor, end));
+        }
+        pieces
+    };
+    let mut speech: HashMap<&str, (f64, f64)> = HashMap::new();
+    for interval in intervals
+        .iter()
+        .filter(valid)
+        .filter(|interval| interval.source == "microphone")
+    {
+        let solo = outside_system(interval.start, interval.end)
+            .iter()
+            .map(|(start, end)| end - start)
+            .sum::<f64>();
+        let entry = speech.entry(&interval.speaker_id).or_default();
+        entry.0 += interval.end - interval.start;
+        entry.1 += solo;
+    }
+    let echo = speech
+        .into_iter()
+        .filter(|(_, (total, solo))| (total - solo) / total >= ECHO_SHARE)
+        .map(|(speaker, _)| speaker)
+        .collect::<BTreeSet<_>>();
+    intervals
+        .iter()
+        .flat_map(|interval| {
+            if interval.source != "microphone" || !echo.contains(interval.speaker_id.as_str()) {
+                return vec![interval.clone()];
+            }
+            outside_system(interval.start, interval.end)
+                .into_iter()
+                .map(|(start, end)| SidecarInterval {
+                    start,
+                    end,
+                    ..interval.clone()
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn rebuild_windows(intervals: &[SidecarInterval]) -> Vec<FinalWindow> {
@@ -1089,25 +1416,28 @@ fn speaker_labels(
 async fn recognize_final_profiles<R: Runtime>(
     app: &AppHandle<R>,
     windows: &mut [FinalWindow],
-    audio: &HashMap<String, Vec<f32>>,
-) -> HashMap<String, String> {
+    sources: &[SidecarSource],
+    cancelled: &AtomicBool,
+) -> Result<HashMap<String, String>> {
     let state = app.state::<AppState>();
     let profiles = crate::database::repositories::speaker_profile::SpeakerProfilesRepository::recognition_profiles(
         state.speaker_store.pool(), crate::diarization::models::EMBEDDING_MODEL_VERSION,
     ).await.unwrap_or_default();
     if profiles.is_empty() {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
     let Ok(model_path) = crate::diarization::models::embedding_model_path(app) else {
-        return HashMap::new();
+        return Ok(HashMap::new());
     };
     if crate::diarization::models::validate_model_file(&model_path).is_err() {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
     let Ok(mut extractor) = crate::diarization::embedding::EmbeddingExtractor::new(&model_path)
     else {
-        return HashMap::new();
+        return Ok(HashMap::new());
     };
+
+    let ffmpeg = find_ffmpeg_path().context("FFmpeg is needed to read voice samples")?;
 
     let speaker_ids: BTreeSet<String> = windows
         .iter()
@@ -1118,17 +1448,8 @@ async fn recognize_final_profiles<R: Runtime>(
     let mut names = HashMap::new();
     let mut matches_by_speaker = HashMap::new();
     for speaker_id in speaker_ids {
-        let mut samples = Vec::new();
-        for window in windows.iter().filter(|window| {
-            !window.is_overlap && window.speaker_id.as_deref() == Some(speaker_id.as_str())
-        }) {
-            if let Some(window_samples) = slice_window(audio, window) {
-                samples.extend(window_samples);
-                if samples.len() >= 30 * 16_000 {
-                    break;
-                }
-            }
-        }
+        let samples =
+            load_profile_samples(&ffmpeg, sources, windows, &speaker_id, cancelled).await?;
         if samples.len() < 16_000 {
             continue;
         }
@@ -1148,30 +1469,146 @@ async fn recognize_final_profiles<R: Runtime>(
             }
         }
     }
-    names
+    Ok(names)
 }
 
-async fn load_source_audio(sources: &[SidecarSource]) -> Result<HashMap<String, Vec<f32>>> {
-    let mut audio = HashMap::new();
-    for source in sources {
-        let path = PathBuf::from(&source.path);
-        let decoded = tokio::task::spawn_blocking(move || decode_audio_file(&path)).await??;
-        audio.insert(source.kind.clone(), decoded.to_whisper_format());
+const PROFILE_SAMPLE_RATE: usize = 16_000;
+const MAX_PROFILE_SAMPLES: usize = 30 * PROFILE_SAMPLE_RATE;
+
+async fn load_profile_samples(
+    ffmpeg: &Path,
+    sources: &[SidecarSource],
+    windows: &[FinalWindow],
+    speaker_id: &str,
+    cancelled: &AtomicBool,
+) -> Result<Vec<f32>> {
+    let mut samples = Vec::new();
+    for window in windows
+        .iter()
+        .filter(|window| !window.is_overlap && window.speaker_id.as_deref() == Some(speaker_id))
+    {
+        check_cancelled_flag(cancelled)?;
+        if samples.len() == MAX_PROFILE_SAMPLES {
+            break;
+        }
+        if !window.start.is_finite() || !window.end.is_finite() {
+            continue;
+        }
+        let start = window.start.max(0.0);
+        let count = (((window.end - start).max(0.0) * PROFILE_SAMPLE_RATE as f64) as usize)
+            .min(MAX_PROFILE_SAMPLES - samples.len());
+        if count == 0 {
+            continue;
+        }
+        let Some(source) = sources.iter().find(|source| source.kind == window.source) else {
+            continue;
+        };
+        samples.extend(
+            read_profile_window(ffmpeg, Path::new(&source.path), start, count, cancelled).await?,
+        );
     }
-    Ok(audio)
+    Ok(samples)
 }
 
-fn slice_window(audio: &HashMap<String, Vec<f32>>, window: &FinalWindow) -> Option<Vec<f32>> {
-    let samples = audio.get(&window.source)?;
-    let start = (window.start.max(0.0) * 16_000.0) as usize;
-    let end = (window.end.max(window.start) * 16_000.0) as usize;
-    if end <= start || start >= samples.len() {
-        return None;
+/// Seek to selected speech and retain at most the remaining 30-second budget.
+async fn read_profile_window(
+    ffmpeg: &Path,
+    path: &Path,
+    start: f64,
+    sample_count: usize,
+    cancelled: &AtomicBool,
+) -> Result<Vec<f32>> {
+    check_cancelled_flag(cancelled)?;
+    let mut child = Command::new(ffmpeg)
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            &start.to_string(),
+            "-i",
+        ])
+        .arg(path)
+        .args([
+            "-t",
+            &(sample_count as f64 / PROFILE_SAMPLE_RATE as f64).to_string(),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Could not start voice sample decoder")?;
+    let byte_limit = sample_count * std::mem::size_of::<f32>();
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("Voice sample decoder has no output")?
+        .take((byte_limit + 4) as u64);
+    let read = async {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).await?;
+        if bytes.len() > byte_limit {
+            // Stop even if a decoder emits more than the requested duration.
+            child.kill().await?;
+            bytes.truncate(byte_limit);
+        } else if !child.wait().await?.success() {
+            return Err(anyhow!("Could not decode selected voice samples"));
+        }
+        if bytes.len() % 4 != 0 {
+            return Err(anyhow!("Voice sample output is incomplete"));
+        }
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()).clamp(-1.0, 1.0))
+            .collect())
+    };
+    tokio::select! {
+        result = tokio::time::timeout(std::time::Duration::from_secs(60), read) => {
+            result.context("Voice sample decoding timed out")?
+        }
+        _ = async {
+            loop {
+                if cancelled.load(Ordering::SeqCst) { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        } => Err(anyhow!("Final speaker refinement was cancelled")),
     }
-    Some(samples[start..end.min(samples.len())].to_vec())
 }
 
 fn assignment_coverage(windows: &[FinalWindow], live: &[Transcript]) -> f64 {
+    coverage_bridging_pauses(windows, live, 0.0)
+}
+
+/// Enhance joins speech across short pauses so each recognizer input keeps
+/// its context. Rows without word times then span those pauses, and speaker
+/// analysis correctly finds no voice there. Count a pause no longer than
+/// `bridge_seconds` between two analyzed ranges as covered. Uncovered speech
+/// at a row's edges and longer holes still lower the coverage.
+fn enhancement_coverage(windows: &[FinalWindow], rows: &[Transcript]) -> f64 {
+    coverage_bridging_pauses(
+        windows,
+        rows,
+        crate::audio::enhancement::CONTEXT_MAX_GAP_MS / 1000.0,
+    )
+}
+
+fn coverage_bridging_pauses(
+    windows: &[FinalWindow],
+    live: &[Transcript],
+    bridge_seconds: f64,
+) -> f64 {
     if live.is_empty() {
         return (!windows.is_empty()) as u8 as f64;
     }
@@ -1201,9 +1638,16 @@ fn assignment_coverage(windows: &[FinalWindow], live: &[Transcript]) -> f64 {
             ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut covered = 0.0;
             let mut cursor = start;
+            let mut analyzed = false;
             for (range_start, range_end) in ranges {
-                covered += (range_end - cursor.max(range_start)).max(0.0);
+                let from = if analyzed && range_start - cursor <= bridge_seconds {
+                    cursor
+                } else {
+                    cursor.max(range_start)
+                };
+                covered += (range_end - from).max(0.0);
                 cursor = cursor.max(range_end);
+                analyzed = true;
             }
             covered
         })
@@ -1308,7 +1752,7 @@ async fn write_speaker_rows(
                 speaker_profile_id, confidence, is_overlap, diarization_status,
                 diarization_method, candidate_speaker_ids
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'final',
-                       'fluid_audio_offline_0.12.4', ?)"
+                       'fluid_audio_offline_0.18.7', ?)"
         ))
         .bind(format!("speaker-segment-{}", Uuid::new_v4()))
         .bind(meeting_id)
@@ -1343,7 +1787,7 @@ async fn write_speaker_rows(
                 diarization_status, diarization_method, diarization_confidence,
                 run_id, published
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'final',
-                       'fluid_audio_offline_0.12.4', ?, ?, 1)"
+                       'fluid_audio_offline_0.18.7', ?, ?, 1)"
         ))
         .bind(&transcript.id)
         .bind(meeting_id)
@@ -1393,7 +1837,7 @@ async fn finish_speaker_run(
             meeting_id, enabled, live_enabled, post_call_enabled, current_status,
             quality_flags, run_id, progress, method, assigned_coverage,
             transcription_success_rate, processed_at, updated_at
-         ) VALUES (?, 1, 1, 1, 'completed', ?, ?, 100, 'fluid_audio_offline_0.12.4',
+         ) VALUES (?, 1, 1, 1, 'completed', ?, ?, 100, 'fluid_audio_offline_0.18.7',
                    ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
          ON CONFLICT(meeting_id) DO UPDATE SET
             current_status = 'completed', quality_flags = excluded.quality_flags,
@@ -1428,7 +1872,7 @@ async fn set_status(
             meeting_id, enabled, live_enabled, post_call_enabled, current_status,
             quality_flags, run_id, progress, method, failure_reason,
             assigned_coverage, transcription_success_rate, updated_at
-         ) VALUES (?, 1, 1, 1, ?, ?, ?, ?, 'fluid_audio_offline_0.12.4', ?, ?, ?, CURRENT_TIMESTAMP)
+         ) VALUES (?, 1, 1, 1, ?, ?, ?, ?, 'fluid_audio_offline_0.18.7', ?, ?, ?, CURRENT_TIMESTAMP)
          ON CONFLICT(meeting_id) DO UPDATE SET
             current_status = excluded.current_status, quality_flags = excluded.quality_flags,
             run_id = excluded.run_id, progress = excluded.progress, method = excluded.method,
@@ -1676,7 +2120,7 @@ async fn publish_recovered_metadata(
                 speaker_profile_id, confidence, is_overlap, diarization_status,
                 diarization_method, candidate_speaker_ids
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'final',
-                       'fluid_audio_offline_0.12.4', ?)",
+                       'fluid_audio_offline_0.18.7', ?)",
         )
         .bind(format!("speaker-segment-{}", Uuid::new_v4()))
         .bind(&run.meeting_id)
@@ -1703,7 +2147,7 @@ async fn publish_recovered_metadata(
                 candidate_speaker_ids, diarization_status, diarization_method,
                 diarization_confidence, run_id, published
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'final',
-                       'fluid_audio_offline_0.12.4', ?, ?, 1)",
+                       'fluid_audio_offline_0.18.7', ?, ?, 1)",
         )
         .bind(&transcript.id)
         .bind(&run.meeting_id)
@@ -1757,6 +2201,191 @@ fn quality_flags_from_json(value: Option<&str>) -> Vec<String> {
 mod tests {
     use super::parse_macos_version;
 
+    fn profile_test_ffmpeg() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join(format!(
+                "ffmpeg-{}{}",
+                env!("MEETILY_TARGET_TRIPLE"),
+                if cfg!(windows) { ".exe" } else { "" },
+            ))
+    }
+
+    fn profile_test_wav(path: &Path, amplitude: i16) {
+        use std::io::Write;
+        let rate = PROFILE_SAMPLE_RATE as u32;
+        let data_size = 90 * rate * 2;
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(b"RIFF").unwrap();
+        file.write_all(&(36 + data_size).to_le_bytes()).unwrap();
+        file.write_all(b"WAVEfmt ").unwrap();
+        file.write_all(&16u32.to_le_bytes()).unwrap();
+        file.write_all(&1u16.to_le_bytes()).unwrap();
+        file.write_all(&1u16.to_le_bytes()).unwrap();
+        file.write_all(&rate.to_le_bytes()).unwrap();
+        file.write_all(&(rate * 2).to_le_bytes()).unwrap();
+        file.write_all(&2u16.to_le_bytes()).unwrap();
+        file.write_all(&16u16.to_le_bytes()).unwrap();
+        file.write_all(b"data").unwrap();
+        file.write_all(&data_size.to_le_bytes()).unwrap();
+        for second in 0..90 {
+            let value = if second < 60 {
+                amplitude
+            } else {
+                amplitude * 2
+            };
+            let samples = value.to_le_bytes().repeat(PROFILE_SAMPLE_RATE);
+            file.write_all(&samples).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_audio_seeks_into_a_long_track_and_stops_at_thirty_seconds() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("long recording.wav");
+        profile_test_wav(&path, 4096);
+        let sources = vec![SidecarSource {
+            kind: "mixed".into(),
+            path: path.to_string_lossy().into(),
+            forced_speaker_id: None,
+        }];
+        let windows = vec![speaker_window("alice", 60.0, 500.0)];
+        let samples = load_profile_samples(
+            &profile_test_ffmpeg(),
+            &sources,
+            &windows,
+            "alice",
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(samples.len(), MAX_PROFILE_SAMPLES);
+        assert!(samples.iter().all(|sample| (*sample - 0.25).abs() < 0.0001));
+    }
+
+    #[tokio::test]
+    async fn profile_audio_uses_each_source_and_excludes_other_and_overlap_speech() {
+        let directory = tempfile::tempdir().unwrap();
+        let microphone = directory.path().join("microphone.wav");
+        let system = directory.path().join("system.wav");
+        profile_test_wav(&microphone, 4096);
+        profile_test_wav(&system, 2048);
+        let sources = vec![
+            SidecarSource {
+                kind: "microphone".into(),
+                path: microphone.to_string_lossy().into(),
+                forced_speaker_id: None,
+            },
+            SidecarSource {
+                kind: "system".into(),
+                path: system.to_string_lossy().into(),
+                forced_speaker_id: None,
+            },
+        ];
+        let mut mic = speaker_window("alice", 60.0, 61.0);
+        mic.source = "microphone".into();
+        let mut sys = speaker_window("alice", 0.0, 1.0);
+        sys.source = "system".into();
+        let mut overlap = mic.clone();
+        overlap.is_overlap = true;
+        let windows = vec![speaker_window("bob", 0.0, 30.0), overlap, mic, sys];
+        let samples = load_profile_samples(
+            &profile_test_ffmpeg(),
+            &sources,
+            &windows,
+            "alice",
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(samples.len(), 2 * PROFILE_SAMPLE_RATE);
+        assert!((samples[0] - 0.25).abs() < 0.0001);
+        assert!((samples[PROFILE_SAMPLE_RATE] - 0.0625).abs() < 0.0001);
+    }
+
+    #[tokio::test]
+    async fn profile_audio_reports_decoder_failures_and_honors_pending_cancellation() {
+        let result = read_profile_window(
+            &profile_test_ffmpeg(),
+            Path::new("/missing/recording.wav"),
+            0.0,
+            16000,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert!(result.is_err());
+        let windows = vec![speaker_window("alice", 0.0, 1.0)];
+        let result = load_profile_samples(
+            &profile_test_ffmpeg(),
+            &[],
+            &windows,
+            "alice",
+            &AtomicBool::new(true),
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn profile_audio_caps_output_even_if_a_decoder_ignores_the_duration() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("fake-decoder");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\nexec dd if=/dev/zero bs=4096 count=1000 2>/dev/null\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let samples = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_profile_window(
+                &binary,
+                Path::new("unused"),
+                0.0,
+                16000,
+                &AtomicBool::new(false),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(samples.len(), 16000);
+        assert!(samples.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_profile_audio_does_not_wait_for_the_decoder() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("fake-decoder");
+        let started = directory.path().join("fake-decoder.started");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\n: > \"$0.started\"\nexec /bin/sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let cancel = async {
+            while !started.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            cancelled.store(true, Ordering::SeqCst);
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                read_profile_window(&binary, Path::new("unused"), 0.0, 16000, &cancelled),
+                cancel
+            )
+        })
+        .await
+        .expect("cancellation must not wait for the 30-second decoder");
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+    }
+
     #[test]
     fn microphone_stems_do_not_imply_one_local_speaker() {
         let directory = tempfile::tempdir().unwrap();
@@ -1766,7 +2395,9 @@ mod tests {
         std::fs::write(stems.join("system.flac"), []).unwrap();
         let (sources, _) = discover_sources(directory.path()).unwrap();
         assert_eq!(sources.len(), 2);
-        assert!(sources.iter().all(|source| source.forced_speaker_id.is_none()));
+        assert!(sources
+            .iter()
+            .all(|source| source.forced_speaker_id.is_none()));
     }
 
     #[test]
@@ -1820,10 +2451,19 @@ mod tests {
 
     #[test]
     fn enhancement_checks_fresh_rows_instead_of_old_chunk_times() {
-        let windows = vec![speaker_window("a", 1.0, 2.0), speaker_window("b", 15.0, 16.0)];
+        let windows = vec![
+            speaker_window("a", 1.0, 2.0),
+            speaker_window("b", 15.0, 16.0),
+        ];
         let old = vec![live_row("old", 0.0, 88.0)];
-        assert!(!passes_quality_gates(assignment_coverage(&windows, &old), 1.0));
-        let fresh = vec![live_row("fresh-a", 1.25, 1.41), live_row("fresh-b", 15.5, 15.66)];
+        assert!(!passes_quality_gates(
+            assignment_coverage(&windows, &old),
+            1.0
+        ));
+        let fresh = vec![
+            live_row("fresh-a", 1.25, 1.41),
+            live_row("fresh-b", 15.5, 15.66),
+        ];
         let analysis = EnhancementSpeakerAnalysis {
             windows,
             labels: HashMap::from([("a".into(), "Alice".into()), ("b".into(), "Bob".into())]),
@@ -2037,13 +2677,106 @@ mod tests {
             .all(|window| !window.is_overlap));
     }
 
+    #[test]
+    fn remote_speech_heard_by_the_microphone_is_not_a_second_speaker() {
+        // Laptop speakers: the microphone hears the remote side as its own
+        // voice, plus one short phrase of local speech.
+        let intervals = [
+            source_interval("system", "remote", 0.0, 10.0),
+            source_interval("microphone", "echo", 0.0, 10.0),
+            source_interval("system", "remote", 12.0, 20.0),
+            source_interval("microphone", "echo", 12.0, 20.0),
+            source_interval("microphone", "echo", 20.0, 21.0),
+            source_interval("microphone", "local", 22.0, 30.0),
+            source_interval("microphone", "local", 30.0, 31.0),
+            source_interval("system", "remote", 30.0, 31.0),
+        ];
+        let rows = [
+            live_row("remote", 0.0, 10.0),
+            live_row("local", 22.0, 30.0),
+            live_row("both", 30.0, 31.0),
+        ];
+        let labels = HashMap::from([
+            ("remote".to_string(), "Remote".to_string()),
+            ("local".to_string(), "Local".to_string()),
+        ]);
+        let before = label_existing_transcripts(&rows, &rebuild_windows(&intervals), &labels);
+        assert_eq!(before[0].speaker_label, "Multiple speakers");
+
+        let windows = rebuild_windows(&drop_microphone_echo(&intervals));
+        let after = label_existing_transcripts(&rows, &windows, &labels);
+        assert_eq!(after[0].speaker_label, "Remote");
+        assert_eq!(after[1].speaker_label, "Local");
+        assert!(
+            after[2].is_overlap,
+            "real simultaneous speech stays ambiguous"
+        );
+        assert!(
+            windows
+                .iter()
+                .any(|w| w.speaker_id.as_deref() == Some("echo")
+                    && w.start == 20.0
+                    && w.end == 21.0),
+            "keep microphone speech while the system track is silent"
+        );
+    }
+
+    #[test]
+    fn mixed_enhancement_labels_do_not_count_microphone_echo_as_a_speaker() {
+        let intervals = [
+            source_interval("system", "remote", 0.0, 10.0),
+            source_interval("microphone", "echo", 0.0, 10.0),
+            source_interval("microphone", "local", 12.0, 20.0),
+            source_interval("microphone", "local", 20.0, 21.0),
+            source_interval("system", "remote", 20.0, 21.0),
+        ];
+        let rows = [
+            live_row("remote", 0.0, 10.0),
+            live_row("local", 12.0, 20.0),
+            live_row("both", 20.0, 21.0),
+        ];
+        let before = enhancement_analysis(&intervals)
+            .label_with_sources(&rows, &[None, None, None])
+            .unwrap();
+        assert_eq!(before.transcripts[0].speaker_label, "Multiple speakers");
+        let result = EnhancementSpeakerAnalysis {
+            windows: enhancement_windows(&intervals, true),
+            labels: HashMap::from([
+                ("remote".into(), "Remote".into()),
+                ("local".into(), "Local".into()),
+            ]),
+            quality_flags: vec![],
+        }
+        .label_with_sources(&rows, &[None, None, None])
+        .unwrap();
+        assert_eq!(result.transcripts[0].speaker_label, "Remote");
+        assert_eq!(result.transcripts[0].source, "system");
+        assert!(!result.transcripts[0].is_overlap);
+        assert_eq!(result.transcripts[1].speaker_label, "Local");
+        assert!(
+            result.transcripts[2].is_overlap,
+            "keep real simultaneous speech ambiguous"
+        );
+    }
+
     fn enhancement_analysis(intervals: &[SidecarInterval]) -> EnhancementSpeakerAnalysis {
-        EnhancementSpeakerAnalysis { windows: rebuild_windows(intervals), labels: HashMap::new(), quality_flags: vec![] }
+        EnhancementSpeakerAnalysis {
+            windows: rebuild_windows(intervals),
+            labels: HashMap::new(),
+            quality_flags: vec![],
+        }
     }
 
     fn source_interval(source: &str, speaker: &str, start: f64, end: f64) -> SidecarInterval {
-        SidecarInterval { source: source.into(), speaker_id: speaker.into(), start, end,
-            confidence: 1.0, is_overlap: false, candidate_speaker_ids: vec![] }
+        SidecarInterval {
+            source: source.into(),
+            speaker_id: speaker.into(),
+            start,
+            end,
+            confidence: 1.0,
+            is_overlap: false,
+            candidate_speaker_ids: vec![],
+        }
     }
 
     #[test]
@@ -2052,7 +2785,10 @@ mod tests {
             source_interval("microphone", "you", 0.0, 2.0),
             source_interval("system", "remote", 1.0, 3.0),
         ]);
-        assert!(analysis.turn_boundaries().is_empty(), "overlap is not a turn at 1.5 seconds");
+        assert!(
+            analysis.turn_boundaries().is_empty(),
+            "overlap is not a turn at 1.5 seconds"
+        );
     }
 
     #[test]
@@ -2075,8 +2811,14 @@ mod tests {
     }
 
     fn process_request() -> SidecarRequest {
-        SidecarRequest { action: "process".into(), meeting_id: "test".into(),
-            model_cache_path: "unused".into(), output_path: "unused".into(), sources: vec![] }
+        SidecarRequest {
+            model: SpeakerModel::Wespeaker,
+            action: "process".into(),
+            meeting_id: "test".into(),
+            model_cache_path: "unused".into(),
+            output_path: "unused".into(),
+            sources: vec![],
+        }
     }
 
     #[tokio::test]
@@ -2094,7 +2836,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let binary = directory.path().join("fake-sidecar");
         let started = directory.path().join("fake-sidecar.started");
-        std::fs::write(&binary, "#!/bin/sh\ncat > /dev/null\n: > \"$0.started\"\nexec /bin/sleep 30\n").unwrap();
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\ncat > /dev/null\n: > \"$0.started\"\nexec /bin/sleep 30\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let cancelled = AtomicBool::new(false);
         let request = process_request();
@@ -2105,8 +2851,13 @@ mod tests {
             cancelled.store(true, Ordering::SeqCst);
         };
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(invoke_sidecar_process(&binary, &request, &cancelled), cancel)
-        }).await.expect("cancellation must not wait for the 30-second helper");
+            tokio::join!(
+                invoke_sidecar_process(&binary, &request, &cancelled),
+                cancel
+            )
+        })
+        .await
+        .expect("cancellation must not wait for the 30-second helper");
         assert!(result.unwrap_err().to_string().contains("cancelled"));
         assert!(cancelled.load(Ordering::SeqCst));
     }
@@ -2298,6 +3049,49 @@ mod tests {
     }
 
     #[test]
+    fn a_word_just_past_its_speakers_window_takes_that_speaker() {
+        let windows = rebuild_windows(&[
+            source_interval("system", "a", 0.0, 2.0),
+            source_interval("system", "b", 5.0, 7.0),
+        ]);
+        let labels = HashMap::from([("a".to_string(), "Alice".to_string())]);
+        let rows = vec![
+            live_row("tail", 1.9, 2.3),
+            live_row("collapsed", 2.2, 2.2),
+            live_row("far", 2.6, 2.9),
+        ];
+        let result = label_existing_transcripts(&rows, &windows, &labels);
+        assert_eq!(result[0].speaker_label, "Alice");
+        assert_eq!(result[0].speaker_id.as_deref(), Some("a"));
+        assert_eq!(result[0].source, "system");
+        assert_eq!(result[0].confidence, 0.0, "no voice sample from a guess");
+        assert_eq!(result[1].speaker_label, "Alice");
+        assert_eq!(result[2].speaker_label, "Unknown speaker");
+    }
+
+    #[test]
+    fn a_word_near_two_speakers_or_without_times_stays_unknown() {
+        let windows = rebuild_windows(&[
+            source_interval("system", "a", 0.0, 2.0),
+            source_interval("system", "b", 2.6, 4.0),
+        ]);
+        let labels = HashMap::from([
+            ("a".to_string(), "Alice".to_string()),
+            ("b".to_string(), "Bob".to_string()),
+        ]);
+        let mut untimed = live_row("untimed", 0.0, 0.0);
+        untimed.audio_start_time = None;
+        untimed.audio_end_time = None;
+        let result = label_existing_transcripts(
+            &[live_row("between", 2.1, 2.5), untimed],
+            &windows,
+            &labels,
+        );
+        assert_eq!(result[0].speaker_label, "Unknown speaker");
+        assert_eq!(result[1].speaker_label, "Unknown speaker");
+    }
+
+    #[test]
     fn coverage_counts_all_slices_without_counting_sources_twice() {
         let windows = rebuild_windows(&[
             SidecarInterval {
@@ -2446,6 +3240,119 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(status, "needs_review");
+    }
+
+    #[test]
+    fn token_rows_ignore_turns_on_the_other_capture_track() {
+        let analysis = EnhancementSpeakerAnalysis {
+            windows: rebuild_windows(&[
+                source_interval("system", "remote", 0.0, 4.0),
+                source_interval("microphone", "local-a", 0.0, 2.0),
+                source_interval("microphone", "local-b", 2.0, 4.0),
+            ]),
+            labels: HashMap::new(),
+            quality_flags: vec![],
+        };
+        assert_eq!(
+            analysis.speaker_key(0.5, 1.0, Some("system")),
+            Some("remote".into())
+        );
+        assert_eq!(
+            analysis.speaker_key(2.5, 3.0, Some("system")),
+            Some("remote".into())
+        );
+        assert_eq!(
+            analysis.speaker_key(0.5, 1.0, Some("microphone")),
+            Some("local-a".into())
+        );
+        assert_eq!(
+            analysis.speaker_key(2.5, 3.0, Some("microphone")),
+            Some("local-b".into())
+        );
+    }
+
+    #[test]
+    fn enhancement_coverage_counts_joined_pauses_but_not_missing_speech() {
+        let analysis = |intervals: &[SidecarInterval]| EnhancementSpeakerAnalysis {
+            windows: rebuild_windows(intervals),
+            labels: HashMap::new(),
+            quality_flags: vec![],
+        };
+        // Recognition joined speech at 0-4 s and 8-12 s into one 12 s row.
+        let row = vec![live_row("joined", 0.0, 12.0)];
+        let result = analysis(&[
+            source_interval("system", "remote", 0.0, 4.0),
+            source_interval("system", "remote", 8.0, 12.0),
+        ])
+        .label_with_sources(&row, &[Some("system".into())])
+        .unwrap();
+        assert_eq!(result.coverage, 1.0, "a joined pause is not missing speech");
+        // Speech analysis that missed most of the row still fails the gate.
+        assert!(analysis(&[source_interval("system", "remote", 0.0, 4.0)])
+            .label_with_sources(&row, &[Some("system".into())])
+            .is_err());
+        // Holes longer than recognition joins across still count as gaps.
+        let error = analysis(&[
+            source_interval("system", "remote", 0.0, 2.0),
+            source_interval("system", "remote", 10.0, 12.0),
+        ])
+        .label_with_sources(&row, &[Some("system".into())])
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("33.3%"), "{error}");
+        // Live speaker finalization keeps its strict measure.
+        assert!(
+            assignment_coverage(
+                &rebuild_windows(&[
+                    source_interval("system", "remote", 0.0, 4.0),
+                    source_interval("system", "remote", 8.0, 12.0),
+                ]),
+                &row,
+            ) < 0.7
+        );
+    }
+
+    #[test]
+    fn enhancement_labels_keep_simultaneous_capture_sources_separate() {
+        let windows = enhancement_windows(&[
+            source_interval("microphone", "local", 0.0, 5.0),
+            source_interval("system", "remote", 0.0, 5.0),
+        ], false);
+        let rows = vec![
+            live_row("local-row", 0.0, 5.0),
+            live_row("remote-row", 0.0, 5.0),
+        ];
+        let result = EnhancementSpeakerAnalysis {
+            windows,
+            labels: HashMap::new(),
+            quality_flags: vec![],
+        }
+        .label_with_sources(&rows, &[Some("microphone".into()), Some("system".into())])
+        .unwrap();
+        assert_eq!(result.transcripts[0].speaker_id.as_deref(), Some("local"));
+        assert_eq!(result.transcripts[1].speaker_id.as_deref(), Some("remote"));
+        assert_eq!(result.transcripts[0].source, "microphone");
+        assert_eq!(result.transcripts[1].source, "system");
+        assert_eq!(result.coverage, 1.0);
+        assert!(
+            result.transcripts.iter().all(|r| r.confidence == 0.0),
+            "cross-source overlap must not create automatic voice samples"
+        );
+        let result = EnhancementSpeakerAnalysis {
+            windows: rebuild_windows(&[
+                source_interval("system", "a", 0.0, 5.0),
+                source_interval("system", "b", 0.0, 5.0),
+            ]),
+            labels: HashMap::new(),
+            quality_flags: vec![],
+        }
+        .label_with_sources(&rows[..1], &[Some("system".into())])
+        .unwrap();
+        assert!(
+            result.transcripts[0].is_overlap,
+            "two voices on the same input remain ambiguous"
+        );
+        assert!(result.transcripts[0].speaker_id.is_none());
     }
 
     #[test]
