@@ -245,7 +245,7 @@ fn read_wav_as_mono(mut input: impl std::io::Read) -> std::io::Result<Vec<f32>> 
 }
 
 /// Check if a file extension requires ffmpeg pre-conversion
-fn needs_ffmpeg_conversion(path: &Path) -> bool {
+pub(crate) fn needs_ffmpeg_conversion(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|ext| FFMPEG_ONLY_EXTENSIONS.contains(&ext.to_lowercase().as_str()))

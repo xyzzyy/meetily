@@ -158,7 +158,8 @@ pub fn validate_audio_file(path: &Path) -> Result<AudioFileInfo> {
         .unwrap_or("Imported Audio")
         .to_string();
 
-    // Try fast metadata-only validation first (Symphonia, then lightweight FFmpeg header probe)
+    // Try metadata-only validation first: Symphonia, or the FFmpeg header probe
+    // for the formats that FFmpeg decodes.
     let duration_seconds = match extract_duration_from_metadata(path) {
         Ok(duration) => {
             debug!("Got duration from metadata: {:.2}s (fast path)", duration);
@@ -206,6 +207,11 @@ fn extract_duration_from_metadata(path: &Path) -> Result<f64> {
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
     use symphonia::core::probe::Hint;
+
+    // Symphonia can report a container duration in timestamp units (MKV).
+    if super::decoder::needs_ffmpeg_conversion(path) {
+        return Err(anyhow!("FFmpeg validates this format"));
+    }
 
     // Open the file
     let file =
@@ -761,7 +767,8 @@ mod tests {
             assert!(error.to_string().contains("no audio stream"), "{error}");
         }
         for name in ["long-video.mp4", "long-video.mkv"] {
-            let path = create(name, &["-f", "lavfi", "-i", "sine=duration=1"]);
+            // Symphonia reads AAC in MKV, and reports the duration in the wrong unit.
+            let path = create(name, &["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac"]);
             let info = validate_audio_file(&path).unwrap();
             assert!((info.duration_seconds - 1.0).abs() < 0.15, "{name}: {}", info.duration_seconds);
         }
