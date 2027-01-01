@@ -5,12 +5,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::processor::language_name_from_code;
+use crate::database::repositories::meeting::MeetingsRepository;
 
 const SUMMARY_LANGUAGE_FIELD: &str = "summary_language";
 const DETECTED_SUMMARY_LANGUAGE_FIELD: &str = "detected_summary_language";
 const METADATA_FILE: &str = "metadata.json";
 const METADATA_TEMP_FILE_PREFIX: &str = ".metadata.json.";
 static METADATA_WRITE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+/// Returns None for a meeting that has no recording folder.
+pub(crate) async fn resolve_meeting_folder(
+    pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+) -> std::result::Result<Option<PathBuf>, String> {
+    let meeting = MeetingsRepository::get_meeting_metadata(pool, meeting_id)
+        .await
+        .map_err(|e| format!("Failed to load meeting metadata: {}", e))?
+        .ok_or_else(|| format!("Meeting not found: {}", meeting_id))?;
+    Ok(meeting
+        .folder_path
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from))
+}
 
 pub(crate) fn read_summary_language_from_metadata(folder: &Path) -> Result<Option<String>> {
     read_language_field_from_metadata(folder, SUMMARY_LANGUAGE_FIELD)
@@ -73,11 +89,9 @@ fn write_language_field_to_metadata(
         Value::Object(serde_json::Map::new())
     };
 
-    if !value.is_object() {
+    let Some(object) = value.as_object_mut() else {
         bail!("Failed to parse metadata.json: root value must be a JSON object");
-    }
-
-    let object = value.as_object_mut().expect("metadata value checked as object");
+    };
     match summary_language {
         Some(code) => {
             let normalised = normalise_supported_summary_language(code)?;
@@ -121,10 +135,6 @@ fn parse_metadata_json(raw: &str) -> Result<Value> {
 
 fn normalise_supported_summary_language(raw: &str) -> Result<String> {
     let code = raw.trim().to_ascii_lowercase().replace('_', "-");
-    if code.is_empty() {
-        bail!("Unsupported summary language: empty");
-    }
-
     if language_name_from_code(&code).is_none() {
         bail!("Unsupported summary language: {}", raw);
     }

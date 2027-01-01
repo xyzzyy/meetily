@@ -264,10 +264,8 @@ pub async fn api_search_transcripts<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_get_model_config<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_get_model_config(
     state: tauri::State<'_, AppState>,
-    _auth_token: Option<String>,
 ) -> Result<Option<ModelConfig>, String> {
     let pool = state.db_manager.pool();
     let Some(config) = SettingsRepository::get_model_config(pool)
@@ -289,15 +287,13 @@ pub async fn api_get_model_config<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_save_model_config<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_save_model_config(
     state: tauri::State<'_, AppState>,
     provider: String,
     model: String,
     whisper_model: String,
     api_key: Option<String>,
     ollama_endpoint: Option<String>,
-    _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let pool = state.db_manager.pool();
     SettingsRepository::save_model_config(
@@ -324,11 +320,9 @@ pub async fn api_save_model_config<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_get_api_key<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_get_api_key(
     state: tauri::State<'_, AppState>,
     provider: String,
-    _auth_token: Option<String>,
 ) -> Result<String, String> {
     SettingsRepository::get_api_key(state.db_manager.pool(), &provider)
         .await
@@ -399,11 +393,9 @@ pub async fn api_get_transcript_api_key<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_delete_api_key<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_delete_api_key(
     state: tauri::State<'_, AppState>,
     provider: String,
-    _auth_token: Option<String>,
 ) -> Result<(), String> {
     SettingsRepository::delete_api_key(state.db_manager.pool(), &provider)
         .await
@@ -737,8 +729,7 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn api_save_custom_openai_config<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_save_custom_openai_config(
     state: tauri::State<'_, AppState>,
     endpoint: String,
     api_key: Option<String>,
@@ -796,8 +787,7 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_get_custom_openai_config<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_get_custom_openai_config(
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<CustomOpenAIConfig>, String> {
     log_info!("api_get_custom_openai_config called");
@@ -821,8 +811,7 @@ pub async fn api_get_custom_openai_config<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn api_test_custom_openai_connection<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_test_custom_openai_connection(
     endpoint: String,
     api_key: Option<String>,
     model: String,

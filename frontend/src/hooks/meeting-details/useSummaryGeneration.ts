@@ -272,8 +272,6 @@ export function useSummaryGeneration({
         model: modelConfig.provider,
         modelName: modelConfig.model,
         meetingId: meeting.id,
-        chunkSize: 40000,
-        overlap: 1000,
         customPrompt,
         templateId: selectedTemplate,
         summaryLanguage,
