@@ -138,7 +138,7 @@ async function checkOpenIssue({ context, github, core }, issue, { nightly = fals
     if (dryRun) return;
     const changes = [];
     if (added.length) changes.push("I will add the `" + added[0] + "` label.");
-    if (removed.length) changes.push("I will remove these labels: " + removed.map((name) => "`" + name + "`").join(", ") + ".");
+    changes.push("I will remove these labels: " + removed.map((name) => "`" + name + "`").join(", ") + ".");
     await api.comment(key, "This issue follows the [" + result.template.name + "](" +
       newIssueUrl(context.repo.owner, context.repo.repo, result.template) + ") template.\n\n" +
       changes.join("\n") + "\n\nThe issue will stay open.");
@@ -174,8 +174,6 @@ async function checkOpenIssue({ context, github, core }, issue, { nightly = fals
 
 async function enforce({ context, github, core }) {
   const issue = context.payload.issue;
-  if (issue.state !== "open" || issue.pull_request) return;
-  if (context.payload.action === "unlabeled" && (context.payload.label || {}).name !== GRACE) return;
   const live = await issueApi(context, github, issue).get();
   try {
     await checkOpenIssue({ context, github, core }, live);
@@ -263,19 +261,15 @@ async function reopen({ context, github, core }) {
         "I kept its request labels and left it closed.");
       return;
     }
-    const remaining = [];
-    for (const [name, existed] of [[GRACE, hadGrace]]) {
-      if (existed) continue;
+    let explanation = "I removed the labels added for this request. Please try `/reopen` again.";
+    if (!hadGrace) {
       try {
-        await recovery.remove(name);
+        await recovery.remove(GRACE);
       } catch (cleanupError) {
-        core.warning("Could not undo the request label " + name + ": " + cleanupError.message);
-        remaining.push(name);
+        core.warning("Could not undo the request label " + GRACE + ": " + cleanupError.message);
+        explanation = "I could not remove these request labels: `" + GRACE + "`. Ask a maintainer to check them.";
       }
     }
-    const explanation = remaining.length
-      ? "I could not remove these request labels: " + remaining.map((name) => "`" + name + "`").join(", ") + ". Ask a maintainer to check them."
-      : "I removed the labels added for this request. Please try `/reopen` again.";
     await recovery.comment(key + ":failed", "The reopen request failed. " + explanation);
     throw error;
   }

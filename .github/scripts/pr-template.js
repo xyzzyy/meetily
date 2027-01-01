@@ -205,12 +205,7 @@ function formatFailureSummary(errors) {
 }
 
 async function enforce({ context, core }) {
-  const pr = context && context.payload && context.payload.pull_request;
-  if (!pr) {
-    core.setFailed("No pull_request payload found in event context.");
-    return;
-  }
-
+  const pr = context.payload.pull_request;
   const result = validatePullRequestBody(pr.body || "");
   if (result.valid) {
     core.info(`PR #${pr.number} matches the PR template.`);
@@ -218,15 +213,11 @@ async function enforce({ context, core }) {
   }
 
   const summary = formatFailureSummary(result.errors);
-  if (core.summary && typeof core.summary.addRaw === "function") {
-    await core.summary.addRaw(summary).write();
-  }
+  await core.summary.addRaw(summary).write();
   core.setFailed(`PR description does not match the PR template:\n- ${result.errors.join("\n- ")}`);
 }
 
 module.exports = {
-  REQUIRED_SECTIONS,
-  OPTIONAL_SECTIONS,
   validatePullRequestBody,
   formatFailureSummary,
   enforce,
