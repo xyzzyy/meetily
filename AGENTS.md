@@ -8,7 +8,7 @@ These instructions apply to AI coding agents working in this repository.
 - The supported app lives in `frontend/`: Next.js/React provides the UI, and the Rust/Tauri core handles native behavior, audio, persistence, transcription, and summary orchestration.
 - Local transcription uses Whisper or Parakeet. Summaries use the configured local or cloud provider; do not assume every provider runs locally.
 - Frontend code invokes Tauri commands; Rust emits events that update frontend state. Preserve existing command contracts, event payloads, and state ownership.
-- `backend/` is an unsupported legacy archive, not a runtime dependency or a place to add new application behavior. Its FastAPI/CORS behavior is not a supported production API.
+- The retired Python backend remains in Git history. Keep new application behavior in `frontend/`.
 
 See [architecture and audio pipeline](docs/architecture.md), including [frontend/native communication](docs/architecture.md#frontend-and-native-communication) and [model management](docs/architecture.md#transcription-and-model-management).
 
@@ -85,3 +85,9 @@ Describe the problem, why it matters, and the result you want. Keep solution cho
 Keep the issue brief. Include only evidence and links that help explain or investigate this problem. Give each useful source a short note about its relevance. Omit search diaries, unrelated results, and repeated details. Distinguish observed behavior, source findings, and untested ideas. Agents must check the current code and merged work before calling a bug unresolved. Check a checklist item only when it is true. Put later progress updates and resolution details in comments. Keep the original problem or request in the issue body.
 
 Before rewriting an issue, read its original intent and current state. Preserve the requester's explicit constraints. Do not expand the task.
+
+## Writing PR Descriptions
+
+Use `.github/pull_request_template.md`. Start the description with why the
+change is worth making. Then explain what the PR changes. Keep it brief. Do not include commit lists, rebase logs or search notes. Update the
+description when the diff changes.

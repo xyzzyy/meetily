@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use super::recovery;
+use super::repositories::summary::SummaryProcessesRepository;
 
 #[derive(Clone)]
 pub struct DatabaseManager {
@@ -50,6 +51,13 @@ impl DatabaseManager {
         if let Err(error) = super::indexes::core(&pool).await {
             // Close before returning so no connection still has the file open if
             // the caller goes on to inspect or repair it.
+            pool.close().await;
+            return Err(error);
+        }
+
+        // Summary jobs live only in the process that started them, so a row that
+        // is still in progress has no job left to finish or cancel it.
+        if let Err(error) = SummaryProcessesRepository::cancel_interrupted(&pool).await {
             pool.close().await;
             return Err(error);
         }
@@ -301,5 +309,57 @@ mod tests {
         assert!(!error.to_string().contains("damaged"), "{error}");
         assert_eq!(fs::read(&database).unwrap(), main);
         assert_eq!(file_names(dir.path()), before);
+    }
+}
+
+#[cfg(test)]
+mod interrupted_summary_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn opening_the_database_ends_summary_jobs_left_by_the_last_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("meeting_minutes.sqlite");
+        let path = path.to_string_lossy();
+        let missing = directory.path().join("missing.db");
+        let missing = missing.to_string_lossy();
+
+        let first = DatabaseManager::new(&path, &missing).await.unwrap();
+        sqlx::query(
+            "INSERT INTO meetings (id, title, created_at, updated_at) VALUES
+             ('new', 'a', 0, 0), ('again', 'b', 0, 0), ('done', 'c', 0, 0)",
+        )
+        .execute(first.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result, result_backup) VALUES
+             ('new', 'PENDING', 0, 0, NULL, NULL),
+             ('again', 'processing', 0, 0, 'partial', 'previous'),
+             ('done', 'completed', 0, 0, 'kept', NULL)",
+        )
+        .execute(first.pool())
+        .await
+        .unwrap();
+        first.pool().close().await;
+
+        let second = DatabaseManager::new(&path, &missing).await.unwrap();
+        let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT meeting_id, status, result, result_backup FROM summary_processes ORDER BY meeting_id",
+        )
+        .fetch_all(second.pool())
+        .await
+        .unwrap();
+        let row = |id: &str, status: &str, result: Option<&str>| {
+            (id.to_string(), status.to_string(), result.map(str::to_string), None)
+        };
+        assert_eq!(
+            rows,
+            vec![
+                row("again", "cancelled", Some("previous")),
+                row("done", "completed", Some("kept")),
+                row("new", "cancelled", None),
+            ]
+        );
     }
 }

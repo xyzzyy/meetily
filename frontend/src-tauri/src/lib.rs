@@ -5,32 +5,34 @@ use std::sync::Mutex as StdMutex;
 // Removed unused import
 
 // Performance optimization: Conditional logging macros for hot paths
+#[allow(unused_macros)]
 #[cfg(debug_assertions)]
 macro_rules! perf_debug {
-    ($($arg:tt)*) => {
-        log::debug!($($arg)*)
-    };
+    ($($arg:tt)*) => { log::debug!($($arg)*) };
 }
 
+#[allow(unused_macros)]
 #[cfg(not(debug_assertions))]
 macro_rules! perf_debug {
     ($($arg:tt)*) => {};
 }
 
+#[allow(unused_macros)]
 #[cfg(debug_assertions)]
 macro_rules! perf_trace {
-    ($($arg:tt)*) => {
-        log::trace!($($arg)*)
-    };
+    ($($arg:tt)*) => { log::trace!($($arg)*) };
 }
 
+#[allow(unused_macros)]
 #[cfg(not(debug_assertions))]
 macro_rules! perf_trace {
     ($($arg:tt)*) => {};
 }
 
 // Make these macros available to other modules
+#[allow(unused_imports)]
 pub(crate) use perf_debug;
+#[allow(unused_imports)]
 pub(crate) use perf_trace;
 
 // Re-export async logging macros for external use (removed due to macro conflicts)
@@ -41,7 +43,6 @@ pub mod api;
 pub mod audio;
 pub mod config;
 pub mod custom_openai;
-pub mod console_utils;
 pub mod database;
 pub mod diarization;
 pub mod groq;
@@ -196,7 +197,6 @@ fn split_startup_logger<R: Runtime>(
         Ok((level, logger))
     })
 }
-
 #[cfg(target_os = "windows")]
 static ONNX_RUNTIME_INIT_ERROR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -280,53 +280,20 @@ async fn start_recording<R: Runtime>(
     system_device_name: Option<String>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
-    log_info!(
-        "Recording start requested; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
-        mic_device_name.is_some(),
-        system_device_name.is_some(),
-        meeting_name.is_some()
-    );
-
     if is_recording().await {
         return Err("Recording already in progress".to_string());
     }
-
-    // Call the actual audio recording system with meeting name
-    match audio::recording_commands::start_recording_with_devices_and_meeting(
+    // A missing device selects the system default here. Do not use
+    // `start_recording_with_devices_and_meeting`, which reads saved devices.
+    let recording_result = audio::recording_commands::start_recording_with_devices_and_meeting(
         app.clone(),
         mic_device_name,
         system_device_name,
         meeting_name.clone(),
     )
     .await
-    {
-        Ok(_) => {
-            tray::update_tray_menu(&app);
-
-            log_info!("Recording started successfully");
-
-            // Show recording started notification through NotificationManager
-            // This respects user's notification preferences
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_started_notification(
-                &app,
-                &notification_manager_state,
-                meeting_name.clone(),
-            )
-            .await
-            {
-                log_error!("Failed to show recording started notification: {}", e);
-            } else {
-                log_info!("Successfully showed recording started notification");
-            }
-
-            Ok(())
-        }
-        Err(e) => {
-            log_error!("Failed to start audio recording: {}", e);
-            Err(format!("Failed to start recording: {}", e))
-        }
-    }
+    .map_err(|e| format!("Failed to start recording: {e}"));
+    report_recording_start(app, recording_result, meeting_name).await
 }
 
 /// Stop one recording. Only the `Stopped` outcome owns the stop; callers must
@@ -347,20 +314,13 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
         Ok(audio::recording_commands::StopOutcome::Stopped) => {
             tray::update_tray_menu(&app);
 
-            // Create the save directory if it doesn't exist
             if let Some(parent) = std::path::Path::new(&args.save_path).parent() {
                 if !parent.exists() {
-                    log_info!("Creating directory: {:?}", parent);
-                    if let Err(e) = std::fs::create_dir_all(parent) {
-                        let err_msg = format!("Failed to create save directory: {}", e);
-                        log_error!("{}", err_msg);
-                        return Err(err_msg);
-                    }
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create save directory: {e}"))?;
                 }
             }
 
-            // Show recording stopped notification through NotificationManager
-            // This respects user's notification preferences
             let notification_manager_state = app.state::<NotificationManagerState<R>>();
             if let Err(e) = notifications::commands::show_recording_stopped_notification(
                 &app,
@@ -368,18 +328,16 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
             )
             .await
             {
-                log_error!("Failed to show recording stopped notification: {}", e);
-            } else {
-                log_info!("Successfully showed recording stopped notification");
+                log_error!("Failed to show recording stopped notification: {e}");
             }
 
             Ok(audio::recording_commands::StopOutcome::Stopped)
         }
         Ok(outcome) => Ok(outcome),
         Err(e) => {
-            log_error!("Failed to stop audio recording: {}", e);
+            log_error!("Failed to stop audio recording: {e}");
             tray::update_tray_menu(&app);
-            Err(format!("Failed to stop recording: {}", e))
+            Err(format!("Failed to stop recording: {e}"))
         }
     }
 }
@@ -390,61 +348,23 @@ async fn is_recording() -> bool {
 }
 
 #[tauri::command]
-fn read_audio_file(file_path: String) -> Result<Vec<u8>, String> {
-    match std::fs::read(&file_path) {
-        Ok(data) => Ok(data),
-        Err(e) => Err(format!("Failed to read audio file: {}", e)),
-    }
-}
-
-#[tauri::command]
 async fn save_transcript(file_path: String, content: String) -> Result<(), String> {
     log_info!("Saving transcript");
 
-    // Ensure parent directory exists
     if let Some(parent) = std::path::Path::new(&file_path).parent() {
-        if !parent.exists() {
-            std::fs::create_dir_all(parent)
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent)
+                .await
                 .map_err(|e| format!("Failed to create directory: {}", e))?;
         }
     }
 
-    // Write content to file
-    std::fs::write(&file_path, content)
+    tokio::fs::write(&file_path, content)
+        .await
         .map_err(|e| format!("Failed to write transcript: {}", e))?;
 
     log_info!("Transcript saved successfully");
     Ok(())
-}
-
-// Audio level monitoring commands
-#[tauri::command]
-async fn start_audio_level_monitoring<R: Runtime>(
-    app: AppHandle<R>,
-    device_names: Vec<String>,
-) -> Result<(), String> {
-    log_info!(
-        "Starting audio level monitoring for devices: {:?}",
-        device_names
-    );
-
-    audio::simple_level_monitor::start_monitoring(app, device_names)
-        .await
-        .map_err(|e| format!("Failed to start audio level monitoring: {}", e))
-}
-
-#[tauri::command]
-async fn stop_audio_level_monitoring() -> Result<(), String> {
-    log_info!("Stopping audio level monitoring");
-
-    audio::simple_level_monitor::stop_monitoring()
-        .await
-        .map_err(|e| format!("Failed to stop audio level monitoring: {}", e))
-}
-
-#[tauri::command]
-async fn is_audio_level_monitoring() -> bool {
-    audio::simple_level_monitor::is_monitoring()
 }
 
 // Whisper commands are now handled by whisper_engine::commands module
@@ -513,27 +433,33 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
         .await
     };
 
+    report_recording_start(app, recording_result, meeting_name_for_notification).await
+}
+
+/// Update the tray and notify the user after a recording start command.
+async fn report_recording_start<R: Runtime>(
+    app: AppHandle<R>,
+    recording_result: Result<(), String>,
+    meeting_name: Option<String>,
+) -> Result<(), String> {
     match recording_result {
         Ok(_) => {
+            tray::update_tray_menu(&app);
             log_info!("Recording started successfully via tauri command");
-
-            // Show recording started notification through NotificationManager
-            // This respects user's notification preferences
             let notification_manager_state = app.state::<NotificationManagerState<R>>();
             if let Err(e) = notifications::commands::show_recording_started_notification(
                 &app,
                 &notification_manager_state,
-                meeting_name_for_notification.clone(),
+                meeting_name,
             )
             .await
             {
-                log_error!("Failed to show recording started notification: {}", e);
+                log_error!("Failed to show recording started notification: {e}");
             }
-
             Ok(())
         }
         Err(e) => {
-            log_error!("Failed to start recording via tauri command: {}", e);
+            log_error!("Failed to start recording via tauri command: {e}");
             Err(e)
         }
     }
@@ -576,11 +502,9 @@ pub fn run() {
         .plugin(tauri_plugin_log::Builder::new().skip_logger().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
-        .manage(whisper_engine::parallel_commands::ParallelProcessorState::new())
         .manage(Arc::new(RwLock::new(
             None::<notifications::manager::NotificationManager<tauri::Wry>>,
         )) as NotificationManagerState<tauri::Wry>)
-        .manage(audio::init_system_audio_state())
         .manage(summary::summary_engine::ModelManagerState(Arc::new(
             tokio::sync::Mutex::new(None),
         )))
@@ -712,7 +636,6 @@ pub fn run() {
             start_recording,
             stop_recording,
             is_recording,
-            read_audio_file,
             save_transcript,
             doodle::doodle_sync,
             whisper_engine::commands::whisper_init,
@@ -770,25 +693,10 @@ pub fn run() {
             funasr_engine::commands::funasr_cancel_download,
             funasr_engine::commands::funasr_delete_model,
             funasr_engine::commands::funasr_transcribe_audio,
-            // Parallel processing commands
-            whisper_engine::parallel_commands::initialize_parallel_processor,
-            whisper_engine::parallel_commands::start_parallel_processing,
-            whisper_engine::parallel_commands::pause_parallel_processing,
-            whisper_engine::parallel_commands::resume_parallel_processing,
-            whisper_engine::parallel_commands::stop_parallel_processing,
-            whisper_engine::parallel_commands::get_parallel_processing_status,
-            whisper_engine::parallel_commands::get_system_resources,
-            whisper_engine::parallel_commands::check_resource_constraints,
-            whisper_engine::parallel_commands::calculate_optimal_workers,
-            whisper_engine::parallel_commands::prepare_audio_chunks,
-            whisper_engine::parallel_commands::test_parallel_processing_setup,
             get_audio_devices,
             trigger_microphone_permission,
             start_recording_with_devices,
             start_recording_with_devices_and_meeting,
-            start_audio_level_monitoring,
-            stop_audio_level_monitoring,
-            is_audio_level_monitoring,
             // Recording pause/resume commands
             audio::recording_commands::pause_recording,
             audio::recording_commands::resume_recording,
@@ -798,15 +706,10 @@ pub fn run() {
             // Reload sync commands (retrieve transcript history and meeting name)
             audio::recording_commands::get_transcript_history,
             audio::recording_commands::get_recording_meeting_name,
-            // Playback device detection (Bluetooth warning)
-            audio::recording_commands::get_active_audio_output,
             // Audio recovery commands (for transcript recovery feature)
             audio::incremental_saver::recover_audio_from_checkpoints,
             audio::incremental_saver::cleanup_checkpoints,
             audio::incremental_saver::has_audio_checkpoints,
-            console_utils::show_console,
-            console_utils::hide_console,
-            console_utils::toggle_console,
             ollama::get_ollama_models,
             ollama::get_ollama_download_status,
             ollama::pull_ollama_model,
@@ -817,9 +720,6 @@ pub fn run() {
             groq::groq::get_groq_models,
             api::api_get_meetings,
             api::api_search_transcripts,
-            api::api_get_profile,
-            api::api_save_profile,
-            api::api_update_profile,
             api::api_get_model_config,
             api::api_save_model_config,
             api::api_get_api_key,
@@ -859,8 +759,6 @@ pub fn run() {
             api::api_save_meeting_title,
             api::api_save_transcript,
             api::open_meeting_folder,
-            api::test_backend_connection,
-            api::debug_backend_connection,
             api::open_external_url,
             // Custom OpenAI commands
             api::api_save_custom_openai_config,
@@ -917,13 +815,6 @@ pub fn run() {
             notifications::commands::initialize_notification_manager_manual,
             notifications::commands::test_notification_with_auto_consent,
             notifications::commands::get_notification_stats,
-            // System audio capture commands
-            audio::system_audio_commands::start_system_audio_capture_command,
-            audio::system_audio_commands::list_system_audio_devices_command,
-            audio::system_audio_commands::check_system_audio_permissions_command,
-            audio::system_audio_commands::start_system_audio_monitoring,
-            audio::system_audio_commands::stop_system_audio_monitoring,
-            audio::system_audio_commands::get_system_audio_monitoring_status,
             // Screen Recording permission commands
             audio::permissions::check_screen_recording_permission_command,
             audio::permissions::request_screen_recording_permission_command,

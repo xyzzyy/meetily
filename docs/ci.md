@@ -25,6 +25,8 @@ on pinned Apple Silicon runners (`macos-15`):
   `frontend-build` (with `.next/cache`). After `frontend-build` succeeds, a
   `[chromium, webkit]` matrix runs all Playwright release specs
   (`fullyParallel`, 4 CI workers), including the normal-usage walkthrough.
+  For `docs` scope, both matrix jobs still start and skip their steps, because
+  the required check names include the browser.
 - **Rust unit tests (Linux) (`ubuntu-24.04`):** runs `--lib` on all PRs,
   manual runs, and `staging` pushes that change Cargo/build dependencies,
   using lightweight `frontend/out` and sidecar stubs for `tauri_build` and a
@@ -63,9 +65,12 @@ headers on the active Xcode SDK. Rust cache keys include the active Xcode
 release, Xcode build, and macOS SDK build identifier.
 
 The frontend is the React and Next.js interface shown in the Tauri window.
-The frontend job exports its production files to `frontend/out`. The macOS
-job uses those files when it compiles the native app with Cargo's release
-settings.
+The frontend job exports its production files to `frontend/out`. The browser
+check (`browser-tests`) runs inside Microsoft's prebuilt Playwright Docker
+container (`mcr.microsoft.com/playwright:vX.Y.Z-noble` with `--ipc=host`),
+whose tag matches `@playwright/test` in `frontend/package.json` so OS packages
+and browser binaries are already installed. The macOS job uses `frontend/out`
+when it compiles the native app with Cargo's release settings.
 
 The existing frontend tests cover model deletion commands, setup model
 selection, transcription provider selection, summary state recovery,
