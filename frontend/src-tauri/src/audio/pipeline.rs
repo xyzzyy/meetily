@@ -984,36 +984,39 @@ impl AudioPipeline {
             return;
         }
         let mixed = self.mixer.mix_window(microphone, system);
-        match self.vad_processor.process_audio(&mixed) {
-            Ok(speech_segments) => {
-                for segment in speech_segments {
-                    let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
-                    // Minimum 50ms at 16kHz - matches Parakeet capability
-                    if segment.samples.len() >= 800 {
-                        self.log_stats.record_segment(duration_ms);
-                        let transcription_chunk = AudioChunk {
-                            data: segment.samples,
-                            sample_rate: 16000,
-                            timestamp: segment.start_timestamp_ms / 1000.0,
-                            end_timestamp: Some(segment.end_timestamp_ms / 1000.0),
-                            chunk_id: self.chunk_id_counter,
-                            device_type: DeviceType::Microphone, // Mixed audio
-                            source_activity: Some(self.source_activity_for_interval(
-                                segment.start_timestamp_ms / 1000.0,
-                                segment.end_timestamp_ms / 1000.0,
-                            )),
-                        };
-                        if self.transcription_sender.send(transcription_chunk).is_err() {
-                            self.log_stats.send_failures += 1;
-                        } else {
-                            self.chunk_id_counter += 1;
-                        }
-                    } else {
-                        self.log_stats.short += 1;
-                    }
-                }
+        let speech_segments = match self.vad_processor.process_audio(&mixed) {
+            Ok(speech_segments) => speech_segments,
+            Err(error) => {
+                self.log_stats.record_vad_failure(VadOperation::Process, &error);
+                // Speech completed before or after the failed frame is still good.
+                self.vad_processor.take_completed_segments()
             }
-            Err(error) => self.log_stats.record_vad_failure(VadOperation::Process, &error),
+        };
+        for segment in speech_segments {
+            let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
+            // Minimum 50ms at 16kHz - matches Parakeet capability
+            if segment.samples.len() >= 800 {
+                self.log_stats.record_segment(duration_ms);
+                let transcription_chunk = AudioChunk {
+                    data: segment.samples,
+                    sample_rate: 16000,
+                    timestamp: segment.start_timestamp_ms / 1000.0,
+                    end_timestamp: Some(segment.end_timestamp_ms / 1000.0),
+                    chunk_id: self.chunk_id_counter,
+                    device_type: DeviceType::Microphone, // Mixed audio
+                    source_activity: Some(self.source_activity_for_interval(
+                        segment.start_timestamp_ms / 1000.0,
+                        segment.end_timestamp_ms / 1000.0,
+                    )),
+                };
+                if self.transcription_sender.send(transcription_chunk).is_err() {
+                    self.log_stats.send_failures += 1;
+                } else {
+                    self.chunk_id_counter += 1;
+                }
+            } else {
+                self.log_stats.short += 1;
+            }
         }
     }
 
@@ -1030,11 +1033,14 @@ impl AudioPipeline {
         let (gated_mic, gated_sys) = self.source_gate.finish();
         self.transcribe_gated(&gated_mic, &gated_sys);
 
-        let final_segments = self.vad_processor.flush();
-        if let Err(error) = &final_segments {
-            self.log_stats.record_vad_failure(VadOperation::Flush, error);
-        }
-        forward_final_segments(final_segments, |segment| {
+        let (final_segments, flush_error) = match self.vad_processor.flush() {
+            Ok(segments) => (segments, None),
+            Err(error) => {
+                self.log_stats.record_vad_failure(VadOperation::Flush, &error);
+                (self.vad_processor.take_completed_segments(), Some(error))
+            }
+        };
+        forward_final_segments(Ok(final_segments), |segment| {
             self.log_stats
                 .record_segment(segment.end_timestamp_ms - segment.start_timestamp_ms);
             let transcription_chunk = AudioChunk {
@@ -1054,7 +1060,11 @@ impl AudioPipeline {
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             self.chunk_id_counter += 1;
             Ok(())
-        })
+        })?;
+        match flush_error {
+            Some(error) => Err(error).context("Failed to flush final VAD audio"),
+            None => Ok(()),
+        }
     }
 
     fn record_source_activity(&mut self, microphone: &[f32], system: &[f32]) {

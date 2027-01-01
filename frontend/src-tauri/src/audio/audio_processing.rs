@@ -79,6 +79,9 @@ pub struct LoudnessNormalizer {
     true_peak_limit: f32,
 }
 
+/// Samples between loudness updates (100 ms at 48 kHz).
+const LOUDNESS_CHUNK_SIZE: usize = 4800;
+
 impl LoudnessNormalizer {
     /// Create a new EBU R128 loudness normalizer
     ///
@@ -87,8 +90,6 @@ impl LoudnessNormalizer {
     /// * `sample_rate` - Sample rate in Hz (e.g., 48000)
     pub fn new(channels: u32, sample_rate: u32) -> Result<Self> {
         const TRUE_PEAK_LIMIT: f64 = -1.0;
-        const ANALYZE_CHUNK_SIZE: usize = 512;
-
         let ebur128 = ebur128::EbuR128::new(channels, sample_rate, ebur128::Mode::I | ebur128::Mode::TRUE_PEAK)
             .map_err(|e| anyhow::anyhow!("Failed to create EBU R128 normalizer: {}", e))?;
 
@@ -97,7 +98,7 @@ impl LoudnessNormalizer {
         Ok(Self {
             ebur128,
             gain_linear: 1.0,
-            loudness_buffer: Vec::with_capacity(ANALYZE_CHUNK_SIZE),
+            loudness_buffer: Vec::with_capacity(LOUDNESS_CHUNK_SIZE),
             true_peak_limit,
         })
     }
@@ -110,13 +111,11 @@ impl LoudnessNormalizer {
         }
 
         const TARGET_LUFS: f64 = -23.0;
-        const ANALYZE_CHUNK_SIZE: usize = 4800;
-
         for sample in samples.iter_mut() {
             let s = *sample;
             self.loudness_buffer.push(s);
 
-            if self.loudness_buffer.len() >= ANALYZE_CHUNK_SIZE {
+            if self.loudness_buffer.len() >= LOUDNESS_CHUNK_SIZE {
                 if let Err(e) = self.ebur128.add_frames_f32(&self.loudness_buffer) {
                     warn!("Failed to add frames to EBU R128: {}", e);
                 } else if let Ok(current_lufs) = self.ebur128.loudness_global() {
@@ -342,56 +341,56 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
     let ratio = to_sample_rate as f64 / from_sample_rate as f64;
 
     // Fast FFT-based anti-aliased resampling for standard fixed ratios (5x-10x faster than SincFixedIn).
-    if input.len() >= 4096 {
-        if let Ok(mut fft_resampler) = FftFixedIn::<f32>::new(
-            from_sample_rate as usize,
-            to_sample_rate as usize,
-            1024,
-            2,
-            1,
-        ) {
-            let chunk_size = fft_resampler.input_frames_max();
-            let delay = fft_resampler.output_delay();
-            let target_len = ((input.len() as f64) * ratio).round() as usize;
-            let needed_len = delay + target_len;
-            let mut output = Vec::with_capacity(needed_len + chunk_size);
-            let mut pos = 0;
-            let mut failed = false;
-            while pos + chunk_size <= input.len() {
-                match fft_resampler.process(&[&input[pos..pos + chunk_size]], None) {
-                    Ok(out) => output.extend_from_slice(&out[0]),
-                    Err(_) => {
-                        failed = true;
-                        break;
-                    }
-                }
-                pos += chunk_size;
-            }
-            if !failed && pos < input.len() {
-                match fft_resampler.process_partial(Some(&[&input[pos..]]), None) {
-                    Ok(out) => output.extend_from_slice(&out[0]),
-                    Err(_) => failed = true,
+    // Blocks of all lengths use it, because it drains the filter: the sinc
+    // fallback below loses the last samples of a block.
+    if let Ok(mut fft_resampler) = FftFixedIn::<f32>::new(
+        from_sample_rate as usize,
+        to_sample_rate as usize,
+        1024,
+        2,
+        1,
+    ) {
+        let chunk_size = fft_resampler.input_frames_max();
+        let delay = fft_resampler.output_delay();
+        let target_len = ((input.len() as f64) * ratio).round() as usize;
+        let needed_len = delay + target_len;
+        let mut output = Vec::with_capacity(needed_len + chunk_size);
+        let mut pos = 0;
+        let mut failed = false;
+        while pos + chunk_size <= input.len() {
+            match fft_resampler.process(&[&input[pos..pos + chunk_size]], None) {
+                Ok(out) => output.extend_from_slice(&out[0]),
+                Err(_) => {
+                    failed = true;
+                    break;
                 }
             }
-            // Flush buffered FFT filter state with zero-padded frames until all target samples emerge.
-            let mut flush_rounds = 0;
-            while !failed && output.len() < needed_len && flush_rounds < 8 {
-                match fft_resampler.process_partial(None::<&[&[f32]]>, None) {
-                    Ok(out) => output.extend_from_slice(&out[0]),
-                    Err(_) => {
-                        failed = true;
-                        break;
-                    }
-                }
-                flush_rounds += 1;
+            pos += chunk_size;
+        }
+        if !failed && pos < input.len() {
+            match fft_resampler.process_partial(Some(&[&input[pos..]]), None) {
+                Ok(out) => output.extend_from_slice(&out[0]),
+                Err(_) => failed = true,
             }
-            if !failed && output.len() >= needed_len {
-                if delay > 0 {
-                    output.drain(..delay);
+        }
+        // Flush buffered FFT filter state with zero-padded frames until all target samples emerge.
+        let mut flush_rounds = 0;
+        while !failed && output.len() < needed_len && flush_rounds < 8 {
+            match fft_resampler.process_partial(None::<&[&[f32]]>, None) {
+                Ok(out) => output.extend_from_slice(&out[0]),
+                Err(_) => {
+                    failed = true;
+                    break;
                 }
-                output.truncate(target_len);
-                return Ok(output);
             }
+            flush_rounds += 1;
+        }
+        if !failed && output.len() >= needed_len {
+            if delay > 0 {
+                output.drain(..delay);
+            }
+            output.truncate(target_len);
+            return Ok(output);
         }
     }
 
@@ -467,6 +466,22 @@ mod terminal_drain_tests {
         for length in [1, 127, 480, 1457] {
             let input = vec![0.25; length];
             assert_eq!(normalizer.normalize_loudness(&input).len(), length);
+        }
+    }
+
+    #[test]
+    fn resample_keeps_the_last_impulse_of_a_short_block() {
+        for (from, len) in [(8000, 3000), (32000, 3400)] {
+            let mut input = vec![0.0; len];
+            input[len - 1] = 1.0;
+            let output = resample(&input, from, 16000).unwrap();
+            let expected = (len as f64 * 16000.0 / from as f64).round() as usize;
+            assert_eq!(output.len(), expected, "{from} Hz, {len} samples");
+            let tail = &output[output.len() - 8..];
+            assert!(
+                tail.iter().any(|sample| sample.abs() > 0.1),
+                "{from} Hz, {len} samples lost the last impulse: {tail:?}"
+            );
         }
     }
 
