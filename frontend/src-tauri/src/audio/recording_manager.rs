@@ -841,6 +841,35 @@ mod stop_tests {
     }
 
     #[tokio::test]
+    async fn saved_metadata_does_not_count_the_wait_after_capture_is_lost() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut manager = RecordingManager::new();
+        manager.recording_saver
+            .initialize_meeting_folder_at(&directory.path().to_path_buf(), "Meeting", false)
+            .unwrap();
+        manager.state.start_recording().unwrap();
+        let sleep = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+        // A loss that recovers stays part of the recording.
+        manager.state.set_capture_lost(true);
+        sleep(100).await;
+        manager.state.set_capture_lost(false);
+        manager.state.set_capture_lost(true);
+        sleep(500).await;
+        manager.state.set_capture_lost(true);
+        manager.stop_streams_and_force_flush().await;
+        let app = tauri::test::mock_app();
+        manager.save_recording_only(app.handle()).await.unwrap();
+
+        let folder = manager.get_meeting_folder().unwrap();
+        let metadata: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(folder.join("metadata.json")).unwrap(),
+        )
+        .unwrap();
+        let saved = metadata["duration_seconds"].as_f64().unwrap();
+        assert!((0.1..0.5).contains(&saved), "saved duration: {saved}");
+    }
+
+    #[tokio::test]
     async fn stop_keeps_final_metrics_after_resource_cleanup() {
         let mut manager = RecordingManager::new();
         manager.state.start_recording().unwrap();

@@ -1685,6 +1685,7 @@ fn spawn_device_event_processor<R: Runtime>(
                             let guard = RECORDING_MANAGER.lock().unwrap();
                             guard.as_ref().is_some_and(|m| session_live(&session) && !m.has_working_streams())
                         };
+                        session.set_capture_lost(all_ended);
                         linux_audio_loss_expired(&mut audio_loss_since, all_ended, tokio::time::Instant::now());
                         for (index, follow) in [follow_defaults.0, follow_defaults.1].into_iter().enumerate() {
                             if follow {
@@ -1697,6 +1698,7 @@ fn spawn_device_event_processor<R: Runtime>(
                             let guard = RECORDING_MANAGER.lock().unwrap();
                             guard.as_ref().is_some_and(|m| session_live(&session) && !m.has_working_streams())
                         };
+                        session.set_capture_lost(all_ended);
                         if linux_audio_loss_expired(&mut audio_loss_since, all_ended, tokio::time::Instant::now())
                             && !MIC_SWAP_IN_PROGRESS.load(Ordering::SeqCst)
                         {
