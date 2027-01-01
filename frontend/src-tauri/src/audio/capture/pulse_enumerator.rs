@@ -25,12 +25,12 @@ use anyhow::{anyhow, Context as _, Result};
 use libpulse_binding::callbacks::ListResult;
 use libpulse_binding::context::introspect::ServerInfo;
 use libpulse_binding::context::{Context, FlagSet as ContextFlagSet, State as ContextState};
-use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
+use libpulse_binding::mainloop::standard::Mainloop;
 use libpulse_binding::operation::{Operation, State as OperationState};
 use libpulse_binding::proplist::Proplist;
 use log::{debug, info, warn};
 
-use super::pulse_linux::{PulseSink, PulseSource};
+use super::pulse_linux::{pump, PulseSink, PulseSource};
 
 #[derive(Debug)]
 pub(crate) struct PulseListError;
@@ -272,20 +272,8 @@ fn connect() -> Result<(Mainloop, Context)> {
             ));
         }
 
-        // `iterate(true)` blocks until an event arrives. The deadline is only
-        // checked between iterations, so a server that accepts the connection
-        // and then never sends any event could still wedge us for the duration
-        // of one iteration. In practice the server emits connection-state
-        // events, so this simple approach avoids busy-waiting on a thread that
-        // lives for the whole process lifetime.
-        match mainloop.iterate(true) {
-            IterateResult::Quit(_) | IterateResult::Err(_) => {
-                return Err(anyhow!(
-                    "PulseAudio mainloop iteration failed while connecting"
-                ));
-            }
-            IterateResult::Success(_) => {}
-        }
+        // Pump without blocking, so the deadline also holds for a server that goes quiet.
+        pump(&mut mainloop).context("PulseAudio mainloop failed while connecting")?;
 
         match context.get_state() {
             ContextState::Ready => break,
@@ -315,14 +303,7 @@ fn run_operation_to_completion<T: ?Sized>(
             ));
         }
 
-        // Same timeout caveat as `connect()`: deadline is checked between
-        // blocking iterations only.
-        match mainloop.iterate(true) {
-            IterateResult::Quit(_) | IterateResult::Err(_) => {
-                return Err(anyhow!("PulseAudio mainloop iteration failed"));
-            }
-            IterateResult::Success(_) => {}
-        }
+        pump(mainloop).context("PulseAudio mainloop failed")?;
 
         match operation.get_state() {
             OperationState::Done => return Ok(()),
