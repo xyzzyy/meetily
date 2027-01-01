@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 use tauri::command;
+use tokio::sync::Mutex;
 
 const CACHE_TTL: Duration = Duration::from_secs(300);
 
@@ -262,10 +263,14 @@ pub async fn get_groq_models(api_key: Option<String>) -> Result<Vec<GroqModel>, 
 }
 
 // OpenRouter publishes one catalogue for every account, so it needs no key.
-type Catalog = Option<(Instant, Vec<OpenRouterModel>)>;
+#[derive(Default)]
+struct Catalog {
+    models: Option<(Instant, Vec<OpenRouterModel>)>,
+    failure: Option<(Instant, String)>,
+}
 
 fn fresh_models(cache: &Catalog) -> Option<Vec<OpenRouterModel>> {
-    let (time, models) = cache.as_ref()?;
+    let (time, models) = cache.models.as_ref()?;
     (time.elapsed() < CACHE_TTL && !models.is_empty()).then(|| models.clone())
 }
 
@@ -303,13 +308,35 @@ struct Pricing {
 #[command]
 pub async fn get_openrouter_models() -> Result<Vec<OpenRouterModel>, String> {
     // Only this public catalogue is shared. Local model lists can depend on credentials.
-    static CACHE: tokio::sync::Mutex<Catalog> = tokio::sync::Mutex::const_new(None);
-    let mut cache = CACHE.lock().await;
+    static CACHE: Lazy<Mutex<Catalog>> = Lazy::new(Default::default);
+    shared_catalog(&CACHE, "https://openrouter.ai/api/v1/models").await
+}
+
+// One request runs at a time. Callers that wait for it share its result.
+async fn shared_catalog(cache: &Mutex<Catalog>, url: &str) -> Result<Vec<OpenRouterModel>, String> {
+    let called_at = Instant::now();
+    let mut cache = cache.lock().await;
     if let Some(models) = fresh_models(&cache) {
         return Ok(models);
     }
+    // A request failed while this caller waited. Do not start another one.
+    // A later call tries again.
+    if let Some((failed_at, error)) = &cache.failure {
+        if *failed_at >= called_at {
+            return Err(error.clone());
+        }
+    }
+    let result = fetch_catalog(url).await;
+    match &result {
+        Ok(models) => cache.models = Some((Instant::now(), models.clone())),
+        Err(error) => cache.failure = Some((Instant::now(), error.clone())),
+    }
+    result
+}
+
+async fn fetch_catalog(url: &str) -> Result<Vec<OpenRouterModel>, String> {
     let response = crate::http::api_client()
-        .get("https://openrouter.ai/api/v1/models")
+        .get(url)
         .timeout(Duration::from_secs(10))
         .send()
         .await
@@ -343,7 +370,6 @@ pub async fn get_openrouter_models() -> Result<Vec<OpenRouterModel>, String> {
         })
         .collect();
 
-    *cache = Some((Instant::now(), models.clone()));
     Ok(models)
 }
 
@@ -391,10 +417,52 @@ mod tests {
             prompt_price: None,
             completion_price: None,
         };
-        assert!(fresh_models(&Some((Instant::now(), vec![]))).is_none());
-        let mut cache = Some((Instant::now(), vec![model]));
+        let catalog = |models| Catalog {
+            models: Some((Instant::now(), models)),
+            failure: None,
+        };
+        assert!(fresh_models(&catalog(vec![])).is_none());
+        let mut cache = catalog(vec![model]);
         assert_eq!(fresh_models(&cache).unwrap()[0].id, "test");
-        cache.as_mut().unwrap().0 -= CACHE_TTL;
+        cache.models.as_mut().unwrap().0 -= CACHE_TTL;
         assert!(fresh_models(&cache).is_none());
+    }
+
+    #[tokio::test]
+    async fn waiting_callers_share_a_failed_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/models", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                REQUESTS.fetch_add(1, Ordering::SeqCst);
+                // Give the other callers time to wait for the first request.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let response = b"HTTP/1.1 503 Service Unavailable\r\n\
+                    Content-Length: 0\r\nConnection: close\r\n\r\n";
+                stream.write_all(response).await.unwrap();
+            }
+        });
+
+        let cache = Mutex::new(Catalog::default());
+        let (first, second, third) = tokio::join!(
+            shared_catalog(&cache, &url),
+            shared_catalog(&cache, &url),
+            shared_catalog(&cache, &url),
+        );
+        assert!(first.is_err() && second.is_err() && third.is_err());
+        assert_eq!(REQUESTS.load(Ordering::SeqCst), 1);
+
+        assert!(shared_catalog(&cache, &url).await.is_err());
+        assert_eq!(
+            REQUESTS.load(Ordering::SeqCst),
+            2,
+            "a later call tries again"
+        );
+        server.abort();
     }
 }

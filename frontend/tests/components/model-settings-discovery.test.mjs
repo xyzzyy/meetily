@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import test from 'node:test';
+import vm from 'node:vm';
+import ts from 'typescript';
+import React from 'react';
+import { act, create } from 'react-test-renderer';
+
+const source = fs.readFileSync(new URL('../../src/components/ModelSettingsModal.tsx', import.meta.url), 'utf8');
+const compiled = ts.transpileModule(source, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, esModuleInterop: true },
+}).outputText;
+
+const commands = { openai: 'get_openai_models', claude: 'get_anthropic_models', groq: 'get_groq_models' };
+
+// Discovery requests stay pending so each test can choose the response order.
+async function mount({ provider, keys, staleKey = keys[provider] }) {
+  const requests = [];
+  const passthrough = ({ children }) => children ?? null;
+  const module = { exports: {} };
+  let renderer;
+  let change;
+  let setKey;
+  vm.runInNewContext(compiled, {
+    module, exports: module.exports, React, URL, Map, Set, setTimeout, clearTimeout,
+    console: { log() {}, error() {} },
+    localStorage: { getItem: () => null, setItem() {} },
+    require: name => {
+      if (name === 'react') return React;
+      if (name === '@tauri-apps/api/core') return { invoke: (command, args) => {
+        if (!Object.values(commands).includes(command)) return Promise.resolve(undefined);
+        return new Promise(resolve => requests.push({
+          command, apiKey: args.apiKey, reply: ids => act(async () => resolve(ids.map(id => ({ id })))),
+        }));
+      } };
+      if (name === './Sidebar/SidebarProvider') return { useSidebar: () => ({ serverAddress: '' }) };
+      if (name === '@/contexts/ConfigContext') return { useConfig: () => context };
+      if (name === '@/contexts/OllamaDownloadContext') return { useOllamaDownload: () => ({
+        isDownloading: () => false, getProgress: () => 0, downloadingModels: new Set(),
+      }) };
+      if (name === '@/lib/utils') return { cn: (...values) => values.filter(Boolean).join(' ') };
+      if (name === 'sonner') return { toast: { error() {} } };
+      if (name === 'lucide-react') return new Proxy({}, { get: () => () => null });
+      if (name === '@/components/ui/input') return { Input: props => React.createElement('input', props) };
+      return new Proxy({}, { get: () => passthrough });
+    },
+  });
+  let context;
+  function View() {
+    const [modelConfig, setModelConfig] = React.useState({ provider, model: '', whisperModel: 'small', apiKey: staleKey });
+    const [providerApiKeys, setKeys] = React.useState(keys);
+    change = next => setModelConfig(previous => ({ ...previous, provider: next }));
+    setKey = (name, value) => setKeys(previous => ({ ...previous, [name]: value }));
+    context = { modelConfig, setModelConfig, providerApiKeys, isModelSettingsBusy: false,
+      getProviderApiKeyChange: () => ({ version: 0, value: null }) };
+    return React.createElement(module.exports.ModelSettingsModal, {
+      modelConfig, setModelConfig, onSave() {}, skipInitialFetch: true,
+    });
+  }
+  await act(async () => { renderer = create(React.createElement(View)); });
+  const keyInput = () => renderer.root.findAllByType('input')
+    .find(node => node.props.placeholder === 'Enter your API key');
+  return {
+    requests,
+    models: () => renderer.root.findAll(node => typeof node.props.onSelect === 'function').map(node => node.props.value),
+    change: next => act(async () => change(next)),
+    setKey: (name, value) => act(async () => setKey(name, value)),
+    keyInput,
+    type: value => act(async () => keyInput().props.onChange({ target: { value } })),
+    unmount: () => act(async () => renderer.unmount()),
+  };
+}
+
+const keys = { openai: 'openai-test-key', claude: 'claude-test-key', groq: 'groq-test-key' };
+
+test('a provider change never sends the previous key to the new provider', async t => {
+  const app = await mount({ provider: 'openai', keys });
+  t.after(app.unmount);
+  for (const provider of ['claude', 'groq', 'openai']) await app.change(provider);
+  for (const { command, apiKey } of app.requests) {
+    const provider = Object.keys(commands).find(name => commands[name] === command);
+    assert.equal(apiKey, keys[provider], `${command} got the key of another provider`);
+  }
+  assert.equal(app.requests.length, 4);
+});
+
+test('a provider without a saved key gets no key from the previous provider', async t => {
+  // A reopened view can still hold the key of the previous provider in the model settings.
+  const app = await mount({ provider: 'claude', keys: { ...keys, claude: null }, staleKey: keys.openai });
+  t.after(app.unmount);
+  assert.deepEqual(app.requests, []);
+  await app.change('openai');
+  await app.change('claude');
+  assert.deepEqual(app.requests.map(request => request.command), ['get_openai_models']);
+});
+
+test('a saved key opens locked when the model settings hold no key', async t => {
+  const app = await mount({ provider: 'openai', keys, staleKey: null });
+  t.after(app.unmount);
+  assert.equal(app.keyInput().props.value, keys.openai);
+  assert.equal(app.keyInput().props.disabled, true);
+});
+
+for (const provider of Object.keys(commands)) {
+  const id = name => `${provider}-${name}`;
+
+  test(`${provider}: a late response does not replace the current account's models`, async t => {
+    const app = await mount({ provider, keys });
+    t.after(app.unmount);
+    await app.type('second-test-key');
+    const [first, second] = app.requests;
+    await second.reply([id('second')]);
+    await first.reply([id('first')]);
+    assert.deepEqual(app.models(), [id('second')]);
+  });
+
+  test(`${provider}: a changed or cleared key removes the previous account's models`, async t => {
+    const app = await mount({ provider, keys });
+    t.after(app.unmount);
+    await app.requests[0].reply([id('private')]);
+    assert.deepEqual(app.models(), [id('private')]);
+    await app.type('second-test-key');
+    assert.ok(!app.models().includes(id('private')));
+    await app.type(keys[provider]);
+    await app.requests.at(-1).reply([id('private')]);
+    await app.type('');
+    assert.ok(!app.models().includes(id('private')));
+    await app.setKey(provider, null);
+    assert.ok(!app.models().includes(id('private')));
+  });
+}

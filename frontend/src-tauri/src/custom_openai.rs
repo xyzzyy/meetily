@@ -1,5 +1,7 @@
 //! Model discovery for OpenAI-compatible local servers, including LM Studio.
 
+use crate::http_error::request_error;
+
 #[derive(serde::Deserialize)]
 struct ModelList {
     data: Vec<Model>,
@@ -28,14 +30,14 @@ pub async fn get_custom_openai_models(
     let response = request
         .send()
         .await
-        .map_err(|e| format!("Cannot connect to server: {e}"))?;
+        .map_err(|e| format!("Cannot connect to server: {}", request_error(&e)))?;
     if !response.status().is_success() {
         return Err(format!("Cannot fetch models: HTTP {}", response.status()));
     }
     let list = response
         .json::<ModelList>()
         .await
-        .map_err(|e| format!("Invalid model list: {e}"))?;
+        .map_err(|e| format!("Invalid model list: {}", request_error(&e)))?;
     Ok(list
         .data
         .into_iter()
@@ -102,5 +104,23 @@ mod tests {
         assert!(get_custom_openai_models("file:///tmp/models".into(), None)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn errors_do_not_show_endpoint_credentials() {
+        // The connection fails for a port with no listener.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let (invalid, task) = server("200 OK", "not JSON").await;
+
+        for endpoint in [
+            format!("http://{address}/v1?token=secret-test-token"),
+            format!("{invalid}secret-test-token"),
+        ] {
+            let error = get_custom_openai_models(endpoint, None).await.unwrap_err();
+            assert!(!error.contains("secret-test-token"), "{error}");
+        }
+        task.await.unwrap();
     }
 }

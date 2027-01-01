@@ -61,19 +61,12 @@ interface OpenRouterModel {
   completion_price?: string;
 }
 
-interface OpenAIModel {
-  id: string;
-}
-
-interface AnthropicModel {
-  id: string;
-  display_name?: string;
-}
-
-interface GroqModel {
-  id: string;
-  owned_by?: string;
-}
+// Providers that list the models of one account. The list depends on the API key.
+const ACCOUNT_MODEL_COMMANDS: Partial<Record<ModelConfig['provider'], string>> = {
+  openai: 'get_openai_models',
+  claude: 'get_anthropic_models',
+  groq: 'get_groq_models',
+};
 
 // Fallback models for when API fetch fails or no API key provided
 const OPENAI_FALLBACK_MODELS = [
@@ -137,9 +130,23 @@ export function ModelSettingsModal({
 
   const [models, setModels] = useState<OllamaModel[]>([]);
   const [error, setError] = useState<string>('');
-  const [apiKey, setApiKey] = useState<string | null>(modelConfig.apiKey || null);
+  // Keep the key with its provider. After a provider change, the first render and
+  // its effects must not see the key of the previous provider.
+  const [keyDraft, setKeyDraft] = useState(() => {
+    const provider = modelConfig.provider;
+    // The settings can still hold the previous provider's key, so use the saved key.
+    const saved = providerApiKeys && provider in providerApiKeys
+      ? providerApiKeys[provider as keyof typeof providerApiKeys]
+      : modelConfig.apiKey;
+    return { provider, key: saved || null };
+  });
+  const apiKey = keyDraft.provider === modelConfig.provider
+    ? keyDraft.key
+    : providerApiKeys?.[modelConfig.provider as keyof typeof providerApiKeys] || null;
+  const setApiKey = (key: string | null, provider = modelConfig.provider) =>
+    setKeyDraft({ provider, key });
   const [showApiKey, setShowApiKey] = useState<boolean>(false);
-  const [isApiKeyLocked, setIsApiKeyLocked] = useState<boolean>(!!modelConfig.apiKey?.trim());
+  const [isApiKeyLocked, setIsApiKeyLocked] = useState<boolean>(!!keyDraft.key?.trim());
   const [isRemovingApiKey, setIsRemovingApiKey] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [isLoadingInitialModelConfig, setIsLoadingInitialModelConfig] = useState(!skipInitialFetch);
@@ -207,13 +214,9 @@ export function ModelSettingsModal({
   // Combobox state
   const [modelComboboxOpen, setModelComboboxOpen] = useState<boolean>(false);
 
-  // Dynamic model fetching state for OpenAI, Claude, and Groq
-  const [openaiModels, setOpenaiModels] = useState<string[]>([]);
-  const [claudeModels, setClaudeModels] = useState<string[]>([]);
-  const [groqModels, setGroqModels] = useState<string[]>([]);
-  const [isLoadingOpenAI, setIsLoadingOpenAI] = useState<boolean>(false);
-  const [isLoadingClaude, setIsLoadingClaude] = useState<boolean>(false);
-  const [isLoadingGroq, setIsLoadingGroq] = useState<boolean>(false);
+  // Fetched OpenAI, Claude, and Groq lists, each with the key that returned it
+  const [accountModels, setAccountModels] = useState<Record<string, { apiKey: string; ids: string[] }>>({});
+  const [isLoadingAccountModels, setIsLoadingAccountModels] = useState<boolean>(false);
 
   // Use global download context instead of local state
   const { isDownloading, getProgress, downloadingModels } = useOllamaDownload();
@@ -272,11 +275,18 @@ export function ModelSettingsModal({
     }
   }, [apiKey]);
 
+  // Use a fetched list only for the key that returned it.
+  const accountModelIds = (provider: 'openai' | 'claude' | 'groq', fallback: string[]) => {
+    const key = provider === modelConfig.provider ? apiKey : providerApiKeys?.[provider];
+    const list = accountModels[provider];
+    return list && list.apiKey === key && list.ids.length > 0 ? list.ids : fallback;
+  };
+
   const modelOptions: Record<string, string[]> = {
     ollama: models.map((model) => model.name),
-    claude: claudeModels.length > 0 ? claudeModels : CLAUDE_FALLBACK_MODELS,
-    groq: groqModels.length > 0 ? groqModels : GROQ_FALLBACK_MODELS,
-    openai: openaiModels.length > 0 ? openaiModels : OPENAI_FALLBACK_MODELS,
+    claude: accountModelIds('claude', CLAUDE_FALLBACK_MODELS),
+    groq: accountModelIds('groq', GROQ_FALLBACK_MODELS),
+    openai: accountModelIds('openai', OPENAI_FALLBACK_MODELS),
     openrouter: openRouterModels.map((m) => m.id),
     'builtin-ai': builtinAiModels.map((m) => m.name),
     'custom-openai': customOpenAIModel ? [customOpenAIModel] : [], // User specifies model manually
@@ -343,7 +353,7 @@ export function ModelSettingsModal({
               }) as string;
               const change = changedKey(data.provider);
               const key = change ? change.value : apiKeyData;
-              if (modelProviderRef.current === data.provider) setApiKey(key || '');
+              if (modelProviderRef.current === data.provider) setApiKey(key || '', data.provider);
               setModelConfig((current: ModelConfig) => current.provider === data.provider
                 ? { ...current, apiKey: key || null }
                 : current);
@@ -479,7 +489,7 @@ export function ModelSettingsModal({
   useEffect(() => {
     if (providerApiKeys && requiresApiKey && modelConfig.provider !== 'custom-openai') {
       const correctKey = providerApiKeys[modelConfig.provider as keyof typeof providerApiKeys];
-      if (correctKey !== apiKey) {
+      if (keyDraft.provider !== modelConfig.provider || correctKey !== keyDraft.key) {
         setApiKey(correctKey || '');
         setIsApiKeyLocked(!!correctKey?.trim());
       }
@@ -597,79 +607,32 @@ export function ModelSettingsModal({
     }
   };
 
-  // Fetch OpenAI models from API
-  const loadOpenAIModels = async (key: string | null) => {
-    if (!key?.trim()) {
-      setOpenaiModels([]); // Will use fallback via modelOptions
-      return;
-    }
-    setIsLoadingOpenAI(true);
-    try {
-      const data = (await invoke('get_openai_models', { apiKey: key })) as OpenAIModel[];
-      setOpenaiModels(data.map((m) => m.id));
-    } catch (err) {
-      console.error('Error loading OpenAI models:', err);
-      setOpenaiModels([]); // Will use fallback via modelOptions
-    } finally {
-      setIsLoadingOpenAI(false);
-    }
-  };
-
-  // Fetch Anthropic (Claude) models from API
-  const loadClaudeModels = async (key: string | null) => {
-    if (!key?.trim()) {
-      setClaudeModels([]); // Will use fallback via modelOptions
-      return;
-    }
-    setIsLoadingClaude(true);
-    try {
-      const data = (await invoke('get_anthropic_models', { apiKey: key })) as AnthropicModel[];
-      setClaudeModels(data.map((m) => m.id));
-    } catch (err) {
-      console.error('Error loading Claude models:', err);
-      setClaudeModels([]); // Will use fallback via modelOptions
-    } finally {
-      setIsLoadingClaude(false);
-    }
-  };
-
-  // Fetch Groq models from API
-  const loadGroqModels = async (key: string | null) => {
-    if (!key?.trim()) {
-      setGroqModels([]); // Will use fallback via modelOptions
-      return;
-    }
-    setIsLoadingGroq(true);
-    try {
-      const data = (await invoke('get_groq_models', { apiKey: key })) as GroqModel[];
-      setGroqModels(data.map((m) => m.id));
-    } catch (err) {
-      console.error('Error loading Groq models:', err);
-      setGroqModels([]); // Will use fallback via modelOptions
-    } finally {
-      setIsLoadingGroq(false);
-    }
-  };
-
-  // Auto-fetch OpenAI models when provider is openai and we have an API key
+  // Fetch the account's models when the provider or key changes
   useEffect(() => {
-    if (modelConfig.provider === 'openai' && apiKey?.trim()) {
-      loadOpenAIModels(apiKey);
-    }
-  }, [modelConfig.provider, apiKey]);
+    const provider = modelConfig.provider;
+    const command = ACCOUNT_MODEL_COMMANDS[provider];
+    setIsLoadingAccountModels(false);
+    if (!command || !apiKey?.trim()) return;
 
-  // Auto-fetch Claude models when provider is claude and we have an API key
-  useEffect(() => {
-    if (modelConfig.provider === 'claude' && apiKey?.trim()) {
-      loadClaudeModels(apiKey);
-    }
-  }, [modelConfig.provider, apiKey]);
+    let isCurrent = true; // A later provider or key change makes this response stale
+    setIsLoadingAccountModels(true);
+    const load = async () => {
+      try {
+        const data = (await invoke(command, { apiKey })) as { id: string }[];
+        if (isCurrent) {
+          setAccountModels((lists) => ({ ...lists, [provider]: { apiKey, ids: data.map((m) => m.id) } }));
+        }
+      } catch (err) {
+        console.error(`Error loading ${provider} models:`, err); // modelOptions uses the fallback
+      } finally {
+        if (isCurrent) setIsLoadingAccountModels(false);
+      }
+    };
+    load();
 
-  // Auto-fetch Groq models when provider is groq and we have an API key
-  useEffect(() => {
-    if (modelConfig.provider === 'groq' && apiKey?.trim()) {
-      loadGroqModels(apiKey);
-    }
+    return () => {
+      isCurrent = false;
+    };
   }, [modelConfig.provider, apiKey]);
 
   // Load OpenRouter models whenever OpenRouter is the active provider, including
@@ -694,7 +657,7 @@ export function ModelSettingsModal({
     if (cachedModel && providerModels.includes(cachedModel)) {
       setModelConfig((prev: ModelConfig) => ({ ...prev, model: cachedModel }));
     }
-  }, [models, openRouterModels, builtinAiModels, openaiModels, claudeModels, groqModels, modelConfig.provider]);
+  }, [models, openRouterModels, builtinAiModels, accountModels, modelConfig.provider]);
 
   const handleRemoveApiKey = async () => {
     if (!requiresApiKey || !storedApiKey?.trim() || isLoadingInitialModelConfig) return;
@@ -1031,9 +994,7 @@ export function ModelSettingsModal({
                     <CommandInput placeholder="Search models..." />
                     <CommandList className="max-h-[300px]">
                       {(modelConfig.provider === 'openrouter' && isLoadingOpenRouter) ||
-                       (modelConfig.provider === 'openai' && isLoadingOpenAI) ||
-                       (modelConfig.provider === 'claude' && isLoadingClaude) ||
-                       (modelConfig.provider === 'groq' && isLoadingGroq) ? (
+                       isLoadingAccountModels ? (
                         <div className="py-6 text-center text-sm text-muted-foreground">
                           <RefreshCw className="mx-auto h-4 w-4 animate-spin mb-2" />
                           Loading models...
