@@ -120,7 +120,15 @@ async fn stop_from_tray<R: Runtime>(app: &AppHandle<R>) {
         save_path: path.to_string_lossy().into_owned(),
     };
     match stop_recording(app.clone(), args).await {
-        Ok(StopOutcome::Stopped) => log::info!("Tray: Recording stopped successfully"),
+        Ok(StopOutcome::Stopped) => {
+            log::info!("Tray: Recording stopped successfully");
+            let manager = app.state::<crate::notifications::commands::NotificationManagerState<R>>();
+            if let Err(e) =
+                crate::notifications::commands::show_recording_stopped_notification(app, &manager).await
+            {
+                log::error!("Failed to show recording stopped notification: {e}");
+            }
+        }
         Ok(StopOutcome::AlreadyStopping) => {}
         Ok(StopOutcome::NotActive) => update_tray_menu_async(app).await,
         Err(e) => {
