@@ -3,9 +3,13 @@
 use crate::http::{partial, Artifact};
 use serde_json::{json, Value};
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
+    },
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -19,21 +23,143 @@ pub(crate) struct Word {
     pub(crate) end: f64,
 }
 
-pub(crate) struct DownloadGuard(pub(crate) &'static std::sync::Mutex<Option<String>>);
-impl Drop for DownloadGuard {
+/// Install and usage state of one local provider. It keeps downloads, deletes
+/// and running servers from touching the same model files.
+pub(crate) struct ProviderState {
+    label: &'static str,
+    /// Prefix of the provider's download event names.
+    prefix: &'static str,
+    downloading: Mutex<Option<&'static str>>,
+    active: AtomicUsize,
+    pub(crate) cancel: AtomicBool,
+    install_lock: tokio::sync::Mutex<()>,
+}
+
+struct DownloadGuard<'a>(&'a ProviderState);
+impl Drop for DownloadGuard<'_> {
     fn drop(&mut self) {
-        *self.0.lock().unwrap() = None;
+        *self.0.downloading.lock().unwrap() = None;
     }
 }
 
-pub(crate) fn emit_progress<R: Runtime>(
-    app: &AppHandle<R>,
-    event: &str,
-    model: &str,
-    phase: &str,
-    percent: u64,
-) {
-    let _ = app.emit(event, json!({"model": model, "phase": phase, "percent": percent}));
+/// Counts as active until dropped, which blocks download and delete.
+pub(crate) struct ActiveUse(&'static ProviderState);
+impl Drop for ActiveUse {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl ProviderState {
+    pub(crate) const fn new(label: &'static str, prefix: &'static str) -> Self {
+        Self {
+            label,
+            prefix,
+            downloading: Mutex::new(None),
+            active: AtomicUsize::new(0),
+            cancel: AtomicBool::new(false),
+            install_lock: tokio::sync::Mutex::const_new(()),
+        }
+    }
+
+    /// The model being downloaded, if any.
+    pub(crate) fn downloading(&self) -> Option<&'static str> {
+        *self.downloading.lock().unwrap()
+    }
+
+    pub(crate) fn activate(&'static self) -> ActiveUse {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        ActiveUse(self)
+    }
+
+    /// Runs `install` for `model` as this provider's only download.
+    pub(crate) async fn download<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        model: &'static str,
+        install: impl Future<Output = Result<(), String>>,
+    ) -> Result<(), String> {
+        {
+            let mut downloading = self.downloading.lock().unwrap();
+            if downloading.is_some() {
+                return Err(format!("A {} download is already running.", self.label));
+            }
+            *downloading = Some(model);
+            // Cleared here so a cancel while waiting for the lock below still counts.
+            self.cancel.store(false, Ordering::SeqCst);
+        }
+        let result = {
+            let _downloading = DownloadGuard(self);
+            let _lock = self.install_lock.lock().await;
+            if self.active.load(Ordering::SeqCst) > 0 {
+                Err(format!("Stop transcription before downloading {}.", self.label))
+            } else {
+                install.await
+            }
+        };
+        let _ = app.emit(
+            &format!("{}-download-finished", self.prefix),
+            json!({"model": model, "error": result.as_ref().err()}),
+        );
+        result
+    }
+
+    /// Never waits: a delete that ran after a long download or model load would
+    /// surprise the user.
+    pub(crate) fn lock_for_delete(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        let lock = self.install_lock.try_lock();
+        if self.downloading().is_some() {
+            return Err("Wait for the download to stop.".into());
+        }
+        let lock = lock.map_err(|_| {
+            format!("{} is loading or deleting a model. Wait for it to finish, then try again.", self.label)
+        })?;
+        if self.active.load(Ordering::SeqCst) > 0 {
+            return Err(format!("Stop transcription before deleting {}.", self.label));
+        }
+        Ok(lock)
+    }
+
+    pub(crate) fn lock_for_start(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        let lock = self.install_lock.try_lock().map_err(|_| {
+            format!(
+                "{} is downloading or loading a model. Wait for it to finish, or cancel the download in Settings, then try again.",
+                self.label
+            )
+        })?;
+        if self.active.load(Ordering::SeqCst) > 0 {
+            return Err(format!("{} is in use. Stop the current transcription first.", self.label));
+        }
+        Ok(lock)
+    }
+
+    /// Emits a download's progress and skips repeats of the same phase and percent.
+    pub(crate) fn progress_emitter<'a, R: Runtime>(
+        &self,
+        app: &'a AppHandle<R>,
+        model: &'static str,
+    ) -> impl Fn(&'static str, u64) + 'a {
+        let event = format!("{}-download-progress", self.prefix);
+        let last_emitted = Mutex::new(None::<(&'static str, u64)>);
+        move |phase: &'static str, percent: u64| {
+            let mut last = last_emitted.lock().unwrap();
+            if *last != Some((phase, percent)) {
+                *last = Some((phase, percent));
+                let _ = app.emit(&event, json!({"model": model, "phase": phase, "percent": percent}));
+            }
+        }
+    }
+
+    /// A model's status in the model list.
+    pub(crate) fn model_status(&self, model: &str, ready: bool) -> Value {
+        if self.downloading() == Some(model) {
+            json!({"Downloading": {"progress": 0}})
+        } else if ready {
+            json!("Available")
+        } else {
+            json!("Missing")
+        }
+    }
 }
 
 pub(crate) fn gguf(path: &Path, artifact: &Artifact) -> PathBuf {
@@ -270,4 +396,34 @@ pub(crate) fn words_on_timeline(
         }
     }
     words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn start_and_delete_never_wait_for_a_download_or_model_load() {
+        let state = ProviderState::new("Test", "test");
+        let lock = state.install_lock.lock().await;
+        assert!(state.lock_for_start().unwrap_err().contains("cancel the download in Settings"));
+        assert!(state.lock_for_delete().unwrap_err().contains("loading or deleting"));
+        *state.downloading.lock().unwrap() = Some("model");
+        assert!(state.lock_for_delete().unwrap_err().contains("Wait for the download"));
+        drop(lock);
+        assert!(state.lock_for_delete().is_err(), "the download has not finished");
+        *state.downloading.lock().unwrap() = None;
+        assert!(state.lock_for_delete().is_ok());
+        assert!(state.lock_for_start().is_ok());
+    }
+
+    #[test]
+    fn active_use_blocks_start_and_delete_until_dropped() {
+        static STATE: ProviderState = ProviderState::new("Test", "test");
+        let active = STATE.activate();
+        assert!(STATE.lock_for_delete().unwrap_err().contains("Stop transcription"));
+        assert!(STATE.lock_for_start().unwrap_err().contains("in use"));
+        drop(active);
+        assert!(STATE.lock_for_delete().is_ok());
+    }
 }
