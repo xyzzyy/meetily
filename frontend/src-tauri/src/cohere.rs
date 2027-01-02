@@ -635,10 +635,6 @@ impl TranscriptionProvider for CohereProvider {
         true
     }
 
-    async fn get_current_model(&self) -> Option<String> {
-        Some(self.model.id.to_string())
-    }
-
     fn provider_name(&self) -> &'static str {
         "Cohere Transcribe 2"
     }
