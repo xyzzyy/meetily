@@ -93,11 +93,26 @@ test('a cancelled run keeps the meeting busy until the backend stops it', async 
   // Later runs are tracked again.
   await send('retranscription-progress', progress(5));
   expect(ctx.run?.status).toBe('running');
-  // A run that finishes before the cancel lands ends quietly too.
+  // A run that finishes before the cancel lands was applied, so it says so.
   await act(async () => { expect(await ctx.cancelEnhancement()).toBe('cancelled'); });
   await send('retranscription-complete', { meeting_id: 'meeting', warning: null });
   expect(ctx.run).toBeNull();
-  expect(success).not.toHaveBeenCalled();
+  expect(success).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ['rejected', async () => { throw new Error('No retranscription in progress'); }],
+  ['accepted', async () => undefined],
+])('a run that completes while a cancel is %s keeps its result for the popup', async (_name, settle) => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  invoke.mockImplementationOnce(async () => { await gate; return settle(); });
+  await act(async () => { ctx.openEnhancement('meeting', '/audio'); ctx.markStarted('meeting'); });
+  let cancel!: Promise<string>;
+  await act(async () => { cancel = ctx.cancelEnhancement(); });
+  await send('retranscription-complete', { meeting_id: 'meeting', warning: null });
+  await act(async () => { release(); expect(await cancel).toBe('ended'); });
+  expect(ctx.endedRuns.meeting).toMatchObject({ status: 'completed' });
 });
 
 test('a pending cancel does not hide a failure the backend says was not cancelled', async () => {

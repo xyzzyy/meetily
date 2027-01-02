@@ -42,8 +42,8 @@ interface EnhancementRunContextType {
   markStarted: (meetingId: string) => void;
   markStartFailed: (meetingId: string) => void;
   dismissResult: (meetingId: string) => void;
-  /** Resolves to how the cancel request ended; 'failed' means a real failure arrived first. */
-  cancelEnhancement: () => Promise<'cancelled' | 'failed' | 'rejected'>;
+  /** Resolves to how the cancel request ended; 'ended' means the run completed or failed first. */
+  cancelEnhancement: () => Promise<'cancelled' | 'ended' | 'rejected'>;
 }
 
 // Another meeting's Enhance popup can be open when a run ends. An open popup blocks
@@ -71,8 +71,8 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
   }, []);
   const folderPaths = useRef(new Map<string, string | null>());
   // A cancelled run still reports progress and its end while it stops; neither needs a notice.
-  // `failed` records a real failure the backend reported while the cancel was in flight.
-  const pendingCancelRef = useRef<{ meetingId: string; failed: boolean } | null>(null);
+  // `ended` records a completion or a real failure the backend reported while the cancel was in flight.
+  const pendingCancelRef = useRef<{ meetingId: string; ended: boolean } | null>(null);
 
   const openEnhancement = useCallback((meetingId: string, meetingFolderPath?: string | null) => {
     if (meetingFolderPath !== undefined) folderPaths.current.set(meetingId, meetingFolderPath);
@@ -116,15 +116,15 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
     const meetingId = run?.status === 'running' ? run.meetingId : null;
     if (!meetingId) return 'rejected';
     // The run keeps the meeting locked until the backend reports that it stopped.
-    const attempt = { meetingId, failed: false };
+    const attempt = { meetingId, ended: false };
     pendingCancelRef.current = attempt;
     try {
       await invoke('cancel_retranscription_command');
-      return attempt.failed ? 'failed' : 'cancelled';
+      return attempt.ended ? 'ended' : 'cancelled';
     } catch (error) {
       if (pendingCancelRef.current === attempt) pendingCancelRef.current = null;
       console.error('Failed to cancel retranscription:', error);
-      return attempt.failed ? 'failed' : 'rejected';
+      return attempt.ended ? 'ended' : 'rejected';
     }
   }, [run]);
 
@@ -156,13 +156,14 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
         }),
         listen<{ meeting_id: string; warning?: string | null }>('retranscription-complete', event => {
           const { meeting_id: meetingId, warning } = event.payload;
-          const cancelled = finishCancelled(meetingId) !== null;
-          if (!cancelled && popupShows(meetingId)) {
+          // The result was applied even if a cancel is pending, so it is always reported.
+          const pending = finishCancelled(meetingId);
+          if (pending) pending.ended = true;
+          if (popupShows(meetingId)) {
             keepResult({ meetingId, status: 'completed', progress: null, error: null, warning });
             return;
           }
           clearRun(meetingId);
-          if (cancelled) return;
           toast.success('Enhancement finished', {
             ...reachableNotice,
             description: warning || 'The enhanced transcript was applied. Undo is available.',
@@ -179,7 +180,7 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
           if (cancelled === false) {
             // The backend confirms a failure, so a pending cancel must not hide it.
             const pending = finishCancelled(meetingId);
-            if (pending) pending.failed = true;
+            if (pending) pending.ended = true;
           } else if (finishCancelled(meetingId)) {
             clearRun(meetingId);
             return;

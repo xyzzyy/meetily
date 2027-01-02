@@ -226,8 +226,8 @@ export function RetranscribeDialog({
       const result = await cancelEnhancement();
       if (result === 'cancelled') {
         toast.info('Retranscription cancelled');
-      } else if (result === 'failed') {
-        // Keep the popup open to show a failure that arrived while cancel was in flight.
+      } else if (result === 'ended') {
+        // Keep the popup open to show how the run ended while cancel was in flight.
         return;
       }
     }
