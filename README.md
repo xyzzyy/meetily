@@ -41,7 +41,7 @@ Meetily records your meetings, transcribes them live, and writes summaries witho
 | **Model management** | Download, switch between, and delete Whisper and Parakeet models from inside the app. Deleting asks for confirmation first. |
 | **GPU acceleration** | Metal/CoreML on macOS, Vulkan or CUDA on Windows/Linux, with a CPU fallback. |
 
-To trim a saved meeting, select **Trim** next to **Enhance**. Enter the start and end times in seconds, then select **Trim and transcribe**. The app transcribes the selected range first. If that fails or you cancel it, nothing changes. If it succeeds, the app deletes the original recording, old speaker audio, transcript, and summary. You cannot undo this change. If a saved trim is interrupted, restart the app to finish it.
+To trim a saved meeting, select **Trim** next to **Enhance**. Enter the start and end times in seconds, then select **Trim and transcribe**. The app transcribes the selected range first. If that fails or you cancel it, nothing changes. If it succeeds, the app deletes the original recording, old speaker audio, transcript, and summary. You cannot undo this change. If a saved trim is interrupted, restart the app to finish it. If the recording folder is permanently lost, you can delete the meeting. If the folder is only disconnected, connect it and restart the app.
 
 <p align="center">
     <img src="docs/home.png" width="49%" alt="Live transcription" />

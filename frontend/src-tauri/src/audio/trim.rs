@@ -85,9 +85,17 @@ pub(crate) fn check_ready(meeting_id: &str) -> Result<(), String> {
         .map_err(|_| "Could not check the saved trim")?
         .contains(meeting_id)
     {
-        return Err("A saved trim is not finished. Make sure that the recording folder is available, then restart Meetily Branch. Until then, you cannot open or change this meeting.".into());
+        return Err("A saved trim is not finished. Make sure that the recording folder is available, then restart Meetily Branch. Until then, you cannot open or change this meeting. If the folder is permanently lost, you can delete the meeting.".into());
     }
     Ok(())
+}
+
+/// Release a meeting that has no saved trim to finish.
+pub(crate) fn unlock(meeting_id: &str) {
+    PENDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(meeting_id);
 }
 
 #[derive(Clone, sqlx::FromRow)]
@@ -305,6 +313,19 @@ fn finish_files(intent: &TrimIntent) -> Result<()> {
 }
 
 async fn finish_intent(core: &SqlitePool, feature: &SqlitePool, intent: &TrimIntent) -> Result<()> {
+    let meeting: Option<i64> = sqlx::query_scalar("SELECT 1 FROM meetings WHERE id = ?")
+        .bind(&intent.meeting_id)
+        .fetch_optional(core)
+        .await?;
+    if meeting.is_none() {
+        // The user deleted the meeting, but its saved trim was not removed.
+        sqlx::query("DELETE FROM recording_trims WHERE meeting_id = ?")
+            .bind(&intent.meeting_id)
+            .execute(feature)
+            .await?;
+        unlock(&intent.meeting_id);
+        return Ok(());
+    }
     let folder = meeting_folder(core, &intent.meeting_id).await?;
     if folder != Path::new(&intent.folder_path) {
         bail!("The meeting folder changed. Trim recovery stopped.");
@@ -370,10 +391,7 @@ async fn finish_intent(core: &SqlitePool, feature: &SqlitePool, intent: &TrimInt
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await?;
-    PENDING
-        .lock()
-        .map_err(|_| anyhow!("Could not clear the saved trim state"))?
-        .remove(&intent.meeting_id);
+    unlock(&intent.meeting_id);
     Ok(())
 }
 
@@ -405,7 +423,7 @@ pub(crate) fn report_unfinished<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
     app.dialog()
-        .message("Meetily Branch could not finish a saved trim. The saved trim was kept. Make sure that the recording folder is available, then restart Meetily Branch. Until then, you cannot open or change that meeting.")
+        .message("Meetily Branch could not finish a saved trim. The saved trim was kept. Make sure that the recording folder is available, then restart Meetily Branch. Until then, you cannot open or change that meeting.\n\nIf the folder is permanently lost, you can delete the meeting. Deletion removes its saved text and cannot be undone. If the folder is only disconnected, do not delete the meeting.")
         .title("A trim is not finished")
         .kind(MessageDialogKind::Warning)
         .show(|_| {});
@@ -1123,6 +1141,66 @@ mod tests {
             .await
             .unwrap();
         fixture.assert_cleared().await;
+    }
+
+    async fn delete(fixture: &Fixture) -> Result<bool, sqlx::Error> {
+        crate::api::api::delete_meeting_and_cleanup(&fixture.core, &fixture.feature, &fixture.id)
+            .await
+    }
+
+    #[tokio::test]
+    async fn user_can_delete_a_meeting_when_its_recording_folder_is_lost() {
+        let fixture = Fixture::new().await;
+        fixture.intent().await;
+        fs::remove_dir_all(&fixture.folder).unwrap();
+        recover(&fixture.core, &fixture.feature).await.unwrap();
+        assert!(check_ready(&fixture.id).is_err());
+
+        assert!(delete(&fixture).await.unwrap());
+        assert!(check_ready(&fixture.id).is_ok());
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recording_trims")
+            .fetch_one(&fixture.feature)
+            .await
+            .unwrap();
+        assert_eq!(pending, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_of_an_unfinished_trim_keeps_the_files_in_a_disconnected_folder() {
+        let fixture = Fixture::new().await;
+        fixture.intent().await;
+        let unplugged = fixture.folder.with_extension("unplugged");
+        fs::rename(&fixture.folder, &unplugged).unwrap();
+        recover(&fixture.core, &fixture.feature).await.unwrap();
+
+        assert!(delete(&fixture).await.unwrap());
+        assert_eq!(
+            fs::read(unplugged.join("original.wav")).unwrap(),
+            b"original audio"
+        );
+        assert_eq!(
+            fs::read(unplugged.join(STAGING).join("audio.mp4")).unwrap(),
+            b"trimmed audio"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_removes_a_saved_trim_whose_meeting_was_deleted() {
+        let fixture = Fixture::new().await;
+        fixture.intent().await;
+        // The app stopped after the delete, before it removed the saved trim.
+        sqlx::query("DELETE FROM meetings WHERE id = ?")
+            .bind(&fixture.id)
+            .execute(&fixture.core)
+            .await
+            .unwrap();
+        recover(&fixture.core, &fixture.feature).await.unwrap();
+        assert!(check_ready(&fixture.id).is_ok());
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recording_trims")
+            .fetch_one(&fixture.feature)
+            .await
+            .unwrap();
+        assert_eq!(pending, 0);
     }
 
     #[tokio::test]

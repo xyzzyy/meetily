@@ -410,15 +410,16 @@ pub async fn api_delete_api_key<R: Runtime>(
         .map_err(|e| e.to_string())
 }
 
-async fn delete_meeting_and_cleanup(
+pub(crate) async fn delete_meeting_and_cleanup(
     core_pool: &sqlx::SqlitePool,
     speaker_pool: &sqlx::SqlitePool,
     meeting_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    let _meeting = crate::diarization::operations::try_meeting_edit(meeting_id)
+    let _meeting = crate::diarization::operations::try_meeting_delete(meeting_id)
         .map_err(sqlx::Error::Protocol)?;
     let deleted = MeetingsRepository::delete_meeting(core_pool, meeting_id).await?;
     if deleted {
+        crate::audio::trim::unlock(meeting_id);
         if let Err(error) =
             crate::database::repositories::diarization::DiarizationRepository::delete_meeting_data(
                 speaker_pool,
