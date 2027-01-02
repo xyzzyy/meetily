@@ -168,7 +168,15 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
         }),
         listen<{ meeting_id: string; error: string; cancelled?: boolean }>('retranscription-error', event => {
           const { meeting_id: meetingId, error, cancelled } = event.payload;
-          if (finishCancelled(meetingId) || cancelled === true) {
+          if (cancelled === true) {
+            finishCancelled(meetingId);
+            clearRun(meetingId);
+            return;
+          }
+          if (cancelled === false) {
+            // The backend confirms a failure, so a pending cancel must not hide it.
+            finishCancelled(meetingId);
+          } else if (finishCancelled(meetingId)) {
             clearRun(meetingId);
             return;
           }

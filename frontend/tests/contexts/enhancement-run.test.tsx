@@ -100,6 +100,15 @@ test('a cancelled run keeps the meeting busy until the backend stops it', async 
   expect(success).not.toHaveBeenCalled();
 });
 
+test('a pending cancel does not hide a failure the backend says was not cancelled', async () => {
+  await act(async () => ctx.markStarted('meeting'));
+  await act(async () => { expect(await ctx.cancelEnhancement()).toBe(true); });
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed', cancelled: false });
+  expect(ctx.run).toBeNull();
+  expect(ctx.endedRuns.meeting).toEqual({ meetingId: 'meeting', status: 'failed', progress: null, error: 'Model crashed' });
+  expect(error).toHaveBeenCalledTimes(1);
+});
+
 test('a rejected cancel leaves the run tracked', async () => {
   invoke.mockImplementationOnce(async () => { throw new Error('No retranscription in progress'); });
   await act(async () => ctx.markStarted('meeting'));
