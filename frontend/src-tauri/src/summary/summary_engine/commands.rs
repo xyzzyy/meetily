@@ -49,16 +49,41 @@ pub(crate) fn get_recommended_summary_model_for_current_system() -> Result<&'sta
 
 pub struct ModelManagerState(pub Arc<Mutex<Option<Arc<ModelManager>>>>);
 
+async fn get_or_create_manager<F, Fut>(
+    slot: &Mutex<Option<Arc<ModelManager>>>,
+    create: F,
+) -> Result<Arc<ModelManager>, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<ModelManager, String>>,
+{
+    // The lock is held during creation. A second manager would lose track of
+    // downloads that the first one runs.
+    let mut slot = slot.lock().await;
+    if let Some(manager) = slot.as_ref() {
+        return Ok(manager.clone());
+    }
+    let manager = Arc::new(create().await?);
+    *slot = Some(manager.clone());
+    Ok(manager)
+}
+
+async fn create_manager<R: Runtime>(app: &AppHandle<R>) -> Result<ModelManager, String> {
+    let models_dir = crate::model_storage::owned_models_root(app)?.join("summary");
+    let shared_models_dir = crate::model_storage::official_models_root(app)?
+        .map(|dir| dir.join("summary"));
+    let manager = ModelManager::new(models_dir, shared_models_dir);
+    manager.init().await.map_err(|e| e.to_string())?;
+    Ok(manager)
+}
+
 async fn ensure_manager<R: Runtime>(
     app: &AppHandle<R>,
     state: &State<'_, ModelManagerState>,
 ) -> Result<Arc<ModelManager>, String> {
-    if state.0.lock().await.is_none() {
-        init_model_manager(app)
-            .await
-            .map_err(|e| format!("Failed to initialize model manager: {}", e))?;
-    }
-    require_manager(state).await
+    get_or_create_manager(&state.0, || create_manager(app))
+        .await
+        .map_err(|e| format!("Failed to initialize model manager: {}", e))
 }
 
 async fn require_manager(state: &State<'_, ModelManagerState>) -> Result<Arc<ModelManager>, String> {
@@ -72,18 +97,8 @@ async fn require_manager(state: &State<'_, ModelManagerState>) -> Result<Arc<Mod
 }
 
 pub async fn init_model_manager<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<()> {
-    let models_dir = crate::model_storage::owned_models_root(app)
-        .map_err(anyhow::Error::msg)?
-        .join("summary");
-    let shared_models_dir = crate::model_storage::official_models_root(app)
-        .map_err(anyhow::Error::msg)?
-        .map(|dir| dir.join("summary"));
-
-    let manager = ModelManager::new(models_dir, shared_models_dir);
-    manager.init().await?;
-
     let state: State<ModelManagerState> = app.state();
-    *state.0.lock().await = Some(Arc::new(manager));
+    ensure_manager(app, &state).await.map_err(anyhow::Error::msg)?;
     log::info!("Built-in AI model manager initialized");
     Ok(())
 }
@@ -256,5 +271,32 @@ mod tests {
         assert!(summary_model_priority("qwen3.5:4b") > summary_model_priority("qwen3.5:2b"));
         assert!(summary_model_priority("qwen3.5:2b") > summary_model_priority("gemma3:4b"));
         assert!(summary_model_priority("gemma3:4b") > summary_model_priority("gemma3:1b"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_create_one_model_manager() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        async fn make_manager(
+            dir: &std::path::Path,
+            created: &AtomicUsize,
+        ) -> Result<ModelManager, String> {
+            created.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(ModelManager::new(dir.to_path_buf(), None))
+        }
+
+        let slot = Mutex::new(None);
+        let created = AtomicUsize::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = tokio::join!(
+            get_or_create_manager(&slot, || make_manager(dir.path(), &created)),
+            get_or_create_manager(&slot, || make_manager(dir.path(), &created))
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, slot.lock().await.as_ref().unwrap()));
     }
 }
