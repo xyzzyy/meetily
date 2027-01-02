@@ -189,10 +189,12 @@ export function TranscriptPanel({
           method: previous?.method,
           qualityFlags: previous?.qualityFlags,
         }));
-        if (event.payload.status === 'completed') {
-          // The pagination hook owns refreshes even before this panel mounts.
-          void loadSpeakers();
-          // Apply and Undo can restore a different status, method, and quality flags.
+        if (event.payload.status === 'completed' || event.payload.status === 'none') {
+          if (event.payload.status === 'completed') {
+            // The pagination hook owns refreshes even before this panel mounts.
+            void loadSpeakers();
+          }
+          // Apply, Undo, and rejected startup checks can restore a different status, method, and quality flags.
           void invoke<DiarizationStatus | null>('get_meeting_diarization_status', { meetingId })
             .then(setDiarizationStatus)
             .catch(error => console.warn('Failed to reload speaker refinement status:', error));

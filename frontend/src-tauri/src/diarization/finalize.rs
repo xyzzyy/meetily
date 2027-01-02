@@ -268,25 +268,38 @@ pub async fn run<R: Runtime>(
     let state = app.state::<AppState>();
     let core_pool = state.db_manager.pool();
     let feature_pool = state.speaker_store.pool();
-    let settings = DiarizationRepository::get_settings(feature_pool).await?;
-    if settings.enabled == 0 || settings.mode == "off" {
-        return Err(anyhow!("Final speaker refinement is disabled"));
-    }
+    let setup_result = async {
+        let settings = DiarizationRepository::get_settings(feature_pool).await?;
+        if settings.enabled == 0 || settings.mode == "off" {
+            return Err(anyhow!("Final speaker refinement is disabled"));
+        }
 
-    let manual_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM transcript_speakers WHERE meeting_id = ? AND diarization_method = 'manual'",
-    )
-    .bind(&request.meeting_id)
-    .fetch_one(feature_pool)
-    .await?;
-    if manual_count > 0 && !request.overwrite_manual_edits {
-        return Err(anyhow!(
-            "This meeting has manual speaker edits. Confirm before replacing them."
-        ));
-    }
+        let manual_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM transcript_speakers WHERE meeting_id = ? AND diarization_method = 'manual'",
+        )
+        .bind(&request.meeting_id)
+        .fetch_one(feature_pool)
+        .await?;
+        if manual_count > 0 && !request.overwrite_manual_edits {
+            return Err(anyhow!(
+                "This meeting has manual speaker edits. Confirm before replacing them."
+            ));
+        }
 
-    let run_id = format!("diarization-run-{}", Uuid::new_v4());
-    begin_run(feature_pool, &request.meeting_id, &run_id).await?;
+        let run_id = format!("diarization-run-{}", Uuid::new_v4());
+        begin_run(feature_pool, &request.meeting_id, &run_id).await?;
+        Ok((settings, run_id))
+    }
+    .await;
+    let (settings, run_id) = match setup_result {
+        Ok(ready) => ready,
+        Err(error) => {
+            drop(_refining);
+            // A reload during startup checks can observe "processing" before a row exists.
+            emit_progress(&app, &request.meeting_id, "none", 0, None);
+            return Err(error);
+        }
+    };
     let mut quality_flags = Vec::new();
     let run_result = async {
         emit_progress(&app, &request.meeting_id, "processing", 1, None);
@@ -3510,6 +3523,80 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after.unwrap().current_status, "fallback_to_live");
+    }
+
+    #[tokio::test]
+    async fn rejected_startup_checks_emit_a_terminal_progress_event() {
+        use crate::diarization::commands::get_meeting_diarization_status;
+        use std::sync::{Arc, Mutex};
+        use tauri::Listener;
+        let _serial = super::super::operations::PROCESSING_TESTS.lock().await;
+        let meeting_id = "startup-rejected-meeting";
+        let (_directory, app) = refinement_app(meeting_id).await;
+        let events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        app.listen("diarization-progress", move |event| {
+            let payload: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            seen.lock().unwrap().push((
+                payload["meetingId"].as_str().unwrap().to_string(),
+                payload["status"].as_str().unwrap().to_string(),
+            ));
+        });
+
+        // Settings check rejects the run.
+        sqlx::query("UPDATE diarization_settings SET enabled = 0 WHERE id = '1'")
+            .execute(app.state::<AppState>().speaker_store.pool())
+            .await
+            .unwrap();
+        assert!(run(
+            app.handle().clone(),
+            StartFinalDiarizationRequest {
+                meeting_id: meeting_id.into(),
+                overwrite_manual_edits: false,
+            },
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            events.lock().unwrap().last().cloned(),
+            Some((meeting_id.into(), "none".into()))
+        );
+        assert!(get_meeting_diarization_status(app.state(), meeting_id.into())
+            .await
+            .unwrap()
+            .is_none());
+
+        // Manual-edit check rejects the run.
+        events.lock().unwrap().clear();
+        sqlx::query("UPDATE diarization_settings SET enabled = 1 WHERE id = '1'")
+            .execute(app.state::<AppState>().speaker_store.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO transcript_speakers (transcript_id, meeting_id, diarization_method)
+             VALUES ('t1', ?, 'manual')",
+        )
+        .bind(meeting_id)
+        .execute(app.state::<AppState>().speaker_store.pool())
+        .await
+        .unwrap();
+        assert!(run(
+            app.handle().clone(),
+            StartFinalDiarizationRequest {
+                meeting_id: meeting_id.into(),
+                overwrite_manual_edits: false,
+            },
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            events.lock().unwrap().last().cloned(),
+            Some((meeting_id.into(), "none".into()))
+        );
+        assert!(get_meeting_diarization_status(app.state(), meeting_id.into())
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
