@@ -172,7 +172,7 @@ async fn install<R: Runtime>(
     if !runtime_ready(path, runtime) {
         emit("Downloading runtime", 0);
         let archive = path.join(runtime.archive.name);
-        crate::http::fetch_verified_artifact(runtime.url, &archive, &runtime.archive, &CANCEL, |b| {
+        crate::http::fetch_verified_artifact(runtime.url, &archive, &runtime.archive, &CANCEL, None, |b| {
             emit("Downloading runtime", percent(b))
         })
         .await?;
@@ -181,7 +181,7 @@ async fn install<R: Runtime>(
     let done = runtime.archive.size;
     if !file_ready(path, &model.file) {
         emit("Downloading model", percent(done));
-        crate::http::fetch_verified_artifact(&model_url(model), &gguf(path, &model.file), &model.file, &CANCEL, |b| {
+        crate::http::fetch_verified_artifact(&model_url(model), &gguf(path, &model.file), &model.file, &CANCEL, None, |b| {
             emit("Downloading model", percent(done + b))
         })
         .await?;

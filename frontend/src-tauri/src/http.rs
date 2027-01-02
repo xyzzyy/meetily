@@ -68,11 +68,16 @@ pub(crate) fn partial(dest: &std::path::Path) -> std::path::PathBuf {
 
 /// Download an artifact with HTTP Range resume, 4 MiB buffered async disk writes,
 /// off-executor resume hashing, inline streaming SHA-256, stall timeout, and cancellation.
+///
+/// With `total_deadline`, that deadline alone bounds the wait for the response
+/// headers, and also a slow stream that never stalls. Without it, the headers
+/// must arrive within the stall timeout.
 pub(crate) async fn fetch_verified_artifact<F>(
     url: &str,
     dest: &std::path::Path,
     artifact: &Artifact,
     cancel: &std::sync::atomic::AtomicBool,
+    total_deadline: Option<Duration>,
     mut on_progress: F,
 ) -> Result<(), String>
 where
@@ -140,9 +145,13 @@ where
         if have > 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
         }
-        let response = tokio::time::timeout(stall_timeout, request.send())
-            .await
-            .map_err(|_| "The download server stopped responding.".to_string())?
+        let response = match total_deadline {
+            Some(deadline) => request.timeout(deadline).send().await,
+            None => tokio::time::timeout(stall_timeout, request.send())
+                .await
+                .map_err(|_| "The download server stopped responding.".to_string())?,
+        };
+        let response = response
             .and_then(|response| response.error_for_status())
             .map_err(|e| e.to_string())?;
         if have > 0 && response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
@@ -192,4 +201,37 @@ where
     tokio::fs::rename(&part, dest)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[tokio::test]
+    async fn total_deadline_bounds_the_wait_for_response_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            // Hold the connection without sending response headers.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = Artifact { name: "Test model", size: 1, sha256: "00" };
+        let start = std::time::Instant::now();
+        let error = fetch_verified_artifact(
+            &format!("http://{endpoint}/model"),
+            &dir.path().join("model.bin"),
+            &artifact,
+            &AtomicBool::new(false),
+            Some(Duration::from_millis(50)),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2), "error: {error}");
+        assert!(!error.is_empty());
+        server.abort();
+    }
 }
