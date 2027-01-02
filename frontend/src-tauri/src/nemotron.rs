@@ -6,9 +6,9 @@
 //! whole recordings and still split rows where the speaker changes.
 use crate::audio::transcription::{TranscriptResult, TranscriptionError, TranscriptionProvider};
 use crate::gguf_server::{
-    emit_progress, file_ready, gguf, number, remove_model_files, resolve_configured_model,
-    unpack_runtime, wait_for, wav, words_on_timeline as map_words_on_timeline, DownloadGuard,
-    GgufServer, Word,
+    align_words, emit_progress, file_ready, gguf, number, remove_model_files,
+    resolve_configured_model, spoken_text, unless_cancelled, unpack_runtime, validate_audio, wav,
+    words_on_timeline as map_words_on_timeline, DownloadGuard, GgufServer, Word,
 };
 use crate::http::{partial, Artifact};
 use async_trait::async_trait;
@@ -47,7 +47,6 @@ const RETRY_TEXT_SAMPLES: usize = 20 * 16000;
 /// Speaker turns cover up to one hour per request, the server's limit, so
 /// speaker numbers stay the same across a meeting.
 const MAX_SPEAKER_SAMPLES: usize = 3600 * 16000;
-const MIN_SAMPLES: usize = 1600;
 /// Model loading reads up to 21 GB from disk.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -64,10 +63,7 @@ fn binary(path: &Path) -> PathBuf {
     path.join("runtime/bin/nemo-speech")
 }
 fn runtime_ready(path: &Path) -> bool {
-    std::fs::read_to_string(path.join("runtime/.version"))
-        .map(|version| version == RUNTIME_VERSION)
-        .unwrap_or(false)
-        && binary(path).is_file()
+    crate::gguf_server::runtime_ready(path, &binary(path), RUNTIME_VERSION)
 }
 fn ready(path: &Path, decoder: &Decoder) -> bool {
     runtime_ready(path) && file_ready(path, &ENCODER) && file_ready(path, &decoder.file)
@@ -292,54 +288,25 @@ fn parse_reply(body: &Value) -> Result<Reply, String> {
 
 fn parse_word_reply(body: &Value) -> Result<Reply, String> {
     let mut reply = parse_reply(body)?;
-    let timed_text = reply
-        .words
-        .iter()
-        .map(|word| word.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    // The runtime times Chinese, Japanese and Thai per character and omits
-    // punctuation. Compare retained speech, keeping combining marks (Thai
-    // vowels, for example), while ignoring those formatting differences.
-    static FORMATTING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let formatting = FORMATTING.get_or_init(|| regex::Regex::new(r"[\s\p{P}]").unwrap());
-    let text = formatting.replace_all(&reply.text, "");
-    let timed = formatting.replace_all(&timed_text, "");
     // Silence is returned without a decoder run. Generated tokens with no
     // retained text are a failed decode, not evidence that this clip was silent.
-    let empty_decode = text.is_empty()
+    let empty_decode = spoken_text(&reply.text).is_empty()
         && body
             .pointer("/usage/completion_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0)
             > 0;
-    if empty_decode
-        || text != timed
-        || reply
-            .words
-            .iter()
-            .any(|word| !word.start.is_finite() || !word.end.is_finite() || word.end <= word.start)
-    {
-        return Err("Nemotron did not return valid times for the complete transcript. The saved transcript was kept.".into());
+    let invalid_times = reply
+        .words
+        .iter()
+        .any(|word| !word.start.is_finite() || !word.end.is_finite() || word.end <= word.start);
+    match align_words(&reply.text, std::mem::take(&mut reply.words)) {
+        Some(words) if !empty_decode && !invalid_times => {
+            reply.words = words;
+            Ok(reply)
+        }
+        _ => Err("Nemotron did not return valid times for the complete transcript. The saved transcript was kept.".into()),
     }
-    // Keep the transcript's spelling, spaces and punctuation. The timestamp
-    // tokens can omit punctuation and use different word boundaries.
-    let positions: Vec<_> = reply.text.char_indices()
-        .filter(|(_, c)| {
-            let mut buf = [0u8; 4];
-            !formatting.is_match(c.encode_utf8(&mut buf))
-        })
-        .map(|(position, _)| position)
-        .collect();
-    reply.words.retain(|word| !formatting.replace_all(&word.text, "").is_empty());
-    let (mut character, mut byte) = (0, 0);
-    for word in &mut reply.words {
-        character += formatting.replace_all(&word.text, "").chars().count();
-        let end = positions.get(character).copied().unwrap_or(reply.text.len());
-        word.text = reply.text[byte..end].to_string();
-        byte = end;
-    }
-    Ok(reply)
 }
 
 /// Only the times are used. Tagged text can have a different word order.
@@ -627,17 +594,7 @@ impl NemotronProvider {
         language: Option<&str>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<(Reply, f64)>, TranscriptionError> {
-        if audio.len() < MIN_SAMPLES {
-            return Err(TranscriptionError::AudioTooShort {
-                samples: audio.len(),
-                minimum: MIN_SAMPLES,
-            });
-        }
-        if audio.iter().any(|s| !s.is_finite()) {
-            return Err(TranscriptionError::EngineFailed(
-                "Audio contains invalid samples.".into(),
-            ));
-        }
+        validate_audio(audio)?;
         let mut guard = self.server.lock().await;
         let mut parts = Vec::new();
         let mut pending: std::collections::VecDeque<_> =
@@ -655,13 +612,7 @@ impl NemotronProvider {
                 }
             };
             let piece = &audio[range.clone()];
-            let result = match cancel {
-                Some(flag) => tokio::select! {
-                    result = server.request(piece, job, language) => result,
-                    _ = wait_for(flag) => return Err(TranscriptionError::EngineFailed("Cancelled.".into())),
-                },
-                None => server.request(piece, job, language).await,
-            };
+            let result = unless_cancelled(cancel, server.request(piece, job, language)).await?;
             match result {
                 Ok(reply) => {
                     *guard = Some(server);
@@ -2215,6 +2166,7 @@ mod tests {
     fn audio_is_sent_as_16_khz_mono_pcm_wav() {
         let bytes = wav(&[0.0, 1.0, -2.0]);
         assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
         assert_eq!(bytes.len(), 44 + 6);
         assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 16000);
         assert_eq!(i16::from_le_bytes([bytes[46], bytes[47]]), 32767);

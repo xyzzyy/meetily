@@ -1,8 +1,10 @@
 //! Shared helpers for local GGUF transcription HTTP servers (Cohere Transcribe 2 & Nemotron).
 
+use crate::audio::transcription::TranscriptionError;
 use crate::http::{partial, Artifact};
 use serde_json::{json, Value};
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicBool, Ordering},
@@ -10,6 +12,9 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::process::{Child, Command};
+
+/// Shortest audio the providers accept (16 kHz samples).
+const MIN_SAMPLES: usize = 1600;
 
 /// A word with times in seconds from the start of the request audio.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +51,13 @@ pub(crate) fn file_ready(path: &Path, artifact: &Artifact) -> bool {
         .metadata()
         .map(|m| m.len() == artifact.size)
         .unwrap_or(false)
+}
+
+pub(crate) fn runtime_ready(path: &Path, binary: &Path, version: &str) -> bool {
+    std::fs::read_to_string(path.join("runtime/.version"))
+        .map(|installed| installed == version)
+        .unwrap_or(false)
+        && binary.is_file()
 }
 
 pub(crate) async fn run(command: &mut Command) -> Result<(), String> {
@@ -237,10 +249,72 @@ pub(crate) fn last_log_line(path: &Path) -> String {
     line.unwrap_or("no details").trim().chars().take(300).collect()
 }
 
-pub(crate) async fn wait_for(flag: &AtomicBool) {
-    while !flag.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+/// Finishes `work`, or drops it as soon as `cancel` is set.
+pub(crate) async fn unless_cancelled<T>(
+    cancel: Option<&AtomicBool>,
+    work: impl Future<Output = T>,
+) -> Result<T, TranscriptionError> {
+    let cancelled = async {
+        match cancel {
+            Some(flag) => {
+                while !flag.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        result = work => Ok(result),
+        _ = cancelled => Err(TranscriptionError::EngineFailed("Cancelled.".into())),
     }
+}
+
+/// `text` without spaces and punctuation. Combining marks (Thai vowels, for
+/// example) are speech and stay.
+pub(crate) fn spoken_text(text: &str) -> std::borrow::Cow<'_, str> {
+    static FORMATTING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    FORMATTING
+        .get_or_init(|| regex::Regex::new(r"[\s\p{P}]").unwrap())
+        .replace_all(text, "")
+}
+
+/// Copies the transcript's spelling, spaces and punctuation onto timed words,
+/// so joining them gives `text` again. The runtimes time Chinese, Japanese and
+/// Thai per character, omit punctuation and use other word boundaries. Returns
+/// `None` when the words do not hold the same speech as `text`.
+pub(crate) fn align_words(text: &str, mut words: Vec<Word>) -> Option<Vec<Word>> {
+    let timed: String = words.iter().map(|word| spoken_text(&word.text)).collect();
+    if spoken_text(text) != timed {
+        return None;
+    }
+    let positions: Vec<usize> = text
+        .char_indices()
+        .filter(|(_, c)| !spoken_text(c.encode_utf8(&mut [0u8; 4])).is_empty())
+        .map(|(position, _)| position)
+        .collect();
+    words.retain(|word| !spoken_text(&word.text).is_empty());
+    let (mut character, mut byte) = (0, 0);
+    for word in &mut words {
+        character += spoken_text(&word.text).chars().count();
+        let end = positions.get(character).copied().unwrap_or(text.len());
+        word.text = text[byte..end].to_string();
+        byte = end;
+    }
+    Some(words)
+}
+
+pub(crate) fn validate_audio(audio: &[f32]) -> Result<(), TranscriptionError> {
+    if audio.len() < MIN_SAMPLES {
+        return Err(TranscriptionError::AudioTooShort {
+            samples: audio.len(),
+            minimum: MIN_SAMPLES,
+        });
+    }
+    if audio.iter().any(|s| !s.is_finite()) {
+        return Err(TranscriptionError::EngineFailed("Audio contains invalid samples.".into()));
+    }
+    Ok(())
 }
 
 /// Moves request words onto one timeline in milliseconds, in order and inside
