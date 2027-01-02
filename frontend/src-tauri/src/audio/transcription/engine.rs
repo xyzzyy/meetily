@@ -28,23 +28,6 @@ impl TranscriptionEngine {
         }
     }
 
-    /// Get the current model name
-    pub async fn get_current_model(&self) -> Option<String> {
-        match self {
-            Self::Whisper(engine) => engine.get_current_model().await,
-            Self::Parakeet(engine) => engine.get_current_model().await,
-            Self::Provider(provider) => provider.get_current_model().await,
-        }
-    }
-
-    /// Get the provider name for logging
-    pub fn provider_name(&self) -> &str {
-        match self {
-            Self::Whisper(_) => "Whisper (direct)",
-            Self::Parakeet(_) => "Parakeet (direct)",
-            Self::Provider(provider) => provider.provider_name(),
-        }
-    }
 }
 
 // ============================================================================
@@ -99,50 +82,21 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
     match config.provider.as_str() {
         "localWhisper" => {
             info!("🔍 Validating Whisper model...");
-            // Ensure whisper engine is initialized first
-            if let Err(init_error) = crate::whisper_engine::commands::whisper_init().await {
-                warn!("❌ Failed to initialize Whisper engine: {}", init_error);
-                return Err(format!(
-                    "Failed to initialize speech recognition: {}",
-                    init_error
-                ));
-            }
-
-            // Call the whisper validation command with config support
-            match crate::whisper_engine::commands::whisper_validate_model_ready_with_config(app).await {
-                Ok(model_name) => {
-                    info!("✅ Whisper model validation successful: {} is ready", model_name);
-                    Ok(())
-                }
-                Err(e) => {
-                    warn!("❌ Whisper model validation failed: {}", e);
-                    Err(e)
-                }
-            }
+            crate::whisper_engine::commands::whisper_init()
+                .await
+                .map_err(|e| format!("Failed to initialize speech recognition: {e}"))?;
+            crate::whisper_engine::commands::whisper_validate_model_ready_with_config(app)
+                .await
+                .map(|_| ())
         }
         "parakeet" => {
             info!("🔍 Validating Parakeet model...");
-            // Ensure parakeet engine is initialized first
-            if let Err(init_error) = crate::parakeet_engine::commands::parakeet_init().await {
-                warn!("❌ Failed to initialize Parakeet engine: {}", init_error);
-                return Err(format!(
-                    "Failed to initialize Parakeet speech recognition: {}",
-                    init_error
-                ));
-            }
-
-            // Use the validation command that includes auto-discovery and loading
-            // This matches the Whisper behavior for consistency
-            match crate::parakeet_engine::commands::parakeet_validate_model_ready_with_config(app).await {
-                Ok(model_name) => {
-                    info!("✅ Parakeet model validation successful: {} is ready", model_name);
-                    Ok(())
-                }
-                Err(e) => {
-                    warn!("❌ Parakeet model validation failed: {}", e);
-                    Err(e)
-                }
-            }
+            crate::parakeet_engine::commands::parakeet_init()
+                .await
+                .map_err(|e| format!("Failed to initialize Parakeet speech recognition: {e}"))?;
+            crate::parakeet_engine::commands::parakeet_validate_model_ready_with_config(app)
+                .await
+                .map(|_| ())
         }
         "nemotron" => {
             crate::nemotron::validate_install(app, &config.model)
@@ -157,16 +111,9 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
                 crate::get_language_preference_internal().as_deref(),
             )?;
             info!("🔍 Validating FUN-ASR model...");
-            match crate::funasr_engine::commands::validate_model_ready_with_config(app).await {
-                Ok(model_name) => {
-                    info!("✅ FUN-ASR model validation successful: {} is ready", model_name);
-                    Ok(())
-                }
-                Err(e) => {
-                    warn!("❌ FUN-ASR model validation failed: {}", e);
-                    Err(e)
-                }
-            }
+            crate::funasr_engine::commands::validate_model_ready_with_config(app)
+                .await
+                .map(|_| ())
         }
         other => {
             warn!("❌ Unsupported transcription provider for local recording: {}", other);
@@ -199,20 +146,11 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
             };
 
             match engine {
-                Some(engine) => {
-                    // Check if model is loaded
-                    if engine.is_model_loaded().await {
-                        let model_name = engine.get_current_model().await
-                            .unwrap_or_else(|| "unknown".to_string());
-                        info!("✅ Parakeet model '{}' already loaded", model_name);
-                        Ok(TranscriptionEngine::Parakeet(engine))
-                    } else {
-                        Err("Parakeet engine initialized but no model loaded. This should not happen after validation.".to_string())
-                    }
+                Some(engine) if engine.is_model_loaded().await => {
+                    Ok(TranscriptionEngine::Parakeet(engine))
                 }
-                None => {
-                    Err("Parakeet engine not initialized. This should not happen after validation.".to_string())
-                }
+                Some(_) => Err("Parakeet engine initialized but no model loaded. This should not happen after validation.".to_string()),
+                None => Err("Parakeet engine not initialized. This should not happen after validation.".to_string()),
             }
         }
         "nemotron" => {
