@@ -1638,6 +1638,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_loaded_model_is_reused_only_if_it_is_the_configured_one() {
+        const LOADED: &str = "parakeet-tdt-0.6b-v3-int8";
+        const SELECTED: &str = "parakeet-tdt-0.6b-v2-int8";
+        let (_temp_dir, engine, _model_dir) = test_engine().await;
+        *engine.current_model_name.write().await = Some(LOADED.to_string());
+
+        assert_eq!(engine.load_configured_model(Some(LOADED)).await.unwrap(), LOADED);
+        assert_eq!(engine.load_configured_model(None).await.unwrap(), LOADED);
+        let error = engine
+            .load_configured_model(Some(SELECTED))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(SELECTED) && error.contains("not downloaded"), "{error}");
+    }
+
+    #[tokio::test]
     async fn a_missing_configured_model_is_not_replaced_by_the_loaded_one() {
         let (_temp_dir, engine, _model_dir) = test_engine().await;
         *engine.current_model_name.write().await = Some("loaded".to_string());

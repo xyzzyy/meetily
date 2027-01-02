@@ -1,7 +1,5 @@
 use crate::parakeet_engine::parakeet_engine::{is_download_cancelled, CancelDownloadOutcome};
-use crate::parakeet_engine::{
-    DownloadProgress, ModelInfo, ModelStatus, ParakeetEngine, QuantizationType,
-};
+use crate::parakeet_engine::{DownloadProgress, ModelInfo, ModelStatus, ParakeetEngine};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{command, AppHandle, Emitter, Manager, Runtime};
@@ -118,16 +116,30 @@ pub async fn parakeet_validate_model_ready() -> Result<String, String> {
     ensure_parakeet_model_ready(None).await
 }
 
+fn configured_parakeet_model(
+    config: Result<Option<crate::api::api::TranscriptConfig>, String>,
+) -> Result<Option<String>, String> {
+    let config = config.map_err(|e| {
+        format!(
+            "Could not load transcription settings: {e}. Select a transcription model in Settings and try again."
+        )
+    })?;
+    Ok(config
+        .filter(|config| config.provider == "parakeet" && !config.model.is_empty())
+        .map(|config| config.model))
+}
+
 pub async fn parakeet_validate_model_ready_with_config<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<String, String> {
-    let preferred = crate::api::api::api_get_transcript_config(app.clone(), app.state(), None)
+    let engine = engine()?;
+    let configured = configured_parakeet_model(
+        crate::api::api::api_get_transcript_config(app.clone(), app.state(), None).await,
+    )?;
+    engine
+        .load_configured_model(configured.as_deref())
         .await
-        .ok()
-        .flatten()
-        .filter(|c| c.provider == "parakeet" && !c.model.is_empty())
-        .map(|c| c.model);
-    ensure_parakeet_model_ready(preferred).await
+        .map_err(|e| e.to_string())
 }
 
 #[command]
@@ -229,4 +241,38 @@ pub async fn open_parakeet_models_folder() -> Result<(), String> {
         .join("parakeet");
     crate::utils::open_folder_in_file_manager(&models_dir, true)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::configured_parakeet_model;
+    use crate::api::api::TranscriptConfig;
+
+    fn config(provider: &str, model: &str) -> TranscriptConfig {
+        TranscriptConfig {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            api_key: None,
+        }
+    }
+
+    #[test]
+    fn settings_errors_are_not_treated_as_no_selection() {
+        let error = configured_parakeet_model(Err("database is locked".to_string())).unwrap_err();
+        assert!(error.contains("database is locked"));
+        assert!(error.contains("Could not load transcription settings"));
+    }
+
+    #[test]
+    fn configured_model_is_used_only_for_parakeet() {
+        assert_eq!(
+            configured_parakeet_model(Ok(Some(config("parakeet", "v3")))).unwrap(),
+            Some("v3".to_string())
+        );
+        assert_eq!(
+            configured_parakeet_model(Ok(Some(config("localWhisper", "v3")))).unwrap(),
+            None
+        );
+        assert_eq!(configured_parakeet_model(Ok(None)).unwrap(), None);
+    }
 }
