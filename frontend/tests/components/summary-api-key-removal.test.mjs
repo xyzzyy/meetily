@@ -50,6 +50,9 @@ async function mount({ provider = 'openai', confirm = async () => true, remove =
       if (command === 'api_get_auto_generate_setting') return false;
       if (command === 'api_get_model_config') return getModelConfig();
       if (command === 'api_get_api_key') return getApiKey(args.provider);
+      if (command === 'get_openai_models' || command === 'get_anthropic_models' || command === 'get_groq_models') {
+        return { models: [{ id: original.model }], is_fallback: false };
+      }
       return [];
     } };
     if (name === '@tauri-apps/plugin-dialog') return { confirm: (...args) => confirm(...args) };

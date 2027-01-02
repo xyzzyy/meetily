@@ -477,3 +477,34 @@ test('openrouter: removing the saved key hides the previous model until a model 
   assert.deepEqual(app.checked(), [nextModel]);
   assert.equal(app.saveButton().props.disabled, true);
 });
+
+for (const provider of Object.keys(commands)) {
+  test(`${provider}: entering a replacement key after removal does not restore the old model on fallback`, async t => {
+    const oldModel = provider === 'openai' ? 'ft:gpt-4o:old-account' : 'old-account-private-model';
+    const nativeFallback = nativeFallbackLists[provider];
+    const app = await mount({ provider, keys, model: oldModel });
+    t.after(app.unmount);
+    await app.requests[0].reply([oldModel]);
+    assert.equal(app.selected(), oldModel);
+    assert.equal(app.saveButton().props.disabled, false);
+
+    await act(async () => app.removeButton().props.onClick());
+    assert.equal(app.selected(), 'Select model...');
+    assert.equal(app.saveButton().props.disabled, true);
+
+    await app.type('replacement-test-key');
+    assert.equal(app.selected(), 'Select model...');
+    assert.equal(app.saveButton().props.disabled, true);
+
+    await app.requests.at(-1).reply(nativeFallback, { isFallback: true });
+    assert.equal(app.selected(), 'Select model...');
+    assert.equal(app.saveButton().props.disabled, true);
+    await act(async () => app.saveButton().props.onClick());
+    assert.deepEqual(app.saved, []);
+
+    await app.type('matching-account-key');
+    await app.requests.at(-1).reply([oldModel]);
+    assert.equal(app.selected(), oldModel);
+    assert.equal(app.saveButton().props.disabled, false);
+  });
+}

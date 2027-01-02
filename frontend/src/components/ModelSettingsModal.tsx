@@ -265,12 +265,15 @@ export function ModelSettingsModal({
   const isAccountDiscoveryPending = modelCommands.has(modelConfig.provider)
     && !!apiKey?.trim()
     && (loadingProvider === modelConfig.provider || !hasCurrentAccountList);
-  const isModelUnlisted = hasCurrentAccountList
+  const liveAccountIds = hasCurrentAccountList
     && !currentAccountList.isFallback
     && currentAccountList.ids.length > 0
-    && !currentAccountList.ids.includes(selectedModel);
+    ? currentAccountList.ids
+    : null;
+  const isModelUnlisted = !!liveAccountIds && !liveAccountIds.includes(selectedModel);
   const isMissingApiKey = requiresApiKey && (!apiKey || (typeof apiKey === 'string' && !apiKey.trim()));
-  const hideRemovedKeyModel = isMissingApiKey && removedKeyProviders.has(modelConfig.provider);
+  const hideRemovedKeyModel = removedKeyProviders.has(modelConfig.provider)
+    && (isMissingApiKey || !liveAccountIds?.includes(selectedModel));
   const showSelectedModel =
     !isAccountDiscoveryPending &&
     !isModelUnlisted &&
@@ -570,6 +573,7 @@ export function ModelSettingsModal({
           updateProviderApiKey(updatedConfig.provider, updatedConfig.apiKey);
         }
         await onSave(updatedConfig);
+        if (updatedConfig.apiKey && !isCustom) clearRemovedKeyHide(updatedConfig.provider);
       } catch (err) {
         console.error('Failed to save model settings:', err);
         toast.error('Failed to save model settings');
