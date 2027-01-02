@@ -468,6 +468,40 @@ impl ParakeetEngine {
     }
 
     /// Load a Parakeet model
+    /// Load the configured model, or an available one if none is configured
+    /// (int8 first). A missing configured model is an error: another model must
+    /// not replace the one the user selected.
+    pub async fn load_configured_model(&self, configured: Option<&str>) -> Result<String> {
+        if let Some(loaded) = self.get_current_model().await {
+            if configured.map_or(true, |name| name == loaded) {
+                return Ok(loaded);
+            }
+        }
+
+        let models = self.discover_models().await?;
+        let model_name = match configured {
+            Some(name) => name.to_string(),
+            None => {
+                let available = || {
+                    models
+                        .iter()
+                        .filter(|model| matches!(model.status, ModelStatus::Available))
+                };
+                available()
+                    .find(|model| model.quantization == QuantizationType::Int8)
+                    .or_else(|| available().next())
+                    .map(|model| model.name.clone())
+                    .ok_or_else(|| {
+                        anyhow!("No Parakeet models are available. Please download a model to enable fast transcription.")
+                    })?
+            }
+        };
+        self.load_model(&model_name).await.map_err(|error| {
+            anyhow!("Could not load Parakeet model '{model_name}': {error}. Check this model in Settings or select another one.")
+        })?;
+        Ok(model_name)
+    }
+
     pub async fn load_model(&self, model_name: &str) -> Result<()> {
         let model_info = {
             let models = self.available_models.read().await;
@@ -1601,6 +1635,37 @@ mod tests {
         assert!(engine.current_model.read().await.is_none());
         assert!(engine.current_model_name.read().await.is_none());
         *engine.model_lifecycle_test_hook.lock().await = None;
+    }
+
+    #[tokio::test]
+    async fn a_loaded_model_is_reused_only_if_it_is_the_configured_one() {
+        const LOADED: &str = "parakeet-tdt-0.6b-v3-int8";
+        const SELECTED: &str = "parakeet-tdt-0.6b-v2-int8";
+        let (_temp_dir, engine, _model_dir) = test_engine().await;
+        *engine.current_model_name.write().await = Some(LOADED.to_string());
+
+        assert_eq!(engine.load_configured_model(Some(LOADED)).await.unwrap(), LOADED);
+        assert_eq!(engine.load_configured_model(None).await.unwrap(), LOADED);
+        let error = engine
+            .load_configured_model(Some(SELECTED))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(SELECTED) && error.contains("not downloaded"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_configured_model_is_not_replaced_by_the_loaded_one() {
+        let (_temp_dir, engine, _model_dir) = test_engine().await;
+        *engine.current_model_name.write().await = Some("loaded".to_string());
+
+        assert_eq!(engine.load_configured_model(None).await.unwrap(), "loaded");
+        let error = engine
+            .load_configured_model(Some("configured"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("configured"), "{error}");
     }
 
     #[tokio::test]
