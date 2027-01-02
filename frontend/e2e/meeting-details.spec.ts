@@ -580,10 +580,13 @@ test('summary settings sections and password visibility work with the keyboard',
   await expect(page.getByRole('listbox')).toHaveCount(0);
   await expect(dialog.getByRole('combobox').first()).toBeFocused();
   const visibility = dialog.getByRole('button', { name: 'Show API key', exact: true });
+  await expect(visibility).not.toHaveAttribute('aria-pressed', /.*/);
   await visibility.focus(); await page.keyboard.press('Space');
   await expect(dialog.getByPlaceholder('Enter your API key')).toHaveAttribute('type', 'text');
+  await expect(dialog.getByRole('button', { name: 'Hide API key', exact: true })).not.toHaveAttribute('aria-pressed', /.*/);
   await page.keyboard.press('Enter');
   await expect(dialog.getByPlaceholder('Enter your API key')).toHaveAttribute('type', 'password');
+  await expect(dialog.getByRole('button', { name: 'Show API key', exact: true })).not.toHaveAttribute('aria-pressed', /.*/);
   // WebKit can report this browser notice when the provider list closes. It is not an app failure.
   expect(errors.filter(error => !error.startsWith('ResizeObserver loop'))).toEqual([]);
 });

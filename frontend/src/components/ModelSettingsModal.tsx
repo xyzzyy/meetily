@@ -740,11 +740,11 @@ export function ModelSettingsModal({
               )}
               <div className="absolute inset-y-0 right-0 pr-1 flex items-center space-x-1">
                 {apiKey?.trim() && (
-                  <Button type="button" variant="ghost" size="icon" disabled={isSettingsBusy} aria-label={isApiKeyLocked ? 'Unlock API key' : 'Lock API key'} aria-pressed={isApiKeyLocked} onClick={() => setIsApiKeyLocked(!isApiKeyLocked)} className={isLockButtonVibrating ? 'animate-vibrate text-red-500 dark:text-red-400' : ''} title={isApiKeyLocked ? 'Unlock to edit' : 'Lock to prevent editing'}>
+                  <Button type="button" variant="ghost" size="icon" disabled={isSettingsBusy} aria-label={isApiKeyLocked ? 'Unlock API key' : 'Lock API key'} onClick={() => setIsApiKeyLocked(!isApiKeyLocked)} className={isLockButtonVibrating ? 'animate-vibrate text-red-500 dark:text-red-400' : ''} title={isApiKeyLocked ? 'Unlock to edit' : 'Lock to prevent editing'}>
                     {isApiKeyLocked ? <Lock /> : <Unlock />}
                   </Button>
                 )}
-                <Button type="button" variant="ghost" size="icon" disabled={isSettingsBusy} aria-label={showApiKey ? 'Hide API key' : 'Show API key'} aria-pressed={showApiKey} onClick={() => setShowApiKey(!showApiKey)}>
+                <Button type="button" variant="ghost" size="icon" disabled={isSettingsBusy} aria-label={showApiKey ? 'Hide API key' : 'Show API key'} onClick={() => setShowApiKey(!showApiKey)}>
                   {showApiKey ? <EyeOff /> : <Eye />}
                 </Button>
               </div>

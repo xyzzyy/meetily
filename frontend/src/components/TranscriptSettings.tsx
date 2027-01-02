@@ -214,7 +214,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                         type="button"
                                         variant="ghost"
                                         size="icon"
-                                        aria-label={isApiKeyLocked ? 'Unlock API key' : 'Lock API key'} aria-pressed={isApiKeyLocked}
+                                        aria-label={isApiKeyLocked ? 'Unlock API key' : 'Lock API key'}
                                         onClick={() => setIsApiKeyLocked(!isApiKeyLocked)}
                                         className={`transition-colors duration-200 ${isLockButtonVibrating ? 'animate-vibrate text-red-500 dark:text-red-400' : ''
                                             }`}
@@ -226,7 +226,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                         type="button"
                                         variant="ghost"
                                         size="icon"
-                                        aria-label={showApiKey ? 'Hide API key' : 'Show API key'} aria-pressed={showApiKey}
+                                        aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
                                         onClick={() => setShowApiKey(!showApiKey)}
                                     >
                                         {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
