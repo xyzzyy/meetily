@@ -810,18 +810,14 @@ pub async fn attribute_speaker<R: Runtime>(
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| "That remembered voice no longer exists".to_string())?,
         ),
-        (None, Some(name)) => {
-            let name = normalize_speaker_label(name)?;
-            SpeakerProfilesRepository::find_by_name(pool, &name)
-                .await
-                .map_err(|error| error.to_string())?
-        }
+        (None, Some(name)) => SpeakerProfilesRepository::find_by_name(pool, name)
+            .await
+            .map_err(|error| error.to_string())?,
         (None, None) => return Err("Choose a remembered voice or type a name".to_string()),
     };
-    let name = match (&existing, &request.name) {
-        (Some(profile), _) => profile.name.clone(),
-        (None, Some(name)) => normalize_speaker_label(name)?,
-        (None, None) => unreachable!("handled above"),
+    let name = match &existing {
+        Some(profile) => profile.name.clone(),
+        None => normalize_speaker_label(request.name.as_deref().unwrap_or_default())?,
     };
 
     // Naming must always work, so any reason the voice can't be learned only
