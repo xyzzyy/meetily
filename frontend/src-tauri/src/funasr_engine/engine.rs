@@ -664,24 +664,11 @@ impl FunAsrEngine {
                 fs::remove_file(&encoder).await?;
             }
             // A ready model never reads a partial artifact. Partial-only
-            // cleanup must keep both complete files and the current helper,
-            // even if a download finished after the dialog was opened.
-            let partial_is_unused = !decoder_needs_encoder
-                || (partial_only
-                    && (validate_artifact(&self.encoder_path(), ENCODER, false)
-                        .await
-                        .is_ok()
-                        || !MODELS
-                            .iter()
-                            .filter(|spec| spec.id != model_id)
-                            .any(|spec| {
-                                self.resolve_for_read(&decoder_relative_path(spec))
-                                    .is_file()
-                                    || partial_path(
-                                        &self.owned_models_root.join(decoder_relative_path(spec)),
-                                    )
-                                    .is_file()
-                            })));
+            // cleanup removes Branch-owned partial files, including the
+            // shared encoder partial, and keeps complete files and the
+            // current helper even if a download finished after the dialog
+            // was opened.
+            let partial_is_unused = !decoder_needs_encoder || partial_only;
             if partial_is_unused && encoder_partial.is_file() {
                 fs::remove_file(&encoder_partial).await?;
             }
@@ -1477,6 +1464,36 @@ mod tests {
                     ModelStatus::Available
                 ));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_cleanup_removes_branch_encoder_partial_when_both_decoders_are_shared() {
+        let owned = tempfile::tempdir().unwrap();
+        let official = tempfile::tempdir().unwrap();
+        let shared_decoders: Vec<_> = MODELS
+            .iter()
+            .take(2)
+            .map(|spec| official.path().join(decoder_relative_path(spec)))
+            .collect();
+        for decoder in &shared_decoders {
+            write_file(decoder, b"official");
+        }
+        let encoder_partial = partial_path(&owned.path().join(encoder_relative_path()));
+        write_file(&encoder_partial, b"encoder part");
+        let engine = FunAsrEngine::new(
+            owned.path().to_path_buf(),
+            Some(official.path().to_path_buf()),
+        )
+        .unwrap();
+
+        for spec in MODELS.iter().take(2) {
+            engine.delete_partial_files(spec.id).await.unwrap();
+        }
+
+        assert!(!encoder_partial.exists());
+        for decoder in &shared_decoders {
+            assert_eq!(std::fs::read(decoder).unwrap(), b"official");
         }
     }
 
