@@ -14,7 +14,7 @@ const compiled = ts.transpileModule(source, {
 const commands = { openai: 'get_openai_models', claude: 'get_anthropic_models', groq: 'get_groq_models' };
 
 // Discovery requests stay pending so each test can choose the response order.
-async function mount({ provider, keys, staleKey = keys[provider], model = '', storedModelMap = null }) {
+async function mount({ provider, keys, staleKey = keys[provider], model = '', storedModelMap = null, openRouterModels = [] }) {
   const requests = [];
   const passthrough = ({ children }) => children ?? null;
   const module = { exports: {} };
@@ -31,6 +31,7 @@ async function mount({ provider, keys, staleKey = keys[provider], model = '', st
     require: name => {
       if (name === 'react') return React;
       if (name === '@tauri-apps/api/core') return { invoke: (command, args) => {
+        if (command === 'get_openrouter_models') return Promise.resolve(openRouterModels.map(id => ({ id })));
         if (!Object.values(commands).includes(command)) return Promise.resolve(undefined);
         return new Promise((resolve, reject) => requests.push({
           command,
@@ -384,3 +385,54 @@ for (const provider of Object.keys(commands)) {
     assert.equal(app.saveButton().props.disabled, false);
   });
 }
+
+for (const [provider, model] of [
+  ['openrouter', 'test-org/openrouter-model'],
+  ['openai', fallbackModels.openai],
+  ['claude', fallbackModels.claude],
+  ['groq', fallbackModels.groq],
+]) {
+  test(`${provider}: picking a model before entering an API key shows it with a check mark while Save stays disabled`, async t => {
+    const app = await mount({
+      provider,
+      keys: { ...keys, [provider]: null },
+      openRouterModels: provider === 'openrouter' ? [model] : [],
+    });
+    t.after(app.unmount);
+
+    assert.equal(app.selected(), 'Select model...');
+    assert.deepEqual(app.checked(), []);
+    assert.equal(app.saveButton().props.disabled, true);
+
+    await app.choose(model);
+    assert.equal(app.selected(), model);
+    assert.deepEqual(app.checked(), [model]);
+    assert.equal(app.saveButton().props.disabled, true);
+  });
+}
+
+test('openrouter: removing the saved key hides the previous model until a model is picked again', async t => {
+  const previousModel = 'test-org/old-model';
+  const nextModel = 'test-org/new-model';
+  const app = await mount({
+    provider: 'openrouter',
+    keys: { ...keys, openrouter: 'openrouter-test-key' },
+    model: previousModel,
+    openRouterModels: [previousModel, nextModel],
+  });
+  t.after(app.unmount);
+
+  assert.equal(app.selected(), previousModel);
+  assert.deepEqual(app.checked(), [previousModel]);
+  assert.equal(app.saveButton().props.disabled, false);
+
+  await act(async () => app.removeButton().props.onClick());
+  assert.equal(app.selected(), 'Select model...');
+  assert.deepEqual(app.checked(), []);
+  assert.equal(app.saveButton().props.disabled, true);
+
+  await app.choose(nextModel);
+  assert.equal(app.selected(), nextModel);
+  assert.deepEqual(app.checked(), [nextModel]);
+  assert.equal(app.saveButton().props.disabled, true);
+});

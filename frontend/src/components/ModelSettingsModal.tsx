@@ -146,6 +146,7 @@ export function ModelSettingsModal({
   const [showApiKey, setShowApiKey] = useState(false);
   const [isApiKeyLocked, setIsApiKeyLocked] = useState(() => !!apiKey?.trim());
   const [isRemovingApiKey, setIsRemovingApiKey] = useState(false);
+  const [removedKeyProviders, setRemovedKeyProviders] = useState<Set<string>>(() => new Set());
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [isLoadingInitialModelConfig, setIsLoadingInitialModelConfig] = useState(!skipInitialFetch);
   const [isLockButtonVibrating, setIsLockButtonVibrating] = useState(false);
@@ -267,15 +268,18 @@ export function ModelSettingsModal({
     && !currentAccountList.isFallback
     && currentAccountList.ids.length > 0
     && !currentAccountList.ids.includes(selectedModel);
+  const isMissingApiKey = requiresApiKey && (!apiKey || (typeof apiKey === 'string' && !apiKey.trim()));
+  const hideRemovedKeyModel = isMissingApiKey && removedKeyProviders.has(modelConfig.provider);
   const showSelectedModel =
     !isAccountDiscoveryPending &&
     !isModelUnlisted &&
-    !(requiresApiKey && (!apiKey || (typeof apiKey === 'string' && !apiKey.trim())));
+    !hideRemovedKeyModel;
 
   const isDoneDisabled =
     isSettingsBusy ||
     !selectedModel ||
     !showSelectedModel ||
+    isMissingApiKey ||
     (modelConfig.provider === 'ollama' && ollamaEndpointChanged) ||
     isCustomOpenAIInvalid;
 
@@ -482,6 +486,15 @@ export function ModelSettingsModal({
     }
   };
 
+  const clearRemovedKeyHide = (provider: string) => {
+    setRemovedKeyProviders(prev => {
+      if (!prev.has(provider)) return prev;
+      const next = new Set(prev);
+      next.delete(provider);
+      return next;
+    });
+  };
+
   const handleRemoveApiKey = async () => {
     if (!requiresApiKey || !storedApiKey?.trim() || isLoadingInitialModelConfig) return;
     const provider = modelConfig.provider;
@@ -494,6 +507,7 @@ export function ModelSettingsModal({
         );
         if (!accepted) return;
         await invoke('api_delete_api_key', { provider });
+        setRemovedKeyProviders(prev => new Set(prev).add(provider));
         updateProviderApiKey?.(provider, null);
         const clearKey = (cur: ModelConfig): ModelConfig => (cur.provider === provider ? { ...cur, apiKey: null } : cur);
         setModelConfig(clearKey);
@@ -696,6 +710,7 @@ export function ModelSettingsModal({
                                 key={model}
                                 value={model}
                                 onSelect={val => {
+                                  clearRemovedKeyHide(modelConfig.provider);
                                   setModelConfig((prev: ModelConfig) => ({ ...prev, model: val }));
                                   setModelComboboxOpen(false);
                                 }}
