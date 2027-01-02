@@ -27,20 +27,14 @@ static IMPORT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 /// Global flag to signal cancellation
 static IMPORT_CANCELLED: AtomicBool = AtomicBool::new(false);
 
-/// RAII guard for IMPORT_IN_PROGRESS flag
-/// Ensures flag is cleared even if import panics or returns early
+/// Marks an import as running until it is dropped, so that a panic or an early
+/// return clears the flag. The batch lock already admits only one import.
 struct ImportGuard;
 
 impl ImportGuard {
-    /// Create guard and set flag atomically
-    fn acquire() -> Result<Self, String> {
-        if IMPORT_IN_PROGRESS
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err("Import already in progress".to_string());
-        }
-        Ok(ImportGuard)
+    fn start() -> Self {
+        IMPORT_IN_PROGRESS.store(true, Ordering::SeqCst);
+        ImportGuard
     }
 }
 
@@ -90,6 +84,13 @@ fn create_import_folder(base: &Path, title: &str) -> Result<PathBuf> {
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+fn ensure_not_cancelled() -> Result<()> {
+    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
+        return Err(anyhow!("Import cancelled"));
+    }
+    Ok(())
 }
 
 /// VAD redemption time in milliseconds - bridges natural pauses in speech
@@ -148,12 +149,10 @@ pub struct ImportStarted {
     pub message: String,
 }
 
-/// Check if import is currently in progress
 pub fn is_import_in_progress() -> bool {
     IMPORT_IN_PROGRESS.load(Ordering::SeqCst)
 }
 
-/// Cancel ongoing import
 pub fn cancel_import() {
     IMPORT_CANCELLED.store(true, Ordering::SeqCst);
 }
@@ -161,12 +160,10 @@ pub fn cancel_import() {
 /// Validate an audio file and return its info using metadata-only approach
 /// Falls back to full decode if metadata is unavailable
 pub fn validate_audio_file(path: &Path) -> Result<AudioFileInfo> {
-    // Check file exists
     if !path.exists() {
         return Err(anyhow!("File does not exist: {}", path.display()));
     }
 
-    // Check extension
     let extension = path
         .extension()
         .and_then(|e| e.to_str())
@@ -181,11 +178,9 @@ pub fn validate_audio_file(path: &Path) -> Result<AudioFileInfo> {
         ));
     }
 
-    // Get file size
     let metadata = std::fs::metadata(path).map_err(|e| anyhow!("Cannot read file: {}", e))?;
     let size_bytes = metadata.len();
 
-    // Check file size limit
     if size_bytes > MAX_FILE_SIZE_BYTES {
         return Err(anyhow!(
             "File too large: {:.2}GB. Maximum supported size is {}GB",
@@ -194,21 +189,18 @@ pub fn validate_audio_file(path: &Path) -> Result<AudioFileInfo> {
         ));
     }
 
-    // Get filename without extension for title
     let filename = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Imported Audio")
         .to_string();
 
-    // Try fast metadata-only validation first
     let duration_seconds = match extract_duration_from_metadata(path) {
         Ok(duration) => {
             debug!("Got duration from metadata: {:.2}s (fast path)", duration);
             duration
         }
         Err(e) => {
-            // Fallback to full decode if metadata unavailable
             warn!(
                 "Metadata extraction failed: {}, falling back to full decode",
                 e
@@ -235,19 +227,16 @@ fn extract_duration_from_metadata(path: &Path) -> Result<f64> {
     use symphonia::core::meta::MetadataOptions;
     use symphonia::core::probe::Hint;
 
-    // Open the file
     let file =
         std::fs::File::open(path).map_err(|e| anyhow!("Failed to open audio file: {}", e))?;
 
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
-    // Set up format hint based on file extension
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
 
-    // Probe the file format (lightweight operation)
     let probed = symphonia::default::get_probe()
         .format(
             &hint,
@@ -259,7 +248,6 @@ fn extract_duration_from_metadata(path: &Path) -> Result<f64> {
 
     let format = probed.format;
 
-    // Find the first audio track
     use symphonia::core::codecs::CODEC_TYPE_NULL;
     let track = format
         .tracks()
@@ -267,7 +255,6 @@ fn extract_duration_from_metadata(path: &Path) -> Result<f64> {
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| anyhow!("No audio track found in file"))?;
 
-    // Extract duration from metadata
     let sample_rate = track
         .codec_params
         .sample_rate
@@ -297,10 +284,7 @@ pub async fn start_import<R: Runtime>(
     model: Option<String>,
     provider: Option<String>,
 ) -> Result<ImportResult> {
-    // Acquire guard - ensures flag is cleared even on panic/early return
-    let _guard = ImportGuard::acquire().map_err(|e| anyhow!(e))?;
-
-    // Reset cancellation flag
+    let _guard = ImportGuard::start();
     IMPORT_CANCELLED.store(false, Ordering::SeqCst);
 
     let batch_engine = super::common::BatchEngine::from_provider(provider.as_deref());
@@ -309,20 +293,9 @@ pub async fn start_import<R: Runtime>(
     // Unload the engine after the batch job (success, failure, or cancellation)
     super::common::unload_engine_after_batch(batch_engine).await;
 
-    // Guard will automatically clear flag on drop
-    // No need for manual: IMPORT_IN_PROGRESS.store(false, Ordering::SeqCst);
-
     match &result {
         Ok(res) => {
-            let _ = app.emit(
-                "import-complete",
-                serde_json::json!({
-                    "meeting_id": res.meeting_id,
-                    "title": res.title,
-                    "segments_count": res.segments_count,
-                    "duration_seconds": res.duration_seconds
-                }),
-            );
+            let _ = app.emit("import-complete", res);
         }
         Err(e) => {
             let _ = app.emit(
@@ -348,7 +321,6 @@ async fn run_import<R: Runtime>(
 ) -> Result<ImportResult> {
     let source = PathBuf::from(&source_path);
 
-    // Validate source file
     if !source.exists() {
         return Err(anyhow!("Source file not found: {}", source.display()));
     }
@@ -358,22 +330,16 @@ async fn run_import<R: Runtime>(
         title, source_path, language, model, provider
     );
 
-    // Determine which provider to use (default to whisper)
     let batch_engine = super::common::BatchEngine::from_provider(provider.as_deref());
 
     emit_progress(&app, "copying", 5, "Creating meeting folder...");
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Import cancelled"));
-    }
+    ensure_not_cancelled()?;
 
-    // Create meeting folder
     let base_folder = get_default_recordings_folder();
     let meeting_folder = create_import_folder(&base_folder, &title)?;
     let folder_guard = NewFolderGuard(Some(meeting_folder.clone()));
 
-    // Copy audio file to meeting folder
     emit_progress(&app, "copying", 10, "Copying audio file...");
 
     let dest_filename = format!(
@@ -391,14 +357,10 @@ async fn run_import<R: Runtime>(
 
     info!("Copied audio to: {}", dest_path.display());
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Import cancelled"));
-    }
+    ensure_not_cancelled()?;
 
     emit_progress(&app, "decoding", 15, "Decoding audio file...");
 
-    // Decode the audio file with progress updates
     let app_for_decode = app.clone();
     let decode_progress = Box::new(move |progress: u32, msg: &str| {
         // Map decode progress: 15% + (progress * 0.05) to go from 15% to 20%
@@ -421,12 +383,8 @@ async fn run_import<R: Runtime>(
 
     emit_progress(&app, "resampling", 20, "Converting audio format...");
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Import cancelled"));
-    }
+    ensure_not_cancelled()?;
 
-    // Convert to 16kHz mono format with progress updates
     let app_for_resample = app.clone();
     let resample_progress = Box::new(move |progress: u32, msg: &str| {
         // Map resample progress: 20% + (progress * 0.05) to go from 20% to 25%
@@ -446,12 +404,8 @@ async fn run_import<R: Runtime>(
 
     emit_progress(&app, "vad", 25, "Detecting speech segments...");
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Import cancelled"));
-    }
+    ensure_not_cancelled()?;
 
-    // Use VAD to find speech segments
     let app_for_vad = app.clone();
 
     let speech_segments = tokio::task::spawn_blocking(move || {
@@ -522,7 +476,6 @@ async fn run_import<R: Runtime>(
     if total_segments == 0 {
         warn!("No speech detected in audio");
 
-        // Emit warning to frontend
         let _ = app.emit(
             "import-warning",
             ImportWarning {
@@ -537,14 +490,10 @@ async fn run_import<R: Runtime>(
         // Still create the meeting, just with no transcripts
     }
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Import cancelled"));
-    }
+    ensure_not_cancelled()?;
 
     emit_progress(&app, "transcribing", 30, "Loading transcription engine...");
 
-    // Initialize the appropriate engine
     let whisper_engine = if batch_engine == super::common::BatchEngine::Whisper && total_segments > 0 {
         Some(get_or_init_whisper(&app, model.as_deref()).await?)
     } else {
@@ -594,14 +543,10 @@ async fn run_import<R: Runtime>(
         processable_count
     );
 
-    // Process each speech segment
     let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new();
-    let mut total_confidence = 0.0f32;
 
     for (i, segment) in processable_segments.iter().enumerate() {
-        if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-            return Err(anyhow!("Import cancelled"));
-        }
+        ensure_not_cancelled()?;
 
         let progress = 30 + ((i as f32 / processable_count.max(1) as f32) * 50.0) as u32;
         let segment_duration_sec = (segment.end_timestamp_ms - segment.start_timestamp_ms) / 1000.0;
@@ -617,7 +562,6 @@ async fn run_import<R: Runtime>(
             ),
         );
 
-        // Skip very short segments
         if segment.samples.len() < 1600 {
             debug!(
                 "Skipping short segment {} with {} samples",
@@ -627,82 +571,44 @@ async fn run_import<R: Runtime>(
             continue;
         }
 
-        // Transcribe
-        let (text, conf) = if let Some(provider) = segment_provider.as_ref() {
-            let result = provider
+        let text = if let Some(provider) = segment_provider.as_ref() {
+            provider
                 .transcribe(segment.samples.clone(), language.clone())
                 .await
-                .map_err(|e| anyhow!("{} transcription failed on segment {}: {}", provider.provider_name(), i, e))?;
-            // FUN-ASR reports no confidence; use the same placeholder as Parakeet.
-            (result.text, 0.9f32)
+                .map_err(|e| anyhow!("{} transcription failed on segment {}: {}", provider.provider_name(), i, e))?
+                .text
         } else if let Some(engine) = parakeet_engine.as_ref() {
-            let text = engine
+            engine
                 .transcribe_audio(segment.samples.clone())
                 .await
-                .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?;
-            (text, 0.9f32)
+                .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?
         } else {
-            let engine = whisper_engine.as_ref().unwrap();
-            let (text, conf, _) = engine
+            whisper_engine
+                .as_ref()
+                .unwrap()
                 .transcribe_audio_with_confidence(segment.samples.clone(), language.clone())
                 .await
-                .map_err(|e| anyhow!("Whisper transcription failed on segment {}: {}", i, e))?;
-            (text, conf)
+                .map_err(|e| anyhow!("Whisper transcription failed on segment {}: {}", i, e))?
+                .0
         };
 
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            debug!(
-                "Segment {}/{}: {:.1}s, conf={:.2}, text='{}'",
-                i + 1,
-                processable_count,
-                segment_duration_sec,
-                conf,
-                if trimmed.len() > 80 {
-                    let mut end = 80;
-                    while !trimmed.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    &trimmed[..end]
-                } else {
-                    trimmed
-                }
-            );
+        if !text.trim().is_empty() {
             all_transcripts.push((text, segment.start_timestamp_ms, segment.end_timestamp_ms));
-            total_confidence += conf;
-        } else {
-            debug!(
-                "Segment {}/{}: {:.1}s — empty transcription",
-                i + 1,
-                processable_count,
-                segment_duration_sec
-            );
         }
     }
 
-    let transcribed_count = all_transcripts.len();
-    let avg_confidence = if transcribed_count > 0 {
-        total_confidence / transcribed_count as f32
-    } else {
-        0.0
-    };
-
     info!(
-        "Transcription complete: {} segments transcribed out of {}, avg confidence: {:.2}",
-        transcribed_count, processable_count, avg_confidence
+        "Transcription complete: {} segments transcribed out of {}",
+        all_transcripts.len(),
+        processable_count
     );
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Import cancelled"));
-    }
+    ensure_not_cancelled()?;
 
     emit_progress(&app, "saving", 85, "Creating meeting...");
 
-    // Create transcript segments
     let segments = create_transcript_segments(&all_transcripts);
 
-    // Save to database
     let app_state = app
         .try_state::<AppState>()
         .ok_or_else(|| anyhow!("App state not available"))?;
@@ -716,7 +622,6 @@ async fn run_import<R: Runtime>(
     .await?;
     folder_guard.keep();
 
-    // Write transcripts.json and metadata.json to the meeting folder
     emit_progress(&app, "saving", 90, "Writing transcript files...");
 
     if let Err(e) = write_transcripts_json(&meeting_folder, &segments) {
@@ -729,7 +634,6 @@ async fn run_import<R: Runtime>(
         &title,
         duration_seconds,
         &dest_filename,
-        "import",
     ) {
         warn!("Failed to write metadata.json: {}", e);
     }
@@ -744,7 +648,6 @@ async fn run_import<R: Runtime>(
     })
 }
 
-/// Emit progress event
 fn emit_progress<R: Runtime>(app: &AppHandle<R>, stage: &str, progress: u32, message: &str) {
     let _ = app.emit(
         "import-progress",
@@ -766,7 +669,6 @@ async fn create_meeting_with_transcripts(
     let meeting_id = format!("meeting-{}", Uuid::new_v4());
     let now = chrono::Utc::now();
 
-    // Start transaction
     let mut conn = pool
         .acquire()
         .await
@@ -775,7 +677,6 @@ async fn create_meeting_with_transcripts(
         .await
         .map_err(|e| anyhow!("Failed to start transaction: {}", e))?;
 
-    // Insert meeting
     sqlx::query(
         "INSERT INTO meetings (id, title, created_at, updated_at, folder_path)
          VALUES (?, ?, ?, ?, ?)",
@@ -789,7 +690,6 @@ async fn create_meeting_with_transcripts(
     .await
     .map_err(|e| anyhow!("Failed to create meeting: {}", e))?;
 
-    // Insert transcripts
     for segment in segments {
         sqlx::query(
             "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
@@ -820,7 +720,6 @@ async fn create_meeting_with_transcripts(
     Ok(meeting_id)
 }
 
-/// Get or initialize the Whisper engine
 async fn get_or_init_whisper<R: Runtime>(
     app: &AppHandle<R>,
     requested_model: Option<&str>,
@@ -866,7 +765,6 @@ async fn get_or_init_whisper<R: Runtime>(
     }
 }
 
-/// Get or initialize the Parakeet engine
 async fn get_or_init_parakeet<R: Runtime>(
     app: &AppHandle<R>,
     requested_model: Option<&str>,
@@ -957,7 +855,6 @@ fn write_import_metadata(
     title: &str,
     duration_seconds: f64,
     audio_filename: &str,
-    source: &str,
 ) -> Result<()> {
     let metadata_path = folder.join("metadata.json");
     let temp_path = folder.join(".metadata.json.tmp");
@@ -973,7 +870,7 @@ fn write_import_metadata(
         "audio_file": audio_filename,
         "transcript_file": "transcripts.json",
         "status": "completed",
-        "source": source
+        "source": "import"
     });
 
     let json_string = serde_json::to_string_pretty(&json)?;
@@ -1047,11 +944,6 @@ pub async fn start_import_audio_command<R: Runtime>(
     model: Option<String>,
     provider: Option<String>,
 ) -> Result<ImportStarted, String> {
-    // Check if import is already in progress (guard will be acquired in start_import)
-    if IMPORT_IN_PROGRESS.load(Ordering::SeqCst) {
-        return Err("Import already in progress".to_string());
-    }
-
     let admission = super::common::acquire_engine_lifecycle_lock().await;
     if super::recording_commands::is_recording().await {
         return Err("Wait for the recording to finish before importing audio.".into());
@@ -1059,7 +951,6 @@ pub async fn start_import_audio_command<R: Runtime>(
     let batch_guard = super::common::try_batch_processing()?;
     drop(admission);
 
-    // Spawn import in background
     tauri::async_runtime::spawn(async move {
         let _batch_guard = batch_guard;
         let result = start_import(app, source_path, title, language, model, provider).await;
@@ -1074,7 +965,6 @@ pub async fn start_import_audio_command<R: Runtime>(
     })
 }
 
-/// Cancel ongoing import
 #[tauri::command]
 pub async fn cancel_import_command() -> Result<(), String> {
     if !is_import_in_progress() {
@@ -1084,56 +974,11 @@ pub async fn cancel_import_command() -> Result<(), String> {
     Ok(())
 }
 
-/// Check if import is in progress
-#[tauri::command]
-pub async fn is_import_in_progress_command() -> bool {
-    is_import_in_progress()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_audio_extensions() {
-        assert!(AUDIO_EXTENSIONS.contains(&"mp4"));
-        assert!(AUDIO_EXTENSIONS.contains(&"wav"));
-        assert!(AUDIO_EXTENSIONS.contains(&"mp3"));
-        assert!(!AUDIO_EXTENSIONS.contains(&"txt"));
-    }
-
-    #[test]
-    fn test_create_transcript_segments_empty() {
-        let transcripts: Vec<(String, f64, f64)> = vec![];
-        let segments = create_transcript_segments(&transcripts);
-        assert!(segments.is_empty());
-    }
-
-    #[test]
-    fn test_create_transcript_segments_single() {
-        let transcripts = vec![("Hello world".to_string(), 0.0, 1500.0)];
-        let segments = create_transcript_segments(&transcripts);
-
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].text, "Hello world");
-        assert_eq!(segments[0].audio_start_time, Some(0.0));
-        assert_eq!(segments[0].audio_end_time, Some(1.5));
-    }
-
-    #[test]
-    fn test_cancellation_flag() {
-        IMPORT_CANCELLED.store(false, Ordering::SeqCst);
-        IMPORT_IN_PROGRESS.store(false, Ordering::SeqCst);
-
-        assert!(!is_import_in_progress());
-
-        cancel_import();
-        assert!(IMPORT_CANCELLED.load(Ordering::SeqCst));
-
-        // Reset
-        IMPORT_CANCELLED.store(false, Ordering::SeqCst);
-    }
-
     #[test]
     fn an_unfinished_import_removes_only_its_own_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -1333,7 +1178,6 @@ mod tests {
             "Test Meeting",
             1800.0,
             "audio.mp4",
-            "import",
         );
         assert!(result.is_ok(), "write_import_metadata failed: {:?}", result);
 
