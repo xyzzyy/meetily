@@ -547,7 +547,7 @@ for (const slowDelete of [false, true]) {
   });
 }
 
-test('mouse-opened delete confirmation keeps focus off body and Settings clears meeting aria-current', async ({ page, browserName }) => {
+test('mouse-opened delete confirmation keeps focus off body and Settings clears meeting aria-current', async ({ page }) => {
   const errors = await openMeeting(page, { slowDelete: false });
   const toggle = page.getByRole('button', { name: 'Expand sidebar', exact: true });
   await toggle.click();
@@ -558,13 +558,25 @@ test('mouse-opened delete confirmation keeps focus off body and Settings clears 
 
   await other.hover();
   const remove = page.getByRole('button', { name: 'Delete meeting', exact: true }).last();
+  const focusedOnClick = remove.evaluate(button => new Promise<boolean>(resolve => {
+    let focused = document.activeElement === button;
+    const onFocus = () => { focused = true; };
+    button.addEventListener('focus', onFocus, { once: true });
+    button.addEventListener('click', () => {
+      button.removeEventListener('focus', onFocus);
+      resolve(focused);
+    }, { once: true });
+  }));
   await remove.click();
   const confirmation = page.getByRole('dialog', { name: 'Confirm Delete' });
   await expect(confirmation.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(confirmation).toHaveCount(0);
   expect(await page.evaluate(() => document.activeElement !== document.body && document.activeElement !== document.documentElement)).toBe(true);
-  await expect(browserName === 'webkit' ? page.getByRole('button', { name: 'Collapse sidebar', exact: true }) : remove).toBeFocused();
+  const expectedFocus = (await focusedOnClick)
+    ? remove
+    : page.getByRole('button', { name: 'Collapse sidebar', exact: true });
+  await expect(expectedFocus).toBeFocused();
 
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await expect(page).toHaveURL(/\/settings/);
