@@ -743,8 +743,11 @@ mod tests {
                 stream.read_exact(&mut body).await.unwrap();
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 let prompt = body["messages"][1]["content"].as_str().unwrap().to_string();
+                // Both response shapes: OpenAI-compatible and native Ollama.
+                let message = serde_json::json!({"role": "assistant", "content": answer(&prompt)});
                 let reply = serde_json::json!({
-                    "choices": [{"message": {"role": "assistant", "content": answer(&prompt)}}],
+                    "choices": [{"message": message.clone()}],
+                    "message": message,
                 })
                 .to_string();
                 received.lock().unwrap().push(prompt);
