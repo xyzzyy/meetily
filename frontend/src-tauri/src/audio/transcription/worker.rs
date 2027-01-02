@@ -358,7 +358,7 @@ pub fn start_transcription_task<R: Runtime>(
     let task = tokio::spawn(async move {
         info!("Starting transcription worker task");
 
-        let transcription_engine = match super::engine::get_or_init_transcription_engine(&app).await {
+        let engine = match super::engine::get_or_init_transcription_engine(&app).await {
             Ok(engine) => engine,
             Err(e) => {
                 error!("Failed to initialize transcription engine");
@@ -373,6 +373,8 @@ pub fn start_transcription_task<R: Runtime>(
         let _ = init_sender.send(Ok(()));
 
         let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<AudioChunk>();
+        // This task keeps the receiver alive, so chunks sent after a worker
+        // panic still drain here and are counted.
         let work_receiver = Arc::new(tokio::sync::Mutex::new(work_receiver));
         let chunks_queued = Arc::new(AtomicU64::new(0));
         let chunks_completed = Arc::new(AtomicU64::new(0));
@@ -381,17 +383,14 @@ pub fn start_transcription_task<R: Runtime>(
         let chunks_completed_clone = chunks_completed.clone();
         let chunks_queued_clone = chunks_queued.clone();
         let recording_transcript = transcript;
-        let engine = transcription_engine;
         let worker = tokio::spawn(async move {
             let mut stats = WorkerLogStats::default();
             let mut last_summary = Instant::now();
             let mut diarization_session = initialize_live_diarization(&app).await;
             let mut live_labels_enabled = live_labels_enabled_for_app(&app).await;
 
-            while let Some(chunk) = {
-                let mut receiver = worker_receiver.lock().await;
-                receiver.recv().await
-            } {
+            let mut work_receiver = worker_receiver.lock().await;
+            while let Some(chunk) = work_receiver.recv().await {
                 stats.queued += 1;
                 let queued = chunks_queued_clone.load(Ordering::SeqCst);
                 let completed_before = chunks_completed_clone.load(Ordering::SeqCst);
