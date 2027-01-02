@@ -41,6 +41,7 @@ async function mount(config, { runEffects = false, providerApiKeys } = {}) {
       if (name === '@/contexts/ConfigContext') return { useConfig: () => ({
         isModelSettingsBusy: false,
         providerApiKeys,
+        removedKeyProviders: new Set(),
         runModelSettingsOperation: async fn => { await fn(); return true; },
         getProviderApiKeyChange: () => ({ version: 0, value: null }),
       }) };

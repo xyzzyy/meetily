@@ -21,6 +21,7 @@ async function mount({ provider, keys, staleKey = keys[provider], model = '', st
   let renderer;
   let change;
   let setKey;
+  let setOpen;
   vm.runInNewContext(compiled, {
     module, exports: module.exports, React, URL, Map, Set, setTimeout, clearTimeout,
     console: { log() {}, error() {} },
@@ -64,13 +65,18 @@ async function mount({ provider, keys, staleKey = keys[provider], model = '', st
   function View() {
     const [modelConfig, setModelConfig] = React.useState({ provider, model, whisperModel: 'small', apiKey: staleKey });
     const [providerApiKeys, setKeys] = React.useState(keys);
+    // The config context stays mounted when the settings dialog closes.
+    const [removedKeyProviders, setRemovedKeyProviders] = React.useState(() => new Set());
+    const [open, setDialogOpen] = React.useState(true);
+    setOpen = setDialogOpen;
     change = next => setModelConfig(previous => ({ ...previous, provider: next }));
     setKey = (name, value) => setKeys(previous => ({ ...previous, [name]: value }));
     context = { modelConfig, setModelConfig, providerApiKeys, isModelSettingsBusy: false,
+      removedKeyProviders, setRemovedKeyProviders,
       updateProviderApiKey: (name, value) => setKeys(previous => ({ ...previous, [name]: value })),
       getProviderApiKeyChange: () => ({ version: 0, value: null }),
       runModelSettingsOperation: async operation => { await operation(); return true; } };
-    return React.createElement(module.exports.ModelSettingsModal, {
+    return open && React.createElement(module.exports.ModelSettingsModal, {
       modelConfig, setModelConfig, onSave: config => saved.push(config), skipInitialFetch: true,
     });
   }
@@ -92,6 +98,10 @@ async function mount({ provider, keys, staleKey = keys[provider], model = '', st
     change: next => act(async () => change(next)),
     setKey: (name, value) => act(async () => setKey(name, value)),
     keyInput,
+    reopen: async () => {
+      await act(async () => setOpen(false));
+      await act(async () => setOpen(true));
+    },
     type: value => act(async () => keyInput().props.onChange({ target: { value } })),
     unmount: () => act(async () => renderer.unmount()),
   };
@@ -405,6 +415,37 @@ for (const [provider, model] of [
     assert.equal(app.saveButton().props.disabled, true);
 
     await app.choose(model);
+    assert.equal(app.selected(), model);
+    assert.deepEqual(app.checked(), [model]);
+    assert.equal(app.saveButton().props.disabled, true);
+  });
+}
+
+for (const [provider, model] of [
+  ['openrouter', 'test-org/openrouter-model'],
+  ['openai', fallbackModels.openai],
+  ['claude', fallbackModels.claude],
+  ['groq', fallbackModels.groq],
+]) {
+  test(`${provider}: a removed key's model stays hidden after the settings reopen`, async t => {
+    const app = await mount({
+      provider,
+      keys: { ...keys, [provider]: 'saved-test-key' },
+      model,
+      openRouterModels: provider === 'openrouter' ? [model] : [],
+    });
+    t.after(app.unmount);
+    await app.requests[0]?.reply([model]);
+    assert.deepEqual(app.checked(), [model]);
+
+    await act(async () => app.removeButton().props.onClick());
+    await app.reopen();
+    assert.equal(app.selected(), 'Select model...');
+    assert.deepEqual(app.checked(), []);
+    assert.equal(app.saveButton().props.disabled, true);
+
+    await app.choose(model);
+    await app.reopen();
     assert.equal(app.selected(), model);
     assert.deepEqual(app.checked(), [model]);
     assert.equal(app.saveButton().props.disabled, true);

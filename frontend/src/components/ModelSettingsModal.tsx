@@ -132,6 +132,8 @@ export function ModelSettingsModal({
   const setModelConfig = configContext?.setModelConfig || propsSetModelConfig;
   const providerApiKeys = configContext?.providerApiKeys;
   const updateProviderApiKey = configContext?.updateProviderApiKey;
+  // The context keeps this when the dialog closes.
+  const { removedKeyProviders, setRemovedKeyProviders } = configContext;
   const modelProviderRef = useRef(modelConfig.provider);
   modelProviderRef.current = modelConfig.provider;
 
@@ -146,7 +148,6 @@ export function ModelSettingsModal({
   const [showApiKey, setShowApiKey] = useState(false);
   const [isApiKeyLocked, setIsApiKeyLocked] = useState(() => !!apiKey?.trim());
   const [isRemovingApiKey, setIsRemovingApiKey] = useState(false);
-  const [removedKeyProviders, setRemovedKeyProviders] = useState<Set<string>>(() => new Set());
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [isLoadingInitialModelConfig, setIsLoadingInitialModelConfig] = useState(!skipInitialFetch);
   const [isLockButtonVibrating, setIsLockButtonVibrating] = useState(false);

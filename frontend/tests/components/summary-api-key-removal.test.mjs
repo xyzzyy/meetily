@@ -72,8 +72,10 @@ async function mount({ provider = 'openai', confirm = async () => true, remove =
     const keyChanges = React.useRef({});
     const [showPrimary, updateShowPrimary] = React.useState(true);
     setShowPrimary = updateShowPrimary;
+    const [removedKeyProviders, setRemovedKeyProviders] = React.useState(() => new Set());
     parentConfig = parent;
     context = { modelConfig, setModelConfig, providerApiKeys: keys,
+      removedKeyProviders, setRemovedKeyProviders,
       updateProviderApiKey: (keyProvider, value) => {
         keyChanges.current[keyProvider] = { version: (keyChanges.current[keyProvider]?.version ?? 0) + 1, value };
         setKeys(previous => ({ ...previous, [keyProvider]: value }));

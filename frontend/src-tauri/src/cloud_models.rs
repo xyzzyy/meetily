@@ -200,6 +200,11 @@ pub async fn get_openai_models(
 
 fn is_openai_chat_model(id: &str) -> bool {
     let id = id.to_lowercase();
+    // A fine-tuned ID is "ft:<base model>:<org>:<suffix>:<id>". Check the base model.
+    let id = match id.strip_prefix("ft:") {
+        Some(tuned) => tuned.split(':').next().unwrap_or_default(),
+        None => id.as_str(),
+    };
     let ok = (id == "o1"
         || id == "o3"
         || id.starts_with("gpt-")
@@ -436,6 +441,25 @@ mod tests {
             "whisper-1",
             "tts-1",
             "dall-e-3",
+        ] {
+            assert!(!is_openai_chat_model(id), "{id} should be rejected");
+        }
+    }
+
+    #[test]
+    fn openai_filter_accepts_fine_tuned_chat_models() {
+        // The custom suffix must not change the type of the base model.
+        for id in [
+            "ft:gpt-4o-mini-2024-07-18:test-org::abc123",
+            "ft:gpt-3.5-turbo-0125:test-org:audio-notes:abc123",
+            "ft:o4-mini-2025-04-16:test-org::abc123",
+        ] {
+            assert!(is_openai_chat_model(id), "{id} should be accepted");
+        }
+        for id in [
+            "ft:davinci-002:test-org::abc123",
+            "ft:babbage-002:test-org::abc123",
+            "ft:gpt-4o-audio-preview:test-org::abc123",
         ] {
             assert!(!is_openai_chat_model(id), "{id} should be rejected");
         }
