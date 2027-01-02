@@ -861,20 +861,35 @@ pub async fn attribute_speaker<R: Runtime>(
 
     // Naming must always work, so any reason the voice can't be learned only
     // skips the voiceprint; it's reported back instead of failing the request.
-    let (voice, voice_note) = match voice_learning_blocker() {
-        Some(reason) => (None, Some(reason)),
-        None => match collect_speaker_voice(&app, &state, &request.meeting_id, &request.speaker_id).await {
-            Ok(Some(voice)) => (Some(voice), None),
-            Ok(None) => (
-                None,
-                Some(format!(
-                    "Not enough clear speech to learn this voice ({MIN_PROFILE_SPEECH_SECONDS:.0} seconds needed)."
-                )),
-            ),
-            Err(error) => (None, Some(format!("The voice wasn't learned: {error}."))),
+    // Check the recipe version before decoding audio or computing a voiceprint
+    // that would only be discarded.
+    let (voice, voice_note) = match outdated_voice_note(existing.as_ref()) {
+        Some(note) => (None, Some(note)),
+        None => match voice_learning_blocker() {
+            Some(reason) => (None, Some(reason)),
+            None => match collect_speaker_voice(&app, &state, &request.meeting_id, &request.speaker_id).await {
+                Ok(Some(voice)) => (Some(voice), None),
+                Ok(None) => (
+                    None,
+                    Some(format!(
+                        "Not enough clear speech to learn this voice ({MIN_PROFILE_SPEECH_SECONDS:.0} seconds needed)."
+                    )),
+                ),
+                Err(error) => (None, Some(format!("The voice wasn't learned: {error}."))),
+            },
         },
     };
     apply_attribution(pool, &request, name, existing, voice, voice_note).await
+}
+
+const OUTDATED_VOICE_NOTE: &str = "This saved voice needs a new sample for automatic recognition. Forget the old voice in Settings, then remember this speaker again from a clear recording. The speaker name was still applied.";
+
+/// Instructions for a voice saved with an older recipe, before any speech is
+/// collected for it.
+fn outdated_voice_note(profile: Option<&crate::database::repositories::speaker_profile::SpeakerProfile>) -> Option<String> {
+    profile
+        .filter(|profile| profile.model_version != crate::diarization::models::EMBEDDING_MODEL_VERSION)
+        .map(|_| OUTDATED_VOICE_NOTE.to_string())
 }
 
 /// Voice storage is optional; failures must not prevent the speaker name change.
@@ -902,7 +917,7 @@ async fn apply_attribution(
     let model_version = crate::diarization::models::EMBEDDING_MODEL_VERSION;
     let (mut profile_id, mut outcome) = match (existing, voice) {
         (Some(profile), Some(_)) if profile.model_version != model_version => {
-            voice_note = Some("This saved voice needs a new sample for automatic recognition. Forget the old voice in Settings, then remember this speaker again from a clear recording. The speaker name was still applied.".into());
+            voice_note = Some(OUTDATED_VOICE_NOTE.into());
             (Some(profile.id), AttributionOutcome::NamedOnly)
         }
         (Some(profile), Some((embedding, seconds, samples))) => {
@@ -1200,6 +1215,26 @@ mod tests {
         assert!(active.load(Ordering::Acquire));
         drop(worker);
         assert!(!active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn outdated_voices_skip_speech_collection_with_restore_instructions() {
+        let profile = |model_version: &str| crate::database::repositories::speaker_profile::SpeakerProfile {
+            id: "profile".into(),
+            name: "Alice".into(),
+            embedding: vec![1.0, 0.0],
+            model_version: model_version.into(),
+            sample_count: 1,
+            speech_seconds: 10.0,
+        };
+        assert!(outdated_voice_note(None).is_none());
+        assert!(outdated_voice_note(Some(&profile(
+            crate::diarization::models::EMBEDDING_MODEL_VERSION
+        )))
+        .is_none());
+        let note = outdated_voice_note(Some(&profile("old-recipe"))).unwrap();
+        assert!(note.contains("needs a new sample"));
+        assert!(note.contains("Forget the old voice in Settings"));
     }
 
     #[tokio::test]
