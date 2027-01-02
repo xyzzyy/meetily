@@ -402,14 +402,14 @@ fn read_ffmpeg_audio<T>(
     }
     let status = child.wait()?;
     let errors = errors.join().unwrap_or_default();
-    match output {
-        Ok(output) if status.success() => Ok(output),
-        _ => Err(anyhow!(
-            "FFmpeg decode failed with {}. The input may contain no audio. {}",
-            status,
-            errors
-        )),
-    }
+    let failure = match output {
+        Ok(output) if status.success() => return Ok(output),
+        Ok(_) => String::new(),
+        Err(e) => format!(" Could not read the FFmpeg output: {e}."),
+    };
+    Err(anyhow!(
+        "FFmpeg decode failed with {status}.{failure} The input may contain no audio. {errors}"
+    ))
 }
 
 /// What the FFmpeg header says about a file, without a decode.
@@ -474,8 +474,13 @@ fn parse_media_header(stderr: &str) -> Option<MediaHeader> {
     opened.then_some(header)
 }
 
-/// `None` when FFmpeg is missing or cannot open the file.
+/// `None` when Symphonia decodes the format, or when FFmpeg is missing or cannot
+/// open the file. The FFmpeg lookup can start a download, so only the formats
+/// that FFmpeg decodes get that far.
 pub(crate) fn probe_media_header(path: &Path) -> Option<MediaHeader> {
+    if !needs_ffmpeg_conversion(path) {
+        return None;
+    }
     let ffmpeg_path = find_ffmpeg_path()?;
     let mut command = ffmpeg_cmd(&ffmpeg_path);
     command.args(["-hide_banner", "-i"]).arg(path).stdout(Stdio::null());
@@ -769,6 +774,29 @@ mod tests {
         std::fs::write(&corrupt, b"not a media file").unwrap();
         let error = decoded_duration(&corrupt).unwrap_err().to_string();
         assert!(error.contains("FFmpeg decode failed"), "{error}");
+    }
+
+    #[test]
+    fn ffmpeg_decode_reports_the_output_read_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tone.mkv");
+        run_ffmpeg(&["-f", "lavfi", "-i", "sine=duration=1"], &path);
+        let error = read_ffmpeg_audio(&path, |_| {
+            Err::<(), _>(std::io::Error::other("synthetic partial frame"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("synthetic partial frame"), "{error}");
+        assert!(error.contains("FFmpeg decode failed"), "{error}");
+    }
+
+    /// FFmpeg can open this WAV, so a header here would show that the probe ran.
+    #[test]
+    fn header_probe_skips_formats_that_symphonia_decodes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tone.wav");
+        run_ffmpeg(&["-f", "lavfi", "-i", "sine=duration=1"], &path);
+        assert!(probe_media_header(&path).is_none());
     }
 
     /// Imported files can sit on read-only media, so conversion must not write
