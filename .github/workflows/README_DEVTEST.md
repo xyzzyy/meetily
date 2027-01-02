@@ -173,6 +173,6 @@ Key configuration:
 
 - `build-macos.yml` - macOS-specific builds with signing
 - `build-windows.yml` - Windows-specific builds with signing
-- `build-linux.yml` - Linux-specific builds with signing
+- `build-linux.yml` - Linux-specific builds (unsigned)
 - `build-test.yml` - All platforms with signing (pre-release)
 - `release.yml` - Production release workflow
