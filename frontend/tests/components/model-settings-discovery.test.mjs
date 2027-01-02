@@ -85,6 +85,9 @@ async function mount({ provider, keys, staleKey = keys[provider], model = '', st
     choose: id => act(async () => renderer.root
       .find(node => typeof node.props.onSelect === 'function' && node.props.value === id).props.onSelect(id)),
     models: () => renderer.root.findAll(node => typeof node.props.onSelect === 'function').map(node => node.props.value),
+    checked: () => renderer.root.findAll(node => typeof node.props.onSelect === 'function')
+      .filter(node => node.findAll(child => typeof child.props.className === 'string' && child.props.className.includes('opacity-100')).length > 0)
+      .map(node => node.props.value),
     change: next => act(async () => change(next)),
     setKey: (name, value) => act(async () => setKey(name, value)),
     keyInput,
@@ -338,6 +341,21 @@ for (const provider of Object.keys(commands)) {
     await act(async () => app.removeButton().props.onClick());
     assert.equal(app.selected(), 'Select model...');
     assert.ok(!app.models().includes('account-a-model'));
+    assert.equal(app.saveButton().props.disabled, true);
+  });
+
+  test(`${provider}: removing the saved key clears the selected model check mark`, async t => {
+    const fallbackModel = fallbackModels[provider];
+    const app = await mount({ provider, keys, model: fallbackModel });
+    t.after(app.unmount);
+    await app.requests[0].reply([fallbackModel]);
+    assert.equal(app.selected(), fallbackModel);
+    assert.deepEqual(app.checked(), [fallbackModel]);
+
+    await act(async () => app.removeButton().props.onClick());
+    assert.equal(app.selected(), 'Select model...');
+    assert.ok(app.models().includes(fallbackModel));
+    assert.deepEqual(app.checked(), []);
     assert.equal(app.saveButton().props.disabled, true);
   });
 

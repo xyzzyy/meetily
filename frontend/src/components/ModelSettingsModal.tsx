@@ -267,13 +267,15 @@ export function ModelSettingsModal({
     && !currentAccountList.isFallback
     && currentAccountList.ids.length > 0
     && !currentAccountList.ids.includes(selectedModel);
+  const showSelectedModel =
+    !isAccountDiscoveryPending &&
+    !isModelUnlisted &&
+    !(requiresApiKey && (!apiKey || (typeof apiKey === 'string' && !apiKey.trim())));
 
   const isDoneDisabled =
     isSettingsBusy ||
     !selectedModel ||
-    isAccountDiscoveryPending ||
-    isModelUnlisted ||
-    (requiresApiKey && (!apiKey || (typeof apiKey === 'string' && !apiKey.trim()))) ||
+    !showSelectedModel ||
     (modelConfig.provider === 'ollama' && ollamaEndpointChanged) ||
     isCustomOpenAIInvalid;
 
@@ -672,7 +674,7 @@ export function ModelSettingsModal({
               <Popover open={modelComboboxOpen} onOpenChange={setModelComboboxOpen} modal={true}>
                 <PopoverTrigger asChild>
                   <Button variant="outline" role="combobox" aria-expanded={modelComboboxOpen} className="flex-1 max-w-[200px] justify-between font-normal">
-                    <span className="truncate">{(!isAccountDiscoveryPending && !isModelUnlisted && !(requiresApiKey && !apiKey?.trim()) && modelConfig.model) || 'Select model...'}</span>
+                    <span className="truncate">{(showSelectedModel && modelConfig.model) || 'Select model...'}</span>
                     <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
                   </Button>
                 </PopoverTrigger>
@@ -698,7 +700,7 @@ export function ModelSettingsModal({
                                   setModelComboboxOpen(false);
                                 }}
                               >
-                                <Check className={cn('mr-2 h-4 w-4', modelConfig.model === model ? 'opacity-100' : 'opacity-0')} />
+                                <Check className={cn('mr-2 h-4 w-4', showSelectedModel && modelConfig.model === model ? 'opacity-100' : 'opacity-0')} />
                                 <span className="truncate">{model}</span>
                               </CommandItem>
                             ))}
