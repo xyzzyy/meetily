@@ -2,7 +2,7 @@
 // Designed for easy extension - just add new entries to get_available_models()
 
 use anyhow::{anyhow, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::path::PathBuf;
 
 // ============================================================================
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 // ============================================================================
 
 /// Sampling parameters supported by the built-in AI -> llama-helper pipeline.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SamplingParams {
     /// Temperature - 0.0 triggers greedy decoding in llama-helper.
     pub temperature: f32,
@@ -89,7 +89,7 @@ impl SamplingParams {
 }
 
 /// Definition of a built-in AI model with all metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ModelDef {
     /// Model name in format "family:variant" (e.g., "gemma3:1b")
     /// This is what's stored in database as model field when provider="builtin-ai"
@@ -104,18 +104,21 @@ pub struct ModelDef {
     /// Template name for prompt formatting (e.g., "gemma3")
     pub template: String,
 
-    /// Download URL (HuggingFace or other source)
+    /// Download URL, pinned to a revision so that the size and digest stay valid
     pub download_url: String,
 
-    /// File size in MiB. The field name is kept for API compatibility.
-    pub size_mb: u64,
+    /// Exact size of the download in bytes
+    pub size_bytes: u64,
+
+    /// SHA-256 digest of the download
+    pub sha256: &'static str,
+
+    /// Exact size of the conversion that official Meetily hosts under the same filename
+    pub official_size_bytes: Option<u64>,
 
     /// Context window size in tokens (configurable per model!)
     /// This is used for chunking in processor.rs
     pub context_size: u32,
-
-    /// Model layer count (for GPU offloading calculation)
-    pub layer_count: u32,
 
     /// Sampling parameters for this model
     pub sampling: SamplingParams,
@@ -124,35 +127,49 @@ pub struct ModelDef {
     pub description: String,
 }
 
-/// Get all available built-in AI models
+impl ModelDef {
+    pub fn size_mb(&self) -> u64 {
+        self.size_bytes / (1024 * 1024)
+    }
+
+    /// An interrupted download is shorter, so only the exact size counts as complete.
+    pub fn is_complete_size(&self, file_size: u64) -> bool {
+        file_size == self.size_bytes || self.official_size_bytes == Some(file_size)
+    }
+}
+
+/// Get all available built-in AI models, best summary quality first.
+/// The UI preselects the first downloaded model in this order.
 /// Add new models here - the system will automatically detect and manage them
 pub fn get_available_models() -> Vec<ModelDef> {
     vec![
-        // Qwen 3.5 2B - Balanced tier
-        ModelDef {
-            name: "qwen3.5:2b".to_string(),
-            display_name: "Qwen 3.5 2B (Balanced)".to_string(),
-            gguf_file: "Qwen3.5-2B-Q4_K_M.gguf".to_string(),
-            template: "qwen3.5_nonthinking".to_string(),
-            download_url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf".to_string(),
-            size_mb: 1221,
-            context_size: 32768,
-            layer_count: 24,
-            sampling: SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]),
-            description: "Balanced Qwen 3.5 model for built-in summaries. Higher quality with modest local requirements.".to_string(),
-        },
         // Qwen 3.5 4B - High quality tier
         ModelDef {
             name: "qwen3.5:4b".to_string(),
             display_name: "Qwen 3.5 4B (High Quality)".to_string(),
             gguf_file: "Qwen3.5-4B-Q4_K_M.gguf".to_string(),
             template: "qwen3.5_nonthinking".to_string(),
-            download_url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf".to_string(),
-            size_mb: 2614,
+            download_url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf".to_string(),
+            size_bytes: 2_740_937_888,
+            sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+            official_size_bytes: None,
             context_size: 32768,
-            layer_count: 32,
             sampling: SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]),
             description: "High-quality Qwen 3.5 model for built-in summaries. Best local Qwen option in the current lineup.".to_string(),
+        },
+        // Qwen 3.5 2B - Balanced tier
+        ModelDef {
+            name: "qwen3.5:2b".to_string(),
+            display_name: "Qwen 3.5 2B (Balanced)".to_string(),
+            gguf_file: "Qwen3.5-2B-Q4_K_M.gguf".to_string(),
+            template: "qwen3.5_nonthinking".to_string(),
+            download_url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf".to_string(),
+            size_bytes: 1_280_835_840,
+            sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+            official_size_bytes: None,
+            context_size: 32768,
+            sampling: SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]),
+            description: "Balanced Qwen 3.5 model for built-in summaries. Higher quality with modest local requirements.".to_string(),
         },
         // Gemma 3 4B - Legacy alternative retained for users who prefer Gemma output.
         ModelDef {
@@ -160,10 +177,11 @@ pub fn get_available_models() -> Vec<ModelDef> {
             display_name: "Gemma 3 4B (Balanced)".to_string(),
             gguf_file: "gemma-3-4b-it-Q4_K_M.gguf".to_string(),
             template: "gemma3".to_string(),
-            download_url: "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/main/google_gemma-3-4b-it-Q4_K_M.gguf".to_string(),
-            size_mb: 2374,
+            download_url: "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/71506238f970075ca85125cd749c28b1b0eee84e/google_gemma-3-4b-it-Q4_K_M.gguf".to_string(),
+            size_bytes: 2_489_758_112,
+            sha256: "4996030242583a40aa151ff93f49ed787ac8c25e4120c3ae4588b2e2a7d1ae94",
+            official_size_bytes: Some(2_489_894_016),
             context_size: 32768,
-            layer_count: 35,
             sampling: SamplingParams::gemma3_instruct(vec!["<end_of_turn>".to_string()]),
             description: "Balanced model. Great quality/speed trade-off. Requires ~3.5GB RAM.".to_string(),
         },
@@ -173,10 +191,11 @@ pub fn get_available_models() -> Vec<ModelDef> {
             display_name: "Gemma 3 1B (Fast)".to_string(),
             gguf_file: "gemma-3-1b-it-Q8_0.gguf".to_string(),
             template: "gemma3".to_string(),
-            download_url: "https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/main/google_gemma-3-1b-it-Q8_0.gguf".to_string(),
-            size_mb: 1019,
+            download_url: "https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/116f76234503685a98f572982177b11d44ec8ff1/google_gemma-3-1b-it-Q8_0.gguf".to_string(),
+            size_bytes: 1_069_306_624,
+            sha256: "375e12a4a18929a641f9744b060d4a7cf4e279530750555828ec0c117870bc96",
+            official_size_bytes: Some(1_069_306_400),
             context_size: 32768,
-            layer_count: 26,
             sampling: SamplingParams::gemma3_instruct(vec!["<end_of_turn>".to_string()]),
             description: "Fastest model. Runs on any hardware with ~1GB RAM. Good for quick summaries.".to_string(),
         },
@@ -293,6 +312,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_exact_file_sizes_are_complete() {
+        for model in get_available_models() {
+            assert!(model.is_complete_size(model.size_bytes));
+            assert!(!model.is_complete_size(model.size_bytes - 1));
+            assert!(!model.is_complete_size(model.size_bytes / 100 * 95));
+        }
+        let gemma = get_model_by_name("gemma3:1b").unwrap();
+        assert!(gemma.is_complete_size(gemma.official_size_bytes.unwrap()));
+    }
+
+    #[test]
     fn qwen35_models_are_registered_with_expected_metadata() {
         let qwen_2b = get_model_by_name("qwen3.5:2b").expect("qwen 2b model should exist");
         assert_eq!(qwen_2b.display_name, "Qwen 3.5 2B (Balanced)");
@@ -300,11 +330,12 @@ mod tests {
         assert_eq!(qwen_2b.template, "qwen3.5_nonthinking");
         assert_eq!(
             qwen_2b.download_url,
-            "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf"
+            "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf"
         );
-        assert_eq!(qwen_2b.size_mb, 1221);
+        assert_eq!(qwen_2b.size_bytes, 1_280_835_840);
+        assert_eq!(qwen_2b.size_mb(), 1221);
+        assert_eq!(qwen_2b.sha256, "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223");
         assert_eq!(qwen_2b.context_size, 32768);
-        assert_eq!(qwen_2b.layer_count, 24);
         assert_eq!(qwen_2b.sampling, SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]));
 
         let qwen_4b = get_model_by_name("qwen3.5:4b").expect("qwen 4b model should exist");
@@ -313,11 +344,12 @@ mod tests {
         assert_eq!(qwen_4b.template, "qwen3.5_nonthinking");
         assert_eq!(
             qwen_4b.download_url,
-            "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"
+            "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf"
         );
-        assert_eq!(qwen_4b.size_mb, 2614);
+        assert_eq!(qwen_4b.size_bytes, 2_740_937_888);
+        assert_eq!(qwen_4b.size_mb(), 2613);
+        assert_eq!(qwen_4b.sha256, "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4");
         assert_eq!(qwen_4b.context_size, 32768);
-        assert_eq!(qwen_4b.layer_count, 32);
         assert_eq!(qwen_4b.sampling, SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]));
     }
 
@@ -327,8 +359,11 @@ mod tests {
         assert_eq!(gemma_1b.gguf_file, "gemma-3-1b-it-Q8_0.gguf");
         assert_eq!(
             gemma_1b.download_url,
-            "https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/main/google_gemma-3-1b-it-Q8_0.gguf"
+            "https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/116f76234503685a98f572982177b11d44ec8ff1/google_gemma-3-1b-it-Q8_0.gguf"
         );
+        assert_eq!(gemma_1b.size_bytes, 1_069_306_624);
+        assert_eq!(gemma_1b.sha256, "375e12a4a18929a641f9744b060d4a7cf4e279530750555828ec0c117870bc96");
+        assert_eq!(gemma_1b.official_size_bytes, Some(1_069_306_400));
         assert_eq!(gemma_1b.sampling, SamplingParams::gemma3_instruct(vec!["<end_of_turn>".to_string()]));
         assert_eq!(gemma_1b.sampling.temperature, 1.0);
         assert_eq!(gemma_1b.sampling.top_k, 64);
@@ -341,8 +376,11 @@ mod tests {
         let gemma_4b = get_model_by_name("gemma3:4b").expect("gemma 4b model should exist");
         assert_eq!(
             gemma_4b.download_url,
-            "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/main/google_gemma-3-4b-it-Q4_K_M.gguf"
+            "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/71506238f970075ca85125cd749c28b1b0eee84e/google_gemma-3-4b-it-Q4_K_M.gguf"
         );
+        assert_eq!(gemma_4b.size_bytes, 2_489_758_112);
+        assert_eq!(gemma_4b.sha256, "4996030242583a40aa151ff93f49ed787ac8c25e4120c3ae4588b2e2a7d1ae94");
+        assert_eq!(gemma_4b.official_size_bytes, Some(2_489_894_016));
         assert_eq!(gemma_4b.sampling, SamplingParams::gemma3_instruct(vec!["<end_of_turn>".to_string()]));
         assert_eq!(gemma_4b.sampling.temperature, 1.0);
         assert_eq!(gemma_4b.sampling.top_k, 64);
