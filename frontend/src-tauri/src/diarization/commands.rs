@@ -128,7 +128,7 @@ pub async fn delete_diarization_model<R: Runtime>(app: AppHandle<R>) -> Result<(
 pub async fn start_final_diarization<R: Runtime>(
     app: AppHandle<R>,
     request: StartFinalDiarizationRequest,
-) -> Result<super::finalize::FinalDiarizationResult, String> {
+) -> Result<(), String> {
     super::finalize::run(app, request)
         .await
         .map_err(|error| error.to_string())
@@ -138,7 +138,7 @@ pub async fn start_final_diarization<R: Runtime>(
 pub async fn retry_final_diarization<R: Runtime>(
     app: AppHandle<R>,
     request: StartFinalDiarizationRequest,
-) -> Result<super::finalize::FinalDiarizationResult, String> {
+) -> Result<(), String> {
     super::finalize::run(app, request)
         .await
         .map_err(|error| error.to_string())
