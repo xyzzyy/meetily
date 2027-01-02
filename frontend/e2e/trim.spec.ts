@@ -27,7 +27,7 @@ async function openSavedMeeting(page: Page) {
     Object.assign(window, { __trimTest: {
       async finish(failure: boolean) {
         transcribed = !failure;
-        if (failure) await emit('retranscription-error', { trimmed: false, cancelled: false,
+        if (failure) await emit('retranscription-error', { trim: true, trimmed: false, cancelled: false,
           error: 'The trim did not finish: Test model failure. The saved recording and transcript were kept.' });
         else {
           trimmed = true;
@@ -84,6 +84,7 @@ for (const failure of [false, true]) {
     expect(await page.evaluate(() => (window as any).__trimArgs.range)).toEqual({ start_seconds: 10, end_seconds: 50 });
     await page.evaluate(fail => (window as any).__trimTest.finish(fail), failure);
     if (failure) {
+      await expect(page.getByText('Trim failed', { exact: true })).toBeVisible();
       await expect(page.getByText('The saved recording and transcript were kept', { exact: false })).toBeVisible();
       await expect(page.getByText(transcriptText, { exact: true })).toBeVisible();
     } else {
