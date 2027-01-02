@@ -334,6 +334,184 @@ pub(crate) fn split_segment_at_silence(
     result
 }
 
+/// Read the configured model name for `provider_type` ("whisper" or "parakeet") from SQLite.
+/// When `strict_whisper` is true, returns an error if the saved provider is not Whisper.
+pub(crate) async fn get_configured_local_model<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    provider_type: &str,
+    strict_whisper: bool,
+) -> Result<String> {
+    use tauri::Manager;
+    let app_state = app
+        .try_state::<crate::state::AppState>()
+        .ok_or_else(|| anyhow::anyhow!("App state not available"))?;
+
+    let result: Option<(String, String)> =
+        sqlx::query_as("SELECT provider, model FROM transcript_settings WHERE id = '1'")
+            .fetch_optional(app_state.db_manager.pool())
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to query transcript config: {}", e))?;
+
+    let default_model = if provider_type == "parakeet" {
+        crate::config::DEFAULT_PARAKEET_MODEL
+    } else {
+        crate::config::DEFAULT_WHISPER_MODEL
+    };
+
+    match result {
+        Some((provider, model)) => {
+            let matches = (provider_type == "whisper"
+                && (provider == "localWhisper" || provider == "whisper"))
+                || (provider_type == "parakeet" && provider == "parakeet");
+            if matches {
+                Ok(model)
+            } else if strict_whisper && provider_type == "whisper" {
+                Err(anyhow::anyhow!(
+                    "Retranscription requires Whisper. Current provider '{}' does not support retranscription with language selection.",
+                    provider
+                ))
+            } else {
+                Ok(default_model.to_string())
+            }
+        }
+        None => Ok(default_model.to_string()),
+    }
+}
+
+/// Get or initialize the Whisper engine and ensure `requested_model` (or configured model) is loaded.
+pub(crate) async fn get_or_init_whisper<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    requested_model: Option<&str>,
+    strict_config: bool,
+) -> Result<std::sync::Arc<crate::whisper_engine::WhisperEngine>> {
+    use crate::whisper_engine::commands::WHISPER_ENGINE;
+    let engine = WHISPER_ENGINE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Whisper engine not initialized"))?;
+
+    let target_model = match requested_model {
+        Some(model) => model.to_string(),
+        None => get_configured_local_model(app, "whisper", strict_config).await?,
+    };
+    if engine.get_current_model().await.as_deref() != Some(target_model.as_str()) {
+        if let Err(e) = engine.discover_models().await {
+            log::warn!("Whisper model discovery error (continuing): {}", e);
+        }
+        engine
+            .load_model(&target_model)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to load Whisper model '{}': {}", target_model, e))?;
+    }
+    Ok(engine)
+}
+
+/// Get or initialize the Parakeet engine and ensure `requested_model` (or configured model) is loaded.
+pub(crate) async fn get_or_init_parakeet<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    requested_model: Option<&str>,
+) -> Result<std::sync::Arc<crate::parakeet_engine::ParakeetEngine>> {
+    use crate::parakeet_engine::commands::PARAKEET_ENGINE;
+    let engine = PARAKEET_ENGINE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Parakeet engine not initialized"))?;
+
+    let target_model = match requested_model {
+        Some(model) => model.to_string(),
+        None => get_configured_local_model(app, "parakeet", false).await?,
+    };
+    if engine.get_current_model().await.as_deref() != Some(target_model.as_str()) {
+        if let Err(e) = engine.discover_models().await {
+            log::warn!("Parakeet model discovery error (continuing): {}", e);
+        }
+        engine
+            .load_model(&target_model)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to load Parakeet model '{}': {}", target_model, e))?;
+    }
+    Ok(engine)
+}
+
+/// Log summary statistics for a batch of VAD speech segments.
+pub(crate) fn log_vad_stats<T: std::ops::Deref<Target = crate::audio::vad::SpeechSegment>>(
+    segments: &[T],
+    duration_seconds: f64,
+) {
+    if segments.is_empty() {
+        return;
+    }
+    let mut total_ms = 0.0f64;
+    let mut min_ms = f64::INFINITY;
+    let mut max_ms = f64::NEG_INFINITY;
+    for s in segments {
+        let d = s.end_timestamp_ms - s.start_timestamp_ms;
+        total_ms += d;
+        min_ms = min_ms.min(d);
+        max_ms = max_ms.max(d);
+    }
+    info!(
+        "VAD segment stats: avg={:.0}ms, min={:.0}ms, max={:.0}ms, total_speech={:.1}s/{:.1}s ({:.0}%)",
+        total_ms / segments.len() as f64,
+        min_ms,
+        max_ms,
+        total_ms / 1000.0,
+        duration_seconds,
+        (total_ms / 1000.0 / duration_seconds) * 100.0
+    );
+}
+
+/// Initialized local engine for batch transcription (import and retranscription).
+pub(crate) enum BatchTranscriber {
+    Whisper(std::sync::Arc<crate::whisper_engine::WhisperEngine>),
+    Parakeet(std::sync::Arc<crate::parakeet_engine::ParakeetEngine>),
+    FunAsr(crate::audio::transcription::FunAsrProvider),
+    Nemotron(crate::nemotron::NemotronProvider),
+    Cohere(crate::cohere::CohereProvider),
+}
+
+impl BatchTranscriber {
+    pub(crate) async fn init<R: tauri::Runtime>(
+        app: &tauri::AppHandle<R>,
+        engine: BatchEngine,
+        model: Option<&str>,
+        language: Option<&str>,
+        strict_whisper: bool,
+    ) -> Result<Self> {
+        Ok(match engine {
+            BatchEngine::Whisper => {
+                Self::Whisper(get_or_init_whisper(app, model, strict_whisper).await?)
+            }
+            BatchEngine::Parakeet => Self::Parakeet(get_or_init_parakeet(app, model).await?),
+            BatchEngine::FunAsr => Self::FunAsr(crate::audio::transcription::FunAsrProvider::new(
+                get_or_init_funasr(app, model, language).await?,
+            )),
+            BatchEngine::Nemotron => Self::Nemotron(
+                crate::nemotron::configured_provider(app, model)
+                    .await
+                    .map_err(anyhow::Error::msg)?,
+            ),
+            BatchEngine::Cohere => Self::Cohere(
+                crate::cohere::configured_provider(app, model)
+                    .await
+                    .map_err(anyhow::Error::msg)?,
+            ),
+        })
+    }
+
+    pub(crate) async fn effective_model(&self, fallback: Option<String>) -> Option<String> {
+        match self {
+            Self::Whisper(e) => e.get_current_model().await,
+            Self::Parakeet(e) => e.get_current_model().await,
+            _ => fallback,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
