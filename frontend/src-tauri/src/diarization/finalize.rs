@@ -263,6 +263,7 @@ pub async fn run<R: Runtime>(
     let _processing = super::operations::try_processing_slot().map_err(|error| anyhow!(error))?;
     let _meeting =
         super::operations::try_meeting_edit(&request.meeting_id).map_err(|error| anyhow!(error))?;
+    let _refining = super::operations::mark_refining(&request.meeting_id);
     CANCEL_REQUESTED.store(false, Ordering::SeqCst);
     let state = app.state::<AppState>();
     let core_pool = state.db_manager.pool();
@@ -3395,8 +3396,10 @@ mod tests {
         assert!(result[0].confidence < 0.8);
     }
 
-    #[tokio::test]
-    async fn startup_failure_does_not_leave_speaker_refinement_active() {
+    /// A meeting with retained audio and speaker refinement turned on.
+    async fn refinement_app(
+        meeting_id: &str,
+    ) -> (tempfile::TempDir, tauri::App<tauri::test::MockRuntime>) {
         use crate::database::manager::DatabaseManager;
         use crate::database::speaker_store::SpeakerFeatureStore;
         let directory = tempfile::tempdir().unwrap();
@@ -3418,21 +3421,29 @@ mod tests {
             .unwrap();
         sqlx::query(
             "INSERT INTO meetings (id, title, created_at, updated_at, folder_path)
-             VALUES ('startup-failure-meeting', 'Test', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)",
+             VALUES (?, 'Test', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)",
         )
+        .bind(meeting_id)
         .bind(folder.to_string_lossy().into_owned())
         .execute(manager.pool())
         .await
         .unwrap();
-        sqlx::query("DROP TABLE transcripts")
-            .execute(manager.pool())
-            .await
-            .unwrap();
         let app = tauri::test::mock_app();
         app.manage(AppState {
             db_manager: manager,
             speaker_store: store,
         });
+        (directory, app)
+    }
+
+    #[tokio::test]
+    async fn startup_failure_does_not_leave_speaker_refinement_active() {
+        let _serial = super::super::operations::PROCESSING_TESTS.lock().await;
+        let (_directory, app) = refinement_app("startup-failure-meeting").await;
+        sqlx::query("DROP TABLE transcripts")
+            .execute(app.state::<AppState>().db_manager.pool())
+            .await
+            .unwrap();
         let error = run(
             app.handle().clone(),
             StartFinalDiarizationRequest {
@@ -3456,6 +3467,49 @@ mod tests {
         .unwrap();
         assert_eq!(current_status, "fallback_to_live");
         assert_eq!(run_status, "fallback_to_live");
+    }
+
+    #[tokio::test]
+    async fn speaker_refinement_reads_as_processing_during_startup_checks() {
+        use crate::diarization::commands::get_meeting_diarization_status;
+        let _serial = super::super::operations::PROCESSING_TESTS.lock().await;
+        let meeting_id = "startup-checks-meeting";
+        let (_directory, app) = refinement_app(meeting_id).await;
+        // A write lock holds the run before it can save its processing status.
+        let mut blocker = app
+            .state::<AppState>()
+            .speaker_store
+            .pool()
+            .begin()
+            .await
+            .unwrap();
+        sqlx::query("UPDATE diarization_settings SET enabled = 1")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        // The invalid audio file makes the run fail once it can continue.
+        let mut refinement = Box::pin(run(
+            app.handle().clone(),
+            StartFinalDiarizationRequest {
+                meeting_id: meeting_id.into(),
+                overwrite_manual_edits: false,
+            },
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut refinement)
+                .await
+                .is_err()
+        );
+        let during = get_meeting_diarization_status(app.state(), meeting_id.into())
+            .await
+            .unwrap();
+        assert_eq!(during.unwrap().current_status, "processing");
+        blocker.rollback().await.unwrap();
+        assert!(refinement.await.is_err());
+        let after = get_meeting_diarization_status(app.state(), meeting_id.into())
+            .await
+            .unwrap();
+        assert_eq!(after.unwrap().current_status, "fallback_to_live");
     }
 
     #[tokio::test]

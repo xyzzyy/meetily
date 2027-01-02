@@ -133,22 +133,27 @@ test('a failed status check after an active state retries until the analysis fin
   expect(current.waiting).toBe(false);
 });
 
-test('repeated status failures after an active state stop waiting', async () => {
+test('repeated status failures after an active state keep waiting until the status returns', async () => {
   reset(); status = 'processing';
   await show();
-  expect(statusRequests).toBe(1);
-  expect(current.waiting).toBe(true);
-  expect(generated).toEqual([]);
   statusError = true;
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)); });
-  expect(statusRequests).toBe(2);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 5200)); });
+  expect(statusRequests).toBeGreaterThanOrEqual(5);
   expect(current.waiting).toBe(true);
   expect(generated).toEqual([]);
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 3100)); });
-  expect(statusRequests).toBe(5);
+  status = 'completed'; statusError = false;
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)); });
   expect(generated).toEqual(['meeting-a:provisional']);
   expect(current.waiting).toBe(false);
-});
+}, 10_000);
+
+test('status failures with no confirmed analysis stop waiting', async () => {
+  reset(); statusError = true;
+  await show();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 3200)); });
+  expect(statusRequests).toBe(4);
+  expect(generated).toEqual(['meeting-a:provisional']);
+}, 10_000);
 
 test('waiting for an unfinished analysis can be cancelled without completing it', async () => {
   const analysis = deferred();

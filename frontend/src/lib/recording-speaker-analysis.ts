@@ -19,6 +19,7 @@ export function waitForRecordingSpeakerAnalysis(
   return new Promise(resolve => {
     let finished = false;
     let statusFailures = 0;
+    let confirmedActive = false;
     let pollTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (outcome: 'ready' | 'cancelled') => {
       if (finished) return;
@@ -46,13 +47,14 @@ export function waitForRecordingSpeakerAnalysis(
         const state = await invoke<{ currentStatus: string } | null>('get_meeting_diarization_status', { meetingId });
         if (finished) return;
         if (state && ['processing', 'preparing_models', 'rebuilding_windows', 'transcribing_windows', 'saving'].includes(state.currentStatus)) {
-          statusFailures = 0;
+          confirmedActive = true;
           pollTimer = setTimeout(() => { void inspect(); }, 1000);
         } else {
           finish('ready');
         }
       } catch (error) {
-        if (statusFailures < 3) {
+        // A confirmed analysis is never abandoned; Generate or leaving ends the wait.
+        if (confirmedActive || statusFailures < 3) {
           statusFailures += 1;
           pollTimer = setTimeout(() => { void inspect(); }, 1000);
           return;
