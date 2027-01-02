@@ -102,6 +102,9 @@ struct FinalTranscript {
     is_overlap: bool,
     candidates: Vec<String>,
     confidence: f64,
+    /// The speaker has a name the user set.
+    #[serde(default)]
+    manual: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -443,7 +446,8 @@ async fn run_inner<R: Runtime>(
     ).await?;
     let labels = speaker_labels(&windows, live_speakers, &profile_labels);
     // Speaker identification must not rewrite, remove, or renumber transcript text.
-    let transcripts = label_existing_transcripts(live_transcripts, &windows, &labels);
+    let mut transcripts = label_existing_transcripts(live_transcripts, &windows, &labels);
+    mark_manual(&mut transcripts, &manual_names(live_speakers));
     let transcription_success_rate = 1.0; // All existing transcript rows are retained.
     if !passes_quality_gates(assigned_coverage, transcription_success_rate) {
         return Err(anyhow!(
@@ -483,6 +487,8 @@ async fn run_inner<R: Runtime>(
 pub(crate) struct EnhancementSpeakerAnalysis {
     windows: Vec<FinalWindow>,
     labels: HashMap<String, String>,
+    /// Names the user set, by speaker ID.
+    manual_names: HashMap<String, String>,
     quality_flags: Vec<String>,
 }
 
@@ -636,6 +642,7 @@ async fn analysis_from_intervals<R: Runtime>(
     Ok(EnhancementSpeakerAnalysis {
         windows,
         labels,
+        manual_names: manual_names(old_speakers),
         quality_flags,
     })
 }
@@ -750,6 +757,7 @@ impl EnhancementSpeakerAnalysis {
         if !passes_quality_gates(coverage, 1.0) {
             return Err(anyhow!("Speaker analysis covered {:.1}% of the new transcript; at least 75% is required. The saved transcript was kept.",coverage*100.0));
         }
+        mark_manual(&mut transcripts, &self.manual_names);
         Ok(EnhancementSpeakerLabels {
             windows: self.windows,
             transcripts,
@@ -763,7 +771,8 @@ impl EnhancementSpeakerAnalysis {
         if !passes_quality_gates(coverage, 1.0) {
             return Err(anyhow!("Speaker analysis covered {:.1}% of the new transcript; at least 75% is required. The saved transcript was kept.", coverage * 100.0));
         }
-        let transcripts = label_existing_transcripts(rows, &self.windows, &self.labels);
+        let mut transcripts = label_existing_transcripts(rows, &self.windows, &self.labels);
+        mark_manual(&mut transcripts, &self.manual_names);
         Ok(EnhancementSpeakerLabels {
             windows: self.windows,
             transcripts,
@@ -807,6 +816,31 @@ impl EnhancementSpeakerLabels {
             1.0,
         )
         .await
+    }
+}
+
+/// Names the user set, by speaker ID. "Speaker N" is what the app calls an
+/// unnamed voice, so a row the user moved to one does not name it.
+fn manual_names(
+    live: &[crate::database::repositories::diarization::TranscriptSpeakerMetadata],
+) -> HashMap<String, String> {
+    live.iter()
+        .filter(|row| row.diarization_method.as_deref() == Some("manual"))
+        .filter_map(|row| Some((row.speaker_id.clone()?, row.speaker_label.clone()?)))
+        .filter(|(_, label)| {
+            !label.trim().is_empty()
+                && !matches!(label.as_str(), "Multiple speakers" | "Unknown speaker")
+                && !label.strip_prefix("Speaker ").is_some_and(|number| {
+                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
+        .collect()
+}
+
+fn mark_manual(transcripts: &mut [FinalTranscript], manual_names: &HashMap<String, String>) {
+    for transcript in transcripts {
+        transcript.manual =
+            transcript.speaker_id.as_ref().is_some_and(|id| manual_names.contains_key(id));
     }
 }
 
@@ -904,6 +938,7 @@ fn label_existing_transcripts(
                     Vec::new()
                 },
                 confidence,
+                manual: false,
             }
         })
         .collect()
@@ -1380,23 +1415,19 @@ fn speaker_labels(
 ) -> HashMap<String, String> {
     let mut labels = HashMap::new();
     labels.insert("local-you".to_string(), "You".to_string());
-    let mut manual_labels = HashMap::new();
     for transcript in live {
         if let (Some(id), Some(label)) = (&transcript.speaker_id, &transcript.speaker_label) {
             if !label.trim().is_empty()
                 && !matches!(label.as_str(), "Multiple speakers" | "Unknown speaker")
             {
                 labels.insert(id.clone(), label.clone());
-                if transcript.diarization_method.as_deref() == Some("manual") {
-                    manual_labels.insert(id.clone(), label.clone());
-                }
             }
         }
     }
     // A strong post-call match replaces automatic live labels. A name set by
     // the user takes precedence over either automatic pass.
     labels.extend(profile_labels.clone());
-    labels.extend(manual_labels);
+    labels.extend(manual_names(live));
     let mut used_labels: BTreeSet<String> = labels.values().cloned().collect();
     let mut next = 1;
     for window in windows {
@@ -1810,7 +1841,7 @@ async fn write_speaker_rows(
                 diarization_status, diarization_method, diarization_confidence,
                 run_id, published
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'final',
-                       'fluid_audio_offline_0.18.7', ?, ?, 1)"
+                       ?, ?, ?, 1)"
         ))
         .bind(&transcript.id)
         .bind(meeting_id)
@@ -1827,6 +1858,11 @@ async fn write_speaker_rows(
         })
         .bind(transcript.is_overlap as i64)
         .bind(serde_json::to_string(&transcript.candidates)?)
+        .bind(if transcript.manual {
+            "manual"
+        } else {
+            "fluid_audio_offline_0.18.7"
+        })
         .bind(transcript.confidence)
         .bind(run_id)
         .execute(&mut *connection)
@@ -2490,6 +2526,7 @@ mod tests {
         let analysis = EnhancementSpeakerAnalysis {
             windows,
             labels: HashMap::from([("a".into(), "Alice".into()), ("b".into(), "Bob".into())]),
+            manual_names: HashMap::new(),
             quality_flags: vec![],
         };
         let result = analysis.label(&fresh).unwrap();
@@ -2521,6 +2558,52 @@ mod tests {
         let names = HashMap::from([("old-a".into(), "Alice".into())]);
         let labels = speaker_labels(&windows, &live, &names);
         assert_eq!(labels["old-a"], "User name");
+    }
+
+    #[tokio::test]
+    async fn names_the_user_set_stay_manual_after_speakers_are_identified_again() {
+        let mut bob = speaker_row("old-a", "Bob", 0.0, 10.0);
+        bob.diarization_method = Some("manual".into());
+        // Moving a row to an unnamed speaker does not name that speaker.
+        let mut unnamed = speaker_row("old-b", "Speaker 2", 10.0, 20.0);
+        unnamed.diarization_method = Some("manual".into());
+        let live = [bob, unnamed];
+        let mut windows = vec![
+            speaker_window("new-a", 0.0, 10.0),
+            speaker_window("new-b", 10.0, 20.0),
+        ];
+        stabilize_speaker_ids(&mut windows, &live);
+        let labels = speaker_labels(&windows, &live, &HashMap::new());
+        let result = EnhancementSpeakerAnalysis {
+            windows,
+            labels,
+            manual_names: manual_names(&live),
+            quality_flags: vec![],
+        }
+        .label(&[live_row("t1", 0.0, 10.0), live_row("t2", 10.0, 20.0)])
+        .unwrap();
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        result.write(&mut connection, "m1").await.unwrap();
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT speaker_label, diarization_method FROM transcript_speakers ORDER BY transcript_id",
+        )
+        .fetch_all(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("Bob".to_string(), "manual".to_string()),
+                ("Speaker 2".to_string(), "fluid_audio_offline_0.18.7".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -2768,6 +2851,7 @@ mod tests {
                 ("remote".into(), "Remote".into()),
                 ("local".into(), "Local".into()),
             ]),
+            manual_names: HashMap::new(),
             quality_flags: vec![],
         }
         .label_with_sources(&rows, &[None, None, None])
@@ -2786,6 +2870,7 @@ mod tests {
         EnhancementSpeakerAnalysis {
             windows: rebuild_windows(intervals),
             labels: HashMap::new(),
+            manual_names: HashMap::new(),
             quality_flags: vec![],
         }
     }
@@ -2940,6 +3025,7 @@ mod tests {
                 is_overlap: false,
                 candidates: Vec::new(),
                 confidence: 0.9,
+                manual: false,
             }];
             let windows = vec![FinalWindow {
                 source: "system".to_string(),
@@ -3274,6 +3360,7 @@ mod tests {
                 source_interval("microphone", "local-b", 2.0, 4.0),
             ]),
             labels: HashMap::new(),
+            manual_names: HashMap::new(),
             quality_flags: vec![],
         };
         assert_eq!(
@@ -3299,6 +3386,7 @@ mod tests {
         let analysis = |intervals: &[SidecarInterval]| EnhancementSpeakerAnalysis {
             windows: rebuild_windows(intervals),
             labels: HashMap::new(),
+            manual_names: HashMap::new(),
             quality_flags: vec![],
         };
         // Recognition joined speech at 0-4 s and 8-12 s into one 12 s row.
@@ -3348,6 +3436,7 @@ mod tests {
         let result = EnhancementSpeakerAnalysis {
             windows,
             labels: HashMap::new(),
+            manual_names: HashMap::new(),
             quality_flags: vec![],
         }
         .label_with_sources(&rows, &[Some("microphone".into()), Some("system".into())])
@@ -3367,6 +3456,7 @@ mod tests {
                 source_interval("system", "b", 0.0, 5.0),
             ]),
             labels: HashMap::new(),
+            manual_names: HashMap::new(),
             quality_flags: vec![],
         }
         .label_with_sources(&rows[..1], &[Some("system".into())])
