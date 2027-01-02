@@ -7,6 +7,7 @@ use crate::summary::metadata::read_detected_summary_language_from_metadata;
 use crate::summary::processor::{
     clean_llm_markdown_detailed, extract_meeting_name_from_markdown, generate_meeting_summary,
     language_name_from_code, require_visible_markdown, rough_token_count,
+    usable_transcript_tokens, ANSWER_RESERVE_TOKENS,
 };
 use crate::summary::templates::{self, Template};
 use crate::ollama::metadata::{ModelMetadataCache, ULTIMATE_FALLBACK};
@@ -33,9 +34,6 @@ struct RegisteredCancellation {
 static CANCELLATION_REGISTRY: LazyLock<Arc<Mutex<HashMap<String, RegisteredCancellation>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(HashMap::new())));
 
-/// Context kept free for the instructions and the answer.
-const ANSWER_RESERVE_TOKENS: usize = 4096;
-
 /// Context window to ask Ollama for: room for this input and the answer, up to the
 /// model's limit. A larger window than needed would only cost memory.
 fn ollama_context_window(input_tokens: usize, context_limit: usize) -> usize {
@@ -43,11 +41,6 @@ fn ollama_context_window(input_tokens: usize, context_limit: usize) -> usize {
     (input_tokens + ANSWER_RESERVE_TOKENS)
         .next_multiple_of(1024)
         .clamp(SMALLEST_WINDOW.min(context_limit), context_limit)
-}
-
-/// Transcript tokens that fit a context window next to the instructions and the answer.
-fn usable_transcript_tokens(context_size: usize) -> usize {
-    context_size - (context_size / 2).min(ANSWER_RESERVE_TOKENS)
 }
 
 /// Strips the first `#` heading line; returns "" if no `#` is found.
@@ -415,10 +408,10 @@ impl SummaryService {
                 usable_transcript_tokens(window)
             }
             LLMProvider::BuiltInAI => crate::summary::summary_engine::models::get_model_by_name(model_name)
-                .map(|m| m.context_size.saturating_sub(300) as usize)
+                .map(|m| usable_transcript_tokens(m.context_size as usize))
                 .unwrap_or_else(|| {
                     warn!("Unknown model: {}, using default 2048", model_name);
-                    1748
+                    usable_transcript_tokens(1748)
                 }),
             _ => 100000,
         };
