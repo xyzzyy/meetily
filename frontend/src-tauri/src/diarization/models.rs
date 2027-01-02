@@ -113,6 +113,7 @@ pub async fn download_embedding_model<R: Runtime>(app: &AppHandle<R>) -> Result<
         },
         // This download has no cancel button.
         &AtomicBool::new(false),
+        None,
         |downloaded| {
             let percent = downloaded * 100 / EMBEDDING_MODEL_SIZE;
             if last_percent.replace(percent) != Some(percent) {
