@@ -52,8 +52,6 @@ Meetily Branch tracks upstream Meetily 0.5.0. It adds a few protections so you c
 - **Separate identity.** The app is named `Meetily Branch` and uses the bundle identifier `com.meetily.ai.branch`, so the operating system treats it as a different application from `com.meetily.ai`.
 - **Read-only model sharing.** If official Meetily has already downloaded models, Branch can **read** them so you don't download them twice. Downloads and deletions are confined to Branch's own models folder. Absolute paths and paths containing a `..` component are rejected, so a lookup can't escape the models directories.
 
-More updates coming soon.
-
 ## Getting started
 
 Meetily Branch does not publish prebuilt installers, so you need to build it from source.
@@ -94,7 +92,7 @@ For detailed platform instructions, see [docs/BUILDING.md](docs/BUILDING.md).
 
 ### First launch on macOS
 
-When you first start recording, grant **Microphone** and **Screen Recording** permissions. macOS needs Screen Recording permission for system audio capture through ScreenCaptureKit, which requires macOS 13 or later.
+When you first start recording, grant the **Microphone** and **system audio recording** permissions. Meetily captures system audio through Core Audio taps, which require macOS 14.4 or later. You can change both permissions later in System Settings under **Privacy & Security**.
 
 ## Development
 
@@ -117,7 +115,7 @@ There are matching `tauri:build:*` scripts for each backend. For details, see [d
 
 ### Logging
 
-The app logs to the terminal you launched it from. The log level is fixed at `info` in code (`frontend/src-tauri/src/main.rs` and `lib.rs`), so setting `RUST_LOG` has no effect. To get more detailed logs, change the level there and rebuild.
+The app logs to the terminal you launched it from. Development builds log at `debug` level and release builds at `info`. To get debug logs from a release build, start it with `MEETILY_DEBUG_LOG=1`. Setting `RUST_LOG` has no effect. For the log file locations, see [docs/BUILDING.md](docs/BUILDING.md#development-commands-and-debugging).
 
 To open DevTools in the app, press `Cmd+Shift+I` on macOS or `Ctrl+Shift+I` on Windows/Linux.
 
@@ -128,6 +126,7 @@ To open DevTools in the app, press `Cmd+Shift+I` on macOS or `Ctrl+Shift+I` on W
 (cd frontend/src-tauri && cargo test)                           # Rust core
 node --test frontend/tests/components/model-deletion.test.mjs   # component tests
 (cd frontend && bun test tests/hooks)                           # React hook tests (needs Bun)
+python3 -m unittest discover -s scripts/tests                   # transcript comparison script
 ```
 
 ## Architecture
