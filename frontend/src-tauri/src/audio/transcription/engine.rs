@@ -41,10 +41,6 @@ impl TranscriptionEngine {
     }
 }
 
-// ============================================================================
-// MODEL VALIDATION AND INITIALIZATION
-// ============================================================================
-
 /// Load the saved transcript configuration without substituting an engine.
 ///
 /// A settings read failure must reach the user: silently switching to Parakeet
