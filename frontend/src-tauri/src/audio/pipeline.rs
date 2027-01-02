@@ -29,6 +29,9 @@ use super::vad::{ContinuousVadProcessor, SpeechSegment};
 /// during continuous speech is tracked separately in #756.
 const VAD_REDEMPTION_TIME_MS: u32 = 500;
 
+/// Every captured chunk enters the pipeline at this rate.
+const PIPELINE_SAMPLE_RATE: u32 = 48_000;
+
 /// Send final speech segments and preserve flush or delivery errors.
 fn forward_final_segments(
     final_segments: Result<Vec<SpeechSegment>>,
@@ -520,8 +523,7 @@ impl AudioCapture {
     ) -> Self {
         // CRITICAL FIX: Detect if resampling is needed
         // Pipeline expects 48kHz, but Bluetooth devices often report 8kHz, 16kHz, or 44.1kHz
-        const TARGET_SAMPLE_RATE: u32 = 48000;
-        let needs_resampling = sample_rate != TARGET_SAMPLE_RATE;
+        let needs_resampling = sample_rate != PIPELINE_SAMPLE_RATE;
 
         // Detect device kind (Bluetooth vs Wired) for adaptive processing
         // Use reasonable defaults for buffer size (512 samples is typical)
@@ -532,15 +534,15 @@ impl AudioCapture {
             warn!("⚠️ SAMPLE RATE MISMATCH DETECTED ⚠️");
             warn!(
                 "🔄 [{:?}] Audio device '{}' ({:?}) reports {} Hz (pipeline expects {} Hz)",
-                device_type, device.name, device_kind, sample_rate, TARGET_SAMPLE_RATE
+                device_type, device.name, device_kind, sample_rate, PIPELINE_SAMPLE_RATE
             );
             warn!(
                 "🔄 Automatic resampling will be applied: {} Hz → {} Hz",
-                sample_rate, TARGET_SAMPLE_RATE
+                sample_rate, PIPELINE_SAMPLE_RATE
             );
 
             // Log which resampling strategy will be used
-            let ratio = TARGET_SAMPLE_RATE as f64 / sample_rate as f64;
+            let ratio = PIPELINE_SAMPLE_RATE as f64 / sample_rate as f64;
             let strategy = if ratio >= 2.0 {
                 "High-quality upsampling (sinc_len=512, Cubic interpolation)"
             } else if ratio >= 1.5 {
@@ -568,7 +570,7 @@ impl AudioCapture {
         ) {
             // Initialize noise suppression (RNNoise) at 48kHz - CONDITIONAL based on flag
             let ns = if super::ffmpeg_mixer::RNNOISE_APPLY_ENABLED {
-                match NoiseSuppressionProcessor::new(TARGET_SAMPLE_RATE) {
+                match NoiseSuppressionProcessor::new(PIPELINE_SAMPLE_RATE) {
                     Ok(processor) => {
                         info!("✅ RNNoise noise suppression ENABLED for microphone '{}' (10-15 dB reduction)", device.name);
                         Some(processor)
@@ -586,7 +588,7 @@ impl AudioCapture {
 
             // Initialize high-pass filter (removes rumble below 80 Hz)
             let hpf = {
-                let filter = HighPassFilter::new(TARGET_SAMPLE_RATE, 80.0);
+                let filter = HighPassFilter::new(PIPELINE_SAMPLE_RATE, 80.0);
                 info!(
                     "✅ High-pass filter initialized for microphone '{}' (cutoff: 80 Hz)",
                     device.name
@@ -595,7 +597,7 @@ impl AudioCapture {
             };
 
             // Initialize EBU R128 normalizer (professional loudness standard)
-            let norm = match LoudnessNormalizer::new(1, TARGET_SAMPLE_RATE) {
+            let norm = match LoudnessNormalizer::new(1, PIPELINE_SAMPLE_RATE) {
                 Ok(normalizer) => {
                     info!(
                         "✅ EBU R128 normalizer initialized for microphone '{}' (target: -23 LUFS)",
@@ -628,7 +630,7 @@ impl AudioCapture {
         const RESAMPLER_CHUNK_SIZE: usize = 512;
 
         let resampler = if needs_resampling {
-            let ratio = TARGET_SAMPLE_RATE as f64 / sample_rate as f64;
+            let ratio = PIPELINE_SAMPLE_RATE as f64 / sample_rate as f64;
 
             // Adaptive parameters based on sample rate ratio (same logic as resample_audio)
             let (sinc_len, interpolation_type, oversampling) = if ratio >= 2.0 {
@@ -661,13 +663,13 @@ impl AudioCapture {
                 Ok(resampler) => {
                     info!(
                         "✅ Persistent resampler initialized for '{}' ({}Hz → {}Hz, chunk_size={})",
-                        device.name, sample_rate, TARGET_SAMPLE_RATE, RESAMPLER_CHUNK_SIZE
+                        device.name, sample_rate, PIPELINE_SAMPLE_RATE, RESAMPLER_CHUNK_SIZE
                     );
                     info!("   Buffering enabled for variable-size chunks (e.g., 320, 512, 1024, etc.)");
                     Some(CaptureResampler::new(
                         resampler,
                         sample_rate,
-                        TARGET_SAMPLE_RATE,
+                        PIPELINE_SAMPLE_RATE,
                     ))
                 }
                 Err(e) => {
@@ -788,7 +790,7 @@ impl AudioCapture {
                     }
                 }
             } else {
-                super::audio_processing::resample_audio(&mono_data, self.sample_rate, 48000)
+                super::audio_processing::resample_audio(&mono_data, self.sample_rate, PIPELINE_SAMPLE_RATE)
             };
         }
         self.process_output(mono_data, timestamp);
@@ -926,7 +928,7 @@ impl AudioCapture {
         let audio_chunk = AudioChunk {
             data: mono_data, // Raw audio (resampled if needed), no gain yet
             sample_rate: if self.needs_resampling {
-                48000
+                PIPELINE_SAMPLE_RATE
             } else {
                 self.sample_rate
             },
