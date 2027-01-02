@@ -994,6 +994,9 @@ async fn invoke_sidecar_with_cancellation(
     request: &SidecarRequest,
     cancelled: &AtomicBool,
 ) -> Result<SidecarResponse> {
+    if request.action == "process" {
+        check_cancelled_flag(cancelled)?;
+    }
     let binary = resolve_sidecar_binary()?;
     invoke_sidecar_process(&binary, request, cancelled).await
 }
@@ -1003,6 +1006,9 @@ async fn invoke_sidecar_process(
     request: &SidecarRequest,
     cancelled: &AtomicBool,
 ) -> Result<SidecarResponse> {
+    if request.action == "process" {
+        check_cancelled_flag(cancelled)?;
+    }
     let mut child = Command::new(binary)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
