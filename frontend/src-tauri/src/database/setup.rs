@@ -53,6 +53,7 @@ pub async fn initialize_database_on_startup(app: &AppHandle) -> Result<(), Strin
             db_manager,
             speaker_store,
         });
+        crate::audio::trim::report_unfinished(app);
         info!("Database initialized successfully");
     }
 

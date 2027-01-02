@@ -461,6 +461,7 @@ impl DiarizationRepository {
             "diarization_runs",
             "enhancement_publications",
             "enhancement_reviews",
+            "recording_trims",
         ] {
             let query = format!("DELETE FROM {table} WHERE meeting_id = ?");
             sqlx::query(&query)

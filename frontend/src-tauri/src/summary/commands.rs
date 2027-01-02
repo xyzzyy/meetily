@@ -96,6 +96,7 @@ pub async fn api_save_meeting_summary<R: Runtime>(
     summary: serde_json::Value,
     _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let _recording = crate::audio::trim::try_summary(&meeting_id)?;
     if !summary_is_renderable(&summary) {
         return Err("Summary contains no visible content or model reasoning markers and was not saved.".into());
     }
@@ -143,6 +144,7 @@ pub async fn api_save_meeting_summary_language<R: Runtime>(
     meeting_id: String,
     summary_language: Option<String>,
 ) -> Result<MeetingSummaryLanguagePreference, String> {
+    let _recording = crate::audio::trim::try_summary(&meeting_id)?;
     with_meeting_folder(state.db_manager.pool(), &meeting_id, |f| {
         write_summary_language_to_metadata(f, summary_language.as_deref())?;
         read_summary_language_from_metadata(f)
@@ -166,6 +168,7 @@ pub async fn api_save_meeting_detected_summary_language<R: Runtime>(
     meeting_id: String,
     detected_summary_language: Option<String>,
 ) -> Result<MeetingSummaryLanguagePreference, String> {
+    let _recording = crate::audio::trim::try_summary(&meeting_id)?;
     with_meeting_folder(state.db_manager.pool(), &meeting_id, |f| {
         write_detected_summary_language_to_metadata(f, detected_summary_language.as_deref())?;
         read_detected_summary_language_from_metadata(f)
@@ -307,6 +310,7 @@ pub async fn api_get_summary<R: Runtime>(
     meeting_id: String,
     _auth_token: Option<String>,
 ) -> Result<SummaryResponse, String> {
+    crate::audio::trim::check_ready(&meeting_id)?;
     let pool = state.db_manager.pool();
     let process = SummaryProcessesRepository::get_summary_data_for_meeting(pool, &meeting_id)
         .await
@@ -376,6 +380,9 @@ pub async fn api_process_transcript<R: Runtime>(
     use uuid::Uuid;
 
     let m_id = meeting_id.unwrap_or_else(|| format!("meeting-{}", Uuid::new_v4()));
+    // A trim must not race a summary made from the old transcript. Keep this
+    // guard in the background task until all summary writes have stopped.
+    let recording = crate::audio::trim::try_summary(&m_id)?;
     log_info!(
         "api_process_transcript (native) called for meeting_id: {}, model: {}",
         &m_id,
@@ -427,6 +434,7 @@ pub async fn api_process_transcript<R: Runtime>(
         SummaryService::register_cancellation_token(&m_id, started_at);
     let meeting_id_clone = m_id.clone();
     tauri::async_runtime::spawn(async move {
+        let _recording = recording;
         SummaryService::process_transcript_background(
             app,
             pool,

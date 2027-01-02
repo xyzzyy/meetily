@@ -4,12 +4,23 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import type { SummaryProcessResponse } from '../../src/types';
 
 const originalCore = { ...await import('@tauri-apps/api/core') };
+const originalEvents = { ...await import('@tauri-apps/api/event') };
+const listeners = new Map<string, Set<(event: any) => void>>();
+mock.module('@tauri-apps/api/event', () => ({ ...originalEvents, listen: async (name: string, callback: (event: any) => void) => {
+  if (!listeners.has(name)) listeners.set(name, new Set());
+  listeners.get(name)!.add(callback);
+  return () => listeners.get(name)?.delete(callback);
+} }));
+const trimSelectedMeeting = async () => {
+  for (const callback of listeners.get('recording-trimmed') ?? []) callback({ payload: { meeting_id: selectedMeeting } });
+};
 const originalPreferences = { ...await import('../../src/lib/summary-language-preferences') };
 const originalToast = { ...await import('sonner') };
 const originalNavigation = { ...await import('next/navigation') };
 const originalConfig = { ...await import('../../src/contexts/ConfigContext') };
 afterAll(() => {
   mock.module('@tauri-apps/api/core', () => originalCore);
+  mock.module('@tauri-apps/api/event', () => originalEvents);
   mock.module('../../src/lib/summary-language-preferences', () => originalPreferences);
   mock.module('sonner', () => originalToast);
   mock.module('next/navigation', () => originalNavigation);
@@ -42,10 +53,11 @@ const legacySummary = (content: string) => ({
   Agenda: { title: 'Agenda', blocks: [{ id: 'a', type: 'paragraph', color: 'default', content }] },
 });
 let savedSummary: SummaryProcessResponse;
+let readSummary: () => Promise<SummaryProcessResponse>;
 const invoke = mock(async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
   if (command === 'api_get_meetings') return [];
   if (command === 'doodle_sync') return null;
-  if (command === 'api_get_summary') return { ...savedSummary, meeting_id: args!.meetingId };
+  if (command === 'api_get_summary') return { ...await readSummary(), meeting_id: args!.meetingId };
   if (command === 'api_get_meeting_metadata') return readMetadata(args!.meetingId as string);
   if (command === 'api_get_meeting_transcripts') return readTranscripts(args!.meetingId as string, args);
   if (command === 'api_save_meeting_summary') return null;
@@ -96,6 +108,8 @@ beforeEach(() => {
   readMetadata = async id => metadata(id);
   readTranscripts = async () => transcriptPage;
   savedSummary = { meeting_id: selectedMeeting, status: 'pending', start: 'attempt-a', end: null, data: null, error: null, meetingName: 'Meeting A' };
+  readSummary = async () => savedSummary;
+  listeners.clear();
   mounts = 0; timers.clear(); invoke.mockClear(); notify.mockClear();
   confirmReplacement.mockReset();
   confirmReplacement.mockResolvedValue(false);
@@ -134,6 +148,28 @@ function deferMetadata() {
 }
 
 describe('meeting route transcript refresh', () => {
+  test('a trim removes the summary from the open meeting', async () => {
+    await show();
+    await complete('Unwanted office talk', 'attempt-a');
+    expect(text()).toContain('Unwanted office talk');
+    // The saved row is gone after a trim.
+    savedSummary = { ...savedSummary, status: 'idle', data: null };
+    await act(trimSelectedMeeting);
+    expect(summaryState.summaryStatus).toBe('idle');
+    expect(text()).not.toContain('Unwanted office talk');
+  });
+
+  test('a summary read started before a trim cannot restore the old summary', async () => {
+    let resolve!: (summary: SummaryProcessResponse) => void;
+    readSummary = () => new Promise(done => { resolve = done; });
+    await show();
+    await act(async () => {
+      await trimSelectedMeeting();
+      resolve({ ...savedSummary, status: 'completed', data: { markdown: 'Old summary from disk' } });
+    });
+    expect(text()).not.toContain('Old summary from disk');
+  });
+
   test('failed refresh keeps the view mounted and can be retried', async () => {
     await show();
     await complete('Summary A', 'attempt-a');

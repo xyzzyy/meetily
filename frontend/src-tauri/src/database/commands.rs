@@ -127,6 +127,7 @@ async fn install_state(
         db_manager,
         speaker_store,
     });
+    crate::audio::trim::report_unfinished(app);
     Ok(())
 }
 

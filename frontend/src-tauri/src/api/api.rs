@@ -258,9 +258,20 @@ pub async fn api_search_transcripts<R: Runtime>(
     query: String,
     _auth_token: Option<String>,
 ) -> Result<Vec<TranscriptSearchResult>, String> {
-    TranscriptsRepository::search_transcripts(state.db_manager.pool(), &query)
+    search_ready_transcripts(state.db_manager.pool(), &query)
         .await
         .map_err(|e| format!("Failed to search transcripts: {}", e))
+}
+
+/// Search leaves out a meeting with an unfinished trim: its saved text can
+/// still hold the removed audio.
+pub(crate) async fn search_ready_transcripts(
+    pool: &sqlx::SqlitePool,
+    query: &str,
+) -> Result<Vec<TranscriptSearchResult>, sqlx::Error> {
+    let mut results = TranscriptsRepository::search_transcripts(pool, query).await?;
+    results.retain(|result| crate::audio::trim::check_ready(&result.id).is_ok());
+    Ok(results)
 }
 
 #[tauri::command]
@@ -410,15 +421,16 @@ pub async fn api_delete_api_key<R: Runtime>(
         .map_err(|e| e.to_string())
 }
 
-async fn delete_meeting_and_cleanup(
+pub(crate) async fn delete_meeting_and_cleanup(
     core_pool: &sqlx::SqlitePool,
     speaker_pool: &sqlx::SqlitePool,
     meeting_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    let _meeting = crate::diarization::operations::try_meeting_edit(meeting_id)
+    let _meeting = crate::diarization::operations::try_meeting_delete(meeting_id)
         .map_err(sqlx::Error::Protocol)?;
     let deleted = MeetingsRepository::delete_meeting(core_pool, meeting_id).await?;
     if deleted {
+        crate::audio::trim::unlock(meeting_id);
         if let Err(error) =
             crate::database::repositories::diarization::DiarizationRepository::delete_meeting_data(
                 speaker_pool,
@@ -462,6 +474,7 @@ pub async fn api_get_meeting<R: Runtime>(
     state: tauri::State<'_, AppState>,
     _auth_token: Option<String>,
 ) -> Result<MeetingDetails, String> {
+    crate::audio::trim::check_ready(&meeting_id)?;
     let mut meeting = MeetingsRepository::get_meeting(state.db_manager.pool(), &meeting_id)
         .await
         .map_err(|e| {
@@ -479,6 +492,7 @@ pub async fn api_get_meeting_metadata<R: Runtime>(
     meeting_id: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<MeetingMetadata, String> {
+    crate::audio::trim::check_ready(&meeting_id)?;
     let meeting = MeetingsRepository::get_meeting_metadata(state.db_manager.pool(), &meeting_id)
         .await
         .map_err(|e| format!("Failed to retrieve meeting metadata: {}", e))?
@@ -500,6 +514,7 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
     offset: i64,
     state: tauri::State<'_, AppState>,
 ) -> Result<PaginatedTranscriptsResponse, String> {
+    crate::audio::trim::check_ready(&meeting_id)?;
     let (transcripts, total_count) =
         MeetingsRepository::get_meeting_transcripts_paginated(state.db_manager.pool(), &meeting_id, limit, offset)
             .await
@@ -519,6 +534,7 @@ pub async fn api_save_meeting_title<R: Runtime>(
     title: String,
     _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let _recording = crate::audio::trim::try_summary(&meeting_id)?;
     let updated = MeetingsRepository::update_meeting_title(state.db_manager.pool(), &meeting_id, &title)
         .await
         .map_err(|e| format!("Failed to update meeting: {}", e))?;

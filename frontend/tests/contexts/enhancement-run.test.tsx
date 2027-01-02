@@ -11,12 +11,13 @@ const invoke = mock(async (_command: string, _args?: unknown): Promise<any> => u
 const success = mock((_title: string, _options?: any) => 'toast');
 const error = mock((_title: string, _options?: any) => 'toast');
 const push = mock((_href: string) => {});
+const info = mock((_title: string, _options?: any) => 'toast');
 mock.module('@tauri-apps/api/core', () => ({ ...core, invoke }));
 mock.module('@tauri-apps/api/event', () => ({ ...events, listen: async (name: string, handler: any) => {
   handlers.set(name, handler);
   return () => handlers.delete(name);
 } }));
-mock.module('sonner', () => ({ ...notices, toast: { success, error } }));
+mock.module('sonner', () => ({ ...notices, toast: { success, error, info } }));
 mock.module('next/navigation', () => ({ ...navigation, useRouter: () => ({ push }) }));
 const { EnhancementRunProvider, useEnhancementRun } = await import('../../src/contexts/EnhancementRunContext');
 
@@ -27,7 +28,7 @@ const send = async (event: string, payload: any) => { await act(async () => hand
 const progress = (percent: number) => ({ meeting_id: 'meeting', stage: 'transcribing', progress_percentage: percent, message: 'Transcribing audio...' });
 
 beforeEach(async () => {
-  handlers.clear(); invoke.mockClear(); success.mockClear(); error.mockClear(); push.mockClear();
+  handlers.clear(); invoke.mockClear(); success.mockClear(); error.mockClear(); push.mockClear(); info.mockClear();
   (globalThis as any).window = { location: { pathname: '/settings', search: '' } };
   await act(async () => { renderer = create(<EnhancementRunProvider><Probe /></EnhancementRunProvider>); });
 });
@@ -120,4 +121,55 @@ test('native cancellation clears a discovered run without a failure notice', asy
   await send('retranscription-error', { meeting_id: 'meeting', error: 'Final speaker refinement was cancelled', cancelled: true });
   expect(ctx.run).toBeNull();
   expect(error).not.toHaveBeenCalled();
+});
+
+test('a finished trim offers no result to review', async () => {
+  await act(async () => ctx.markStarted('meeting'));
+  await send('retranscription-complete', { meeting_id: 'meeting', warning: null, trimmed: true });
+  expect(success.mock.calls[0][0]).toBe('Trim finished');
+  await act(async () => success.mock.calls[0][1].action.onClick());
+  expect(push).toHaveBeenCalledWith('/meeting-details?id=meeting');
+  expect(ctx.dialog).toBeNull();
+});
+
+test('a rejected cancel during a replacement keeps the trim running until it finishes', async () => {
+  invoke.mockImplementationOnce(async () => {
+    throw new Error('The trim has started to replace the recording and cannot be cancelled.');
+  });
+  await act(async () => ctx.markStarted('meeting'));
+  await act(async () => { expect(await ctx.cancelEnhancement()).toBe(false); });
+  expect(ctx.run?.status).toBe('running');
+  await send('retranscription-complete', { meeting_id: 'meeting', warning: null, trimmed: true });
+  expect(ctx.run).toBeNull();
+  expect(error).not.toHaveBeenCalled();
+  expect(success.mock.calls[0][0]).toBe('Trim finished');
+});
+
+test('a failed trim is labelled as a trim and shows the meeting, not Enhance', async () => {
+  await act(async () => { ctx.openEnhancement('meeting', '/audio'); ctx.markStarted('meeting'); });
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'The trim did not finish', trim: true });
+  expect(ctx.run).toBeNull();
+  expect(error.mock.calls[0][0]).toBe('Trim failed');
+  await act(async () => ctx.setDialogOpen(false));
+  await act(async () => error.mock.calls[0][1].action.onClick());
+  expect(push).toHaveBeenCalledWith('/meeting-details?id=meeting');
+  expect(ctx.dialog?.open).toBe(false);
+});
+
+test('an unfinished trim reports its error even if a cancel was accepted', async () => {
+  await act(async () => ctx.markStarted('meeting'));
+  await act(async () => { expect(await ctx.cancelEnhancement()).toBe(true); });
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'The trim is saved but could not finish', trim: true, trimmed: true });
+  expect(ctx.run).toBeNull();
+  expect(error).toHaveBeenCalledTimes(1);
+  expect(error.mock.calls[0][0]).toBe('Trim is not finished');
+});
+
+test('a completed trim reports success even if a cancel was requested', async () => {
+  await act(async () => ctx.markStarted('meeting'));
+  await act(async () => { expect(await ctx.cancelEnhancement()).toBe(true); });
+  await send('retranscription-complete', { meeting_id: 'meeting', warning: null, trimmed: true });
+  expect(ctx.run).toBeNull();
+  expect(error).not.toHaveBeenCalled();
+  expect(success.mock.calls[0][0]).toBe('Trim finished');
 });

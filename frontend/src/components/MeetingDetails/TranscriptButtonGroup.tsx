@@ -4,12 +4,13 @@ import { useState, useCallback, useEffect } from 'react';
 import { Button } from '@/components/ui/button';
 import { ButtonGroup } from '@/components/ui/button-group';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { Copy, FolderOpen, Loader2, RefreshCw, Undo2 } from 'lucide-react';
+import { Copy, FolderOpen, Loader2, RefreshCw, Scissors, Undo2 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useEnhancementRun } from '@/contexts/EnhancementRunContext';
+import { TrimDialog } from './TrimDialog';
 
 
 interface TranscriptButtonGroupProps {
@@ -37,6 +38,7 @@ export function TranscriptButtonGroup({
   const otherMeetingEnhancing = Boolean(meetingId) && run?.status === 'running' && run?.meetingId !== meetingId;
   const [undoReviewId, setUndoReviewId] = useState<string | null>(null);
   const [undoing, setUndoing] = useState(false);
+  const [showTrimDialog, setShowTrimDialog] = useState(false);
   const refreshUndo = useCallback(async () => {
     if (!meetingId) { setUndoReviewId(null); return; }
     const result = await invoke<{ id: string; applied: boolean } | null>('get_enhancement_review', { meetingId });
@@ -141,7 +143,18 @@ export function TranscriptButtonGroup({
             )}
           </Tooltip>
         )}
+
+        {betaFeatures.importAndRetranscribe && meetingId && meetingFolderPath && (
+          <Button size="sm" variant="outline" className="px-2 @[22rem]:px-3" onClick={() => setShowTrimDialog(true)}
+            disabled={run?.status === 'running'} title="Trim saved recording" aria-label="Trim saved recording">
+            <Scissors size={18} /><span className="hidden @[22rem]:inline">Trim</span>
+          </Button>
+        )}
       </ButtonGroup>
+
+      {showTrimDialog && meetingId && (
+        <TrimDialog open onOpenChange={setShowTrimDialog} meetingId={meetingId} />
+      )}
     </div>
   );
 }

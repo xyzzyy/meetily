@@ -349,31 +349,199 @@ pub fn decode_audio_to_16k_mono(
     Ok(DecodedAudio { samples, sample_rate: 16000, channels: 1, duration_seconds })
 }
 
-/// The length of the decoded audio. FFmpeg output is counted as it arrives, so
-/// memory use does not grow with the length of the file.
+/// The length of the decoded audio. Output is counted as it arrives, so memory
+/// use does not grow with the length of the file.
 pub(crate) fn decoded_duration(path: &Path) -> Result<f64> {
+    decoded_duration_with_cancel(path, None)
+}
+
+/// The length of the decoded audio, stopping early if `cancelled` becomes true.
+pub(crate) fn decoded_duration_with_cancel(
+    path: &Path,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<f64> {
     if !needs_ffmpeg_conversion(path) {
-        return Ok(decode_audio_file(path)?.duration_seconds);
+        let (sample_rate, _, total_frames) =
+            stream_symphonia_audio(path, cancelled, |_, _, _| Ok(()))?;
+        return Ok(total_frames as f64 / sample_rate as f64);
     }
-    let frames = read_ffmpeg_audio(path, |pipe| count_wav_frames(pipe))?;
+    let frames = read_ffmpeg_audio_with_cancel(path, cancelled, |pipe| count_wav_frames(pipe))?;
     if frames == 0 {
         return Err(empty_ffmpeg_output());
     }
     Ok(frames as f64 / 16000.0)
 }
 
+/// Decode a Symphonia-supported file packet by packet without buffering all
+/// samples in memory. Calls `on_samples` with interleaved `f32` samples, the
+/// actual decoded sample rate, and the actual channel count.
+pub(crate) fn stream_symphonia_audio(
+    path: &Path,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    mut on_samples: impl FnMut(&[f32], u32, u16) -> Result<()>,
+) -> Result<(u32, u16, u64)> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| anyhow!("Failed to open audio file '{}': {}", path.display(), e))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| anyhow!("Failed to probe audio format: {}", e))?;
+
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| anyhow!("No audio track found in file"))?;
+    let track_id = track.id;
+
+    let mut sample_rate = track
+        .codec_params
+        .sample_rate
+        .ok_or_else(|| anyhow!("Unknown sample rate"))?;
+    let mut channels = track
+        .codec_params
+        .channels
+        .map(|c| c.count() as u16)
+        .unwrap_or(1);
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| anyhow!("Failed to create decoder: {}", e))?;
+
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut total_frames: u64 = 0;
+
+    loop {
+        if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+            return Err(anyhow!("Trim cancelled. The saved recording was kept."));
+        }
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(symphonia::core::errors::Error::IoError(ref e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(e) => {
+                warn!("Error reading packet: {}", e);
+                break;
+            }
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                if sample_buf.is_none() {
+                    let spec = *decoded.spec();
+                    let duration = decoded.capacity() as u64;
+                    let actual_channels = spec.channels.count() as u16;
+                    if actual_channels != channels {
+                        info!(
+                            "Channel count corrected: metadata={} actual={} (using actual)",
+                            channels, actual_channels
+                        );
+                        channels = actual_channels;
+                    }
+                    let actual_rate = spec.rate;
+                    if actual_rate != sample_rate {
+                        info!(
+                            "Sample rate corrected: metadata={} actual={} (using actual)",
+                            sample_rate, actual_rate
+                        );
+                        sample_rate = actual_rate;
+                    }
+                    sample_buf = Some(SampleBuffer::<f32>::new(duration, spec));
+                }
+                if let Some(ref mut buf) = sample_buf {
+                    buf.copy_interleaved_ref(decoded);
+                    let samples = buf.samples();
+                    let frames = (samples.len() / channels as usize) as u64;
+                    on_samples(samples, sample_rate, channels)?;
+                    total_frames += frames;
+                }
+            }
+            Err(e) => {
+                warn!("Error decoding packet: {}", e);
+                continue;
+            }
+        }
+    }
+
+    if total_frames == 0 {
+        return Err(anyhow!("No audio samples decoded from file"));
+    }
+
+    Ok((sample_rate, channels, total_frames))
+}
+
 fn empty_ffmpeg_output() -> anyhow::Error {
     anyhow!("FFmpeg produced empty audio output. The input may contain no audio.")
+}
+
+/// Wait for `child` to finish, killing it if `cancelled` becomes true or
+/// `abort` returns true.
+pub(crate) fn wait_cancellable(
+    child: &mut std::process::Child,
+    cancelled: &std::sync::atomic::AtomicBool,
+    mut abort: impl FnMut() -> bool,
+) -> Result<std::process::ExitStatus> {
+    loop {
+        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = child.kill();
+            child.wait()?;
+            return Err(anyhow!("Trim cancelled. The saved recording was kept."));
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if abort() {
+            let _ = child.kill();
+            return Ok(child.wait()?);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// Run FFmpeg to a 16 kHz float WAV pipe and give the pipe to `read`.
 fn read_ffmpeg_audio<T>(
     path: &Path,
-    read: impl FnOnce(std::process::ChildStdout) -> std::io::Result<T>,
-) -> Result<T> {
+    read: impl FnOnce(std::process::ChildStdout) -> std::io::Result<T> + Send + 'static,
+) -> Result<T>
+where
+    T: Send + 'static,
+{
+    read_ffmpeg_audio_with_cancel(path, None, read)
+}
+
+/// Run FFmpeg to a 16 kHz float WAV pipe and give the pipe to `read`, killing
+/// the child process if `cancelled` becomes true.
+fn read_ffmpeg_audio_with_cancel<T>(
+    path: &Path,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    read: impl FnOnce(std::process::ChildStdout) -> std::io::Result<T> + Send + 'static,
+) -> Result<T>
+where
+    T: Send + 'static,
+{
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("this format");
     let ffmpeg_path = find_ffmpeg_path()
         .ok_or_else(|| anyhow!("FFmpeg not found. FFmpeg is required to decode .{ext} files."))?;
+    if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Err(anyhow!("Trim cancelled. The saved recording was kept."));
+    }
 
     let mut command = ffmpeg_cmd(&ffmpeg_path);
     command
@@ -396,11 +564,37 @@ fn read_ffmpeg_audio<T>(
         String::from_utf8_lossy(&bytes).trim().to_string()
     });
 
-    let output = read(pipe);
-    if output.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
+    let (output, status) = if let Some(cancelled) = cancelled {
+        let read_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_failed = std::sync::Arc::clone(&read_failed);
+        let reader = std::thread::spawn(move || {
+            let result = read(pipe);
+            if result.is_err() {
+                reader_failed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            result
+        });
+        let status = match wait_cancellable(&mut child, cancelled, || {
+            read_failed.load(std::sync::atomic::Ordering::SeqCst)
+        }) {
+            Ok(status) => status,
+            Err(error) => {
+                let _ = reader.join();
+                let _ = errors.join();
+                return Err(error);
+            }
+        };
+        let output = reader
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("FFmpeg reader panicked")));
+        (output, status)
+    } else {
+        let output = read(pipe);
+        if output.is_err() {
+            let _ = child.kill();
+        }
+        (output, child.wait()?)
+    };
     let errors = errors.join().unwrap_or_default();
     let failure = match output {
         Ok(output) if status.success() => return Ok(output),
@@ -774,6 +968,18 @@ mod tests {
         std::fs::write(&corrupt, b"not a media file").unwrap();
         let error = decoded_duration(&corrupt).unwrap_err().to_string();
         assert!(error.contains("FFmpeg decode failed"), "{error}");
+    }
+
+    #[test]
+    fn decoded_duration_cancels_for_ffmpeg_formats() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tone.mkv");
+        run_ffmpeg(&["-f", "lavfi", "-i", "sine=duration=10:sample_rate=16000"], &path);
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let error = decoded_duration_with_cancel(&path, Some(&cancelled))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Trim cancelled"), "{error}");
     }
 
     #[test]

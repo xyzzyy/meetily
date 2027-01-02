@@ -130,21 +130,45 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
           // Also picks up a run the app did not start, such as after a window reload.
           setRun({ meetingId: progress.meeting_id, status: 'running', progress, error: null });
         }),
-        listen<{ meeting_id: string; warning?: string | null }>('retranscription-complete', event => {
-          const { meeting_id: meetingId, warning } = event.payload;
+        listen<{ meeting_id: string; warning?: string | null; trimmed?: boolean }>('retranscription-complete', event => {
+          const { meeting_id: meetingId, warning, trimmed } = event.payload;
           const cancelled = finishCancelled(meetingId);
           setRun(current => current?.meetingId === meetingId ? null : current);
-          if (cancelled || popupShows(meetingId)) return;
+          if (popupShows(meetingId)) return;
+          if (trimmed) {
+            // A completed trim replaced the recording, so report its real result.
+            // A trim has no result to review or undo, so View only shows the meeting.
+            toast.success('Trim finished', {
+              ...reachableNotice,
+              description: warning || 'The recording was trimmed and transcribed. A trim cannot be undone.',
+              action: { label: 'View', onClick: () => router.push(`/meeting-details?id=${meetingId}`) },
+            });
+            return;
+          }
+          if (cancelled) return;
           toast.success('Enhancement finished', {
             ...reachableNotice,
             description: warning || 'The enhanced transcript was applied. Undo is available.',
             action: { label: 'View', onClick: () => viewMeetingRef.current(meetingId) },
           });
         }),
-        listen<{ meeting_id: string; error: string; cancelled?: boolean }>('retranscription-error', event => {
-          const { meeting_id: meetingId, error, cancelled } = event.payload;
-          if (finishCancelled(meetingId) || cancelled === true) {
+        listen<{ meeting_id: string; error: string; cancelled?: boolean; trim?: boolean; trimmed?: boolean }>('retranscription-error', event => {
+          const { meeting_id: meetingId, error, cancelled, trim, trimmed } = event.payload;
+          const wasCancelled = finishCancelled(meetingId);
+          // A saved trim that did not finish locks the meeting, so always report it.
+          if (!trimmed && (wasCancelled || cancelled === true)) {
             setRun(current => current?.meetingId === meetingId ? null : current);
+            return;
+          }
+          // A trim has no result or retry in the Enhance popup, so nothing is kept for it.
+          if (trim) {
+            setRun(current => current?.meetingId === meetingId ? null : current);
+            toast.error(trimmed ? 'Trim is not finished' : 'Trim failed', {
+              ...reachableNotice,
+              duration: 30_000,
+              description: error,
+              action: { label: 'Show meeting', onClick: () => router.push(`/meeting-details?id=${meetingId}`) },
+            });
             return;
           }
           // An open popup shows the error itself, so only a minimized run keeps it.

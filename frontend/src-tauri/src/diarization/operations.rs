@@ -8,6 +8,13 @@ static PROCESSING: AsyncMutex<()> = AsyncMutex::const_new(());
 
 /// Keep speaker processing and manual corrections from changing the same meeting.
 pub fn try_meeting_edit(meeting_id: &str) -> Result<OwnedMutexGuard<()>, String> {
+    crate::audio::trim::check_ready(meeting_id)?;
+    try_meeting_delete(meeting_id)
+}
+
+/// The same guard for a delete, which an unfinished trim does not block. The
+/// user must be able to delete a meeting whose recording folder is lost.
+pub(crate) fn try_meeting_delete(meeting_id: &str) -> Result<OwnedMutexGuard<()>, String> {
     let mut meetings = MEETINGS
         .lock()
         .map_err(|_| "Speaker operation lock failed")?;

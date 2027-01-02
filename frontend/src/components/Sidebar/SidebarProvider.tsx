@@ -1,8 +1,9 @@
 'use client';
 
-import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import type { SummaryProcessResponse } from '@/types';
 
@@ -143,7 +144,11 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   }, [isRecording, pathname, router]);
 
   // Function to search through meeting transcripts
+  const lastSearchRef = useRef('');
+  const searchRequestRef = useRef(0);
   const searchTranscripts = useCallback(async (query: string) => {
+    lastSearchRef.current = query;
+    const request = ++searchRequestRef.current;
     if (!query.trim()) {
       setSearchResults([]);
       return;
@@ -152,14 +157,28 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
     try {
       setIsSearching(true);
       const results = await invoke('api_search_transcripts', { query }) as TranscriptSearchResult[];
-      setSearchResults(results);
+      if (request === searchRequestRef.current) setSearchResults(results);
     } catch (error) {
       console.error('Error searching transcripts:', error);
-      setSearchResults([]);
+      if (request === searchRequestRef.current) setSearchResults([]);
     } finally {
       setIsSearching(false);
     }
   }, []);
+
+  // A trim removes text, so drop its cached matches and search again.
+  useEffect(() => {
+    let disposed = false;
+    const listener = listen<{ meeting_id: string }>('recording-trimmed', event => {
+      if (disposed) return;
+      setSearchResults(results => results.filter(result => result.id !== event.payload.meeting_id));
+      void searchTranscripts(lastSearchRef.current);
+    }).catch(error => {
+      console.warn('Failed to subscribe to trim updates:', error);
+      return () => {};
+    });
+    return () => { disposed = true; void listener.then(unlisten => unlisten()); };
+  }, [searchTranscripts]);
 
   // Summary polling management
   const stopSummaryPolling = React.useCallback((meetingId: string, processId?: string) => {

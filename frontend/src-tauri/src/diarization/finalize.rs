@@ -506,11 +506,17 @@ pub(crate) async fn prepare_enhancement<R: Runtime>(
     meeting_id: &str,
     folder: &Path,
     mixed_capture: bool,
+    // False for a trim: the saved rows use a different timeline.
+    match_saved_rows: bool,
     cancelled: &AtomicBool,
 ) -> Result<EnhancementSpeakerAnalysis> {
     check_cancelled_flag(cancelled)?;
     let state = app.state::<AppState>();
-    let (_, old_speakers) = load_live_speakers(&state, meeting_id).await?;
+    let old_speakers = if match_saved_rows {
+        load_live_speakers(&state, meeting_id).await?.1
+    } else {
+        Vec::new()
+    };
     let (sources, quality_flags) = discover_sources(folder)?;
     let model = selected_model(app).await?;
     let request = process_request(app, model, meeting_id, folder, sources)?;
@@ -543,6 +549,8 @@ pub(crate) async fn prepare_enhancement_from_turns<R: Runtime>(
     meeting_id: &str,
     folder: &Path,
     turns: &[(String, f64, f64)],
+    // False for a trim: the saved rows use a different timeline.
+    match_saved_rows: bool,
     cancelled: &AtomicBool,
 ) -> Result<EnhancementSpeakerAnalysis> {
     check_cancelled_flag(cancelled)?;
@@ -550,7 +558,11 @@ pub(crate) async fn prepare_enhancement_from_turns<R: Runtime>(
         return Err(anyhow!("Speaker analysis failed: no speech found"));
     }
     let state = app.state::<AppState>();
-    let (_, old_speakers) = load_live_speakers(&state, meeting_id).await?;
+    let old_speakers = if match_saved_rows {
+        load_live_speakers(&state, meeting_id).await?.1
+    } else {
+        Vec::new()
+    };
     let sources = vec![SidecarSource {
         kind: "mixed".to_string(),
         path: find_meeting_audio(folder)?.to_string_lossy().into_owned(),
@@ -1948,6 +1960,7 @@ pub async fn reconcile_interrupted_runs(
     core_pool: &sqlx::SqlitePool,
     feature_pool: &sqlx::SqlitePool,
 ) -> Result<()> {
+    crate::audio::trim::recover(core_pool, feature_pool).await?;
     crate::audio::enhancement::reconcile_publications(core_pool, feature_pool).await?;
     let prepared: Vec<(String, String)> =
         sqlx::query_as("SELECT id, meeting_id FROM diarization_runs WHERE status = 'prepared'")

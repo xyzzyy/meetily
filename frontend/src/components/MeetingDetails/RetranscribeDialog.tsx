@@ -39,6 +39,7 @@ interface RetranscriptionResult {
   duration_seconds: number;
   language: string | null;
   warning?: string | null;
+  trimmed?: boolean;
 }
 
 interface EnhancementReview {
@@ -53,6 +54,7 @@ interface EnhancementReview {
 interface RetranscriptionError {
   meeting_id: string;
   error: string;
+  trim?: boolean;
 }
 
 export function RetranscribeDialog({
@@ -190,6 +192,13 @@ export function RetranscribeDialog({
         'retranscription-complete',
         async (event) => {
           if (event.payload.meeting_id === meetingId) {
+            // A trim keeps no review: the removed text cannot come back.
+            if (event.payload.trimmed) {
+              if (event.payload.warning) toast.warning(event.payload.warning);
+              else toast.success('The recording was trimmed and transcribed.');
+              onOpenChangeRef.current(false);
+              return;
+            }
             try {
               const proposed = await invoke<EnhancementReview | null>('get_enhancement_review', { meetingId });
               if (event.payload.warning) toast.warning(event.payload.warning);
@@ -212,6 +221,11 @@ export function RetranscribeDialog({
         'retranscription-error',
         async (event) => {
           if (event.payload.meeting_id === meetingId) {
+            // A failed trim is not a failed enhancement; its own notice reports it.
+            if (event.payload.trim) {
+              onOpenChangeRef.current(false);
+              return;
+            }
             setError(event.payload.error);
             setLoadingReview(true);
             try {
@@ -275,7 +289,8 @@ export function RetranscribeDialog({
   };
 
   const handleCancel = async () => {
-    if (isProcessing && await cancelEnhancement()) {
+    if (isProcessing) {
+      if (!(await cancelEnhancement())) return;
       toast.info('Retranscription cancelled');
     }
     onOpenChange(false);

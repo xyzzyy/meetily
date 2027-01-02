@@ -45,6 +45,7 @@ pub mod constants;
 pub(crate) mod enhancement;
 pub(crate) mod enhancement_review;
 pub mod retranscription;
+pub(crate) mod trim;
 
 // Import module (import external audio files as new meetings)
 pub mod import;

@@ -20,6 +20,7 @@ function dialog(provider, loading = false, selected = true, supported = true, ch
   const effects = [];
   const listeners = new Map();
   const runCalls = [];
+  const notices = [];
   const openChanges = [];
   const model = { provider, name: `${provider}-selected`, displayName: provider, size_mb: 100 };
   const jsx = (type, props) => ({ type, props: props || {} });
@@ -63,14 +64,16 @@ function dialog(provider, loading = false, selected = true, supported = true, ch
     if (name === '@/constants/languages') return { LANGUAGES: [] };
     if (name === '@/contexts/EnhancementRunContext') return { useEnhancementRun: () => ({ run: options.run ?? null,
       markStarted: id => runCalls.push(['markStarted', id]), markStartFailed: id => runCalls.push(['markStartFailed', id]),
-      dismissFailure: id => runCalls.push(['dismissFailure', id]), cancelEnhancement: async () => { runCalls.push(['cancel']); return true; } }) };
+      dismissFailure: id => runCalls.push(['dismissFailure', id]), cancelEnhancement: async () => {
+        runCalls.push(['cancel']); return options.cancel ?? true;
+      } }) };
     if (name === '@tauri-apps/api/core') return { invoke: async (command, args) => {
       calls.push({ command, args }); return options.invoke?.(command, args);
     } };
     if (name === '@tauri-apps/api/event') return { listen: async (name, handler) => {
       listeners.set(name, handler); return () => listeners.delete(name);
     } };
-    if (name === 'sonner') return { toast: { success() {}, warning() {}, info() {} } };
+    if (name === 'sonner') return { toast: { success() {}, warning() {}, info(title) { notices.push(title); } } };
     return new Proxy({}, { get: (_, key) => String(key) });
   };
   const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS,
@@ -83,7 +86,7 @@ function dialog(provider, loading = false, selected = true, supported = true, ch
       onOpenChange: open => openChanges.push(open) });
   };
   const tree = render();
-  return { tree, states, calls, runCalls, openChanges, render, listeners, async mount() {
+  return { tree, states, calls, runCalls, notices, openChanges, render, listeners, async mount() {
     for (const effect of effects.splice(0)) effect();
     await new Promise(resolve => setImmediate(resolve));
   } };
@@ -238,6 +241,19 @@ for (const action of ['Keep saved transcript', 'Apply proposed transcript']) {
   // Reopening mid-run must not load the previous run's result.
   await instance.mount();
   assert.equal(instance.calls.some(call => call.command === 'get_enhancement_review'), false);
+}
+
+// A rejected cancel must not report cancellation or close the running popup.
+{
+  const running = { meetingId: 'meeting', status: 'running', error: null, progress: null };
+  const instance = dialog('whisper', false, true, true, false, null, { run: running, cancel: false });
+  const cancel = nodes(instance.tree).find(node => node.type === 'Button'
+    && Array.isArray(node.props.children) && node.props.children.includes('Cancel'));
+  assert.ok(cancel);
+  await cancel.props.onClick();
+  assert.deepEqual(instance.runCalls, [['cancel']]);
+  assert.deepEqual(instance.notices, []);
+  assert.deepEqual(instance.openChanges, []);
 }
 
 // The corner control closes the popup when nothing is running.
