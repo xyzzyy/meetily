@@ -288,4 +288,17 @@ describe('meeting route transcript refresh', () => {
     expect(invoke.mock.calls.filter(([command]) => command === 'api_process_transcript')).toHaveLength(1);
   });
 
+  test('a saved legacy edit stays current, and a second Save does not write the old one', async () => {
+    savedSummary = { ...savedSummary, status: 'completed', data: legacySummary('Original legacy notes') };
+    await show();
+    const edited = legacySummary('Edited legacy notes');
+    invoke.mockClear();
+    await act(async () => { await meetingData.handleSaveSummary(edited); });
+    expect(text()).toContain('Edited legacy notes');
+    await act(async () => { await meetingData.saveAllChanges(); });
+    const saveCalls = invoke.mock.calls.filter(([command]) => command === 'api_save_meeting_summary');
+    expect(saveCalls).toHaveLength(1);
+    expect(JSON.stringify(saveCalls[0][1])).toContain('Edited legacy notes');
+    expect(text()).toContain('Edited legacy notes');
+  });
 });
