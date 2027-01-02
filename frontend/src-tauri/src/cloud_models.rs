@@ -193,30 +193,34 @@ pub async fn get_openai_models(
                 })
                 .collect()
         },
-        |m| {
-            let id = m.id.to_lowercase();
-            let ok = (id.starts_with("gpt-")
-                || id.starts_with("o1-")
-                || id.starts_with("o3-")
-                || id.starts_with("o4-")
-                || id.starts_with("chatgpt-"))
-                && ![
-                    "embedding",
-                    "tts",
-                    "whisper",
-                    "dall-e",
-                    "babbage",
-                    "davinci",
-                    "instruct",
-                    "realtime",
-                    "audio",
-                ]
-                .iter()
-                .any(|excl| id.contains(excl));
-            ok.then_some(OpenAIModel { id: m.id })
-        },
+        |m| is_openai_chat_model(&m.id).then_some(OpenAIModel { id: m.id }),
     )
     .await
+}
+
+fn is_openai_chat_model(id: &str) -> bool {
+    let id = id.to_lowercase();
+    let ok = (id == "o1"
+        || id == "o3"
+        || id.starts_with("gpt-")
+        || id.starts_with("o1-")
+        || id.starts_with("o3-")
+        || id.starts_with("o4-")
+        || id.starts_with("chatgpt-"))
+        && ![
+            "embedding",
+            "tts",
+            "whisper",
+            "dall-e",
+            "babbage",
+            "davinci",
+            "instruct",
+            "realtime",
+            "audio",
+        ]
+        .iter()
+        .any(|excl| id.contains(excl));
+    ok
 }
 
 #[command]
@@ -412,6 +416,29 @@ mod tests {
         assert!(cached(&cache, &[2; 32]).is_none());
         cache.write().unwrap().as_mut().unwrap().fetched_at -= CACHE_TTL;
         assert!(cached(&cache, &[1; 32]).is_none());
+    }
+
+    #[test]
+    fn openai_filter_accepts_exact_o1_and_o3_fallback_ids() {
+        for id in [
+            "o1", "o3", "O1", "O3", "o1-mini", "o3-mini", "o4-mini", "gpt-4o",
+        ] {
+            assert!(is_openai_chat_model(id), "{id} should be accepted");
+        }
+        for id in [
+            "o1x",
+            "o3x",
+            "o2",
+            "o4",
+            "o10",
+            "text-embedding-3-small",
+            "gpt-4o-audio-preview",
+            "whisper-1",
+            "tts-1",
+            "dall-e-3",
+        ] {
+            assert!(!is_openai_chat_model(id), "{id} should be rejected");
+        }
     }
 
     #[tokio::test]
