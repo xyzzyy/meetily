@@ -8,9 +8,6 @@ use anyhow::Result;
 #[cfg(target_os = "macos")]
 use log::error;
 
-#[cfg(target_os = "macos")]
-use crate::audio::capture::AudioCaptureBackend;
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecordingPreferences {
     pub save_folder: PathBuf,
@@ -27,9 +24,6 @@ pub struct RecordingPreferences {
     pub preferred_mic_device: Option<String>,
     #[serde(default)]
     pub preferred_system_device: Option<String>,
-    #[cfg(target_os = "macos")]
-    #[serde(default)]
-    pub system_audio_backend: Option<String>,
 }
 
 impl Default for RecordingPreferences {
@@ -43,8 +37,6 @@ impl Default for RecordingPreferences {
             migrated_from: [None, None],
             preferred_mic_device: None,
             preferred_system_device: None,
-            #[cfg(target_os = "macos")]
-            system_audio_backend: Some("coreaudio".to_string()),
         }
     }
 }
@@ -318,12 +310,6 @@ pub async fn load_recording_preferences<R: Runtime>(
             Ok(mut p) => {
                 info!("Loaded recording preferences from store");
                 migrate_legacy_save_folder(&mut p);
-                // Update macOS backend to current value if needed
-                #[cfg(target_os = "macos")]
-                {
-                    let backend = crate::audio::capture::get_current_backend();
-                    p.system_audio_backend = Some(backend.to_string());
-                }
                 p
             }
             Err(e) => {
@@ -408,15 +394,6 @@ pub async fn save_recording_preferences<R: Runtime>(
     }
 
     info!("Successfully persisted recording preferences to disk");
-
-    // Save backend preference to global config
-    #[cfg(target_os = "macos")]
-    if let Some(backend_str) = &preferences.system_audio_backend {
-        if let Some(backend) = AudioCaptureBackend::from_string(backend_str) {
-            info!("Setting audio capture backend to: {:?}", backend);
-            crate::audio::capture::set_current_backend(backend);
-        }
-    }
 
     // Ensure the directory exists
     ensure_recordings_directory(&preferences.save_folder)?;
@@ -628,6 +605,18 @@ mod tests {
             Some(DEFAULT_RECORDINGS_FOLDER_NAME)
         );
         assert_ne!(DEFAULT_RECORDINGS_FOLDER_NAME, "meetily-recordings");
+    }
+
+    #[test]
+    fn stored_audio_backend_field_is_ignored_and_not_saved() {
+        let mut value = serde_json::to_value(RecordingPreferences::default()).unwrap();
+        assert!(value.get("system_audio_backend").is_none());
+        value["system_audio_backend"] = serde_json::json!("coreaudio");
+        let loaded: RecordingPreferences = serde_json::from_value(value).unwrap();
+        assert!(serde_json::to_value(loaded)
+            .unwrap()
+            .get("system_audio_backend")
+            .is_none());
     }
 
     #[test]
