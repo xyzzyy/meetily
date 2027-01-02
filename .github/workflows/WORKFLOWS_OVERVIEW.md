@@ -204,7 +204,7 @@ Standalone (don't use build.yml):
 
 ## Required Secrets
 
-The signing certificate secrets are needed only for signed builds and releases. Build workflows also pass the Tauri signing key in unsigned runs, to make `.sig` files. Pull request checks and issue checks need no signing secrets.
+Only signed builds and releases need these secrets. Unsigned builds, pull request checks, and issue checks do not.
 
 ### macOS Signing
 - `APPLE_CERTIFICATE` - Developer ID certificate (base64)
