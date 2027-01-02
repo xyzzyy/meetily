@@ -117,10 +117,18 @@ impl DatabaseManager {
         import_legacy_database_into(&dir, Path::new(legacy_db_path)).await
     }
 
-    /// Remove the database files created by a failed import so the user can retry.
-    pub(crate) fn discard_imported_database(app_handle: &tauri::AppHandle) -> Result<()> {
+    pub(crate) fn speaker_store_exists(app_handle: &tauri::AppHandle) -> Result<bool> {
         let dir = Self::app_directory(app_handle)?;
-        remove_database_files(&dir.join("meeting_minutes.sqlite"))
+        path_exists(&dir.join("speaker_recognition.sqlite"))
+    }
+
+    /// Remove the database files created by a failed import so the user can retry.
+    pub(crate) fn discard_imported_database(
+        app_handle: &tauri::AppHandle,
+        remove_speaker_store: bool,
+    ) -> Result<()> {
+        let dir = Self::app_directory(app_handle)?;
+        discard_imported_files(&dir, remove_speaker_store)
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -150,15 +158,22 @@ impl DatabaseManager {
 
 static IMPORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn refuse_existing_database(database: &Path) -> Result<()> {
-    match fs::symlink_metadata(database) {
-        Ok(_) => Err(sqlx::Error::Protocol(format!(
-            "The database at {} already exists. Refusing to overwrite it.",
-            database.display()
-        ))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+fn path_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(sqlx::Error::Io(error)),
     }
+}
+
+fn refuse_existing_database(database: &Path) -> Result<()> {
+    if path_exists(database)? {
+        return Err(sqlx::Error::Protocol(format!(
+            "The database at {} already exists. Refusing to overwrite it.",
+            database.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Import a selected legacy database directly into the app's new database file.
@@ -170,13 +185,14 @@ async fn import_legacy_database_into(dir: &Path, source: &Path) -> Result<Databa
     fs::create_dir_all(dir).map_err(sqlx::Error::Io)?;
     let database = dir.join("meeting_minutes.sqlite");
     refuse_existing_database(&database)?;
+    let remove_speaker_store = !path_exists(&dir.join("speaker_recognition.sqlite"))?;
     stage_legacy_database(source, &database).await?;
     let legacy = dir.join("meeting_minutes.db");
     match DatabaseManager::open(&database, &legacy.to_string_lossy()).await {
         Ok(manager) => Ok(manager),
         Err(error) => {
-            // Remove the file this call created so a retry is not blocked.
-            if let Err(cleanup) = remove_database_files(&database) {
+            // Remove the files this call created so a retry is not blocked.
+            if let Err(cleanup) = discard_imported_files(dir, remove_speaker_store) {
                 log::warn!(
                     "Could not remove the database from a failed import at {}: {}",
                     database.display(),
@@ -186,6 +202,14 @@ async fn import_legacy_database_into(dir: &Path, source: &Path) -> Result<Databa
             Err(error)
         }
     }
+}
+
+fn discard_imported_files(dir: &Path, remove_speaker_store: bool) -> Result<()> {
+    remove_database_files(&dir.join("meeting_minutes.sqlite"))?;
+    if remove_speaker_store {
+        remove_database_files(&dir.join("speaker_recognition.sqlite"))?;
+    }
+    Ok(())
 }
 
 fn remove_database_files(database: &Path) -> Result<()> {
@@ -597,6 +621,96 @@ mod tests {
         assert_eq!(quick_check(&manager).await, "ok");
         assert_eq!(meeting_count(&manager).await, 2);
         manager.pool.close().await;
+    }
+
+    async fn legacy_branch_database(path: &Path, meeting_id: &str, fail_after_separation: bool) {
+        app_database(path).await;
+        let mut connection = connect(path).await;
+        run(&mut connection, &format!(
+            "INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('{meeting_id}', 'Legacy', '2026-01-01', '2026-01-01')"
+        )).await;
+        run(&mut connection, &format!(
+            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker)
+             VALUES ('t-{meeting_id}', '{meeting_id}', 'hello', '00:01', 1.0, 2.0, 1.0, 'mic')"
+        )).await;
+        for statement in [
+            "ALTER TABLE transcripts ADD COLUMN speaker_id TEXT",
+            "ALTER TABLE transcripts ADD COLUMN speaker_label TEXT",
+            "ALTER TABLE transcripts ADD COLUMN speaker_color TEXT",
+            "ALTER TABLE transcripts ADD COLUMN is_overlap INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE transcripts ADD COLUMN diarization_status TEXT NOT NULL DEFAULT 'none'",
+            "ALTER TABLE transcripts ADD COLUMN diarization_method TEXT",
+            "ALTER TABLE transcripts ADD COLUMN diarization_confidence REAL",
+            "ALTER TABLE transcripts ADD COLUMN speaker_profile_id TEXT",
+            "ALTER TABLE transcripts ADD COLUMN speaker_source TEXT",
+            "ALTER TABLE transcripts ADD COLUMN candidate_speaker_ids TEXT",
+            "CREATE TABLE diarization_settings (
+                id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0,
+                mode TEXT NOT NULL DEFAULT 'live_plus_post_call',
+                show_provisional_labels INTEGER NOT NULL DEFAULT 1,
+                post_call_refinement_enabled INTEGER NOT NULL DEFAULT 1,
+                overlap_handling TEXT NOT NULL DEFAULT 'multiple_speakers',
+                speaker_review_enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+            "INSERT INTO _sqlx_migrations (version, description, installed_on, success, checksum, execution_time)
+             VALUES (20260626000100, 'branch-only', CURRENT_TIMESTAMP, 1, x'00', 0)",
+        ] {
+            run(&mut connection, statement).await;
+        }
+        if fail_after_separation {
+            run(&mut connection, &format!(
+                "INSERT INTO summary_processes (meeting_id, status, created_at, updated_at) VALUES ('{meeting_id}', 'PENDING', 0, 0)"
+            )).await;
+            run(&mut connection,
+                "CREATE TRIGGER fail_cancel_interrupted BEFORE UPDATE ON summary_processes
+                 BEGIN SELECT RAISE(ABORT, 'simulated post-separation failure'); END"
+            ).await;
+        }
+        connection.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_import_after_speaker_separation_allows_retry_and_keeps_existing_speaker_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app-data");
+        let core_path = app_dir.join("meeting_minutes.sqlite");
+        let speaker_path = app_dir.join("speaker_recognition.sqlite");
+        let failing_source = dir.path().join("failing_branch.db");
+        let valid_source = dir.path().join("valid_branch.db");
+
+        legacy_branch_database(&failing_source, "m-fail", true).await;
+        legacy_branch_database(&valid_source, "m-ok", false).await;
+
+        // First import separates speaker data, then fails core migration check.
+        let error = import_legacy_database_into(&app_dir, &failing_source).await.err().unwrap();
+        assert!(!error.to_string().contains("already exists"), "{error}");
+        assert!(!core_path.exists());
+        assert!(
+            !speaker_path.exists(),
+            "speaker database created by the failed import must be removed so retry works"
+        );
+
+        // Retry with a valid legacy branch database must succeed.
+        let manager = import_legacy_database_into(&app_dir, &valid_source).await.unwrap();
+        assert_eq!(quick_check(&manager).await, "ok");
+        assert_eq!(meeting_count(&manager).await, 1);
+        manager.pool.close().await;
+        assert!(speaker_path.exists());
+
+        // A failed import must never delete a speaker database it did not create.
+        let preexisting_dir = dir.path().join("preexisting");
+        fs::create_dir_all(&preexisting_dir).unwrap();
+        let preexisting_speaker = preexisting_dir.join("speaker_recognition.sqlite");
+        fs::write(&preexisting_speaker, b"preexisting speaker data").unwrap();
+
+        let error = import_legacy_database_into(&preexisting_dir, &valid_source).await.err().unwrap();
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert!(!preexisting_dir.join("meeting_minutes.sqlite").exists());
+        assert_eq!(
+            fs::read(&preexisting_speaker).unwrap(),
+            b"preexisting speaker data",
+            "preexisting speaker database must not be deleted"
+        );
     }
 
     #[tokio::test]

@@ -78,10 +78,8 @@ async fn separate_legacy_speaker_data(
     let meeting_count = count(pool, "meetings").await?;
     let transcript_count = count(pool, "transcripts").await?;
     let source_database_hash = hash_file(core_path)?;
-    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let backup_path = parent.join(format!(
-        "meeting_minutes.before-speaker-separation-{timestamp}.sqlite"
-    ));
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let backup_path = unused_backup_path(parent, &timestamp);
     online_backup(pool, &backup_path).await?;
     verify_database(&backup_path).await?;
 
@@ -369,6 +367,24 @@ async fn recover_interrupted_conversion(core_path: &Path, marker_path: &Path, te
     if temp_feature.exists() { std::fs::remove_file(temp_feature).map_err(stringify)?; }
     std::fs::remove_file(marker_path).map_err(stringify)?;
     Ok(())
+}
+
+fn unused_backup_path(parent: &Path, timestamp: &str) -> PathBuf {
+    let mut attempt = 1;
+    loop {
+        let suffix = if attempt == 1 {
+            String::new()
+        } else {
+            format!("-{attempt}")
+        };
+        let candidate = parent.join(format!(
+            "meeting_minutes.before-speaker-separation-{timestamp}{suffix}.sqlite"
+        ));
+        if !candidate.exists() {
+            return candidate;
+        }
+        attempt += 1;
+    }
 }
 
 async fn online_backup(pool: &SqlitePool, backup: &Path) -> Result<(), String> {

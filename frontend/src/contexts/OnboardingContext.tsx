@@ -131,6 +131,10 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
           setDatabaseExists(true);
         }
       } catch (error) {
+        if (String(error).includes('The database is already initialized.')) {
+          setDatabaseExists(true);
+          return;
+        }
         console.error('[OnboardingContext] Database initialization failed:', error);
         toast.error('Could not set up your meeting database', { description: String(error), duration: Infinity });
         setDatabaseExists(false);

@@ -142,16 +142,22 @@ async fn install_state(
     let speaker_store = SpeakerFeatureStore::new_from_app_handle(app)
         .await
         .map_err(|e| format!("Failed to initialize speaker feature store: {e}"))?;
-    crate::diarization::finalize::reconcile_interrupted_runs(
+    if let Err(error) = crate::diarization::finalize::reconcile_interrupted_runs(
         db_manager.pool(),
         speaker_store.pool(),
     )
     .await
-    .map_err(|e| format!("{context}: {e}"))?;
+    .map_err(|e| format!("{context}: {e}"))
+    {
+        speaker_store.pool().close().await;
+        return Err(error);
+    }
+    let speaker_pool = speaker_store.pool().clone();
     if !app.manage(AppState {
         db_manager: db_manager.clone(),
         speaker_store,
     }) {
+        speaker_pool.close().await;
         return Err(DATABASE_ALREADY_INITIALIZED.to_string());
     }
     Ok(())
@@ -165,6 +171,8 @@ pub async fn import_and_initialize_database(
 ) -> Result<(), String> {
     let _guard = DATABASE_INITIALIZATION.lock().await;
     ensure_database_not_installed(&app)?;
+    let remove_speaker_store = !DatabaseManager::speaker_store_exists(&app)
+        .map_err(|e| user_message("Failed to import database", e))?;
     let db_manager = DatabaseManager::import_legacy_database(&app, &legacy_db_path)
         .await
         .map_err(|e| user_message("Failed to import database", e))?;
@@ -177,7 +185,9 @@ pub async fn import_and_initialize_database(
     {
         db_manager.pool().close().await;
         if !database_state_installed(&app) {
-            if let Err(cleanup) = DatabaseManager::discard_imported_database(&app) {
+            if let Err(cleanup) =
+                DatabaseManager::discard_imported_database(&app, remove_speaker_store)
+            {
                 log::warn!("Could not remove the failed import: {cleanup}");
             }
         }
@@ -187,12 +197,25 @@ pub async fn import_and_initialize_database(
         .map_err(|e| format!("Failed to emit database-initialized event: {e}"))
 }
 
+async fn open_fresh_database_in<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    dir: &std::path::Path,
+) -> Result<(DatabaseManager, tokio::sync::MutexGuard<'static, ()>), String> {
+    let guard = DATABASE_INITIALIZATION.lock().await;
+    ensure_database_not_installed(app)?;
+    let database = dir.join("meeting_minutes.sqlite");
+    let legacy = dir.join("meeting_minutes.db");
+    let db_manager = DatabaseManager::open(&database, &legacy.to_string_lossy())
+        .await
+        .map_err(|e| user_message("Failed to initialize database", e))?;
+    Ok((db_manager, guard))
+}
+
 /// Initialize a fresh database (for users who don't want to import)
 #[tauri::command]
 pub async fn initialize_fresh_database(app: AppHandle) -> Result<(), String> {
-    let db_manager = DatabaseManager::new_from_app_handle(&app)
-        .await
-        .map_err(|e| user_message("Failed to initialize database", e))?;
+    let dir = crate::storage_safety::branch_app_data_dir(&app)?;
+    let (db_manager, _guard) = open_fresh_database_in(&app, &dir).await?;
     install_state(
         &app,
         &db_manager,
@@ -272,5 +295,48 @@ mod tests {
             ensure_database_not_installed(app.handle()).unwrap_err(),
             DATABASE_ALREADY_INITIALIZED
         );
+    }
+
+    #[tokio::test]
+    async fn fresh_initialization_waits_for_lock_and_rejects_installed_state() {
+        let app = tauri::test::mock_app();
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("meeting_minutes.sqlite");
+
+        // Holding DATABASE_INITIALIZATION must block fresh initialization so it
+        // cannot create or open a database while an import is running.
+        let guard = DATABASE_INITIALIZATION.lock().await;
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            open_fresh_database_in(app.handle(), dir.path()),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "fresh initialization must wait for DATABASE_INITIALIZATION"
+        );
+        assert!(
+            !database.exists(),
+            "fresh initialization must not create the database while lock is held"
+        );
+        drop(guard);
+
+        let (manager, _guard) = open_fresh_database_in(app.handle(), dir.path())
+            .await
+            .unwrap();
+        drop(_guard);
+        let speaker_store = SpeakerFeatureStore::new(&dir.path().join("speaker_recognition.sqlite"))
+            .await
+            .unwrap();
+        app.manage(AppState {
+            db_manager: manager,
+            speaker_store,
+        });
+
+        let error = open_fresh_database_in(app.handle(), dir.path())
+            .await
+            .err()
+            .expect("fresh initialization must be rejected when AppState is installed");
+        assert_eq!(error, DATABASE_ALREADY_INITIALIZED);
     }
 }
