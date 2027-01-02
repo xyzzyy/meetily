@@ -452,6 +452,30 @@ impl Clone for RecordingStats {
     }
 }
 
+#[cfg(test)]
+mod capture_error_tests {
+    use super::*;
+
+    #[test]
+    fn fatal_errors_stop_capture_before_the_callback_runs() {
+        for (error, count) in [(AudioError::ChannelClosed, 1), (AudioError::StreamFailed, 10)] {
+            let state = RecordingState::new();
+            state.start_recording().unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (weak, log) = (Arc::downgrade(&state), seen.clone());
+            state.set_error_callback(move |_| {
+                log.lock().unwrap().push(weak.upgrade().unwrap().is_recording());
+            });
+            for _ in 0..count {
+                state.report_error(error.clone());
+            }
+            let mut expected = vec![true; count - 1];
+            expected.push(false);
+            assert_eq!(*seen.lock().unwrap(), expected);
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod linux_capture_error_tests {
     use super::*;
