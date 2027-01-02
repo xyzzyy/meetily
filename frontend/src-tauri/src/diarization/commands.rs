@@ -1177,6 +1177,7 @@ fn normalize_speaker_label(label: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::speaker_store::memory_pool;
 
     #[test]
     fn model_download_state_clears_when_the_worker_is_dropped() {
@@ -1190,9 +1191,7 @@ mod tests {
     #[tokio::test]
     async fn attribution_does_not_restore_a_deleted_cached_profile() {
         for has_voice in [false, true] {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
-                .connect("sqlite::memory:").await.unwrap();
-            sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
+            let pool = memory_pool().await;
             let id = SpeakerProfilesRepository::create_from_sample(
                 &pool, "Alice", &[1.0, 0.0], crate::diarization::models::EMBEDDING_MODEL_VERSION, 1, 10.0,
                 SampleSource { meeting_id: "earlier", speaker_id: "alice" },
@@ -1218,9 +1217,7 @@ mod tests {
 
     #[tokio::test]
     async fn voice_deletion_waits_for_refinement_before_clearing_links() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
-            .connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
+        let pool = memory_pool().await;
         let profile_id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Alice", &[1.0, 0.0], "test-model", 1, 10.0,
             SampleSource { meeting_id: "meeting", speaker_id: "alice" },
@@ -1253,9 +1250,7 @@ mod tests {
 
     #[tokio::test]
     async fn overlap_cannot_create_a_remembered_voice() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
-            .connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
+        let pool = memory_pool().await;
         sqlx::query("INSERT INTO transcript_speakers (transcript_id, meeting_id, speaker_id, is_overlap) VALUES ('row', 'meeting', 'multiple-speakers', 1)")
             .execute(&pool).await.unwrap();
         let request = AttributeSpeakerRequest { meeting_id: "meeting".into(),
@@ -1270,15 +1265,7 @@ mod tests {
     #[tokio::test]
     async fn voice_storage_failures_still_apply_the_speaker_name() {
         for existing_profile in [true, false] {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect("sqlite::memory:")
-                .await
-                .unwrap();
-            sqlx::migrate!("./speaker-migrations")
-                .run(&pool)
-                .await
-                .unwrap();
+            let pool = memory_pool().await;
             sqlx::query(
                 "INSERT INTO transcript_speakers (transcript_id, meeting_id, speaker_id, speaker_label)
                 VALUES ('row', 'meeting', 'speaker', 'Speaker 1')",
