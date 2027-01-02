@@ -14,26 +14,17 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::timeout;
 
-/// Quantization type for Parakeet models
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub enum QuantizationType {
     FP32,   // Full precision
     Int8,   // 8-bit integer quantization (faster)
 }
 
-impl Default for QuantizationType {
-    fn default() -> Self {
-        QuantizationType::Int8 // Default to int8 for best performance
-    }
-}
-
-/// Model status for Parakeet models
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ModelStatus {
     Available,
     Missing,
     Downloading { progress: u8 },
-    Error(String),
     Corrupted { file_size: u64, expected_min_size: u64 },
 }
 
@@ -72,7 +63,6 @@ impl DownloadProgress {
     }
 }
 
-/// Information about a Parakeet model
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub name: String,
@@ -244,35 +234,15 @@ pub struct ParakeetEngine {
 }
 
 impl ParakeetEngine {
-    /// Create a new Parakeet engine with optional custom models directory
+    /// Parakeet keeps its models in a `parakeet` folder below `models_dir`.
     pub fn new_with_models_dir(models_dir: Option<PathBuf>) -> Result<Self> {
-        let models_dir = if let Some(dir) = models_dir {
-            dir.join("parakeet") // Parakeet models in subdirectory
-        } else {
-            // Fallback to default location
-            let current_dir = std::env::current_dir()
-                .map_err(|e| anyhow!("Failed to get current directory: {}", e))?;
-
-            if cfg!(debug_assertions) {
-                // Development mode
-                current_dir.join("models").join("parakeet")
-            } else {
-                // Production mode
-                dirs::data_dir()
-                    .or_else(|| dirs::home_dir())
-                    .ok_or_else(|| anyhow!("Could not find system data directory"))?
-                    .join("Meetily")
-                    .join("models")
-                    .join("parakeet")
-            }
-        };
+        let models_dir = models_dir
+            .ok_or_else(|| anyhow!("Parakeet model directory is not configured"))?
+            .join("parakeet");
 
         log::debug!("ParakeetEngine using models directory: {}", models_dir.display());
 
-        // Create directory if it doesn't exist
-        if !models_dir.exists() {
-            std::fs::create_dir_all(&models_dir)?;
-        }
+        std::fs::create_dir_all(&models_dir)?;
 
         Ok(Self {
             models_dir,
@@ -305,7 +275,6 @@ impl ParakeetEngine {
         self.model_lifecycle_test_hook.lock().await.clone()
     }
 
-    /// Discover available Parakeet models.
     pub async fn discover_models(&self) -> Result<Vec<ModelInfo>> {
         self.discover_models_from_specs(PARAKEET_MODEL_SPECS).await
     }
@@ -417,7 +386,6 @@ impl ParakeetEngine {
         Ok(())
     }
 
-    /// Load a Parakeet model
     pub async fn load_model(&self, model_name: &str) -> Result<()> {
         let model_info = {
             let models = self.available_models.read().await;
@@ -490,16 +458,12 @@ impl ParakeetEngine {
             ModelStatus::Downloading { .. } => {
                 Err(anyhow!("Parakeet model {} is currently downloading", model_name))
             }
-            ModelStatus::Error(err) => {
-                Err(anyhow!("Parakeet model {} has error: {}", model_name, err))
-            }
             ModelStatus::Corrupted { .. } => {
                 Err(anyhow!("Parakeet model {} is corrupted and cannot be loaded", model_name))
             }
         }
     }
 
-    /// Unload the current model
     pub async fn unload_model(&self) -> bool {
         #[cfg(test)]
         if let Some(hook) = self.load_test_hook().await {
@@ -518,17 +482,14 @@ impl ParakeetEngine {
         unloaded
     }
 
-    /// Get the currently loaded model name
     pub async fn get_current_model(&self) -> Option<String> {
         self.current_model_name.read().await.clone()
     }
 
-    /// Check if a model is loaded
     pub async fn is_model_loaded(&self) -> bool {
         self.current_model.read().await.is_some()
     }
 
-    /// Transcribe audio samples using the loaded Parakeet model
     pub async fn transcribe_audio(&self, audio_data: Vec<f32>) -> Result<String> {
         Ok(self.transcribe_audio_timed(audio_data).await?.text)
     }
@@ -560,16 +521,13 @@ impl ParakeetEngine {
         .map_err(|e| anyhow!("Parakeet transcription task failed: {}", e))?
     }
 
-    /// Get the models directory path
     pub async fn get_models_directory(&self) -> PathBuf {
         self.models_dir.clone()
     }
 
-    /// Delete a corrupted model
     pub async fn delete_model(&self, model_name: &str) -> Result<String> {
         log::info!("Attempting to delete Parakeet model: {}", model_name);
 
-        // Get model info to find the directory path
         let model_info = {
             let models = self.available_models.read().await;
             models.get(model_name).cloned()
@@ -586,7 +544,6 @@ impl ParakeetEngine {
         // Allow deletion of corrupted or available models
         match &model_info.status {
             ModelStatus::Corrupted { .. } | ModelStatus::Available => {
-                // Delete the entire model directory
                 if model_info.path.exists() {
                     fs::remove_dir_all(&model_info.path).await
                         .map_err(|e| anyhow!("Failed to delete directory '{}': {}", model_info.path.display(), e))?;
@@ -595,7 +552,6 @@ impl ParakeetEngine {
                     log::warn!("Directory '{}' does not exist, nothing to delete", model_info.path.display());
                 }
 
-                // Update model status to Missing
                 {
                     let mut models = self.available_models.write().await;
                     if let Some(model) = models.get_mut(model_name) {
