@@ -11,6 +11,11 @@ use cidre::{core_audio as ca, os};
 
 use super::devices::{AudioDevice, list_audio_devices};
 
+/// Polling interval at the start and while a device is missing.
+const FAST_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Polling interval while all devices are present.
+const SLOW_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Device monitoring events
 #[derive(Debug, Clone)]
 pub enum DeviceEvent {
@@ -284,7 +289,7 @@ impl AudioDeviceMonitor {
         device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
     ) {
         let mut last_device_list = Vec::new();
-        let check_interval = Duration::from_secs(2); // Poll every 2 seconds
+        let mut check_interval = FAST_POLL_INTERVAL;
 
         #[cfg(target_os = "macos")]
         let _listener_guard = register_device_change_listeners(device_change_notify.clone());
@@ -410,18 +415,9 @@ impl AudioDeviceMonitor {
                 }
             }
 
-            // Adjust check interval based on device states
-            // If any device is missing, check more frequently
-            let has_missing = monitored_devices.iter().any(|d| d.consecutive_missing > 0);
-            let next_interval = if has_missing {
-                Duration::from_secs(2) // Fast polling when device missing
-            } else {
-                Duration::from_secs(5) // Slower polling when all devices present
-            };
-
-            if next_interval != check_interval {
-                debug!("Adjusting monitor interval to {:?}", next_interval);
-            }
+            // Poll fast while a device is missing, so its disconnect is confirmed quickly.
+            let any_missing = monitored_devices.iter().any(|d| d.consecutive_missing > 0);
+            check_interval = if any_missing { FAST_POLL_INTERVAL } else { SLOW_POLL_INTERVAL };
         }
     }
 }
