@@ -1163,39 +1163,23 @@ impl AudioPipeline {
         mut self,
         mut flush: impl FnMut(&mut Self) -> Result<()> + Send,
     ) -> Result<()> {
-        info!("VAD-driven audio pipeline started - segments sent in real-time based on speech detection");
-
-        // CRITICAL FIX: Continue processing until channel is closed, not based on recording state
-        // This ensures ALL chunks are processed during shutdown, fixing premature meeting completion
-        // Previous bug: Loop checked `while self.state.is_recording()` which caused early exit when
-        // stop_recording() was called, losing remaining chunks in the pipeline
-        loop {
-            let wait = std::time::Duration::from_millis(50);
-            // Receive audio chunks with timeout
-            match tokio::time::timeout(wait, self.receiver.recv()).await {
-                Ok(Some(chunk)) => {
-                    if self.last_summary_time.elapsed() >= std::time::Duration::from_secs(60) {
-                        self.emit_log_summary(false);
-                    }
-
-                    // STEP 1: Add raw audio to ring buffer for mixing
-                    // Microphone audio is already normalized at capture level (AudioCapture)
-                    // System audio remains raw
-                    #[cfg(target_os = "linux")]
-                    self.ring_buffer.add_samples_at(
-                        chunk.device_type,
-                        chunk.data,
-                        (chunk.timestamp * self.sample_rate as f64).round().max(0.0) as u64,
-                    );
-                    #[cfg(not(target_os = "linux"))]
-                    self.ring_buffer.add_samples(chunk.device_type, chunk.data);
-
-                    // STEP 2: Mix audio in fixed windows when both streams have sufficient data
-                    self.mix_ready(false, chunk.timestamp);
-                }
-                Ok(None) => break,
-                Err(_) => continue,
+        // Run until the channel closes, not until recording stops. The audio still
+        // queued at stop must be processed.
+        while let Some(chunk) = self.receiver.recv().await {
+            if self.last_summary_time.elapsed() >= std::time::Duration::from_secs(60) {
+                self.emit_log_summary(false);
             }
+
+            #[cfg(target_os = "linux")]
+            self.ring_buffer.add_samples_at(
+                chunk.device_type,
+                chunk.data,
+                (chunk.timestamp * self.sample_rate as f64).round().max(0.0) as u64,
+            );
+            #[cfg(not(target_os = "linux"))]
+            self.ring_buffer.add_samples(chunk.device_type, chunk.data);
+
+            self.mix_ready(false, chunk.timestamp);
         }
 
         // Flush the final mixer window and return any final transcript error.
@@ -1415,7 +1399,6 @@ pub(crate) enum PipelineStopError {
 /// Simple audio pipeline manager
 pub struct AudioPipelineManager {
     pipeline_handle: Option<JoinHandle<Result<()>>>,
-    audio_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
     state: Option<Arc<RecordingState>>,
 }
 
@@ -1423,7 +1406,6 @@ impl AudioPipelineManager {
     pub fn new() -> Self {
         Self {
             pipeline_handle: None,
-            audio_sender: None,
             state: None,
         }
     }
@@ -1432,7 +1414,6 @@ impl AudioPipelineManager {
     pub(super) fn with_task_for_test(handle: JoinHandle<Result<()>>) -> Self {
         Self {
             pipeline_handle: Some(handle),
-            audio_sender: None,
             state: None,
         }
     }
@@ -1487,7 +1468,6 @@ impl AudioPipelineManager {
         let handle = tokio::spawn(async move { pipeline.run().await });
 
         self.pipeline_handle = Some(handle);
-        self.audio_sender = Some(audio_sender);
         self.state = Some(state);
 
         info!("Audio pipeline manager started with mixed audio recording");
@@ -1499,8 +1479,6 @@ impl AudioPipelineManager {
     /// Stop the capture streams first. Their final audio goes through the state's sender,
     /// and this call closes it. A capture that is still stopping cannot hold the pipeline open.
     pub(crate) async fn stop(&mut self) -> std::result::Result<(), PipelineStopError> {
-        // Drop the senders to close the pipeline
-        self.audio_sender = None;
         if let Some(state) = self.state.take() {
             state.close_audio_sender();
         }
@@ -1683,15 +1661,11 @@ mod policy_tests {
     }
 
     #[tokio::test]
-    async fn stop_joins_a_finished_pipeline_after_its_receiver_closes() {
+    async fn stop_joins_a_finished_pipeline() {
         let mut manager = AudioPipelineManager::new();
-        let (sender, receiver) = mpsc::unbounded_channel();
-        drop(receiver);
-        manager.audio_sender = Some(sender);
         manager.pipeline_handle = Some(tokio::spawn(async { Ok(()) }));
         manager.stop().await.unwrap();
         assert!(manager.pipeline_handle.is_none());
-        assert!(manager.audio_sender.is_none());
     }
 
     #[test]
