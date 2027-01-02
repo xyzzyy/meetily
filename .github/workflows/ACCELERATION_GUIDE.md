@@ -74,48 +74,7 @@ Linux source builds can use a CUDA, Vulkan, ROCm, OpenBLAS, or CPU configuration
 
 Metal is enabled by default for macOS builds. Apple Silicon builds can also use CoreML. No separate feature flag is required for the standard macOS package build.
 
-## Updated Workflows
-
-### 1. `build.yml` (Shared Release Workflow)
-
-When building Windows, the shared workflow:
-
-- Enables the Vulkan feature.
-- Installs and validates Vulkan SDK `1.4.309.0`.
-- Applies the portable CMake hook and `x86-64-v2` Rust target.
-- Uses the `windows-portable-v1` cache prefix.
-- Runs the pre-bundle Whisper verification.
-
-For Linux builds, it can enable OpenBLAS. macOS uses Metal by default.
-
-### 2. `build-devtest.yml` (Windows DevTest)
-
-The Windows DevTest path applies the same portable CMake hook, Rust target, cache prefix, Vulkan setup, and pre-bundle verification as a release build. Keep those safeguards in place when changing DevTest behavior.
-
-### 3. `build-windows.yml` (Standalone Windows)
-
-The standalone Windows workflow uses the Vulkan feature and applies the same portability safeguards before packaging. A change is incomplete if it updates only the shared workflow or only this standalone workflow.
-
-## Verification
-
-### How to Verify a Windows Package Build
-
-1. **Check the workflow configuration**
-   - Windows build arguments include `--features vulkan`.
-   - Vulkan SDK `1.4.309.0` is installed and validated.
-   - `CMAKE_PROJECT_INCLUDE` uses the portable hook.
-   - Rust uses `-C target-cpu=x86-64-v2`.
-
-2. **Check native Whisper configuration**
-   - `GGML_NATIVE` is OFF.
-   - All four AVX-512 options are OFF.
-   - The `verify-portable-ggml.cjs` command completes before bundling.
-
-3. **Check cache isolation**
-   - Windows builds use the `windows-portable-v1` cache prefix.
-   - Do not reuse a native cache whose CPU configuration is unknown.
-
-### Runtime Verification
+## Runtime Verification
 
 Confirm the packaged application runs on an AVX2-capable Windows computer without AVX-512. Treat non-AVX2 coverage as separate from this Whisper package baseline.
 
@@ -137,25 +96,11 @@ openblas = ["whisper-rs/openblas"]
 
 CUDA needs compatible NVIDIA hardware, drivers, and the CUDA toolkit. The standard Windows package instead uses Vulkan so CI can produce one configured artifact without selecting CUDA for end users. Contributors who need CUDA should create a compatible source build.
 
-### Linux Source Builds
-
-OpenBLAS is appropriate for Linux CI runners without a GPU. For local Linux development, choose the backend that matches the installed SDK and hardware rather than assuming the Windows package configuration applies.
-
 ## Troubleshooting
-
-### Build Fails with a Windows Vulkan Error
-
-- Confirm the Vulkan SDK installation and environment-validation steps completed.
-- Confirm the workflow still uses SDK `1.4.309.0`.
-- pnpm installation does not install or repair the Vulkan SDK.
 
 ### Portability Verification Fails
 
 Treat the failure as a packaging blocker. Inspect the generated Whisper CMake cache and the portable cache prefix; do not bypass the pre-bundle verifier. A fresh portable build is safer than reusing a cache with unknown CPU flags.
-
-### CUDA Is Needed
-
-Use a compatible NVIDIA source-build environment with the CUDA toolkit. The standard Windows installer intentionally remains the Vulkan build.
 
 ## Related Documentation
 
@@ -163,10 +108,3 @@ Use a compatible NVIDIA source-build environment with the CUDA toolkit. The stan
 - [Workflow Overview](WORKFLOWS_OVERVIEW.md)
 - [DevTest Workflow Guide](README_DEVTEST.md)
 - [Whisper.cpp](https://github.com/ggerganov/whisper.cpp)
-
-## Summary
-
-- Windows packages use Vulkan-enabled Whisper, retain AVX2, and disable AVX-512.
-- The portable CMake hook, Rust target, cache prefix, Vulkan setup, and pre-bundle verification work together; preserve them as a unit.
-- CUDA remains an appropriately configured source-build option.
-- Linux remains source-built; macOS uses Metal by default.
