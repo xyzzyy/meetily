@@ -405,17 +405,6 @@ impl RecordingState {
         self.total_pause_duration.lock().unwrap().as_secs_f64()
     }
 
-    pub fn get_current_pause_duration(&self) -> Option<f64> {
-        if self.is_paused() {
-            self.pause_start
-                .lock()
-                .unwrap()
-                .map(|start| start.elapsed().as_secs_f64())
-        } else {
-            None
-        }
-    }
-
     // Memory management
     pub fn get_buffer_pool(&self) -> AudioBufferPool {
         self.buffer_pool.clone()

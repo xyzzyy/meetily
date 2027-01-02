@@ -1045,9 +1045,7 @@ pub async fn get_recording_state() -> serde_json::Value {
             "is_paused": manager.is_paused(),
             "is_active": manager.is_active(),
             "recording_duration": manager.get_recording_duration(),
-            "active_duration": manager.get_active_recording_duration(),
-            "total_pause_duration": manager.get_total_pause_duration(),
-            "current_pause_duration": manager.get_current_pause_duration()
+            "active_duration": manager.get_active_recording_duration()
         }),
         None => serde_json::json!({
             "is_recording": is_recording,
@@ -1055,9 +1053,7 @@ pub async fn get_recording_state() -> serde_json::Value {
             "is_paused": false,
             "is_active": false,
             "recording_duration": null,
-            "active_duration": null,
-            "total_pause_duration": 0.0,
-            "current_pause_duration": null
+            "active_duration": null
         }),
     }
 }
