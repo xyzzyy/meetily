@@ -378,6 +378,7 @@ struct LlmCall<'a> {
     model_name: &'a str,
     api_key: &'a str,
     ollama_endpoint: Option<&'a str>,
+    ollama_context_size: Option<usize>,
     custom_openai_endpoint: Option<&'a str>,
     max_tokens: Option<u32>,
     temperature: Option<f32>,
@@ -397,8 +398,9 @@ impl LlmCall<'_> {
         }
         let completion = generate_summary(
             self.client, self.provider, self.model_name, self.api_key, system_prompt, user_prompt,
-            self.ollama_endpoint, self.custom_openai_endpoint, self.max_tokens, self.temperature,
-            self.top_p, self.app_data_dir, self.cancellation_token,
+            self.ollama_endpoint, self.ollama_context_size, self.custom_openai_endpoint,
+            self.max_tokens, self.temperature, self.top_p, self.app_data_dir,
+            self.cancellation_token,
         )
         .await?;
         let mut cleaned = clean_llm_markdown_detailed(&completion.content);
@@ -430,6 +432,7 @@ pub(crate) async fn generate_meeting_summary(
     template: &Template,
     token_threshold: usize,
     ollama_endpoint: Option<&str>,
+    ollama_context_size: Option<usize>,
     custom_openai_endpoint: Option<&str>,
     max_tokens: Option<u32>,
     temperature: Option<f32>,
@@ -441,8 +444,9 @@ pub(crate) async fn generate_meeting_summary(
     cached_english: Option<&str>,
 ) -> Result<GeneratedMeetingSummary, String> {
     let llm = LlmCall {
-        client, provider, model_name, api_key, ollama_endpoint, custom_openai_endpoint,
-        max_tokens, temperature, top_p, app_data_dir, cancellation_token,
+        client, provider, model_name, api_key, ollama_endpoint, ollama_context_size,
+        custom_openai_endpoint, max_tokens, temperature, top_p, app_data_dir,
+        cancellation_token,
     };
     if llm.is_cancelled() {
         return Err("Summary generation was cancelled".to_string());
