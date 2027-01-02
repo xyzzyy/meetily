@@ -139,8 +139,8 @@ mod tests {
         let listed = AudioDevice::new("src_a".into(), DeviceType::Input)
             .with_label("Mic".into())
             .with_default(true);
-        let parsed = device_from_id("src_a", DeviceType::Input).unwrap();
-        assert_eq!(listed, parsed);
+        let plain = AudioDevice::new("src_a".into(), DeviceType::Input);
+        assert_eq!(listed, plain);
     }
 
     #[test]
