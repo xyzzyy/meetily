@@ -32,7 +32,9 @@ pub const EMBEDDING_MODEL_SHA256: &str =
 const ORIGINAL_MODEL_SHA256: &str =
     "c46fad10b5f81e1aa4a60c162714208577093655076c5450f8c469e522ec54ef";
 const ORIGINAL_MODEL_SIZE: u64 = 29_292_684;
-pub const EMBEDDING_MODEL_VERSION: &str = "wespeaker-campp-voxceleb-2023";
+// Include the feature recipe: voiceprints made before PCM16 scaling cannot be
+// compared safely with corrected embeddings, even though the model is unchanged.
+pub const EMBEDDING_MODEL_VERSION: &str = "wespeaker-campp-voxceleb-2023-pcm16-v2";
 
 /// Branch-owned diarization model directory. Downloads and deletions use this.
 pub fn models_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
