@@ -4,7 +4,9 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 const originalCore = { ...await import('@tauri-apps/api/core') };
 let status: string | null = null;
 let statusError = false;
+let statusRequests = 0;
 mock.module('@tauri-apps/api/core', () => ({ ...originalCore, invoke: async () => {
+  statusRequests += 1;
   if (statusError) throw new Error('status unavailable');
   return status ? { currentStatus: status } : null;
 } }));
@@ -12,7 +14,7 @@ const { runRecordingSpeakerAnalysis, waitForRecordingSpeakerAnalysis } = await i
 const { useAutomaticSummary } = await import('../../src/hooks/meeting-details/useAutomaticSummary');
 afterAll(() => mock.module('@tauri-apps/api/core', () => originalCore));
 let renderer: ReactTestRenderer | undefined;
-afterEach(async () => { if (renderer) await act(async () => renderer!.unmount()); renderer = undefined; status = null; statusError = false; });
+afterEach(async () => { if (renderer) await act(async () => renderer!.unmount()); renderer = undefined; status = null; statusError = false; statusRequests = 0; });
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>(yes => { resolve = yes; });
@@ -93,6 +95,23 @@ test('an analysis that survives reload is polled until it finishes', async () =>
   const result = waitForRecordingSpeakerAnalysis('reloaded', new AbortController().signal);
   status = 'completed';
   expect(await result).toBe('ready');
+});
+
+test('a failed first status check retries while generation stays pending', async () => {
+  reset(); status = 'processing'; statusError = true; statusRequests = 0;
+  await show();
+  expect(statusRequests).toBe(1);
+  expect(current.waiting).toBe(true);
+  expect(generated).toEqual([]);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)); });
+  expect(statusRequests).toBe(2);
+  expect(current.waiting).toBe(true);
+  expect(generated).toEqual([]);
+  status = 'completed'; statusError = false;
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)); });
+  expect(statusRequests).toBe(3);
+  expect(generated).toEqual(['meeting-a:provisional']);
+  expect(current.waiting).toBe(false);
 });
 
 test('a failed status check after an active state retries until the analysis finishes', async () => {

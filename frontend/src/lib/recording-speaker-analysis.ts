@@ -18,7 +18,6 @@ export function waitForRecordingSpeakerAnalysis(
 ): Promise<'ready' | 'cancelled'> {
   return new Promise(resolve => {
     let finished = false;
-    let sawActive = false;
     let statusFailures = 0;
     let pollTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (outcome: 'ready' | 'cancelled') => {
@@ -33,24 +32,27 @@ export function waitForRecordingSpeakerAnalysis(
     signal.addEventListener('abort', cancelled, { once: true });
     const inspect = async () => {
       if (finished) return;
-      try {
-        const task = pendingAnalysis.get(meetingId);
-        if (task) {
+      const task = pendingAnalysis.get(meetingId);
+      if (task) {
+        try {
           await task;
-          finish('ready');
-          return;
+        } catch (error) {
+          console.warn('Speaker analysis did not complete; using the current transcript:', error);
         }
+        finish('ready');
+        return;
+      }
+      try {
         const state = await invoke<{ currentStatus: string } | null>('get_meeting_diarization_status', { meetingId });
         if (finished) return;
         if (state && ['processing', 'preparing_models', 'rebuilding_windows', 'transcribing_windows', 'saving'].includes(state.currentStatus)) {
-          sawActive = true;
           statusFailures = 0;
           pollTimer = setTimeout(() => { void inspect(); }, 1000);
         } else {
           finish('ready');
         }
       } catch (error) {
-        if (sawActive && statusFailures < 3) {
+        if (statusFailures < 3) {
           statusFailures += 1;
           pollTimer = setTimeout(() => { void inspect(); }, 1000);
           return;
