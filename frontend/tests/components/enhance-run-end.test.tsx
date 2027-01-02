@@ -11,8 +11,11 @@ const handlers = new Map<string, Set<(event: any) => void>>();
 let registrationPending = false;
 let review: any = null;
 let reviewError: string | null = null;
+let reviewGate: Promise<void> | null = null;
+let selectedModel: any = undefined;
 const invoke = mock(async (command: string): Promise<any> => {
   if (command !== 'get_enhancement_review') return undefined;
+  if (reviewGate) await reviewGate;
   if (reviewError) throw new Error(reviewError);
   return review;
 });
@@ -34,11 +37,13 @@ mock.module('../../src/components/ui/dialog', () => ({
   DialogContent: plain('div'), DialogDescription: plain('p'), DialogFooter: plain('div'),
   DialogHeader: plain('div'), DialogTitle: plain('h2'),
 }));
-mock.module('../../src/components/ui/button', () => ({ Button: plain('button') }));
+mock.module('../../src/components/ui/button', () => ({
+  Button: ({ children, disabled }: any) => React.createElement('button', { disabled }, children),
+}));
 mock.module('../../src/components/ui/switch', () => ({ Switch: () => null }));
 mock.module('../../src/components/TranscriptionOptionsFields', () => ({
   BatchProgressBar: () => null, TranscriptionOptionsFields: () => null,
-  findSelectedModelOption: () => undefined, useSupportedLanguage: () => {},
+  findSelectedModelOption: () => selectedModel, useSupportedLanguage: () => {},
 }));
 mock.module('../../src/contexts/ConfigContext', () => ({ useConfig: () => ({ selectedLanguage: 'en',
   transcriptModelConfig: {}, diarizationSettings: { enabled: false }, isLoadingDiarizationSettings: false }) }));
@@ -67,7 +72,7 @@ const reopenAsItEnds = async () => {
 };
 
 beforeEach(async () => {
-  handlers.clear(); success.mockClear(); error.mockClear(); review = null; reviewError = null; registrationPending = false;
+  handlers.clear(); success.mockClear(); error.mockClear(); review = null; reviewError = null; reviewGate = null; selectedModel = undefined; registrationPending = false;
   (globalThis as any).window = { location: { pathname: '/settings', search: '' }, localStorage: { getItem: () => null } };
   await act(async () => { renderer = create(<EnhancementRunProvider><Probe /><EnhancementDialog /></EnhancementRunProvider>); });
 });
@@ -130,4 +135,26 @@ test('an unviewed failure survives a run on another meeting', async () => {
 
   await act(async () => ctx.openEnhancement('meeting', '/audio'));
   expect(text()).toContain('Model crashed');
+});
+
+test('reopening mid-run clears review loading so Start works after cancellation', async () => {
+  selectedModel = { name: 'base', provider: 'whisper' };
+  let releaseReview!: () => void;
+  reviewGate = new Promise<void>(resolve => { releaseReview = resolve; });
+
+  await act(async () => ctx.openEnhancement('meeting', '/audio'));
+  await act(async () => ctx.markStarted('meeting'));
+  await act(async () => ctx.setDialogOpen(false));
+  await act(async () => ctx.openEnhancement('meeting'));
+
+  await act(async () => {
+    releaseReview();
+    await Promise.resolve();
+  });
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'Cancelled', cancelled: true });
+
+  const startButton = renderer.root.findAllByType('button').find(button =>
+    button.children.includes('Start enhancement'));
+  expect(startButton).toBeDefined();
+  expect(startButton!.props.disabled).toBe(false);
 });

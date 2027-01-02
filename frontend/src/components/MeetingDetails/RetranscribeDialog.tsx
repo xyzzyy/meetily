@@ -136,7 +136,7 @@ export function RetranscribeDialog({
   useEffect(() => {
     if (!open) return;
     // Reopened mid-run: the saved review is from an earlier run. Completion loads the new one.
-    if (isProcessing) { reviewRequest.current++; setReview(null); return; }
+    if (isProcessing) { reviewRequest.current++; setLoadingReview(false); setReview(null); return; }
     setReview(null);
     loadReview(setReview);
   }, [open, meetingId]);
