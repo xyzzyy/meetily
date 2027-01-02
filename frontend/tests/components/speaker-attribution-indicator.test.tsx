@@ -2,7 +2,6 @@ import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { TooltipProvider } from '../../src/components/ui/tooltip';
 import { VirtualizedTranscriptView } from '../../src/components/VirtualizedTranscriptView';
-import { SpeakerAttributionIndicator } from '../../src/components/SpeakerAttributionIndicator';
 
 function transcript(method: string) {
   return renderToStaticMarkup(<TooltipProvider><VirtualizedTranscriptView
@@ -16,6 +15,7 @@ describe('speaker attribution indicators', () => {
   test('a final automatic result does not claim human confirmation', () => {
     const html = transcript('fluid_audio_offline_0.12.4');
     expect(html).toContain('aria-label="Speaker assigned automatically"');
+    expect(html).toContain('lucide-sparkles');
     expect(html).not.toContain('aria-label="Speaker confirmed by you"');
     expect(html).not.toContain('>Final<');
   });
@@ -23,12 +23,5 @@ describe('speaker attribution indicators', () => {
     const html = transcript('manual');
     expect(html).toContain('aria-label="Speaker confirmed by you"');
     expect(html).toContain('lucide-check');
-  });
-  test('missing provenance stays automatic', () => {
-    const html = renderToStaticMarkup(<TooltipProvider>
-      <SpeakerAttributionIndicator verified={false} />
-    </TooltipProvider>);
-    expect(html).toContain('aria-label="Speaker assigned automatically"');
-    expect(html).toContain('lucide-sparkles');
   });
 });

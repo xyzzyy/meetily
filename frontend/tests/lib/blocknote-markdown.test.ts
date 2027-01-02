@@ -1,11 +1,7 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { blocksToMarkdownSafely } from "../../src/lib/blocknote-markdown";
 
 describe("blocksToMarkdownSafely", () => {
-  afterEach(() => {
-    mock.restore();
-  });
-
   test("returns markdown when conversion succeeds", async () => {
     const editor = {
       blocksToMarkdownLossy: mock(async () => "# Summary"),
