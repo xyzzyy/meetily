@@ -168,15 +168,33 @@ pub async fn get_meeting_diarization_status(
     state: State<'_, AppState>,
     meeting_id: String,
 ) -> Result<Option<MeetingDiarizationStatusDto>, String> {
-    sqlx::query_as::<_, MeetingDiarizationStatusDto>(
+    // Read before the row: a run that starts in between has saved its status.
+    let refining = super::operations::is_refining(&meeting_id);
+    let mut status = sqlx::query_as::<_, MeetingDiarizationStatusDto>(
         "SELECT meeting_id, current_status, progress, method, failure_reason,
                 quality_flags, assigned_coverage, transcription_success_rate
          FROM meeting_diarization_status WHERE meeting_id = ?",
     )
-    .bind(meeting_id)
+    .bind(&meeting_id)
     .fetch_optional(state.speaker_store.pool())
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    // The startup checks run before the processing status is saved.
+    if refining {
+        let status = status.get_or_insert_with(|| MeetingDiarizationStatusDto {
+            meeting_id,
+            current_status: String::new(),
+            progress: 0,
+            method: None,
+            failure_reason: None,
+            quality_flags: None,
+            assigned_coverage: None,
+            transcription_success_rate: None,
+        });
+        status.current_status = "processing".into();
+        status.failure_reason = None;
+    }
+    Ok(status)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1275,6 +1293,7 @@ mod tests {
             &pool, "Alice", &[1.0, 0.0], "test-model", 1, 10.0,
             SampleSource { meeting_id: "meeting", speaker_id: "alice" },
         ).await.unwrap();
+        let _serial = super::super::operations::PROCESSING_TESTS.lock().await;
         let processing = super::super::operations::try_processing_slot().unwrap();
         // Rejection must not publish a result for the operation that holds the slot.
         let app = tauri::test::mock_app();

@@ -263,112 +263,118 @@ pub async fn run<R: Runtime>(
     let _processing = super::operations::try_processing_slot().map_err(|error| anyhow!(error))?;
     let _meeting =
         super::operations::try_meeting_edit(&request.meeting_id).map_err(|error| anyhow!(error))?;
+    let _refining = super::operations::mark_refining(&request.meeting_id);
     CANCEL_REQUESTED.store(false, Ordering::SeqCst);
     let state = app.state::<AppState>();
     let core_pool = state.db_manager.pool();
     let feature_pool = state.speaker_store.pool();
-    let settings = DiarizationRepository::get_settings(feature_pool).await?;
-    if settings.enabled == 0 || settings.mode == "off" {
-        return Err(anyhow!("Final speaker refinement is disabled"));
+    let setup_result = async {
+        let settings = DiarizationRepository::get_settings(feature_pool).await?;
+        if settings.enabled == 0 || settings.mode == "off" {
+            return Err(anyhow!("Final speaker refinement is disabled"));
+        }
+
+        let manual_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM transcript_speakers WHERE meeting_id = ? AND diarization_method = 'manual'",
+        )
+        .bind(&request.meeting_id)
+        .fetch_one(feature_pool)
+        .await?;
+        if manual_count > 0 && !request.overwrite_manual_edits {
+            return Err(anyhow!(
+                "This meeting has manual speaker edits. Confirm before replacing them."
+            ));
+        }
+
+        let run_id = format!("diarization-run-{}", Uuid::new_v4());
+        begin_run(feature_pool, &request.meeting_id, &run_id).await?;
+        Ok((settings, run_id))
     }
+    .await;
+    let (settings, run_id) = match setup_result {
+        Ok(ready) => ready,
+        Err(error) => {
+            drop(_refining);
+            // A reload during startup checks can observe "processing" before a row exists.
+            emit_progress(&app, &request.meeting_id, "none", 0, None);
+            return Err(error);
+        }
+    };
+    let mut quality_flags = Vec::new();
+    let run_result = async {
+        emit_progress(&app, &request.meeting_id, "processing", 1, None);
+        let folder_path: Option<String> =
+            sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
+                .bind(&request.meeting_id)
+                .fetch_optional(core_pool)
+                .await?
+                .flatten();
+        let folder = PathBuf::from(
+            folder_path.ok_or_else(|| anyhow!("This meeting has no retained audio"))?,
+        );
+        let (sources, flags) = discover_sources(&folder)?;
+        quality_flags = flags;
+        let (live_transcripts, live_speakers) =
+            load_live_speakers(&state, &request.meeting_id).await?;
+        let live_backup = load_core_backup(core_pool, &request.meeting_id).await?;
+        let backup = serde_json::to_string(&live_backup)?;
 
-    let manual_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM transcript_speakers WHERE meeting_id = ? AND diarization_method = 'manual'",
-    )
-    .bind(&request.meeting_id)
-    .fetch_one(feature_pool)
-    .await?;
-    if manual_count > 0 && !request.overwrite_manual_edits {
-        return Err(anyhow!(
-            "This meeting has manual speaker edits. Confirm before replacing them."
-        ));
+        sqlx::query(
+            "UPDATE diarization_runs SET quality_flags = ?, transcript_backup = ?,
+                live_rows_hash = ? WHERE id = ?",
+        )
+        .bind(serde_json::to_string(&quality_flags)?)
+        .bind(&backup)
+        .bind(hash_json(&backup))
+        .bind(&run_id)
+        .execute(feature_pool)
+        .await?;
+        set_status(
+            feature_pool,
+            &request.meeting_id,
+            &run_id,
+            "processing",
+            1,
+            None,
+            &quality_flags,
+            None,
+            None,
+        )
+        .await?;
+        emit_progress(&app, &request.meeting_id, "preparing_models", 5, None);
+
+        run_inner(
+            &app,
+            &request.meeting_id,
+            &run_id,
+            &folder,
+            settings.model,
+            sources,
+            &live_transcripts,
+            &live_speakers,
+            quality_flags.clone(),
+        )
+        .await
     }
-
-    let folder_path: Option<String> =
-        sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
-            .bind(&request.meeting_id)
-            .fetch_optional(core_pool)
-            .await?
-            .flatten();
-    let folder =
-        PathBuf::from(folder_path.ok_or_else(|| anyhow!("This meeting has no retained audio"))?);
-    let (sources, quality_flags) = discover_sources(&folder)?;
-    let (live_transcripts, live_speakers) = load_live_speakers(&state, &request.meeting_id).await?;
-    let live_backup = load_core_backup(core_pool, &request.meeting_id).await?;
-    let backup = serde_json::to_string(&live_backup)?;
-    let run_id = format!("diarization-run-{}", Uuid::new_v4());
-
-    sqlx::query(
-        "INSERT INTO diarization_runs (
-            id, meeting_id, status, method, progress, quality_flags, transcript_backup,
-            live_rows_hash
-         ) VALUES (?, ?, 'prepared', 'fluid_audio_offline_0.18.7', 1, ?, ?, ?)",
-    )
-    .bind(&run_id)
-    .bind(&request.meeting_id)
-    .bind(serde_json::to_string(&quality_flags)?)
-    .bind(&backup)
-    .bind(hash_json(&backup))
-    .execute(feature_pool)
-    .await?;
-    set_status(
-        feature_pool,
-        &request.meeting_id,
-        &run_id,
-        "processing",
-        1,
-        None,
-        &quality_flags,
-        None,
-        None,
-    )
-    .await?;
-    emit_progress(&app, &request.meeting_id, "preparing_models", 5, None);
-
-    let run_result = run_inner(
-        &app,
-        &request.meeting_id,
-        &run_id,
-        &folder,
-        settings.model,
-        sources,
-        &live_transcripts,
-        &live_speakers,
-        quality_flags.clone(),
-    )
     .await;
 
     match run_result {
         Ok(result) => Ok(result),
         Err(error) => {
             let cancelled = CANCEL_REQUESTED.load(Ordering::SeqCst);
-            let status = if cancelled {
-                "failed"
-            } else {
-                "fallback_to_live"
-            };
-            let display_status = if cancelled { "cancelled" } else { status };
-            sqlx::query(
-                "UPDATE diarization_runs SET status = ?, error = ?, completed_at = CURRENT_TIMESTAMP
-                 WHERE id = ?",
-            )
-            .bind(status)
-            .bind(error.to_string())
-            .bind(&run_id)
-            .execute(feature_pool)
-            .await?;
-            set_status(
+            let display_status = if cancelled { "cancelled" } else { "fallback_to_live" };
+            if let Err(cleanup_error) = mark_run_failed(
                 feature_pool,
                 &request.meeting_id,
                 &run_id,
-                display_status,
-                100,
-                Some(&error.to_string()),
+                &error,
                 &quality_flags,
-                None,
-                None,
+                cancelled,
             )
-            .await?;
+            .await
+            {
+                log::warn!("Could not record failed speaker refinement: {cleanup_error}");
+            }
             emit_progress(
                 &app,
                 &request.meeting_id,
@@ -379,6 +385,74 @@ pub async fn run<R: Runtime>(
             Err(error)
         }
     }
+}
+
+async fn begin_run(
+    pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+    run_id: &str,
+) -> Result<()> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO diarization_runs (
+            id, meeting_id, status, method, progress
+         ) VALUES (?, ?, 'prepared', 'fluid_audio_offline_0.18.7', 1)",
+    )
+    .bind(run_id)
+    .bind(meeting_id)
+    .execute(&mut *transaction)
+    .await?;
+    set_status(
+        &mut *transaction,
+        meeting_id,
+        run_id,
+        "processing",
+        1,
+        None,
+        &[],
+        None,
+        None,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn mark_run_failed(
+    pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+    run_id: &str,
+    error: &anyhow::Error,
+    quality_flags: &[String],
+    cancelled: bool,
+) -> Result<()> {
+    let status = if cancelled { "failed" } else { "fallback_to_live" };
+    let display_status = if cancelled { "cancelled" } else { status };
+    let message = error.to_string();
+    let mut transaction = pool.begin().await?;
+    sqlx::query(
+        "UPDATE diarization_runs SET status = ?, error = ?, completed_at = CURRENT_TIMESTAMP
+         WHERE id = ?",
+    )
+    .bind(status)
+    .bind(&message)
+    .bind(run_id)
+    .execute(&mut *transaction)
+    .await?;
+    set_status(
+        &mut *transaction,
+        meeting_id,
+        run_id,
+        display_status,
+        100,
+        Some(&message),
+        quality_flags,
+        None,
+        None,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(())
 }
 
 fn process_request<R: Runtime>(
@@ -1854,8 +1928,8 @@ async fn finish_speaker_run(
     Ok(())
 }
 
-async fn set_status(
-    pool: &sqlx::SqlitePool,
+async fn set_status<'e, E>(
+    executor: E,
     meeting_id: &str,
     run_id: &str,
     status: &str,
@@ -1864,7 +1938,10 @@ async fn set_status(
     quality_flags: &[String],
     coverage: Option<f64>,
     success_rate: Option<f64>,
-) -> Result<()> {
+) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query(
         "INSERT INTO meeting_diarization_status (
             meeting_id, enabled, live_enabled, post_call_enabled, current_status,
@@ -1887,7 +1964,7 @@ async fn set_status(
     .bind(failure_reason)
     .bind(coverage)
     .bind(success_rate)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -3332,6 +3409,196 @@ mod tests {
         assert!(result[0].confidence < 0.8);
     }
 
+    /// A meeting with retained audio and speaker refinement turned on.
+    async fn refinement_app(
+        meeting_id: &str,
+    ) -> (tempfile::TempDir, tauri::App<tauri::test::MockRuntime>) {
+        use crate::database::manager::DatabaseManager;
+        use crate::database::speaker_store::SpeakerFeatureStore;
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("meeting");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("audio.mp4"), b"").unwrap();
+        let manager = DatabaseManager::new(
+            &directory.path().join("core.sqlite").to_string_lossy(),
+            &directory.path().join("missing.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let store = SpeakerFeatureStore::new(&directory.path().join("speakers.sqlite"))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE diarization_settings SET enabled = 1 WHERE id = '1'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO meetings (id, title, created_at, updated_at, folder_path)
+             VALUES (?, 'Test', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)",
+        )
+        .bind(meeting_id)
+        .bind(folder.to_string_lossy().into_owned())
+        .execute(manager.pool())
+        .await
+        .unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(AppState {
+            db_manager: manager,
+            speaker_store: store,
+        });
+        (directory, app)
+    }
+
+    #[tokio::test]
+    async fn startup_failure_does_not_leave_speaker_refinement_active() {
+        let _serial = super::super::operations::PROCESSING_TESTS.lock().await;
+        let (_directory, app) = refinement_app("startup-failure-meeting").await;
+        sqlx::query("DROP TABLE transcripts")
+            .execute(app.state::<AppState>().db_manager.pool())
+            .await
+            .unwrap();
+        let error = run(
+            app.handle().clone(),
+            StartFinalDiarizationRequest {
+                meeting_id: "startup-failure-meeting".into(),
+                overwrite_manual_edits: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("transcripts"), "{error}");
+        let state = app.state::<AppState>();
+        let feature = state.speaker_store.pool();
+        let (current_status, run_status): (String, String) = sqlx::query_as(
+            "SELECT s.current_status, r.status
+             FROM meeting_diarization_status s
+             JOIN diarization_runs r ON r.id = s.run_id
+             WHERE s.meeting_id = 'startup-failure-meeting'",
+        )
+        .fetch_one(feature)
+        .await
+        .unwrap();
+        assert_eq!(current_status, "fallback_to_live");
+        assert_eq!(run_status, "fallback_to_live");
+    }
+
+    #[tokio::test]
+    async fn speaker_refinement_reads_as_processing_during_startup_checks() {
+        use crate::diarization::commands::get_meeting_diarization_status;
+        let _serial = super::super::operations::PROCESSING_TESTS.lock().await;
+        let meeting_id = "startup-checks-meeting";
+        let (_directory, app) = refinement_app(meeting_id).await;
+        // A write lock holds the run before it can save its processing status.
+        let mut blocker = app
+            .state::<AppState>()
+            .speaker_store
+            .pool()
+            .begin()
+            .await
+            .unwrap();
+        sqlx::query("UPDATE diarization_settings SET enabled = 1")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        // The invalid audio file makes the run fail once it can continue.
+        let mut refinement = Box::pin(run(
+            app.handle().clone(),
+            StartFinalDiarizationRequest {
+                meeting_id: meeting_id.into(),
+                overwrite_manual_edits: false,
+            },
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut refinement)
+                .await
+                .is_err()
+        );
+        let during = get_meeting_diarization_status(app.state(), meeting_id.into())
+            .await
+            .unwrap();
+        assert_eq!(during.unwrap().current_status, "processing");
+        blocker.rollback().await.unwrap();
+        assert!(refinement.await.is_err());
+        let after = get_meeting_diarization_status(app.state(), meeting_id.into())
+            .await
+            .unwrap();
+        assert_eq!(after.unwrap().current_status, "fallback_to_live");
+    }
+
+    #[tokio::test]
+    async fn rejected_startup_checks_emit_a_terminal_progress_event() {
+        use crate::diarization::commands::get_meeting_diarization_status;
+        use std::sync::{Arc, Mutex};
+        use tauri::Listener;
+        let _serial = super::super::operations::PROCESSING_TESTS.lock().await;
+        let meeting_id = "startup-rejected-meeting";
+        let (_directory, app) = refinement_app(meeting_id).await;
+        let events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        app.listen("diarization-progress", move |event| {
+            let payload: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            seen.lock().unwrap().push((
+                payload["meetingId"].as_str().unwrap().to_string(),
+                payload["status"].as_str().unwrap().to_string(),
+            ));
+        });
+
+        // Settings check rejects the run.
+        sqlx::query("UPDATE diarization_settings SET enabled = 0 WHERE id = '1'")
+            .execute(app.state::<AppState>().speaker_store.pool())
+            .await
+            .unwrap();
+        assert!(run(
+            app.handle().clone(),
+            StartFinalDiarizationRequest {
+                meeting_id: meeting_id.into(),
+                overwrite_manual_edits: false,
+            },
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            events.lock().unwrap().last().cloned(),
+            Some((meeting_id.into(), "none".into()))
+        );
+        assert!(get_meeting_diarization_status(app.state(), meeting_id.into())
+            .await
+            .unwrap()
+            .is_none());
+
+        // Manual-edit check rejects the run.
+        events.lock().unwrap().clear();
+        sqlx::query("UPDATE diarization_settings SET enabled = 1 WHERE id = '1'")
+            .execute(app.state::<AppState>().speaker_store.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO transcript_speakers (transcript_id, meeting_id, diarization_method)
+             VALUES ('t1', ?, 'manual')",
+        )
+        .bind(meeting_id)
+        .execute(app.state::<AppState>().speaker_store.pool())
+        .await
+        .unwrap();
+        assert!(run(
+            app.handle().clone(),
+            StartFinalDiarizationRequest {
+                meeting_id: meeting_id.into(),
+                overwrite_manual_edits: false,
+            },
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            events.lock().unwrap().last().cloned(),
+            Some((meeting_id.into(), "none".into()))
+        );
+        assert!(get_meeting_diarization_status(app.state(), meeting_id.into())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     #[tokio::test]
     async fn legacy_recovery_does_not_change_a_newer_run_status() {
         use sqlx::sqlite::SqlitePoolOptions;
@@ -3362,5 +3629,78 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(status, "completed");
+    }
+
+    #[tokio::test]
+    async fn mark_run_failed_rolls_back_run_update_when_status_write_fails() {
+        use sqlx::sqlite::SqlitePoolOptions;
+        let core = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&core).await.unwrap();
+        let feature = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./speaker-migrations")
+            .run(&feature)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO diarization_runs(id,meeting_id,status,method) VALUES ('r1','m1','prepared','test')",
+        )
+        .execute(&feature)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO meeting_diarization_status(meeting_id,run_id,current_status) VALUES ('m1','r1','processing')",
+        )
+        .execute(&feature)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_status_update BEFORE UPDATE ON meeting_diarization_status
+             BEGIN SELECT RAISE(ABORT, 'status write failed'); END",
+        )
+        .execute(&feature)
+        .await
+        .unwrap();
+
+        let err = mark_run_failed(&feature, "m1", "r1", &anyhow!("boom"), &[], false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("status write failed"), "{err}");
+
+        let (run_status, meeting_status): (String, String) = sqlx::query_as(
+            "SELECT r.status, s.current_status
+             FROM diarization_runs r
+             JOIN meeting_diarization_status s ON s.run_id = r.id
+             WHERE r.id = 'r1'",
+        )
+        .fetch_one(&feature)
+        .await
+        .unwrap();
+        assert_eq!(run_status, "prepared");
+        assert_eq!(meeting_status, "processing");
+
+        sqlx::query("DROP TRIGGER fail_status_update")
+            .execute(&feature)
+            .await
+            .unwrap();
+        reconcile_interrupted_runs(&core, &feature).await.unwrap();
+        let (run_status, meeting_status): (String, String) = sqlx::query_as(
+            "SELECT r.status, s.current_status
+             FROM diarization_runs r
+             JOIN meeting_diarization_status s ON s.run_id = r.id
+             WHERE r.id = 'r1'",
+        )
+        .fetch_one(&feature)
+        .await
+        .unwrap();
+        assert_eq!(run_status, "fallback_to_live");
+        assert_eq!(meeting_status, "fallback_to_live");
     }
 }

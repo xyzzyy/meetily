@@ -2,6 +2,7 @@ import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { languagesForProvider } from '@/lib/funasr';
 import { LANGUAGES } from '@/constants/languages';
+import { runRecordingSpeakerAnalysis } from '@/lib/recording-speaker-analysis';
 
 const KEY = 'enhancementPreferences';
 export interface EnhancementPreferences {
@@ -28,7 +29,12 @@ const pendingEnhancements = new Map<string, Promise<void>>();
 
 const pendingKey = (meetingId: string) => `autoEnhancement:${meetingId}`;
 
-export async function refineSpeakersAfterRecording(meetingId: string): Promise<boolean> {
+/** The automatic summary waits for this, including the settings checks. */
+export function refineSpeakersAfterRecording(meetingId: string): Promise<boolean> {
+  return runRecordingSpeakerAnalysis(meetingId, () => refineSpeakers(meetingId));
+}
+
+async function refineSpeakers(meetingId: string): Promise<boolean> {
   const settings = await invoke<{ enabled: boolean; postCallRefinementEnabled: boolean }>('get_diarization_settings');
   if (!settings.enabled || !settings.postCallRefinementEnabled) return false;
   const status = await invoke<{ refinementSupported: boolean }>('get_diarization_model_status');

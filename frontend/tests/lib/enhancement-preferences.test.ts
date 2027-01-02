@@ -5,7 +5,8 @@ mock.module('@tauri-apps/api/event', () => ({ ...events, listen: async (name: st
 const core = { ...await import('@tauri-apps/api/core') };
 const invoke = mock(async (_command: string, _args?: any): Promise<any> => ({ enabled: true, refinementSupported: true }));
 mock.module('@tauri-apps/api/core', () => ({ ...core, invoke }));
-const { readEnhancementPreferences, writeEnhancementPreferences, startAutoEnhancement, waitForAutoEnhancement } = await import('../../src/lib/enhancement-preferences');
+const { readEnhancementPreferences, writeEnhancementPreferences, startAutoEnhancement, waitForAutoEnhancement, refineSpeakersAfterRecording } = await import('../../src/lib/enhancement-preferences');
+const { waitForRecordingSpeakerAnalysis } = await import('../../src/lib/recording-speaker-analysis');
 const values = new Map<string, string>();
 beforeEach(() => {
   values.clear(); invoke.mockClear();
@@ -165,3 +166,30 @@ test('a terminal event during an IPC failure does not restore a stale pending ma
   await expect(waitForAutoEnhancement('finished-during-query')).rejects.toThrow('IPC unavailable');
   expect(values.has('autoEnhancement:finished-during-query')).toBe(false);
 });
+
+for (const afterFailedEnhancement of [false, true]) {
+  test(`the summary wait covers speaker refinement (after failed enhancement: ${afterFailedEnhancement})`, async () => {
+    const meetingId = `refining-${afterFailedEnhancement}`;
+    let finish!: () => void;
+    invoke.mockImplementation(async command => command.endsWith('_get_available_models') ? [{ name: 'model', status: 'Available' }]
+      : command === 'start_final_diarization' ? new Promise<void>(resolve => { finish = resolve; })
+      : { enabled: true, postCallRefinementEnabled: true, refinementSupported: true });
+    let refinement: Promise<boolean> | undefined;
+    if (afterFailedEnhancement) {
+      writeEnhancementPreferences({ autoEnhance: true, provider: 'nemotron', model: 'model' });
+      await startAutoEnhancement(meetingId, '/audio');
+      handlers.get('retranscription-error')!({ payload: { meeting_id: meetingId, error: 'Model load failed' } });
+      await waitForAutoEnhancement(meetingId);
+    } else {
+      refinement = refineSpeakersAfterRecording(meetingId);
+    }
+    let ready = false;
+    const waiting = waitForRecordingSpeakerAnalysis(meetingId, new AbortController().signal).then(() => { ready = true; });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ready).toBe(false);
+    finish();
+    await waiting;
+    await refinement;
+    expect(ready).toBe(true);
+  });
+}

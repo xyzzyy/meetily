@@ -6,6 +6,34 @@ static MEETINGS: LazyLock<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static PROCESSING: AsyncMutex<()> = AsyncMutex::const_new(());
 
+/// The meeting in speaker refinement, from before its status is saved. The
+/// processing slot allows only one.
+static REFINING: Mutex<Option<String>> = Mutex::new(None);
+
+pub struct RefiningGuard;
+
+impl Drop for RefiningGuard {
+    fn drop(&mut self) {
+        if let Ok(mut refining) = REFINING.lock() {
+            *refining = None;
+        }
+    }
+}
+
+/// Call only while holding the processing slot.
+pub fn mark_refining(meeting_id: &str) -> RefiningGuard {
+    if let Ok(mut refining) = REFINING.lock() {
+        *refining = Some(meeting_id.to_string());
+    }
+    RefiningGuard
+}
+
+pub fn is_refining(meeting_id: &str) -> bool {
+    REFINING
+        .lock()
+        .is_ok_and(|refining| refining.as_deref() == Some(meeting_id))
+}
+
 /// Keep speaker processing and manual corrections from changing the same meeting.
 pub fn try_meeting_edit(meeting_id: &str) -> Result<OwnedMutexGuard<()>, String> {
     let mut meetings = MEETINGS
@@ -32,6 +60,10 @@ pub fn try_processing_slot() -> Result<MutexGuard<'static, ()>, String> {
         "Another speaker model operation is in progress. Wait for it to finish.".to_string()
     })
 }
+
+/// Tests that take the global processing slot hold this, so they cannot collide.
+#[cfg(test)]
+pub static PROCESSING_TESTS: AsyncMutex<()> = AsyncMutex::const_new(());
 
 #[cfg(test)]
 mod tests {

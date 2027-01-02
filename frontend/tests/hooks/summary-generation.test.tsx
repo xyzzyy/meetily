@@ -18,6 +18,8 @@ const notify = mock(() => {});
 const confirmReplacement = mock(async () => false);
 mock.module('@tauri-apps/plugin-dialog', () => ({ confirm: confirmReplacement }));
 mock.module('sonner', () => ({ toast: { info: notify, error: notify, success: notify, warning: notify } }));
+let autoEnabled = false;
+let finalSpeaker = false;
 let startProcess: () => Promise<{ process_id: string }>;
 const transcriptPage = { transcripts: [{ text: 'Meeting transcript', timestamp: '00:00' }], total_count: 1 };
 let readTranscripts: () => Promise<unknown>;
@@ -40,6 +42,8 @@ mock.module('../../src/lib/summary-language-preferences', () => ({
 }));
 const { SidebarProvider, useSidebar } = await import('../../src/components/Sidebar/SidebarProvider');
 const { useSummaryGeneration } = await import('../../src/hooks/meeting-details/useSummaryGeneration');
+const { useAutomaticSummary } = await import('../../src/hooks/meeting-details/useAutomaticSummary');
+const { runRecordingSpeakerAnalysis } = await import('../../src/lib/recording-speaker-analysis');
 
 const response = (overrides: Partial<SummaryProcessResponse> = {}): SummaryProcessResponse => ({
   meeting_id: 'meeting-a', status: 'pending', start: 'attempt-a', end: null,
@@ -58,6 +62,8 @@ function Status({ initialSummary, meetingId = 'meeting-a' }: {
     isModelConfigLoading: false, selectedTemplate: 'daily_standup',
     setAiSummary, updateMeetingTitle, initialSummary, isSummaryDirty,
   });
+  useAutomaticSummary({ meetingId, enabled: autoEnabled && state.summaryStatus === 'idle',
+    generate: () => state.handleGenerateSummary('') });
   return <output>{state.summaryStatus}:{state.summaryError}:{title}:{JSON.stringify(summary)}</output>;
 }
 
@@ -73,7 +79,7 @@ beforeEach(() => {
     value: Object.assign(new EventTarget(), { visibilityState: 'visible' }),
   });
   renderer = undefined as unknown as ReactTestRenderer;
-  isSummaryDirty = false;
+  isSummaryDirty = false; autoEnabled = false; finalSpeaker = false;
   confirmReplacement.mockReset();
   confirmReplacement.mockResolvedValue(false);
   timers.clear(); notify.mockClear(); invoke.mockClear();
@@ -329,4 +335,23 @@ describe('summary state restored when returning to a meeting', () => {
     expect(state.summaryStatus).toBe('completed');
     expect(text()).toContain('Finished summary');
   });
+});
+
+test('automatic summary sends speaker names only after final analysis is saved', async () => {
+  autoEnabled = true;
+  readTranscripts = async () => ({ total_count: 1, transcripts: [{
+    ...transcriptPage.transcripts[0], speaker_label: 'Alex',
+    diarization_status: finalSpeaker ? 'final' : 'provisional',
+  }] });
+  let finish!: () => void;
+  const task = runRecordingSpeakerAnalysis('meeting-a', async () => {
+    await new Promise<void>(resolve => { finish = resolve; });
+    finalSpeaker = true;
+  });
+  await show(response({ status: 'idle', data: null, start: null }));
+  expect(invoke.mock.calls.filter(([command]) => command === 'api_process_transcript')).toHaveLength(0);
+  await act(async () => { finish(); await task; });
+  const requests = invoke.mock.calls.filter(([command]) => command === 'api_process_transcript');
+  expect(requests).toHaveLength(1);
+  expect(requests[0][1]?.text).toContain('Alex: Meeting transcript');
 });
