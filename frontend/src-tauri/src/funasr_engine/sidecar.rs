@@ -237,11 +237,6 @@ fn build_request(
     audio: &[f32],
 ) -> std::result::Result<Vec<u8>, SidecarRequestError> {
     let language_bytes = language.as_bytes();
-    if language_bytes.len() > u16::MAX as usize {
-        return Err(SidecarRequestError::before_send(
-            "Language hint is too long",
-        ));
-    }
     if audio.len() > MAX_AUDIO_SAMPLES {
         return Err(SidecarRequestError::before_send(
             "Audio request exceeds the 30-second limit",
