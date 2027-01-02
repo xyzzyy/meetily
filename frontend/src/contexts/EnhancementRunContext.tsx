@@ -154,7 +154,9 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
         }),
         listen<{ meeting_id: string; error: string; cancelled?: boolean; trim?: boolean; trimmed?: boolean }>('retranscription-error', event => {
           const { meeting_id: meetingId, error, cancelled, trim, trimmed } = event.payload;
-          if (finishCancelled(meetingId) || cancelled === true) {
+          const wasCancelled = finishCancelled(meetingId);
+          // A saved trim that did not finish locks the meeting, so always report it.
+          if (!trimmed && (wasCancelled || cancelled === true)) {
             setRun(current => current?.meetingId === meetingId ? null : current);
             return;
           }

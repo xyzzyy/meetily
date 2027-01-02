@@ -156,6 +156,15 @@ test('a failed trim is labelled as a trim and shows the meeting, not Enhance', a
   expect(ctx.dialog?.open).toBe(false);
 });
 
+test('an unfinished trim reports its error even if a cancel was accepted', async () => {
+  await act(async () => ctx.markStarted('meeting'));
+  await act(async () => { expect(await ctx.cancelEnhancement()).toBe(true); });
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'The trim is saved but could not finish', trim: true, trimmed: true });
+  expect(ctx.run).toBeNull();
+  expect(error).toHaveBeenCalledTimes(1);
+  expect(error.mock.calls[0][0]).toBe('Trim is not finished');
+});
+
 test('a completed trim reports success even if a cancel was requested', async () => {
   await act(async () => ctx.markStarted('meeting'));
   await act(async () => { expect(await ctx.cancelEnhancement()).toBe(true); });

@@ -1206,7 +1206,10 @@ pub async fn cancel_retranscription_command() -> Result<(), String> {
         .unwrap_or_else(|error| error.into_inner())
         .clone()
         .ok_or_else(|| "No retranscription in progress".to_string())?;
-    super::trim::request_cancel(&meeting_id, &RETRANSCRIPTION_CANCELLED)
+    super::trim::request_cancel(&meeting_id, &RETRANSCRIPTION_CANCELLED)?;
+    // Speech detection and speaker analysis read their own flag.
+    cancel_retranscription();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1378,6 +1381,26 @@ mod tests {
 
         // Reset for other tests
         RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn cancel_command_stops_speech_detection_and_speaker_analysis() {
+        let guard = loop {
+            // Another test can hold the one retranscription slot for a moment.
+            match RetranscriptionGuard::acquire("cancel-command-test") {
+                Ok(guard) => break guard,
+                Err(_) => tokio::task::yield_now().await,
+            }
+        };
+        let stage = std::sync::Arc::new(AtomicBool::new(false));
+        *ACTIVE_OP_CANCELLED.lock().unwrap() = Some(stage.clone());
+
+        cancel_retranscription_command().await.unwrap();
+
+        *ACTIVE_OP_CANCELLED.lock().unwrap() = None;
+        RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
+        drop(guard);
+        assert!(stage.load(Ordering::SeqCst));
     }
 
     #[test]

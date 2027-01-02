@@ -57,7 +57,8 @@ pub(crate) fn request_cancel(meeting_id: &str, cancelled: &AtomicBool) -> Result
     let replacing = REPLACING
         .lock()
         .map_err(|_| "Could not check the trim".to_string())?;
-    if replacing.contains(meeting_id) {
+    // A saved trim that did not finish has also started its replacement.
+    if replacing.contains(meeting_id) || check_ready(meeting_id).is_err() {
         return Err(
             "The trim has started to replace the recording and cannot be cancelled.".into(),
         );
@@ -251,42 +252,6 @@ fn hash_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn same_file(first: &Path, second: &Path) -> Result<bool> {
-    let first_metadata = fs::metadata(first)?;
-    let second_metadata = fs::metadata(second)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok(first_metadata.dev() == second_metadata.dev()
-            && first_metadata.ino() == second_metadata.ino())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        Ok(
-            match (
-                first_metadata.volume_serial_number(),
-                first_metadata.file_index(),
-                second_metadata.volume_serial_number(),
-                second_metadata.file_index(),
-            ) {
-                (
-                    Some(first_volume),
-                    Some(first_index),
-                    Some(second_volume),
-                    Some(second_index),
-                ) => first_volume == second_volume && first_index == second_index,
-                _ => false,
-            },
-        )
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (first_metadata, second_metadata);
-        Ok(fs::canonicalize(first)? == fs::canonicalize(second)?)
-    }
-}
-
 fn sync_folder(folder: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(folder)?.sync_all()?;
@@ -385,7 +350,7 @@ fn finish_files(intent: &TrimIntent) -> Result<()> {
         if target_present {
             let same_original = original_present
                 && fs::symlink_metadata(&target)?.file_type().is_file()
-                && same_file(&original, &target)?;
+                && same_file::is_same_file(&original, &target)?;
             if !same_original {
                 bail!("The recording folder already has audio.mp4. Trim recovery stopped.");
             }
@@ -649,13 +614,21 @@ where
             let guard = Staging(Some(staging.clone()));
             let staged = staging.join("audio.mp4");
             let mut command = Command::new(ffmpeg);
+            command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
+            // Cut on the transcript timeline. For these formats the decoder keeps
+            // the source timestamps and fills a delayed start with silence.
+            let timeline = if super::decoder::needs_ffmpeg_conversion(&source) {
+                command.arg("-copyts");
+                "aresample=async=1000:first_pts=0,"
+            } else {
+                ""
+            };
             command
-                .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
                 .arg("-i")
                 .arg(&source)
                 .args(["-map", "0:a:0", "-vn", "-af"])
                 .arg(format!(
-                    "atrim=start={}:end={},asetpts=PTS-STARTPTS",
+                    "{timeline}atrim=start={}:end={},asetpts=PTS-STARTPTS",
                     range.start_seconds, range.end_seconds
                 ))
                 .args([
@@ -1070,6 +1043,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trim_cuts_delayed_audio_on_the_transcript_timeline() {
+        let fixture = Fixture::new().await;
+        let sources = tempfile::tempdir().unwrap();
+        let plain = sources.path().join("plain.m4a");
+        let ffmpeg = super::super::ffmpeg::find_ffmpeg_path().unwrap();
+        let run = |args: &[&str], output: &Path| {
+            let status = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(args)
+                .arg(output)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        // A tone in the second media second. With the 1 s delay, it is at 2 to 3 s.
+        let tone = "aevalsrc=0.3*sin(2*PI*880*t)*between(t\\,1\\,2):s=16000:d=3";
+        run(&["-f", "lavfi", "-i", tone, "-c:a", "aac"], &plain);
+        run(
+            &[
+                "-itsoffset",
+                "1",
+                "-i",
+                plain.to_str().unwrap(),
+                "-c",
+                "copy",
+                "-copyts",
+            ],
+            &fixture.folder.join("audio.mp4"),
+        );
+        let range = TrimRange {
+            start_seconds: 2.0,
+            end_seconds: 3.0,
+        };
+        trim(&fixture, range, &NOT_CANCELLED).await.unwrap();
+        let decoded =
+            super::super::decoder::decode_audio_file(&fixture.folder.join("audio.mp4")).unwrap();
+        let rate = decoded.sample_rate as usize;
+        let middle = &decoded.samples[rate / 4..rate * 3 / 4];
+        let level = middle.iter().map(|sample| sample.abs()).sum::<f32>() / middle.len() as f32;
+        assert!(level > 0.1, "the selected tone is missing: {level}");
+    }
+
+    #[tokio::test]
     async fn trims_low_rate_audio_with_a_long_aac_priming_delay() {
         let fixture = Fixture::new().await;
         fixture.audio_at(8000);
@@ -1212,6 +1228,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pending, 1);
+        // The job still unloads its engine. A cancel must not hide this failure.
+        assert!(request_cancel(&fixture.id, &AtomicBool::new(false)).is_err());
         sqlx::raw_sql("DROP TRIGGER fail_trim")
             .execute(&fixture.feature)
             .await
