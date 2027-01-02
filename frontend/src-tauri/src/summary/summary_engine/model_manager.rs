@@ -192,7 +192,11 @@ impl ModelManager {
     }
 
     pub async fn list_models(&self) -> Vec<ModelInfo> {
-        self.available_models.read().await.values().cloned().collect()
+        let models = self.available_models.read().await;
+        get_available_models()
+            .iter()
+            .filter_map(|model| models.get(&model.name).cloned())
+            .collect()
     }
 
     pub async fn get_model_info(&self, model_name: &str) -> Option<ModelInfo> {
@@ -590,5 +594,24 @@ mod tests {
             std::fs::metadata(&shared_model).unwrap().len(),
             expected_size
         );
+    }
+
+    #[tokio::test]
+    async fn models_are_listed_best_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ModelManager::new(dir.path().to_path_buf(), None);
+        manager.init().await.unwrap();
+        let listed: Vec<String> = manager
+            .list_models()
+            .await
+            .into_iter()
+            .map(|model| model.name)
+            .collect();
+        assert_eq!(listed, vec!["qwen3.5:4b", "qwen3.5:2b", "gemma3:4b", "gemma3:1b"]);
+        let registered: Vec<String> = get_available_models()
+            .into_iter()
+            .map(|model| model.name)
+            .collect();
+        assert_eq!(listed, registered);
     }
 }
