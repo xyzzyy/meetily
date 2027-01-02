@@ -33,11 +33,11 @@ Meetily records your meetings, transcribes them live, and writes summaries witho
 
 | | |
 |---|---|
-| **Local transcription** | Live speech-to-text with **Whisper** (whisper.cpp) or **Parakeet** models running on your own hardware. |
+| **Local transcription** | Live speech-to-text with **Whisper** (whisper.cpp), **Parakeet**, **FunASR**, **Cohere Transcribe 2**, or **Nemotron** (Apple silicon) models running on your own hardware. |
 | **Microphone + system audio** | Captures both sources at once and mixes them with RMS-based ducking and clipping prevention. Voice activity detection sends only speech to the transcriber. |
 | **AI summaries** | Summarize with **Ollama** (local), a built-in local model, **Claude**, **Groq**, **OpenRouter**, **OpenAI**, or any OpenAI-compatible endpoint. Summaries are template-based and can be edited. |
 | **Import & enhance** *(beta)* | Transcribe existing audio files, or re-transcribe a recorded meeting with a different model or language. |
-| **Model management** | Download, switch between, and delete Whisper and Parakeet models from inside the app. Deleting asks for confirmation first. |
+| **Model management** | Download, switch between, and delete transcription models from inside the app. Deleting asks for confirmation first. |
 | **GPU acceleration** | Metal/CoreML on macOS, Vulkan or CUDA on Windows/Linux, with a CPU fallback. |
 
 <p align="center">
@@ -135,8 +135,8 @@ node --test frontend/tests/components/model-deletion.test.mjs   # component test
 ```
 ┌──────────────────────────── Meetily Branch (Tauri 2) ────────────────────────────┐
 │                                                                                   │
-│   Next.js 14 / React 18 UI  ◄── events ──  Rust core  ──►  Whisper / Parakeet     │
-│        (frontend/src)        ── commands ►  (src-tauri)     (local STT)           │
+│   Next.js 14 / React 18 UI  ◄── events ──  Rust core  ──►  Speech-to-text engines │
+│        (frontend/src)        ── commands ►  (src-tauri)     (local)               │
 │                                               │                                   │
 │                              SQLite storage · summary engine · LLM providers      │
 └───────────────────────────────────────────────────────────────────────────────────┘
@@ -148,7 +148,7 @@ The audio pipeline splits into two paths. The **recording path** mixes microphon
 |---|---|
 | Command registration and app setup | `frontend/src-tauri/src/lib.rs` |
 | Audio capture, mixing, VAD | `frontend/src-tauri/src/audio/` |
-| Transcription engines | `frontend/src-tauri/src/whisper_engine/`, `parakeet_engine/` |
+| Transcription engines | `frontend/src-tauri/src/whisper_engine/`, `parakeet_engine/`, `funasr_engine/`, `cohere.rs`, `nemotron.rs` |
 | Summaries and LLM clients | `frontend/src-tauri/src/summary/`, `ollama/`, `anthropic/`, `groq/`, `openrouter/`, `openai/` |
 | Storage and identity safety | `frontend/src-tauri/src/database/`, `storage_safety.rs`, `model_storage.rs` |
 | UI | `frontend/src/` |
@@ -184,6 +184,7 @@ Notification settings are the one exception: they are written to `meetily/notifi
 - [Building from source](docs/BUILDING.md) · [Building on Linux](docs/building_in_linux.md)
 - [GPU acceleration](docs/GPU_ACCELERATION.md)
 - [Architecture](docs/architecture.md)
+- Transcription models: [Cohere Transcribe 2](docs/cohere.md) · [Nemotron 3.5](docs/nemotron.md)
 - [Privacy policy](PRIVACY_POLICY.md)
 
 ## Contributing
