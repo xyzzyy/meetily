@@ -8,6 +8,9 @@ use std::time::Duration;
 /// sample count and timestamp inside this module is expressed in it.
 const VAD_SAMPLE_RATE: u32 = 16000;
 
+/// Live `VadSession::process` frame size: 30 ms at 16 kHz (480 samples).
+const VAD_FRAME_SAMPLES: usize = (VAD_SAMPLE_RATE as usize * 30) / 1000;
+
 /// First delay after repeated VAD session failures. The first failed session is
 /// replaced at once so a transient failure keeps the following frames. Later
 /// failures back off up to the cap, so a persistent failure does not rebuild
@@ -222,7 +225,7 @@ impl ContinuousVadProcessor {
             .map_err(|e| anyhow!("Failed to create VAD session: {:?}", e))?;
 
         // VAD uses 30ms chunks at 16kHz (480 samples)
-        let vad_chunk_size = (VAD_SAMPLE_RATE as f32 * 0.03) as usize; // 480 samples
+        let vad_chunk_size = VAD_FRAME_SAMPLES;
 
         info!("VAD processor created: input={}Hz, vad={}Hz, chunk_size={} samples",
               input_sample_rate, VAD_SAMPLE_RATE, vad_chunk_size);
@@ -297,7 +300,7 @@ impl ContinuousVadProcessor {
         let mut first_error = None;
         let mut replacement_tried = false;
         while offset + self.chunk_size <= self.buffer.len() {
-            let mut frame = [0.0f32; 480];
+            let mut frame = [0.0f32; VAD_FRAME_SAMPLES];
             frame.copy_from_slice(&self.buffer[offset..offset + self.chunk_size]);
             offset += self.chunk_size;
 
