@@ -67,18 +67,19 @@ impl DiarizationStemSaver {
             task.await.context("Diarization stem writer crashed")??;
         }
 
-        // Encoding hours of audio blocks, so keep it off the async runtime.
+        // Encoding hours of audio blocks, so keep it off the async runtime and
+        // encode both stems in parallel.
         let output_dir = self.output_dir.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let ffmpeg = find_ffmpeg_path().ok_or_else(|| anyhow!("FFmpeg is unavailable"))?;
-            for stem in ["microphone", "system"] {
+            let encode_stem = |stem: &str| -> Result<()> {
                 let raw = output_dir.join(format!(".{stem}.f32"));
                 let final_path = output_dir.join(format!("{stem}.flac"));
                 let temporary = output_dir.join(format!(".{stem}.flac.tmp"));
                 if !raw.exists() || raw.metadata()?.len() == 0 {
                     warn!("Skipping empty diarization stem: {}", raw.display());
                     let _ = fs::remove_file(raw);
-                    continue;
+                    return Ok(());
                 }
 
                 let output = Command::new(&ffmpeg)
@@ -110,7 +111,12 @@ impl DiarizationStemSaver {
                 fs::rename(&temporary, &final_path)?;
                 fs::remove_file(&raw)?;
                 info!("Finalized diarization stem: {}", final_path.display());
-            }
+                Ok(())
+            };
+            let (mic_res, sys_res) =
+                rayon::join(|| encode_stem("microphone"), || encode_stem("system"));
+            mic_res?;
+            sys_res?;
             Ok(())
         })
         .await
@@ -119,8 +125,15 @@ impl DiarizationStemSaver {
 }
 
 fn write_f32_le(writer: &mut impl Write, samples: &[f32]) -> Result<()> {
-    for sample in samples {
-        writer.write_all(&sample.to_le_bytes())?;
+    #[cfg(target_endian = "little")]
+    {
+        writer.write_all(bytemuck::cast_slice(samples))?;
+    }
+    #[cfg(target_endian = "big")]
+    {
+        for sample in samples {
+            writer.write_all(&sample.to_le_bytes())?;
+        }
     }
     Ok(())
 }

@@ -15,7 +15,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-use super::audio_processing::{audio_to_mono, resample, resample_audio};
+use super::audio_processing::{audio_to_mono, check_sample_rate, resample, resample_audio};
 use super::ffmpeg::find_ffmpeg_path;
 
 /// Use FFmpeg for AAC containers too, preserving packet timing and SBR audio.
@@ -106,7 +106,7 @@ fn chunked_resample_with_progress(
     // 100ms overlap in the input domain to cross-fade between chunks
     let overlap_input = from_rate as usize / 10;
     let ratio = to_rate as f64 / from_rate as f64;
-    let overlap_output = (overlap_input as f64 * ratio) as usize;
+    let overlap_output = (overlap_input as f64 * ratio).round() as usize;
     let estimated_output = (input.len() as f64 * ratio) as usize + 1024;
 
     let total_chunks = input.len().div_ceil(chunk_samples);
@@ -622,6 +622,9 @@ pub fn decode_audio_file_with_progress(
                         );
                         sample_rate = actual_rate;
                     }
+                    // Later conversion cannot report an error, so reject the file
+                    // as soon as the decoder reveals the real rate.
+                    check_sample_rate(sample_rate)?;
                     sample_buf = Some(SampleBuffer::<f32>::new(duration, spec));
                 }
 
@@ -678,6 +681,29 @@ pub fn decode_audio_file_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunked_resampling_uses_rounded_crossfade_length() {
+        // 301 s at 47999 Hz gives 4816000 samples at 16 kHz.
+        let input = vec![0.0; 301 * 47_999];
+        let output = chunked_resample_with_progress(&input, 47_999, 16_000, None);
+        assert_eq!(output.len(), 301 * 16_000);
+    }
+
+    #[test]
+    fn chunked_resampling_keeps_the_boundary_and_partial_tail() {
+        let mut input = vec![0.0; 61 * 8_000];
+        input[60 * 8_000] = 1.0;
+        *input.last_mut().unwrap() = 1.0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let progress: ProgressCallback = Box::new(move |percent, _| tx.send(percent).unwrap());
+
+        let output = chunked_resample_with_progress(&input, 8_000, 16_000, Some(progress));
+        assert_eq!(output.len(), 61 * 16_000);
+        assert!(output[60 * 16_000].abs() > 0.4);
+        assert!(output[output.len() - 2].abs() > 0.4);
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), [50, 100]);
+    }
 
     fn run_ffmpeg(args: &[&str], output: &Path) {
         let status = Command::new(find_ffmpeg_path().expect("these tests need FFmpeg"))
@@ -1036,6 +1062,42 @@ mod tests {
             max_diff < 0.15,
             "Max sample difference too large: {}",
             max_diff
+        );
+    }
+
+    #[test]
+    fn decoding_rejects_an_impossible_wav_sample_rate() {
+        let rate = 1_000_000_001_u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&548_u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&512_u32.to_le_bytes());
+        wav.resize(556, 0);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("impossible-rate.wav");
+        std::fs::write(&path, wav).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let progress: ProgressCallback = Box::new(move |percent, message| {
+            tx.send((percent, message.to_string())).unwrap();
+        });
+        let error = decode_audio_file_with_progress(&path, Some(progress)).unwrap_err();
+        assert!(
+            error.to_string().contains("Unsupported audio sample rate: 1000000001 Hz"),
+            "{error}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "the rate must be rejected before decoding finishes"
         );
     }
 

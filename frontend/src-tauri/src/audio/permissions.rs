@@ -1,32 +1,14 @@
 // macOS audio permissions handling
 use anyhow::Result;
-use log::{info, warn, error};
+use log::info;
 
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
-/// Check if the app has Audio Capture permission (required for Core Audio taps on macOS 14.4+)
-///
-/// Note: Core Audio taps require NSAudioCaptureUsageDescription in Info.plist.
-/// When the app first attempts to create a Core Audio tap, macOS will automatically
-/// show a permission dialog to the user. If permission is denied, the tap will return
-/// silence (all zeros).
-///
-/// This function returns true because the actual permission prompt happens automatically
-/// when AudioHardwareCreateProcessTap is called by the cidre library.
-#[cfg(target_os = "macos")]
+/// macOS prompts for Audio Capture when Core Audio creates the tap.
+/// Other platforms do not require this permission.
 pub fn check_screen_recording_permission() -> bool {
-    info!("ℹ️  Core Audio tap requires Audio Capture permission (macOS 14.4+)");
-    info!("📍 Permission dialog will appear automatically when recording starts");
-    info!("   If already granted: System Settings → Privacy & Security → Audio Capture");
-
-    // Always return true - the actual permission dialog is triggered by Core Audio API
     true
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn check_screen_recording_permission() -> bool {
-    true // Not required on other platforms
 }
 
 /// Request Audio Capture permission from the user
@@ -37,21 +19,11 @@ pub fn request_screen_recording_permission() -> Result<()> {
 
     // Open System Settings to Privacy & Security page
     // Note: There's no direct URL for Audio Capture, so we open the main Privacy page
-    let result = Command::new("open")
+    Command::new("open")
         .arg("x-apple.systempreferences:com.apple.preference.security")
-        .spawn();
-
-    match result {
-        Ok(_) => {
-            info!("✅ Opened System Settings - navigate to Privacy & Security → Audio Capture");
-            info!("👉 Please enable Audio Capture permission and restart the app");
-            Ok(())
-        }
-        Err(e) => {
-            error!("❌ Failed to open System Settings: {}", e);
-            Err(anyhow::anyhow!("Failed to open System Settings: {}", e))
-        }
-    }
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("Failed to open System Settings: {}", e))?;
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -59,24 +31,6 @@ pub fn request_screen_recording_permission() -> Result<()> {
     Ok(()) // Not required on other platforms
 }
 
-/// Check and request Audio Capture permission if not granted
-/// Returns true if permission is granted, false otherwise
-pub fn ensure_screen_recording_permission() -> bool {
-    if check_screen_recording_permission() {
-        return true;
-    }
-
-    warn!("Audio Capture permission not granted - requesting...");
-
-    if let Err(e) = request_screen_recording_permission() {
-        error!("Failed to request Audio Capture permission: {}", e);
-        return false;
-    }
-
-    false // Permission will be granted after restart
-}
-
-/// Tauri command to check Screen Recording permission
 #[tauri::command]
 pub async fn check_screen_recording_permission_command() -> bool {
     check_screen_recording_permission()
@@ -97,7 +51,7 @@ pub fn trigger_system_audio_permission() -> Result<bool> {
 
     // Starting the aggregate device requests permission. A tap can be created
     // even if permission was denied. Discard the samples as soon as we check them.
-    let mut stream = crate::audio::capture::CoreAudioCapture::new()?.stream()?;
+    let stream = crate::audio::capture::CoreAudioCapture::new()?.stream()?;
     let verified = tokio::runtime::Handle::current().block_on(async {
         tokio::time::timeout(
             Duration::from_secs(5),

@@ -3,12 +3,10 @@ use anyhow::Result;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{Device, Stream, SupportedStreamConfig};
 use log::{error, info, warn};
-use tokio::sync::mpsc;
 
 use super::devices::{AudioDevice, get_device_and_config};
 use super::pipeline::{lock_unpoisoned, AudioCapture};
 use super::recording_state::{RecordingState, DeviceType};
-use super::capture::{AudioCaptureBackend, get_current_backend};
 
 #[cfg(target_os = "macos")]
 use super::capture::CoreAudioCapture;
@@ -71,59 +69,15 @@ impl AudioStream {
         device: Arc<AudioDevice>,
         state: Arc<RecordingState>,
         device_type: DeviceType,
-        recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
     ) -> Result<Self> {
-        // Get current backend from global config
-        let backend_type = get_current_backend();
-        Self::create_with_backend(device, state, device_type, recording_sender, backend_type).await
-    }
-
-    /// Create a new audio stream with explicit backend selection
-    pub async fn create_with_backend(
-        device: Arc<AudioDevice>,
-        state: Arc<RecordingState>,
-        device_type: DeviceType,
-        recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
-        backend_type: AudioCaptureBackend,
-    ) -> Result<Self> {
-        info!("🎵 Stream: Creating audio stream for device: {} with backend: {:?}, device_type: {:?}",
-              device.name, backend_type, device_type);
-
-        // For system audio devices, use the selected backend.
-        // For microphone devices, prefer CPAL, except on Linux where we first
-        // try the native PulseAudio/PipeWire source path (see below).
         #[cfg(target_os = "macos")]
-        let use_core_audio = device_type == DeviceType::System
-            && backend_type == AudioCaptureBackend::CoreAudio;
-
-        #[cfg(not(target_os = "macos"))]
-        let use_core_audio = false;
-
-        #[cfg(target_os = "macos")]
-        info!("🎵 Stream: use_core_audio = {}, device_type == System: {}, backend == CoreAudio: {}",
-              use_core_audio,
-              device_type == DeviceType::System,
-              backend_type == AudioCaptureBackend::CoreAudio);
-
-        #[cfg(not(target_os = "macos"))]
-        info!("🎵 Stream: use_core_audio = {}, device_type == System: {}",
-              use_core_audio,
-              device_type == DeviceType::System);
-
-        #[cfg(target_os = "macos")]
-        if use_core_audio {
-            info!("🎵 Stream: Using Core Audio backend (cidre) for system audio");
-            return Self::create_core_audio_stream(device, state, device_type, recording_sender).await;
+        if device_type == DeviceType::System {
+            return Self::create_core_audio_stream(device, state, device_type).await;
         }
 
-        // Linux system audio always goes through the native PipeWire/PulseAudio
-        // path instead of cpal's ALSA host — no backend toggle needed, unlike
-        // macOS's ScreenCaptureKit/CoreAudio choice, since there's only one way
-        // to capture system audio natively on Linux.
         #[cfg(target_os = "linux")]
         if device_type == DeviceType::System {
-            info!("🎵 Stream: Using native PulseAudio/PipeWire backend for system audio");
-            return Self::create_pulse_stream(device, state, device_type, recording_sender, true).await;
+            return Self::create_pulse_stream(device, state, device_type, true).await;
         }
 
         // Linux microphones are identified by their exact PulseAudio source
@@ -134,11 +88,10 @@ impl AudioStream {
         if device_type == DeviceType::Microphone {
             match linux_device_query(|| Ok(list_pulse_sources())).await? {
                 Ok(_) => {
-                    return Self::create_pulse_mic_stream(
+                    return Self::create_pulse_stream(
                         device,
                         state,
                         device_type,
-                        recording_sender,
                         true,
                     )
                     .await;
@@ -151,27 +104,13 @@ impl AudioStream {
             }
         }
 
-        // Default path: use CPAL
-        #[cfg(target_os = "macos")]
-        let backend_name = if backend_type == AudioCaptureBackend::ScreenCaptureKit {
-            "ScreenCaptureKit"
-        } else {
-            "CPAL (default)"
-        };
-
-        #[cfg(not(target_os = "macos"))]
-        let backend_name = "CPAL";
-
-        info!("🎵 Stream: Using CPAL backend ({}) for device: {}", backend_name, device.name);
-        Self::create_cpal_stream(device, state, device_type, recording_sender).await
+        Self::create_cpal_stream(device, state, device_type).await
     }
 
-    /// Create a CPAL-based stream (ScreenCaptureKit on macOS)
     async fn create_cpal_stream(
         device: Arc<AudioDevice>,
         state: Arc<RecordingState>,
         device_type: DeviceType,
-        recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
     ) -> Result<Self> {
         info!("Creating CPAL stream for device: {}", device.name);
 
@@ -188,7 +127,6 @@ impl AudioStream {
             config.sample_rate().0,
             config.channels(),
             device_type,
-            recording_sender,
         );
 
         // Build the appropriate stream based on sample format
@@ -213,7 +151,6 @@ impl AudioStream {
         device: Arc<AudioDevice>,
         state: Arc<RecordingState>,
         device_type: DeviceType,
-        recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
     ) -> Result<Self> {
         info!("🔊 Stream: Creating Core Audio stream for device: {}", device.name);
 
@@ -244,7 +181,6 @@ impl AudioStream {
             sample_rate,
             1, // Core Audio tap is MONO (not stereo!)
             device_type,
-            recording_sender,
         );
 
         // Spawn task to process Core Audio stream samples
@@ -308,36 +244,37 @@ impl AudioStream {
         })
     }
 
-    /// Create a native PulseAudio/PipeWire stream (Linux only)
+    /// Create a native PulseAudio/PipeWire stream for system audio or microphone (Linux only)
     #[cfg(target_os = "linux")]
     async fn create_pulse_stream(
         device: Arc<AudioDevice>,
         state: Arc<RecordingState>,
         device_type: DeviceType,
-        recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
         delivering: bool,
     ) -> Result<Self> {
-        info!("🔊 Stream: Creating PulseAudio stream for device: {}", device.name);
+        info!("🔊 Stream: Creating PulseAudio {:?} stream for device: {}", device_type, device.name);
 
         let name = device.name.clone();
-        let sink = linux_device_query(move || find_sink_by_name(&name)).await?;
-
-        let capture_impl = PulseCapture::new_system(&sink.monitor_source_name)
-            .map_err(|e| anyhow::anyhow!("Failed to open PulseAudio record stream: {}", e))?;
+        let capture_impl = if device_type == DeviceType::System {
+            let sink = linux_device_query(move || find_sink_by_name(&name)).await?;
+            PulseCapture::new_system(&sink.monitor_source_name)
+        } else {
+            let source = linux_device_query(move || find_source_by_name(&name)).await?;
+            PulseCapture::new_microphone(&source.source_name)
+        }
+        .map_err(|e| anyhow::anyhow!("Failed to open PulseAudio record stream: {}", e))?;
 
         let sample_rate = capture_impl.sample_rate();
         let channels = capture_impl.channels();
         let should_stop = capture_impl.stop_handle();
         let should_finish = capture_impl.finish_handle();
 
-        // Create audio capture processor for pipeline integration
         let capture = AudioCapture::new(
             device.clone(),
             state.clone(),
             sample_rate,
             channels,
             device_type,
-            recording_sender,
         );
 
         let delivery = Arc::new(AtomicBool::new(delivering));
@@ -346,7 +283,7 @@ impl AudioStream {
         let worker_stop = should_stop.clone();
         let worker_error = Arc::new(std::sync::Mutex::new(None));
         let worker_error_out = worker_error.clone();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel();
         let device_name = device.name.clone();
         let worker_capture = capture.clone();
         let task = tokio::task::spawn_blocking(move || {
@@ -370,7 +307,6 @@ impl AudioStream {
             info!("⚠️ Stream: PulseAudio capture thread ended for {}", device_name);
         });
 
-        let mut ready_rx = ready_rx;
         loop {
             tokio::select! {
                 ready = &mut ready_rx => {
@@ -389,8 +325,6 @@ impl AudioStream {
                 }
             }
         }
-        info!("✅ Stream: PulseAudio stream fully initialized for device: {}", device.name);
-
         Ok(Self {
             device: device.clone(),
             capture,
@@ -404,112 +338,24 @@ impl AudioStream {
         })
     }
 
-    /// Create a native PulseAudio/PipeWire microphone stream (Linux only)
-    #[cfg(target_os = "linux")]
-    async fn create_pulse_mic_stream(
-        device: Arc<AudioDevice>,
-        state: Arc<RecordingState>,
-        device_type: DeviceType,
-        recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
-        delivering: bool,
-    ) -> Result<Self> {
-        info!(
-            "🔊 Stream: Creating PulseAudio microphone stream for device: {}",
-            device.name
-        );
-
-        let name = device.name.clone();
-        let source = linux_device_query(move || find_source_by_name(&name)).await?;
-
-        let capture_impl = PulseCapture::new_microphone(&source.source_name)
-            .map_err(|e| anyhow::anyhow!("Failed to open PulseAudio record stream: {}", e))?;
-
-        let sample_rate = capture_impl.sample_rate();
-        let channels = capture_impl.channels();
-        let should_stop = capture_impl.stop_handle();
-        let should_finish = capture_impl.finish_handle();
-
-        // Create audio capture processor for pipeline integration
-        let capture = AudioCapture::new(
-            device.clone(),
-            state.clone(),
-            sample_rate,
-            channels,
-            device_type,
-            recording_sender,
-        );
-
-        let delivery = Arc::new(AtomicBool::new(delivering));
-        let worker_delivery = delivery.clone();
-        let session_cancel = state.capture_cancel.lock().unwrap().clone();
-        let worker_stop = should_stop.clone();
-        let worker_error = Arc::new(std::sync::Mutex::new(None));
-        let worker_error_out = worker_error.clone();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let device_name = device.name.clone();
-        let worker_capture = capture.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            info!(
-                "✅ Stream: PulseAudio microphone capture thread started for {}",
-                device_name
-            );
-            let epoch = std::cell::Cell::new(0.0);
-            if let Err(e) = capture_impl.run_timed_ready(|samples, first_frame| {
-                if worker_delivery.load(std::sync::atomic::Ordering::Acquire) && !state.is_paused() {
-                    let timestamp = linux_sample_timestamp(epoch.get(), first_frame, state.get_total_pause_duration());
-                    worker_capture.process_audio_data_at(samples, timestamp);
-                }
-            }, || {
-                epoch.set(state.get_recording_duration().unwrap_or(0.0));
-                let _ = ready_tx.send(());
-            }) {
-                warn!("Linux capture failed: {}", e);
-                *worker_error_out.lock().unwrap() = Some(e.to_string());
-                if !state.capture_cancel.lock().unwrap().load(std::sync::atomic::Ordering::Acquire) {
-                    state.report_error(super::recording_state::AudioError::LinuxCapture(e.to_string()));
-                }
-            }
-            info!(
-                "⚠️ Stream: PulseAudio microphone capture thread ended for {}",
-                device_name
-            );
-        });
-
-        info!(
-            "✅ Stream: PulseAudio microphone stream fully initialized for device: {}",
-            device.name
-        );
-
-        let mut ready_rx = ready_rx;
-        loop {
-            tokio::select! {
-                ready = &mut ready_rx => {
-                    if ready.is_err() {
-                        let _ = task.await;
-                        return Err(anyhow::anyhow!(worker_error.lock().unwrap().clone().unwrap_or_else(|| "Audio startup cancelled".into())));
-                    }
-                    break;
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
-                    if session_cancel.load(std::sync::atomic::Ordering::Acquire) {
-                        worker_stop.store(true, std::sync::atomic::Ordering::Release);
-                        let _ = task.await;
-                        return Err(anyhow::anyhow!("Audio startup cancelled"));
-                    }
-                }
-            }
-        }
-        Ok(Self {
-            device: device.clone(),
-            capture,
-            delivery: Some(delivery),
-            backend: StreamBackend::Pulse {
-                should_finish,
-                worker_error,
-                should_stop,
-                task: Some(task),
+    fn build_converted_stream<T: cpal::SizedSample>(
+        device: &Device,
+        config: &SupportedStreamConfig,
+        capture: AudioCapture,
+        to_f32: impl Fn(T) -> f32 + Send + 'static,
+    ) -> Result<Stream> {
+        let err_capture = capture.clone();
+        let mut scratch = Vec::with_capacity(4096);
+        Ok(device.build_input_stream(
+            &config.clone().into(),
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                scratch.clear();
+                scratch.extend(data.iter().map(|&s| to_f32(s)));
+                capture.process_audio_data(&scratch);
             },
-        })
+            move |err| err_capture.handle_stream_error(err),
+            None,
+        )?)
     }
 
     /// Build stream based on sample format
@@ -518,76 +364,27 @@ impl AudioStream {
         config: &SupportedStreamConfig,
         capture: AudioCapture,
     ) -> Result<Stream> {
-        let config_copy = config.clone();
-
-        let stream = match config.sample_format() {
+        match config.sample_format() {
             cpal::SampleFormat::F32 => {
-                let capture_clone = capture.clone();
-                device.build_input_stream(
-                    &config_copy.into(),
-                    move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                        capture.process_audio_data(data);
-                    },
-                    move |err| {
-                        capture_clone.handle_stream_error(err);
-                    },
+                let err_capture = capture.clone();
+                Ok(device.build_input_stream(
+                    &config.clone().into(),
+                    move |data: &[f32], _: &cpal::InputCallbackInfo| capture.process_audio_data(data),
+                    move |err| err_capture.handle_stream_error(err),
                     None,
-                )?
+                )?)
             }
             cpal::SampleFormat::I16 => {
-                let capture_clone = capture.clone();
-                device.build_input_stream(
-                    &config_copy.into(),
-                    move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                        let f32_data: Vec<f32> = data.iter()
-                            .map(|&sample| sample as f32 / i16::MAX as f32)
-                            .collect();
-                        capture.process_audio_data(&f32_data);
-                    },
-                    move |err| {
-                        capture_clone.handle_stream_error(err);
-                    },
-                    None,
-                )?
+                Self::build_converted_stream::<i16>(device, config, capture, |s| s as f32 / i16::MAX as f32)
             }
             cpal::SampleFormat::I32 => {
-                let capture_clone = capture.clone();
-                device.build_input_stream(
-                    &config_copy.into(),
-                    move |data: &[i32], _: &cpal::InputCallbackInfo| {
-                        let f32_data: Vec<f32> = data.iter()
-                            .map(|&sample| sample as f32 / i32::MAX as f32)
-                            .collect();
-                        capture.process_audio_data(&f32_data);
-                    },
-                    move |err| {
-                        capture_clone.handle_stream_error(err);
-                    },
-                    None,
-                )?
+                Self::build_converted_stream::<i32>(device, config, capture, |s| s as f32 / i32::MAX as f32)
             }
             cpal::SampleFormat::I8 => {
-                let capture_clone = capture.clone();
-                device.build_input_stream(
-                    &config_copy.into(),
-                    move |data: &[i8], _: &cpal::InputCallbackInfo| {
-                        let f32_data: Vec<f32> = data.iter()
-                            .map(|&sample| sample as f32 / i8::MAX as f32)
-                            .collect();
-                        capture.process_audio_data(&f32_data);
-                    },
-                    move |err| {
-                        capture_clone.handle_stream_error(err);
-                    },
-                    None,
-                )?
+                Self::build_converted_stream::<i8>(device, config, capture, |s| s as f32 / i8::MAX as f32)
             }
-            _ => {
-                return Err(anyhow::anyhow!("Unsupported sample format: {:?}", config.sample_format()));
-            }
-        };
-
-        Ok(stream)
+            fmt => Err(anyhow::anyhow!("Unsupported sample format: {fmt:?}")),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -600,8 +397,7 @@ impl AudioStream {
 
     #[cfg(target_os = "linux")]
     pub async fn prepare_linux(device: Arc<AudioDevice>, state: Arc<RecordingState>, role: DeviceType) -> Result<Self> {
-        if role == DeviceType::System { Self::create_pulse_stream(device, state, role, None, false).await }
-        else { Self::create_pulse_mic_stream(device, state, role, None, false).await }
+        Self::create_pulse_stream(device, state, role, false).await
     }
     #[cfg(target_os = "linux")]
     pub fn set_delivery(&self, enabled: bool) {
@@ -617,11 +413,6 @@ impl AudioStream {
                 should_stop.store(true, std::sync::atomic::Ordering::Release);
             }
         }
-    }
-
-    /// Get device info
-    pub fn device(&self) -> &AudioDevice {
-        &self.device
     }
 
     /// Signal the capture thread to stop, without waiting for it to exit.
@@ -727,11 +518,8 @@ impl AudioStreamManager {
         &mut self,
         microphone_device: Option<Arc<AudioDevice>>,
         system_device: Option<Arc<AudioDevice>>,
-        recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
     ) -> Result<()> {
-        self.start_streams_with(microphone_device, system_device, |device, state, role| {
-            AudioStream::create(device, state, role, recording_sender.clone())
-        }).await
+        self.start_streams_with(microphone_device, system_device, AudioStream::create).await
     }
 
     async fn start_streams_with<F, Fut>(
@@ -744,36 +532,17 @@ impl AudioStreamManager {
         F: FnMut(Arc<AudioDevice>, Arc<RecordingState>, DeviceType) -> Fut,
         Fut: std::future::Future<Output = Result<AudioStream>>,
     {
-        use super::capture::get_current_backend;
-        let backend = get_current_backend();
-        info!("🎙️ Starting audio streams with backend: {:?}", backend);
-
-        // Start microphone stream
-        if let Some(mic_device) = microphone_device {
-            info!("🎤 Creating microphone stream: {} (always uses CPAL)", mic_device.name);
-            match create(mic_device.clone(), self.state.clone(), DeviceType::Microphone).await {
-                Ok(stream) => {
-                    self.state.set_microphone_device(mic_device);
-                    self.microphone_stream = Some(stream);
-                    info!("✅ Microphone stream created successfully");
-                }
-                Err(e) => {
-                    error!("❌ Failed to create microphone stream: {}", e);
-                    return Err(e);
-                }
-            }
-        } else {
-            info!("ℹ️ No microphone device specified, skipping microphone stream");
+        if let Some(device) = microphone_device {
+            let stream = create(device.clone(), self.state.clone(), DeviceType::Microphone).await?;
+            self.state.set_microphone_device(device);
+            self.microphone_stream = Some(stream);
         }
 
-        // Start system audio stream
         if let Some(sys_device) = system_device {
-            info!("🔊 Creating system audio stream: {} (backend: {:?})", sys_device.name, backend);
             match create(sys_device.clone(), self.state.clone(), DeviceType::System).await {
                 Ok(stream) => {
                     self.state.set_system_device(sys_device);
                     self.system_stream = Some(stream);
-                    info!("✅ System audio stream created with {:?} backend", backend);
                 }
                 Err(e) => {
                     warn!("⚠️ Failed to create system audio stream: {}", e);
@@ -796,8 +565,6 @@ impl AudioStreamManager {
                     }
                 }
             }
-        } else {
-            info!("ℹ️ No system device specified, skipping system audio stream");
         }
 
         // Ensure at least one stream was created
@@ -899,21 +666,8 @@ impl AudioStreamManager {
         self.has_working_stream(true) || self.has_working_stream(false)
     }
 
-    /// Get stream count
     pub fn active_stream_count(&self) -> usize {
-        let mut count = 0;
-        if self.microphone_stream.is_some() {
-            count += 1;
-        }
-        if self.system_stream.is_some() {
-            count += 1;
-        }
-        count
-    }
-
-    /// Check if any streams are active
-    pub fn has_active_streams(&self) -> bool {
-        self.microphone_stream.is_some() || self.system_stream.is_some()
+        usize::from(self.microphone_stream.is_some()) + usize::from(self.system_stream.is_some())
     }
 }
 
@@ -1098,7 +852,7 @@ pub(super) mod linux_clock_tests {
     pub(crate) fn test_stream(name: &str, finish: Arc<AtomicBool>, task: tokio::task::JoinHandle<()>) -> AudioStream {
         let device = Arc::new(AudioDevice::new(name.into(), super::super::devices::DeviceType::Input));
         AudioStream {
-            capture: AudioCapture::new(device.clone(), RecordingState::new(), 48000, 1, DeviceType::Microphone, None),
+            capture: AudioCapture::new(device.clone(), RecordingState::new(), 48000, 1, DeviceType::Microphone),
             device,
             delivery: Some(Arc::new(AtomicBool::new(true))),
             backend: StreamBackend::Pulse {
@@ -1126,10 +880,10 @@ pub(super) mod linux_clock_tests {
     fn alsa_callback_jitter_and_pause_do_not_change_sample_spacing() {
         let state = RecordingState::new();
         state.start_recording().unwrap();
-        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         state.set_audio_sender(sender);
         let capture = AudioCapture::new(Arc::new(AudioDevice::new("test".into(), super::super::devices::DeviceType::Input)),
-            state.clone(), 48000, 1, DeviceType::System, None);
+            state.clone(), 48000, 1, DeviceType::System);
         capture.process_audio_data(&[1.0; 10]);
         state.pause_recording().unwrap();
         capture.process_audio_data(&[3.0; 17]);
@@ -1163,8 +917,8 @@ pub(super) mod linux_clock_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::super::device_detection::InputDeviceKind;
     use super::super::pipeline::AudioPipelineManager;
+    use tokio::sync::mpsc;
     use super::*;
     use std::time::Duration;
 
@@ -1179,14 +933,10 @@ mod tests {
             .start(
                 state.clone(),
                 transcription_sender,
-                600,
                 48000,
                 Some(recording_sender),
                 None,
-                "Test microphone".into(),
-                InputDeviceKind::Wired,
-                "Test system".into(),
-                InputDeviceKind::Wired,
+                true,
             )
             .unwrap();
         let capture = AudioCapture::new(
@@ -1198,7 +948,6 @@ mod tests {
             16000,
             1,
             DeviceType::Microphone,
-            None,
         );
         // Less than one resampler block: all 384 output samples need the final drain.
         capture.process_audio_data(&[0.25; 128]);
