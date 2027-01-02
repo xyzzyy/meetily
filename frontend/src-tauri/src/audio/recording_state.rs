@@ -47,7 +47,6 @@ pub struct ProcessedAudioChunk {
     pub device_type: DeviceType,
 }
 
-/// Comprehensive error types for audio system
 #[derive(Debug, Clone)]
 pub enum AudioError {
     DeviceDisconnected,
@@ -117,21 +116,17 @@ pub struct RecordingState {
     meeting_id: String,
     #[cfg(target_os = "linux")]
     pub(crate) capture_cancel: Mutex<Arc<AtomicBool>>,
-    // Core recording state
     is_recording: AtomicBool,
     is_paused: AtomicBool,
 
-    // Audio devices
     microphone_device: Mutex<Option<Arc<AudioDevice>>>,
     system_device: Mutex<Option<Arc<AudioDevice>>>,
 
-    // Audio pipeline
     audio_sender: Mutex<Option<mpsc::UnboundedSender<AudioChunk>>>,
 
     // Memory optimization
     buffer_pool: AudioBufferPool,
 
-    // Error handling
     error_count: AtomicU32,
     recoverable_error_count: AtomicU32,
     last_error: Mutex<Option<AudioError>>,
@@ -176,7 +171,6 @@ impl RecordingState {
         &self.meeting_id
     }
 
-    // Recording control
     pub fn start_recording(&self) -> Result<()> {
         let mut start = self.recording_start.lock().unwrap();
         *self.recording_end.lock().unwrap() = None;
@@ -261,7 +255,6 @@ impl RecordingState {
         self.is_recording() && !self.is_paused()
     }
 
-    // Device management
     pub fn set_microphone_device(&self, device: Arc<AudioDevice>) {
         *self.microphone_device.lock().unwrap() = Some(device);
     }
@@ -278,7 +271,6 @@ impl RecordingState {
         self.system_device.lock().unwrap().clone()
     }
 
-    // Audio pipeline management
     pub fn set_audio_sender(&self, sender: mpsc::UnboundedSender<AudioChunk>) {
         *self.audio_sender.lock().unwrap() = Some(sender);
     }
@@ -302,7 +294,6 @@ impl RecordingState {
             *sender = None;
             return Err(anyhow::anyhow!("Failed to send audio chunk: channel closed"));
         }
-        drop(sender);
 
         // Update statistics
         let mut stats = self.stats.lock().unwrap();
@@ -311,7 +302,6 @@ impl RecordingState {
         Ok(())
     }
 
-    // Error handling
     pub fn set_error_callback<F>(&self, callback: F)
     where
         F: Fn(&AudioError) + Send + Sync + 'static,
@@ -440,7 +430,6 @@ impl RecordingState {
         self.buffer_pool.clone()
     }
 
-    // Cleanup
     pub fn cleanup(&self) {
         self.stop_recording();
         *self.microphone_device.lock().unwrap() = None;

@@ -64,9 +64,9 @@ impl MonitoredDevice {
     fn disconnect_threshold(&self) -> u32 {
         // Bluetooth devices get more grace period (they can briefly disconnect)
         if self.is_bluetooth {
-            3 // 3 polling cycles (6-15 seconds)
+            3 // polling cycles
         } else {
-            2 // 2 polling cycles (4-10 seconds)
+            2 // polling cycles
         }
     }
 
@@ -80,8 +80,6 @@ impl MonitoredDevice {
         }
     }
 }
-
-//---------- Core Audio callback-driven device detection (macOS)----------
 
 /// Callback data shared between the Core Audio listener and the monitor loop.
 #[cfg(target_os = "macos")]
@@ -117,7 +115,6 @@ impl Drop for DeviceChangeListenerGuard {
         // dereference this pointer after removal returns, so freeing here would be a
         // use-after-free. The leak is bounded — one allocation per recording session,
         // reclaimed at app exit.
-        // unsafe { let _ = Box::from_raw(self.data_ptr); }
         info!("Core Audio device change listener removed (1 listener, callback data intentionally leaked)");
     }
 }
@@ -170,10 +167,6 @@ pub struct AudioDeviceMonitor {
     /// Wakes the monitor loop instantly when Core Audio reports a device
     /// change (macOS); never signaled on other platforms.
     device_change_notify: Arc<tokio::sync::Notify>,
-    /// Mailbox for hot-swap device updates. When a mic hot-swap completes,
-    /// the new device names are written here. The monitor loop reads it on
-    /// its next poll cycle and updates its tracked device list.
-    /// Format: (new_mic_name, optional_new_system_name)
     device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
 }
 
