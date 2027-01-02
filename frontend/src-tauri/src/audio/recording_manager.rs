@@ -35,68 +35,124 @@ pub(crate) struct RecordingStopOutcome {
     pub capture_warning: Option<anyhow::Error>,
 }
 
+// macOS Core Audio "pre-wake".
+//
+// When a macOS Mac has a Bluetooth device as the active audio output, the
+// built-in audio hardware unit — and, crucially, the BT audio connection
+// itself — can sit in a low-power state where registered IO procs do not
+// fire even though `AudioDeviceStart` returned `noErr`. The symptom is a
+// 60–90 second "silent" period at recording start (or during a disconnect
+// fallback) where the mic is technically capturing but no samples reach
+// the pipeline, until something nudges Core Audio back to life.
+//
+// The workaround, empirically validated by Sujith in the audio-device-
+// handling branch: briefly play 300 ms of digital silence through the
+// output device by name. The name-based enumeration is itself part of the
+// fix ("enumeration wake" — it forces the HAL to bring the device out of
+// its idle power state). The subsequent `stream.play()` on the output
+// activates the hardware unit fully, at which point the built-in mic's
+// IO proc starts firing normally. Total cost: ~300 ms added to recording
+// start, ~150 ms added to the disconnect-fallback hot-swap path.
+
 #[cfg(target_os = "macos")]
 const AUDIO_WAKE_DURATION: Duration = Duration::from_millis(300);
 
 #[cfg(target_os = "macos")]
 const AUDIO_WAKE_SWAP_DURATION: Duration = Duration::from_millis(150);
 
-/// Briefly plays digital silence through the output device to wake Core Audio
-/// when a Bluetooth output puts the HAL unit in a low-power state.
+/// Play silence through the named output for `duration`. With `allow_default`, use the
+/// default output when the named one is missing or has no usable config. This blocks, so
+/// async code must call it through `wake`.
 #[cfg(target_os = "macos")]
 fn wake_audio_connection_sync(
     speaker_device_name: &str,
     duration: Duration,
-    fallback_to_default: bool,
+    allow_default: bool,
 ) -> Result<()> {
+    info!("[AUDIO_WAKE] Waking audio via speaker: '{}'", speaker_device_name);
+
     let host = cpal::default_host();
     let named = host
         .output_devices()?
         .find(|d| d.name().ok().as_deref() == Some(speaker_device_name))
-        .and_then(|d| d.default_output_config().ok().map(|c| (d, c)));
+        .ok_or_else(|| anyhow::anyhow!("Output device '{}' not found", speaker_device_name))
+        .and_then(|device| {
+            let config = device.default_output_config()?;
+            Ok((device, config))
+        });
     let (output_device, config) = match named {
-        Some(pair) => pair,
-        None if fallback_to_default => host
-            .default_output_device()
-            .and_then(|d| d.default_output_config().ok().map(|c| (d, c)))
-            .ok_or_else(|| anyhow::anyhow!("No output device available for wake"))?,
-        None => return Err(anyhow::anyhow!("Output device '{}' not found", speaker_device_name)),
+        Err(error) if allow_default => {
+            info!("[AUDIO_WAKE] {} — using default output device", error);
+            let device = host
+                .default_output_device()
+                .ok_or_else(|| anyhow::anyhow!("No output device available for wake"))?;
+            let config = device.default_output_config()?;
+            (device, config)
+        }
+        named => named?,
     };
+    info!("[AUDIO_WAKE] Output config: {} Hz, {} channels",
+          config.sample_rate().0, config.channels());
+
     let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => output_device.build_output_stream(
-            &config.into(),
-            |data: &mut [f32], _| data.fill(0.0),
-            |err| error!("[AUDIO_WAKE] Output stream error: {}", err),
-            None,
-        )?,
-        cpal::SampleFormat::I16 => output_device.build_output_stream(
-            &config.into(),
-            |data: &mut [i16], _| data.fill(0),
-            |err| error!("[AUDIO_WAKE] Output stream error: {}", err),
-            None,
-        )?,
-        format => return Err(anyhow::anyhow!("Unsupported sample format: {:?}", format)),
+        cpal::SampleFormat::F32 => {
+            output_device.build_output_stream(
+                &config.into(),
+                |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    for sample in data.iter_mut() { *sample = 0.0; }
+                },
+                |err| error!("[AUDIO_WAKE] Output stream error: {}", err),
+                None,
+            )?
+        }
+        cpal::SampleFormat::I16 => {
+            // BT HFP mode frequently picks I16 for the output config — without
+            // this branch the wake would error out exactly when we need it most.
+            output_device.build_output_stream(
+                &config.into(),
+                |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                    for sample in data.iter_mut() { *sample = 0; }
+                },
+                |err| error!("[AUDIO_WAKE] Output stream error: {}", err),
+                None,
+            )?
+        }
+        format => {
+            return Err(anyhow::anyhow!("Unsupported sample format: {:?}", format));
+        }
     };
+
     stream.play()?;
     std::thread::sleep(duration);
     drop(stream);
+    info!("[AUDIO_WAKE] Audio wake completed");
+
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-pub(super) async fn wake_audio_connection(speaker_device_name: &str) -> Result<()> {
+async fn wake(speaker_device_name: &str, duration: Duration, allow_default: bool) -> Result<()> {
     let name = speaker_device_name.to_string();
-    tokio::task::spawn_blocking(move || wake_audio_connection_sync(&name, AUDIO_WAKE_DURATION, false))
+    tokio::task::spawn_blocking(move || wake_audio_connection_sync(&name, duration, allow_default))
         .await
         .map_err(|e| anyhow::anyhow!("Join error: {}", e))?
 }
 
+/// Wake audio at recording start. Non-fatal — the caller should log the error
+/// and proceed if this fails; recording will still work, it just may have the
+/// 60-90s silent startup on BT.
 #[cfg(target_os = "macos")]
-pub async fn wake_audio_connection_for_swap(speaker_device_name: &str) -> Result<()> {
-    let name = speaker_device_name.to_string();
-    tokio::task::spawn_blocking(move || wake_audio_connection_sync(&name, AUDIO_WAKE_SWAP_DURATION, true))
-        .await
-        .map_err(|e| anyhow::anyhow!("Join error: {}", e))?
+pub(super) async fn wake_audio_connection(speaker_device_name: &str) -> Result<()> {
+    wake(speaker_device_name, AUDIO_WAKE_DURATION, false).await
+}
+
+/// Wake audio for the disconnect fallback in
+/// `recording_commands.rs::trigger_mic_fallback_to_default`. The wake is shorter
+/// to limit the gap without audio. During a BT disconnect the original output may
+/// no longer enumerate, so the default output is what runs in practice.
+#[cfg(target_os = "macos")]
+pub(super) async fn wake_audio_connection_for_swap(speaker_device_name: &str) -> Result<()> {
+    wake(speaker_device_name, AUDIO_WAKE_SWAP_DURATION, true).await
 }
 
 /// Simplified recording manager that coordinates all audio components
