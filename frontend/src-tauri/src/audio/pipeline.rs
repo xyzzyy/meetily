@@ -429,51 +429,15 @@ impl AudioMixerRingBuffer {
     }
 }
 
-/// Simple audio mixer without aggressive ducking
-/// Combines mic + system audio with basic clipping prevention
-struct ProfessionalAudioMixer;
-
-impl ProfessionalAudioMixer {
-    fn new(_sample_rate: u32) -> Self {
-        Self
-    }
-
-    fn mix_window(&mut self, mic_window: &[f32], sys_window: &[f32]) -> Vec<f32> {
-        // Handle different lengths (already padded by extract_window, but defensive)
-        let max_len = mic_window.len().max(sys_window.len());
-        let mut mixed = Vec::with_capacity(max_len);
-
-        // Professional mixing with soft scaling to prevent distortion
-        // Uses proportional scaling instead of hard clamping to avoid artifacts
-        for i in 0..max_len {
-            let mic = mic_window.get(i).copied().unwrap_or(0.0);
-            let sys = sys_window.get(i).copied().unwrap_or(0.0);
-
-            // Pre-scale system audio to 70% to leave headroom
-            // This prevents constant soft scaling which can cause pumping artifacts
-            // Mic is normalized to -23 LUFS (already optimal), system needs reduction
-            let sys_scaled = sys * 1.0;
-            let _mic_scaled = mic * 0.8; // Reserved for future mic scaling
-
-            // Sum without ducking - mic stays at full volume, system slightly reduced
-            let sum = mic + sys_scaled;
-
-            // CRITICAL FIX: Soft scaling prevents distortion artifacts
-            // If the sum would exceed ±1.0, scale down PROPORTIONALLY
-            // This avoids hard clipping distortion that sounds like "radio breaks"
-            let sum_abs = sum.abs();
-            let mixed_sample = if sum_abs > 1.0 {
-                // Scale down to fit within ±1.0
-                sum / sum_abs
-            } else {
-                sum
-            };
-
-            mixed.push(mixed_sample);
-        }
-
-        mixed
-    }
+/// Sum both sources at full level and clamp to ±1.0. The shorter one is padded with silence.
+fn mix_sources(microphone: &[f32], system: &[f32]) -> Vec<f32> {
+    (0..microphone.len().max(system.len()))
+        .map(|i| {
+            let microphone = microphone.get(i).copied().unwrap_or(0.0);
+            let system = system.get(i).copied().unwrap_or(0.0);
+            (microphone + system).clamp(-1.0, 1.0)
+        })
+        .collect()
 }
 
 /// Lock a mutex even if a callback panicked while holding it, so stop can still drain.
@@ -1048,7 +1012,6 @@ pub struct AudioPipeline {
     log_stats: PipelineLogStats,
     // PROFESSIONAL AUDIO MIXING: Ring buffer + RMS-based mixer
     ring_buffer: AudioMixerRingBuffer,
-    mixer: ProfessionalAudioMixer,
     // Recording sender for pre-mixed audio
     recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
     stem_sender: Option<mpsc::UnboundedSender<StemWindow>>,
@@ -1127,7 +1090,6 @@ impl AudioPipeline {
 
         // Initialize professional audio mixing components
         let ring_buffer = AudioMixerRingBuffer::new(sample_rate);
-        let mixer = ProfessionalAudioMixer::new(sample_rate);
 
         // Note: target_chunk_duration_ms is ignored - VAD controls segmentation now
         let _ = target_chunk_duration_ms;
@@ -1144,7 +1106,6 @@ impl AudioPipeline {
             log_stats: PipelineLogStats::default(),
             // Initialize professional audio mixing
             ring_buffer,
-            mixer,
             recording_sender_for_mixed: None, // Will be set by manager
             stem_sender: None,
             source_activity: VecDeque::new(),
@@ -1235,24 +1196,17 @@ impl AudioPipeline {
             });
         }
         self.record_source_activity(&mic_window, &sys_window);
-        // Simple mixing without aggressive ducking
-        let mixed_clean = self.mixer.mix_window(&mic_window, &sys_window);
-
-        // NO POST-GAIN NEEDED: Microphone already normalized by EBU R128 to -23 LUFS
-        // This is broadcast-standard loudness (Netflix/YouTube/Spotify level)
-        // System audio at natural levels
-        // Previous 2x gain was causing excessive limiting/distortion
-        let mixed_with_gain = mixed_clean;
+        let mixed = mix_sources(&mic_window, &sys_window);
 
         // STEP 3: Transcribe each source only inside its own speech. Steady
         // noise on one source must not hide speech on the other (see source_gate).
         let (gated_mic, gated_sys) = self.source_gate.push(&mic_window, &sys_window);
         self.transcribe_gated(&gated_mic, &gated_sys);
 
-        // STEP 4: Send mixed audio for recording (WAV file)
+        // The saved recording gets the full mix.
         if let Some(ref sender) = self.recording_sender_for_mixed {
             let recording_chunk = AudioChunk {
-                data: mixed_with_gain.clone(),
+                data: mixed,
                 sample_rate: self.sample_rate,
                 timestamp,
                 end_timestamp: None,
@@ -1269,7 +1223,7 @@ impl AudioPipeline {
         if microphone.is_empty() && system.is_empty() {
             return;
         }
-        let mixed = self.mixer.mix_window(microphone, system);
+        let mixed = mix_sources(microphone, system);
         match self.vad_processor.process_audio(&mixed) {
             Ok(speech_segments) => {
                 for segment in speech_segments {
@@ -1785,6 +1739,28 @@ mod policy_tests {
             assert!(sys[sys_len..].iter().all(|v| *v == 0.0));
             assert!(buffer.extract_remaining().is_none());
         }
+    }
+
+    #[test]
+    fn mix_clamps_the_sum_and_pads_the_shorter_source() {
+        assert_eq!(
+            mix_sources(&[0.25, 0.75, -0.75], &[0.25, 0.75, -0.75, 0.5]),
+            vec![0.5, 1.0, -1.0, 0.5]
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn mixing_window_pads_the_lagging_source_and_keeps_the_rest() {
+        let mut buffer = AudioMixerRingBuffer::new(48000);
+        buffer.add_samples(DeviceType::Microphone, vec![0.25; 28801]);
+        buffer.add_samples(DeviceType::System, vec![0.5; 100]);
+        let (mic, system) = buffer.extract_window().unwrap();
+        assert_eq!(mic, vec![0.25; 28800]);
+        assert_eq!(&system[..100], &[0.5; 100]);
+        assert_eq!(&system[100..], &[0.0; 28700]);
+        assert!(buffer.extract_window().is_none());
+        assert_eq!(buffer.extract_remaining().unwrap().0, vec![0.25]);
     }
 
     fn pipeline_for_test(
