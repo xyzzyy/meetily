@@ -75,11 +75,16 @@ On macOS, the build process is simplified as GPU acceleration (Metal) is enabled
 ### 1. Install Dependencies
 
 ```bash
+# Install the Xcode Command Line Tools and Rust
+xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
 # Install Homebrew (if not already installed)
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 
 # Install required tools
-brew install cmake node pnpm
+brew install cmake node
+npm install -g pnpm@9.15.9
 ```
 
 ### 2. Build and Run
@@ -108,6 +113,7 @@ The application will be built with Metal GPU acceleration automatically.
 - **pnpm:** Install version 9.15.9 with `npm install -g pnpm@9.15.9`.
 - **Visual Studio Build Tools:** Install the "Desktop development with C++" workload from the Visual Studio Installer.
 - **CMake:** Download and install from [cmake.org](https://cmake.org/download/).
+- **LLVM:** Install from the [LLVM releases](https://github.com/llvm/llvm-project/releases) or with `winget install LLVM.LLVM`. The Whisper bindings need its `libclang.dll`. If LLVM is not in `C:\Program Files\LLVM`, set `LIBCLANG_PATH` to its `bin` folder.
 
 ### 2. Build and Run
 
@@ -123,7 +129,7 @@ pnpm tauri:dev
 pnpm tauri:build
 ```
 
-By default, the application will be built with CPU-only processing. To enable GPU acceleration, see the [GPU Acceleration Guide](GPU_ACCELERATION.md).
+These commands use the GPU when its SDK is installed and the CPU otherwise; see the [GPU Acceleration Guide](GPU_ACCELERATION.md). `dev-gpu.bat` and `build-gpu.bat` run the same commands after setting up the Visual Studio environment.
 
 ### Windows Distribution Builds
 
