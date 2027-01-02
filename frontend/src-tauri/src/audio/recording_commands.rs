@@ -563,7 +563,13 @@ async fn start_recording_impl<R: Runtime>(
     crate::tray::update_tray_menu(&app);
 
     // Keep every resource under shutdown control before returning a start error.
-    start_managed_transcription(app.clone(), transcription_receiver, session.clone(), transcript);
+    start_managed_transcription(
+        app.clone(),
+        transcription_receiver,
+        session.clone(),
+        transcript,
+        transcription_failure_saves_to_database(&start_event_result),
+    );
     drop(engine_lifecycle_guard);
     complete_recording_start(start_event_result, || {
         stop_recording_session(app, Some(session), None, false, false)
@@ -573,6 +579,11 @@ async fn start_recording_impl<R: Runtime>(
     Ok(())
 }
 
+/// A failed start notification must not let a later worker failure save the meeting.
+fn transcription_failure_saves_to_database(start_event_result: &Result<(), String>) -> bool {
+    start_event_result.is_ok()
+}
+
 /// Keep worker failure handling outside the worker: shutdown joins the worker.
 /// Store its handle before starting the failure monitor.
 fn start_managed_transcription<R: Runtime>(
@@ -580,6 +591,7 @@ fn start_managed_transcription<R: Runtime>(
     receiver: tokio::sync::mpsc::UnboundedReceiver<super::AudioChunk>,
     session: Arc<super::RecordingState>,
     transcript: super::recording_saver::RecordingTranscript,
+    save_to_database: bool,
 ) {
     let worker = transcription::start_transcription_task(
         app.clone(),
@@ -590,15 +602,34 @@ fn start_managed_transcription<R: Runtime>(
     let (worker, completion) = supervise_transcription_task(worker);
     *TRANSCRIPTION_TASK.lock().unwrap() = Some(worker);
     tokio::spawn(async move {
-        let result = completion.await.unwrap_or_else(|_| {
-            Err("The speech recognition supervisor stopped unexpectedly".to_string())
-        });
-        if let Err(error) = result {
-            if let Err(error) = stop_recording_session(app, Some(session), Some(error), true, false).await {
-                error!("Recording shutdown after a transcription failure failed: {error}");
-            }
+        if let Err(error) = stop_after_transcription_failure(completion, save_to_database, |error, save| {
+            stop_recording_session(app, Some(session), Some(error), save, false)
+        })
+        .await
+        {
+            error!("Recording shutdown after a transcription failure failed: {error}");
         }
     });
+}
+
+/// Stop the recording when the worker fails. The start path may already own
+/// the stop, in which case this returns its outcome.
+async fn stop_after_transcription_failure<F, S>(
+    completion: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    save_to_database: bool,
+    stop: F,
+) -> Result<(), String>
+where
+    F: FnOnce(String, bool) -> S,
+    S: std::future::Future<Output = Result<StopOutcome, String>>,
+{
+    let result = completion.await.unwrap_or_else(|_| {
+        Err("The speech recognition supervisor stopped unexpectedly".to_string())
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => stop(error, save_to_database).await.map(|_| ()),
+    }
 }
 
 /// Roll back native capture before returning a failed startup notification.
@@ -1829,7 +1860,10 @@ mod recording_started_tests {
 
 #[cfg(test)]
 mod stopping_tests {
-    use super::{complete_recording_start, supervise_transcription_task, RecordingManager};
+    use super::{
+        complete_recording_start, stop_after_transcription_failure, supervise_transcription_task,
+        transcription_failure_saves_to_database, RecordingManager, StopOutcome,
+    };
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
@@ -1907,6 +1941,43 @@ mod stopping_tests {
         }).await.unwrap_err();
         assert!(error.contains("Event send failed"));
         assert!(error.contains("Recording save failed"));
+    }
+
+    #[tokio::test]
+    async fn failed_start_and_worker_init_never_save_the_meeting() {
+        let start_result = Err("Event send failed".to_string());
+        let (task, completion) =
+            supervise_transcription_task(tokio::spawn(async { Err("Model load failed".to_string()) }));
+        let monitor_claimed_stop = std::sync::Arc::new(AtomicBool::new(false));
+        let monitor_saved = std::sync::Arc::new(AtomicBool::new(true));
+        let claimed = monitor_claimed_stop.clone();
+        let saved = monitor_saved.clone();
+        stop_after_transcription_failure(
+            completion,
+            transcription_failure_saves_to_database(&start_result),
+            |error, save| {
+                let claimed = claimed.clone();
+                async move {
+                    // The monitor claims the stop before the start rollback runs.
+                    claimed.store(true, Ordering::SeqCst);
+                    saved.store(save, Ordering::SeqCst);
+                    assert_eq!(error, "Model load failed");
+                    Ok(StopOutcome::Stopped)
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        let start_error = complete_recording_start(start_result, || async {
+            assert!(monitor_claimed_stop.load(Ordering::SeqCst));
+            Ok(StopOutcome::AlreadyStopping)
+        })
+        .await
+        .unwrap_err();
+        assert!(start_error.contains("Event send failed"));
+        assert!(!monitor_saved.load(Ordering::SeqCst));
+        assert_eq!(task.await.unwrap(), Err("Model load failed".to_string()));
     }
 
     #[tokio::test]
