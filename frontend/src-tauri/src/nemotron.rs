@@ -658,7 +658,7 @@ impl NemotronProvider {
             let result = match cancel {
                 Some(flag) => tokio::select! {
                     result = server.request(piece, job, language) => result,
-                    _ = wait_for(flag) => return Err(TranscriptionError::EngineFailed("Cancelled.".into())),
+                    _ = wait_for(flag) => return Err(TranscriptionError::Cancelled),
                 },
                 None => server.request(piece, job, language).await,
             };

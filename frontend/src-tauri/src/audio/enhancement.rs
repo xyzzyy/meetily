@@ -1238,7 +1238,11 @@ async fn publish_change(
         }
         }
         if cancelled.load(Ordering::SeqCst) {
-            return Err(anyhow!("Enhancement cancelled. The saved transcript was kept."));
+            return Err(anyhow::Error::new(
+                super::retranscription::EnhancementCancelled(
+                    "Enhancement cancelled. The saved transcript was kept.",
+                ),
+            ));
         }
         Ok(())
     }.await;

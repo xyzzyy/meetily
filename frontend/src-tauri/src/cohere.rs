@@ -547,7 +547,7 @@ impl CohereProvider {
         );
         for range in ranges {
             if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-                return Err(TranscriptionError::EngineFailed("Cancelled.".into()));
+                return Err(TranscriptionError::Cancelled);
             }
             let offset = range.start as f64 / 16_000.0;
             // Taken out so a failed or cancelled request drops, and stops, its server.
@@ -564,7 +564,7 @@ impl CohereProvider {
             let result = match cancel {
                 Some(flag) => tokio::select! {
                     result = server.request(piece, job, language) => result,
-                    _ = wait_for(flag) => return Err(TranscriptionError::EngineFailed("Cancelled.".into())),
+                    _ = wait_for(flag) => return Err(TranscriptionError::Cancelled),
                 },
                 None => server.request(piece, job, language).await,
             };

@@ -583,6 +583,7 @@ pub fn start_transcription_task<R: Runtime>(
                                 let _ =
                                     app_clone.emit("transcription-warning", error.to_string());
                             }
+                            Err(TranscriptionError::Cancelled) => {}
                         }
                     }
 

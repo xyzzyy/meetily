@@ -208,7 +208,7 @@ async fn run_retranscription<R: Runtime>(
 
     // Check for cancellation
     if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Retranscription cancelled"));
+        return Err(cancelled_error("Retranscription cancelled"));
     }
 
     // Decode the audio file (CPU-intensive, run in blocking task)
@@ -235,7 +235,7 @@ async fn run_retranscription<R: Runtime>(
 
     // Check for cancellation
     if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Retranscription cancelled"));
+        return Err(cancelled_error("Retranscription cancelled"));
     }
 
     if use_nemotron && assign_speakers {
@@ -294,7 +294,7 @@ async fn run_retranscription<R: Runtime>(
 
     // Check for cancellation
     if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Retranscription cancelled"));
+        return Err(cancelled_error("Retranscription cancelled"));
     }
 
     // Use VAD to find natural speech boundaries (same approach as live transcription)
@@ -332,7 +332,7 @@ async fn run_retranscription<R: Runtime>(
     })
     .await
     .map_err(|e| anyhow!("VAD task panicked: {}", e))?
-    .map_err(|e| anyhow!("VAD processing failed: {}", e))?;
+    .map_err(|e| wrap_stage_error("VAD processing failed", e))?;
 
     let total_segments = speech_segments.len();
     info!(
@@ -459,7 +459,7 @@ async fn run_retranscription<R: Runtime>(
     for (i, segment) in processable_segments.iter().enumerate() {
         // Check for cancellation before each segment
         if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
-            return Err(anyhow!("Retranscription cancelled"));
+            return Err(cancelled_error("Retranscription cancelled"));
         }
 
         // Calculate progress (25% to 80% range for transcription)
@@ -492,7 +492,9 @@ async fn run_retranscription<R: Runtime>(
             let words = provider
                 .transcribe_words(&segment.samples, language.as_deref())
                 .await
-                .map_err(|e| anyhow!("Nemotron transcription failed on segment {i}: {e}"))?;
+                .map_err(|e| {
+                    wrap_stage_error(&format!("Nemotron transcription failed on segment {i}"), e)
+                })?;
             let words = words
                 .into_iter()
                 .map(|(text, start, end)| {
@@ -519,7 +521,9 @@ async fn run_retranscription<R: Runtime>(
                     Some(&RETRANSCRIPTION_CANCELLED),
                 )
                 .await
-                .map_err(|e| anyhow!("Cohere Transcribe 2 failed on segment {i}: {e}"))?;
+                .map_err(|e| {
+                    wrap_stage_error(&format!("Cohere Transcribe 2 failed on segment {i}"), e)
+                })?;
             let words = words
                 .into_iter()
                 .map(|(text, start, end)| {
@@ -666,9 +670,9 @@ async fn nemotron_with_speakers<R: Runtime>(
     let meeting = provider
         .transcribe_meeting(audio_samples, &RETRANSCRIPTION_CANCELLED, language)
         .await;
-    let meeting = meeting.map_err(|e| anyhow!("Nemotron transcription failed: {e}"))?;
+    let meeting = meeting.map_err(|e| wrap_stage_error("Nemotron transcription failed", e))?;
     if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Retranscription cancelled"));
+        return Err(cancelled_error("Retranscription cancelled"));
     }
     drop(provider);
     emit_progress(app, meeting_id, "speakers", 75, "Matching speakers...");
@@ -704,7 +708,7 @@ async fn save_retranscription<R: Runtime>(
     let app = app.clone();
     // Check for cancellation
     if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Retranscription cancelled"));
+        return Err(cancelled_error("Retranscription cancelled"));
     }
 
     emit_progress(&app, &meeting_id, "saving", 80, "Saving transcripts...");
@@ -739,8 +743,7 @@ async fn save_retranscription<R: Runtime>(
     )
     .await?;
     let warning = apply_review_content(&app, &meeting_id, &review_id, &RETRANSCRIPTION_CANCELLED)
-        .await
-        .map_err(|e| anyhow!(e))?;
+        .await?;
     emit_progress(
         &app,
         &meeting_id,
@@ -1067,14 +1070,41 @@ pub struct RetranscriptionStarted {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnhancementCancelled(pub(crate) &'static str);
+
+impl std::fmt::Display for EnhancementCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for EnhancementCancelled {}
+
+fn cancelled_error(message: &'static str) -> anyhow::Error {
+    anyhow::Error::new(EnhancementCancelled(message))
+}
+
 fn is_cancellation_error(error: &anyhow::Error) -> bool {
-    let message = error.to_string();
-    matches!(
-        message.as_str(),
-        "Retranscription cancelled"
-            | "Enhancement cancelled. The saved transcript was kept."
-            | "Final speaker refinement was cancelled"
-    ) || message.ends_with(": Transcription engine failed: Cancelled.")
+    error.chain().any(|cause| {
+        cause.is::<EnhancementCancelled>()
+            || matches!(
+                cause.downcast_ref::<crate::audio::transcription::TranscriptionError>(),
+                Some(crate::audio::transcription::TranscriptionError::Cancelled)
+            )
+    })
+}
+
+fn wrap_stage_error<E>(stage: &str, error: E) -> anyhow::Error
+where
+    E: Into<anyhow::Error>,
+{
+    let error = error.into();
+    if is_cancellation_error(&error) {
+        return error;
+    }
+    let message = format!("{stage}: {error}");
+    error.context(message)
 }
 
 fn classify_cancelled<T>(result: &Result<T>) -> bool {
@@ -1188,7 +1218,9 @@ pub async fn apply_enhancement_review<R: Runtime>(
     review_id: String,
 ) -> Result<Option<String>, String> {
     let _edit = crate::diarization::operations::try_meeting_edit(&meeting_id)?;
-    apply_review_content(&app, &meeting_id, &review_id, &AtomicBool::new(false)).await
+    apply_review_content(&app, &meeting_id, &review_id, &AtomicBool::new(false))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn apply_review_content<R: Runtime>(
@@ -1196,18 +1228,16 @@ async fn apply_review_content<R: Runtime>(
     meeting_id: &str,
     review_id: &str,
     cancelled: &AtomicBool,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>> {
     let state = app.state::<AppState>();
     let proposal =
         super::enhancement_review::load(state.speaker_store.pool(), &meeting_id, &review_id)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
     let speaker_snapshot =
         super::enhancement_review::speaker_snapshot(state.speaker_store.pool(), &meeting_id)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
     if speaker_snapshot != proposal.speaker_backup {
-        return Err("Speaker labels changed while Enhance was running. The saved transcript was kept. Run Enhance again.".into());
+        return Err(anyhow!("Speaker labels changed while Enhance was running. The saved transcript was kept. Run Enhance again."));
     }
     super::enhancement::publish_with_speaker_policy(
         state.db_manager.pool(),
@@ -1219,8 +1249,7 @@ async fn apply_review_content<R: Runtime>(
         proposal.preserve_speakers,
         cancelled,
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
     emit_speaker_refresh(app, meeting_id);
     let folder = PathBuf::from(&proposal.folder);
     let transcript_export = write_transcripts_json(&folder, &proposal.segments);
@@ -1436,39 +1465,91 @@ mod tests {
         assert!(segments[1].id.starts_with("transcript-"));
     }
 
+    static CANCEL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ResetCancelFlagOnDrop;
+
+    impl Drop for ResetCancelFlagOnDrop {
+        fn drop(&mut self) {
+            RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn test_cancellation_flag() {
+        let _lock = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetCancelFlagOnDrop;
         // Reset flag to known state
         RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
 
         // Test cancellation
         cancel_retranscription();
         assert!(RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst));
-
-        // Reset for other tests
-        RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
     }
 
     #[test]
     fn test_classify_cancelled_uses_error_not_only_flag() {
+        let _lock = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetCancelFlagOnDrop;
         RETRANSCRIPTION_CANCELLED.store(true, Ordering::SeqCst);
         let model_error: Result<()> = Err(anyhow!("Model crashed"));
         let cancelled = classify_cancelled(&model_error);
-        let cancelled_errors = [
-            "Retranscription cancelled",
-            "Enhancement cancelled. The saved transcript was kept.",
-            "Final speaker refinement was cancelled",
+        let mimicking_errors = [
+            "Model failed: Retranscription cancelled",
             "Cohere Transcribe 2 failed on segment 0: Transcription engine failed: Cancelled.",
-            "Nemotron transcription failed: Transcription engine failed: Cancelled.",
+            "Enhancement cancelled. The saved transcript was kept.",
         ];
-        let results: Vec<bool> = cancelled_errors
+        let mimicking_results: Vec<bool> = mimicking_errors
             .iter()
             .map(|msg| classify_cancelled::<()>(&Err(anyhow!("{msg}"))))
             .collect();
-        RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
+        let typed_errors = [
+            cancelled_error("Retranscription cancelled"),
+            cancelled_error("Enhancement cancelled. The saved transcript was kept."),
+            cancelled_error("Final speaker refinement was cancelled"),
+            anyhow::Error::new(crate::audio::transcription::TranscriptionError::Cancelled),
+        ];
+        let results: Vec<bool> = typed_errors
+            .into_iter()
+            .map(|err| classify_cancelled::<()>(&Err(err)))
+            .collect();
 
         assert!(!cancelled, "a model error must not be marked cancelled");
+        assert!(
+            mimicking_results.into_iter().all(|flag| !flag),
+            "plain text errors must not be marked cancelled"
+        );
         assert!(results.into_iter().all(|flag| flag));
+    }
+
+    #[test]
+    fn test_classify_cancelled_survives_stage_wrapping() {
+        use crate::audio::transcription::TranscriptionError;
+
+        let wrapped_cases = [
+            wrap_stage_error("VAD processing failed", cancelled_error("Enhancement cancelled. The saved transcript was kept.")),
+            wrap_stage_error("Nemotron transcription failed on segment 0", TranscriptionError::Cancelled),
+            wrap_stage_error("Nemotron transcription failed", TranscriptionError::Cancelled),
+            wrap_stage_error("Cohere Transcribe 2 failed on segment 0", TranscriptionError::Cancelled),
+            cancelled_error("Final speaker refinement was cancelled").context("Speaker refinement failed"),
+            cancelled_error("Enhancement cancelled. The saved transcript was kept.").context("Applying enhancement failed"),
+            cancelled_error("Retranscription cancelled").context("Decoding failed"),
+        ];
+        for err in wrapped_cases {
+            let result: Result<()> = Err(err);
+            assert!(
+                classify_cancelled(&result),
+                "wrapped cancellation must be classified as cancelled: {:#}",
+                result.unwrap_err()
+            );
+        }
+
+        let failure = wrap_stage_error(
+            "Nemotron transcription failed",
+            TranscriptionError::EngineFailed("boom".into()),
+        );
+        assert_eq!(failure.to_string(), "Nemotron transcription failed: Transcription engine failed: boom");
+        assert!(!classify_cancelled::<()>(&Err(failure)));
     }
 
     #[test]

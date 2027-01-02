@@ -16,6 +16,7 @@ pub enum TranscriptionError {
     AudioTooShort { samples: usize, minimum: usize },
     EngineFailed(String),
     UnsupportedLanguage(String),
+    Cancelled,
 }
 
 impl std::fmt::Display for TranscriptionError {
@@ -31,6 +32,7 @@ impl std::fmt::Display for TranscriptionError {
             Self::UnsupportedLanguage(lang) => {
                 write!(f, "Language '{}' is not supported by this provider", lang)
             }
+            Self::Cancelled => write!(f, "Cancelled."),
         }
     }
 }

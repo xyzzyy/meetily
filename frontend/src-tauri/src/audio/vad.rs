@@ -153,8 +153,10 @@ fn analyze_speech_with_progress(
         if (index % 100 == 0 || index + 1 == count)
             && !progress(((index + 1) * 100 / count) as u32, segments.len())
         {
-            return Err(anyhow!(
-                "Enhancement cancelled. The saved transcript was kept."
+            return Err(anyhow::Error::new(
+                super::retranscription::EnhancementCancelled(
+                    "Enhancement cancelled. The saved transcript was kept.",
+                ),
             ));
         }
     }

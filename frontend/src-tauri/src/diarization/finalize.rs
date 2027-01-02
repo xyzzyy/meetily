@@ -1070,7 +1070,7 @@ async fn invoke_sidecar_process(
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     if cancelled.load(Ordering::SeqCst) { break; }
                 }
-            } => return Err(anyhow!("Final speaker refinement was cancelled")),
+            } => return Err(anyhow::Error::new(crate::audio::retranscription::EnhancementCancelled("Final speaker refinement was cancelled"))),
         }
     } else {
         child.wait_with_output().await?
@@ -1606,7 +1606,7 @@ async fn read_profile_window(
                 if cancelled.load(Ordering::SeqCst) { break; }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-        } => Err(anyhow!("Final speaker refinement was cancelled")),
+        } => Err(anyhow::Error::new(crate::audio::retranscription::EnhancementCancelled("Final speaker refinement was cancelled"))),
     }
 }
 
@@ -1941,7 +1941,7 @@ fn check_cancelled() -> Result<()> {
 
 fn check_cancelled_flag(cancelled: &AtomicBool) -> Result<()> {
     if cancelled.load(Ordering::SeqCst) {
-        Err(anyhow!("Final speaker refinement was cancelled"))
+        Err(anyhow::Error::new(crate::audio::retranscription::EnhancementCancelled("Final speaker refinement was cancelled")))
     } else {
         Ok(())
     }
