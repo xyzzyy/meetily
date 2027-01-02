@@ -49,6 +49,12 @@ export function BuiltInModelManager({
   const [downloadingModels, setDownloadingModels] = useState<Set<string>>(new Set());
   const deletionPendingRef = useRef(false);
 
+  // The download listener keeps the first `fetchModels`, so it reads these through refs.
+  const selectedModelRef = useRef(selectedModel);
+  selectedModelRef.current = selectedModel;
+  const onModelSelectRef = useRef(onModelSelect);
+  onModelSelectRef.current = onModelSelect;
+
   const removeDownloadState = (model: string) => {
     setDownloadingModels(prev => { const next = new Set(prev); next.delete(model); return next; });
     setDownloadProgress(({ [model]: _, ...rest }) => rest);
@@ -60,9 +66,9 @@ export function BuiltInModelManager({
       setIsLoading(true);
       const data = (await invoke('builtin_ai_list_models')) as ModelInfo[];
       setModels(data);
-      if (data.length > 0 && !selectedModel) {
+      if (data.length > 0 && !selectedModelRef.current) {
         const firstAvailable = data.find(m => m.status.type === 'available');
-        if (firstAvailable) onModelSelect(firstAvailable.name);
+        if (firstAvailable) onModelSelectRef.current(firstAvailable.name);
       }
     } catch (error) {
       console.error('Failed to fetch built-in AI models:', error);
