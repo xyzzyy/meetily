@@ -117,18 +117,12 @@ impl DatabaseManager {
         import_legacy_database_into(&dir, Path::new(legacy_db_path)).await
     }
 
-    pub(crate) fn speaker_store_exists(app_handle: &tauri::AppHandle) -> Result<bool> {
-        let dir = Self::app_directory(app_handle)?;
-        path_exists(&dir.join("speaker_recognition.sqlite"))
-    }
-
-    /// Remove the database files created by a failed import so the user can retry.
-    pub(crate) fn discard_imported_database(
+    pub(crate) async fn stage_legacy_import(
         app_handle: &tauri::AppHandle,
-        remove_speaker_store: bool,
-    ) -> Result<()> {
+        legacy_db_path: &str,
+    ) -> Result<StagedImport> {
         let dir = Self::app_directory(app_handle)?;
-        discard_imported_files(&dir, remove_speaker_store)
+        stage_legacy_import_into(&dir, Path::new(legacy_db_path)).await
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -176,51 +170,204 @@ fn refuse_existing_database(database: &Path) -> Result<()> {
     Ok(())
 }
 
+fn refuse_existing_speaker_store(speaker: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-journal"] {
+        let candidate = recovery::companion(speaker, suffix);
+        if path_exists(&candidate)? {
+            return Err(sqlx::Error::Protocol(format!(
+                "The speaker database file at {} already exists. No automatic merge or overwrite was attempted.",
+                candidate.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checkpoint and leave WAL mode so a single SQLite file holds every committed
+/// change before it is moved out of the staging folder.
+async fn flatten_database(path: &Path) -> Result<()> {
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::{ConnectOptions, Connection};
+
+    let mut connection = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .connect()
+        .await?;
+    let result = async {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&mut connection)
+            .await?;
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+            .fetch_one(&mut connection)
+            .await?;
+        if !mode.eq_ignore_ascii_case("delete") {
+            return Err(sqlx::Error::Protocol(format!(
+                "Staged database stayed in {mode} journal mode instead of delete"
+            )));
+        }
+        Ok(())
+    }
+    .await;
+    let closed = connection.close().await;
+    result?;
+    closed?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(sqlx::Error::Io)?
+        .sync_all()
+        .map_err(sqlx::Error::Io)?;
+    Ok(())
+}
+
+/// A legacy import prepared inside a private staging folder under `dir`.
+/// Dropping without calling [`StagedImport::commit`] or
+/// [`StagedImport::commit_with_speaker`] deletes only that staging folder and
+/// leaves every pre-existing file in `dir` untouched.
+pub(crate) struct StagedImport {
+    staging: tempfile::TempDir,
+    dir: std::path::PathBuf,
+    staged_core: std::path::PathBuf,
+    staged_speaker: std::path::PathBuf,
+    speaker_created: bool,
+    db_manager: DatabaseManager,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl StagedImport {
+    pub(crate) fn app_dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(crate) fn db_manager(&self) -> &DatabaseManager {
+        &self.db_manager
+    }
+
+    pub(crate) fn staged_speaker_path(&self) -> &Path {
+        &self.staged_speaker
+    }
+
+    pub(crate) fn speaker_created(&self) -> bool {
+        self.speaker_created
+    }
+
+    pub(crate) fn existing_speaker_store_any(dir: &Path) -> Result<bool> {
+        let speaker = dir.join("speaker_recognition.sqlite");
+        for suffix in ["", "-wal", "-journal"] {
+            if path_exists(&recovery::companion(&speaker, suffix))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn move_into_place(self, install_speaker: bool) -> Result<(std::path::PathBuf, bool)> {
+        let final_core = self.dir.join("meeting_minutes.sqlite");
+        let final_speaker = self.dir.join("speaker_recognition.sqlite");
+
+        refuse_existing_database(&final_core)?;
+        if install_speaker {
+            refuse_existing_speaker_store(&final_speaker)?;
+        }
+
+        if install_speaker {
+            flatten_database(&self.staged_speaker).await?;
+        }
+        flatten_database(&self.staged_core).await?;
+
+        let mut moved_speaker = false;
+        if install_speaker {
+            fs::rename(&self.staged_speaker, &final_speaker).map_err(sqlx::Error::Io)?;
+            moved_speaker = true;
+        }
+        if let Err(error) = fs::rename(&self.staged_core, &final_core) {
+            if moved_speaker {
+                // Only undo the file we just moved into place.
+                let _ = fs::rename(&final_speaker, self.staging.path().join("rollback-speaker.sqlite"));
+            }
+            return Err(sqlx::Error::Io(error));
+        }
+
+        Ok((final_core, moved_speaker))
+    }
+
+    pub(crate) async fn commit(self) -> Result<DatabaseManager> {
+        self.db_manager.pool().close().await;
+        let install_speaker = self.speaker_created;
+        let (final_core, _) = self.move_into_place(install_speaker).await?;
+        let pool = SqlitePool::connect(&final_core.to_string_lossy()).await?;
+        Ok(DatabaseManager { pool })
+    }
+
+    pub(crate) async fn commit_with_speaker(
+        self,
+        staged_speaker_store: super::speaker_store::SpeakerFeatureStore,
+    ) -> Result<(DatabaseManager, super::speaker_store::SpeakerFeatureStore)> {
+        staged_speaker_store.pool().close().await;
+        self.db_manager.pool().close().await;
+        let final_speaker = self.dir.join("speaker_recognition.sqlite");
+        let (final_core, _) = self.move_into_place(true).await?;
+        let pool = SqlitePool::connect(&final_core.to_string_lossy()).await?;
+        let speaker_store = match super::speaker_store::SpeakerFeatureStore::new(&final_speaker).await {
+            Ok(store) => store,
+            Err(error) => {
+                pool.close().await;
+                return Err(error);
+            }
+        };
+        Ok((DatabaseManager { pool }, speaker_store))
+    }
+}
+
+/// Stage a selected legacy database import inside a private folder under `dir`.
+/// The legacy files in `dir` stay as they are, and `meeting_minutes.sqlite` is
+/// not created in `dir` until the import succeeds and is moved into place.
+async fn stage_legacy_import_into(dir: &Path, source: &Path) -> Result<StagedImport> {
+    let guard = IMPORT_LOCK.lock().await;
+    fs::create_dir_all(dir).map_err(sqlx::Error::Io)?;
+    let final_core = dir.join("meeting_minutes.sqlite");
+    refuse_existing_database(&final_core)?;
+
+    let staging = tempfile::Builder::new()
+        .prefix(".import-")
+        .tempdir_in(dir)
+        .map_err(sqlx::Error::Io)?;
+    let staged_core = staging.path().join("meeting_minutes.sqlite");
+    let staged_speaker = staging.path().join("speaker_recognition.sqlite");
+
+    stage_legacy_database(source, &staged_core).await?;
+    #[cfg(test)]
+    observe_after_copy(dir);
+
+    let no_legacy = staging.path().join("no-legacy.db");
+    let db_manager = DatabaseManager::open(&staged_core, &no_legacy.to_string_lossy()).await?;
+    let speaker_created = path_exists(&staged_speaker)?;
+    if speaker_created {
+        if let Err(error) = refuse_existing_speaker_store(&dir.join("speaker_recognition.sqlite")) {
+            db_manager.pool().close().await;
+            return Err(error);
+        }
+    }
+
+    Ok(StagedImport {
+        staging,
+        dir: dir.to_path_buf(),
+        staged_core,
+        staged_speaker,
+        speaker_created,
+        db_manager,
+        _guard: guard,
+    })
+}
+
 /// Import a selected legacy database directly into the app's new database file.
 /// The legacy files in the app folder stay as they are, so another legacy
 /// database is not overwritten when one is selected. Refuses to overwrite an
 /// existing `meeting_minutes.sqlite`.
 async fn import_legacy_database_into(dir: &Path, source: &Path) -> Result<DatabaseManager> {
-    let _guard = IMPORT_LOCK.lock().await;
-    fs::create_dir_all(dir).map_err(sqlx::Error::Io)?;
-    let database = dir.join("meeting_minutes.sqlite");
-    refuse_existing_database(&database)?;
-    let remove_speaker_store = !path_exists(&dir.join("speaker_recognition.sqlite"))?;
-    stage_legacy_database(source, &database).await?;
-    let legacy = dir.join("meeting_minutes.db");
-    match DatabaseManager::open(&database, &legacy.to_string_lossy()).await {
-        Ok(manager) => Ok(manager),
-        Err(error) => {
-            // Remove the files this call created so a retry is not blocked.
-            if let Err(cleanup) = discard_imported_files(dir, remove_speaker_store) {
-                log::warn!(
-                    "Could not remove the database from a failed import at {}: {}",
-                    database.display(),
-                    cleanup
-                );
-            }
-            Err(error)
-        }
-    }
-}
-
-fn discard_imported_files(dir: &Path, remove_speaker_store: bool) -> Result<()> {
-    remove_database_files(&dir.join("meeting_minutes.sqlite"))?;
-    if remove_speaker_store {
-        remove_database_files(&dir.join("speaker_recognition.sqlite"))?;
-    }
-    Ok(())
-}
-
-fn remove_database_files(database: &Path) -> Result<()> {
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        match fs::remove_file(recovery::companion(database, suffix)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(sqlx::Error::Io(error)),
-        }
-    }
-    Ok(())
+    let staged = stage_legacy_import_into(dir, source).await?;
+    staged.commit().await
 }
 
 /// Copy `source` to `staged` through SQLite, skipping the copy when both paths
@@ -230,6 +377,17 @@ async fn stage_legacy_database(source: &Path, staged: &Path) -> Result<()> {
         return Ok(());
     }
     snapshot::copy_database(source, staged).await
+}
+
+#[cfg(test)]
+static OBSERVE_AFTER_COPY: std::sync::Mutex<Option<Box<dyn Fn(&Path) + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn observe_after_copy(dir: &Path) {
+    if let Some(hook) = OBSERVE_AFTER_COPY.lock().unwrap().as_ref() {
+        hook(dir);
+    }
 }
 
 #[cfg(test)]
@@ -711,6 +869,157 @@ mod tests {
             b"preexisting speaker data",
             "preexisting speaker database must not be deleted"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_import_keeps_preexisting_speaker_wal_and_journal_when_main_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app-data");
+        fs::create_dir_all(&app_dir).unwrap();
+        let speaker_wal = app_dir.join("speaker_recognition.sqlite-wal");
+        let speaker_journal = app_dir.join("speaker_recognition.sqlite-journal");
+        let wal_bytes = b"preexisting speaker wal data";
+        let journal_bytes = b"preexisting speaker journal data";
+        fs::write(&speaker_wal, wal_bytes).unwrap();
+        fs::write(&speaker_journal, journal_bytes).unwrap();
+
+        let failing_source = dir.path().join("failing_branch.db");
+        legacy_branch_database(&failing_source, "m-fail", true).await;
+
+        let error = import_legacy_database_into(&app_dir, &failing_source)
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.to_string().contains("already exists"), "{error}");
+        assert!(!app_dir.join("meeting_minutes.sqlite").exists());
+        assert!(!app_dir.join("speaker_recognition.sqlite").exists());
+        assert_eq!(
+            fs::read(&speaker_wal).ok().as_deref(),
+            Some(&wal_bytes[..]),
+            "preexisting speaker WAL must not be deleted when main speaker file is missing"
+        );
+        assert_eq!(
+            fs::read(&speaker_journal).ok().as_deref(),
+            Some(&journal_bytes[..]),
+            "preexisting speaker journal must not be deleted when main speaker file is missing"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_import_leaves_no_migration_marker_or_temp_speaker_store_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case 1: checksum failure after speaker separation writes marker + temp speaker DB.
+        let app_dir = dir.path().join("checksum-app-data");
+        let checksum_source = dir.path().join("checksum_branch.db");
+        let valid_source = dir.path().join("valid_branch.db");
+        legacy_branch_database(&checksum_source, "m-fail-checksum", false).await;
+        let mut connection = connect(&checksum_source).await;
+        run(
+            &mut connection,
+            "UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = (SELECT MIN(version) FROM _sqlx_migrations)",
+        )
+        .await;
+        connection.close().await.unwrap();
+        legacy_branch_database(&valid_source, "m-ok", false).await;
+
+        let error = import_legacy_database_into(&app_dir, &checksum_source)
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.to_string().contains("already exists"), "{error}");
+        assert!(
+            !app_dir.join("speaker-recognition-migration-state.json").exists(),
+            "migration marker must not remain after failed import"
+        );
+        assert!(
+            !app_dir.join("speaker_recognition.sqlite.tmp").exists(),
+            "temporary speaker database must not remain after failed import"
+        );
+
+        let manager = import_legacy_database_into(&app_dir, &valid_source)
+            .await
+            .unwrap();
+        assert_eq!(quick_check(&manager).await, "ok");
+        assert_eq!(meeting_count(&manager).await, 1);
+        manager.pool.close().await;
+
+        let mut speaker_conn = connect(&app_dir.join("speaker_recognition.sqlite")).await;
+        let transcript_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT transcript_id FROM transcript_speakers ORDER BY transcript_id",
+        )
+        .fetch_all(&mut speaker_conn)
+        .await
+        .unwrap();
+        speaker_conn.close().await.unwrap();
+        assert_eq!(
+            transcript_ids,
+            vec!["t-m-ok".to_string()],
+            "retry must not mix in speaker records from the failed import"
+        );
+
+        // Case 2: missing-column failure after marker + temp speaker DB are written.
+        let missing_dir = dir.path().join("missing-col-app-data");
+        let missing_col_source = dir.path().join("missing_col_branch.db");
+        legacy_branch_database(&missing_col_source, "m-fail-col", false).await;
+        let mut connection = connect(&missing_col_source).await;
+        run(&mut connection, "ALTER TABLE transcripts DROP COLUMN summary").await;
+        connection.close().await.unwrap();
+
+        let error = import_legacy_database_into(&missing_dir, &missing_col_source)
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.to_string().contains("already exists"), "{error}");
+        assert!(
+            !missing_dir.join("speaker-recognition-migration-state.json").exists(),
+            "migration marker must not remain after missing-column failure"
+        );
+        assert!(
+            !missing_dir.join("speaker_recognition.sqlite.tmp").exists(),
+            "temporary speaker database must not remain after missing-column failure"
+        );
+
+        let manager = import_legacy_database_into(&missing_dir, &valid_source)
+            .await
+            .unwrap();
+        assert_eq!(quick_check(&manager).await, "ok");
+        assert_eq!(meeting_count(&manager).await, 1);
+        manager.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn database_file_is_hidden_from_first_launch_check_until_import_setup_succeeds() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app-data");
+        let failing_source = dir.path().join("failing_branch.db");
+        legacy_branch_database(&failing_source, "m-fail", true).await;
+
+        let saw_database_mid_setup = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&saw_database_mid_setup);
+        let expected_app_dir = app_dir.clone();
+        *OBSERVE_AFTER_COPY.lock().unwrap() = Some(Box::new(move |observed_dir| {
+            if observed_dir == expected_app_dir.as_path()
+                && expected_app_dir.join("meeting_minutes.sqlite").exists()
+            {
+                observed.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let result = import_legacy_database_into(&app_dir, &failing_source).await;
+        *OBSERVE_AFTER_COPY.lock().unwrap() = None;
+
+        assert!(result.is_err());
+        assert!(
+            !saw_database_mid_setup.load(Ordering::SeqCst),
+            "meeting_minutes.sqlite must not exist in the app folder before setup finishes"
+        );
+        assert!(!app_dir.join("meeting_minutes.sqlite").exists());
     }
 
     #[tokio::test]

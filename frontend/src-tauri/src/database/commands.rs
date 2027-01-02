@@ -171,27 +171,70 @@ pub async fn import_and_initialize_database(
 ) -> Result<(), String> {
     let _guard = DATABASE_INITIALIZATION.lock().await;
     ensure_database_not_installed(&app)?;
-    let remove_speaker_store = !DatabaseManager::speaker_store_exists(&app)
-        .map_err(|e| user_message("Failed to import database", e))?;
-    let db_manager = DatabaseManager::import_legacy_database(&app, &legacy_db_path)
+    let staged = DatabaseManager::stage_legacy_import(&app, &legacy_db_path)
         .await
         .map_err(|e| user_message("Failed to import database", e))?;
-    if let Err(error) = install_state(
-        &app,
-        &db_manager,
-        "Could not recover imported speaker data",
-    )
-    .await
-    {
-        db_manager.pool().close().await;
-        if !database_state_installed(&app) {
-            if let Err(cleanup) =
-                DatabaseManager::discard_imported_database(&app, remove_speaker_store)
-            {
-                log::warn!("Could not remove the failed import: {cleanup}");
-            }
+    let existing_speaker = super::manager::StagedImport::existing_speaker_store_any(staged.app_dir())
+        .map_err(|e| user_message("Failed to import database", e))?;
+
+    let (db_manager, speaker_store) = if staged.speaker_created() || !existing_speaker {
+        let staged_speaker_store = SpeakerFeatureStore::new(staged.staged_speaker_path())
+            .await
+            .map_err(|e| format!("Failed to initialize speaker feature store: {e}"))?;
+        if let Err(error) = crate::diarization::finalize::reconcile_interrupted_runs(
+            staged.db_manager().pool(),
+            staged_speaker_store.pool(),
+        )
+        .await
+        {
+            staged_speaker_store.pool().close().await;
+            staged.db_manager().pool().close().await;
+            return Err(format!("Could not recover imported speaker data: {error}"));
         }
-        return Err(error);
+        staged
+            .commit_with_speaker(staged_speaker_store)
+            .await
+            .map_err(|e| user_message("Failed to import database", e))?
+    } else {
+        if !staged.app_dir().join("speaker_recognition.sqlite").exists() {
+            staged.db_manager().pool().close().await;
+            return Err(
+                "A speaker database WAL or journal already exists without speaker_recognition.sqlite. Refusing to create a new speaker database next to it."
+                    .to_string(),
+            );
+        }
+        let speaker_store = SpeakerFeatureStore::new_from_app_handle(&app)
+            .await
+            .map_err(|e| format!("Failed to initialize speaker feature store: {e}"))?;
+        if let Err(error) = crate::diarization::finalize::reconcile_interrupted_runs(
+            staged.db_manager().pool(),
+            speaker_store.pool(),
+        )
+        .await
+        {
+            speaker_store.pool().close().await;
+            staged.db_manager().pool().close().await;
+            return Err(format!("Could not recover imported speaker data: {error}"));
+        }
+        let db_manager = match staged.commit().await {
+            Ok(manager) => manager,
+            Err(error) => {
+                speaker_store.pool().close().await;
+                return Err(user_message("Failed to import database", error));
+            }
+        };
+        (db_manager, speaker_store)
+    };
+
+    let db_pool = db_manager.pool().clone();
+    let speaker_pool = speaker_store.pool().clone();
+    if !app.manage(AppState {
+        db_manager,
+        speaker_store,
+    }) {
+        speaker_pool.close().await;
+        db_pool.close().await;
+        return Err(DATABASE_ALREADY_INITIALIZED.to_string());
     }
     app.emit("database-initialized", ())
         .map_err(|e| format!("Failed to emit database-initialized event: {e}"))
