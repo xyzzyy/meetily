@@ -588,15 +588,15 @@ export function ModelSettingsModal({
   });
 
   const renderProgress = (label: string, progress: number) => (
-    <div className="bg-white dark:bg-ink-900 rounded-md border p-3">
-      <div className="flex items-center justify-between mb-2">
+    <span className="block bg-white dark:bg-ink-900 rounded-md border p-3">
+      <span className="flex items-center justify-between mb-2">
         <span className="text-sm font-medium text-blue-600 dark:text-blue-400">{label}</span>
         <span className="text-sm font-semibold text-blue-600 dark:text-blue-400">{Math.round(progress)}%</span>
-      </div>
-      <div className="w-full h-2 bg-gray-200 dark:bg-ink-800 rounded-full overflow-hidden">
-        <div className="h-full bg-gradient-to-r from-blue-500 to-blue-600 rounded-full transition-all duration-300" style={{ width: `${progress}%` }} />
-      </div>
-    </div>
+      </span>
+      <span className="block w-full h-2 bg-gray-200 dark:bg-ink-800 rounded-full overflow-hidden">
+        <span className="block h-full bg-gradient-to-r from-blue-500 to-blue-600 rounded-full transition-all duration-300" style={{ width: `${progress}%` }} />
+      </span>
+    </span>
   );
 
   return (
@@ -703,10 +703,10 @@ export function ModelSettingsModal({
               <Input id="custom-api-key" type="password" value={custom.apiKey} onChange={e => patchCustom({ apiKey: e.target.value })} placeholder="Leave empty if not required" className="mt-1" />
             </div>
             <div>
-              <div className="flex items-center justify-between cursor-pointer py-2" onClick={() => setIsCustomOpenAIAdvancedOpen(!isCustomOpenAIAdvancedOpen)}>
-                <Label className="cursor-pointer">Advanced Options</Label>
+              <button type="button" aria-expanded={isCustomOpenAIAdvancedOpen} className="flex items-center justify-between w-full cursor-pointer py-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500" onClick={() => setIsCustomOpenAIAdvancedOpen(!isCustomOpenAIAdvancedOpen)}>
+                <span className="text-sm font-medium">Advanced Options</span>
                 {isCustomOpenAIAdvancedOpen ? <ChevronUp className="h-4 w-4 text-muted-foreground" /> : <ChevronDown className="h-4 w-4 text-muted-foreground" />}
-              </div>
+              </button>
               {isCustomOpenAIAdvancedOpen && (
                 <div className="space-y-3 pl-2 border-l-2 border-muted mt-2">
                   <div>
@@ -740,11 +740,11 @@ export function ModelSettingsModal({
               )}
               <div className="absolute inset-y-0 right-0 pr-1 flex items-center space-x-1">
                 {apiKey?.trim() && (
-                  <Button type="button" variant="ghost" size="icon" disabled={isSettingsBusy} onClick={() => setIsApiKeyLocked(!isApiKeyLocked)} className={isLockButtonVibrating ? 'animate-vibrate text-red-500 dark:text-red-400' : ''} title={isApiKeyLocked ? 'Unlock to edit' : 'Lock to prevent editing'}>
+                  <Button type="button" variant="ghost" size="icon" disabled={isSettingsBusy} aria-label={isApiKeyLocked ? 'Unlock API key' : 'Lock API key'} onClick={() => setIsApiKeyLocked(!isApiKeyLocked)} className={isLockButtonVibrating ? 'animate-vibrate text-red-500 dark:text-red-400' : ''} title={isApiKeyLocked ? 'Unlock to edit' : 'Lock to prevent editing'}>
                     {isApiKeyLocked ? <Lock /> : <Unlock />}
                   </Button>
                 )}
-                <Button type="button" variant="ghost" size="icon" disabled={isSettingsBusy} onClick={() => setShowApiKey(!showApiKey)}>
+                <Button type="button" variant="ghost" size="icon" disabled={isSettingsBusy} aria-label={showApiKey ? 'Hide API key' : 'Show API key'} onClick={() => setShowApiKey(!showApiKey)}>
                   {showApiKey ? <EyeOff /> : <Eye />}
                 </Button>
               </div>
@@ -760,10 +760,10 @@ export function ModelSettingsModal({
         {modelConfig.provider === 'ollama' && (
           <>
             <div>
-              <div className="flex items-center justify-between cursor-pointer py-2" onClick={() => setIsEndpointSectionCollapsed(!isEndpointSectionCollapsed)}>
-                <Label className="cursor-pointer">Custom Endpoint (optional)</Label>
+              <button type="button" aria-expanded={!isEndpointSectionCollapsed} className="flex items-center justify-between w-full cursor-pointer py-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500" onClick={() => setIsEndpointSectionCollapsed(!isEndpointSectionCollapsed)}>
+                <span className="text-sm font-medium">Custom Endpoint (optional)</span>
                 {isEndpointSectionCollapsed ? <ChevronDown className="h-4 w-4 text-muted-foreground" /> : <ChevronUp className="h-4 w-4 text-muted-foreground" />}
-              </div>
+              </button>
               {!isEndpointSectionCollapsed && (
                 <>
                   <p className="text-sm text-muted-foreground mt-1 mb-2">Leave empty or enter a custom endpoint (e.g., http://x.yy.zz:11434)</p>
@@ -870,22 +870,25 @@ export function ModelSettingsModal({
                         const progress = getProgress(model.name);
                         const modelIsDownloading = isDownloading(model.name);
                         return (
-                          <div
+                          <button
+                            type="button"
                             key={model.id}
+                            disabled={modelIsDownloading}
+                            aria-pressed={modelConfig.model === model.name}
                             className={cn(
-                              'bg-card p-2 m-0 rounded-md border transition-colors',
+                              'w-full text-left bg-card p-2 m-0 rounded-md border transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500',
                               modelConfig.model === model.name ? 'ring-1 ring-blue-500 border-blue-500 background-blue-100' : 'hover:bg-muted/50',
                               !modelIsDownloading && 'cursor-pointer'
                             )}
-                            onClick={() => { if (!modelIsDownloading) setModelConfig((prev: ModelConfig) => ({ ...prev, model: model.name })); }}
+                            onClick={() => setModelConfig((prev: ModelConfig) => ({ ...prev, model: model.name }))}
                           >
-                            <div>
+                            <span className="block">
                               <b className="font-bold">{model.name}&nbsp;</b>
                               <span className="text-muted-foreground">with a size of </span>
                               <span className="font-mono font-bold text-sm">{model.size}</span>
-                            </div>
-                            {modelIsDownloading && progress !== undefined && <div className="mt-3 pt-3 border-t border-gray-200 dark:border-ink-800">{renderProgress('Downloading...', progress)}</div>}
-                          </div>
+                            </span>
+                            {modelIsDownloading && progress !== undefined && <span className="block mt-3 pt-3 border-t border-gray-200 dark:border-ink-800">{renderProgress('Downloading...', progress)}</span>}
+                          </button>
                         );
                       })}
                     </div>

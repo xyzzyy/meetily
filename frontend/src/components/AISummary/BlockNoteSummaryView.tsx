@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef, forwardRef, useImperativeHandle } from 'react';
+import { useState, useEffect, useCallback, useRef, forwardRef, useImperativeHandle, useId } from 'react';
 import { Summary, SummaryDataResponse, SummaryFormat, BlockNoteBlock } from '@/types';
 import { AISummary } from './index';
 import { Block, PartialBlock } from '@blocknote/core';
@@ -26,7 +26,7 @@ interface BlockNoteSummaryViewProps {
   };
   onDirtyChange?: (isDirty: boolean) => void;
   /** Called when a transcript reference is clicked */
-  onTranscriptRefClick?: (startTime: number, endTime: number) => void;
+  onTranscriptRefClick?: (startTime: number, endTime: number, fromKeyboard?: boolean) => void;
 }
 
 export interface BlockNoteSummaryViewRef {
@@ -82,7 +82,7 @@ interface ActiveBlockNoteProps {
   data: any;
   onSave?: (data: { markdown?: string; summary_json?: BlockNoteBlock[] }) => Promise<void>;
   onDirtyChange?: (isDirty: boolean) => void;
-  onTranscriptRefClick?: (startTime: number, endTime: number) => void;
+  onTranscriptRefClick?: (startTime: number, endTime: number, fromKeyboard?: boolean) => void;
 }
 
 /**
@@ -108,6 +108,7 @@ const ActiveBlockNoteEditor = forwardRef<BlockNoteSummaryViewRef, ActiveBlockNot
   const editVersionRef = useRef(0);
   const isContentLoaded = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const shortcutHelpId = useId();
 
   const editor = useCreateBlockNote({
     initialContent: format === 'blocknote' ? (data?.summary_json as PartialBlock[] | undefined) : undefined,
@@ -167,6 +168,22 @@ const ActiveBlockNoteEditor = forwardRef<BlockNoteSummaryViewRef, ActiveBlockNot
     if (!refTarget) return;
     e.preventDefault();
     onTranscriptRefClick?.(refTarget.startTime, refTarget.endTime);
+  }, [onTranscriptRefClick, resolveTranscriptRef]);
+
+  // Use the caret, not the event target: BlockNote receives keys on its editor root.
+  const handleReferenceShortcut = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Enter' || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+        || event.nativeEvent.isComposing || !onTranscriptRefClick) return;
+    const selection = window.getSelection();
+    const anchor = selection?.anchorNode;
+    if (!selection?.isCollapsed || !anchor || !containerRef.current?.contains(anchor)) return;
+    const element = anchor.nodeType === Node.ELEMENT_NODE ? anchor as Element : anchor.parentElement;
+    if (!element) return;
+    const reference = resolveTranscriptRef(element);
+    if (!reference) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onTranscriptRefClick(reference.startTime, reference.endTime, true);
   }, [onTranscriptRefClick, resolveTranscriptRef]);
 
   const handleEditorChange = useCallback(() => {
@@ -238,7 +255,12 @@ const ActiveBlockNoteEditor = forwardRef<BlockNoteSummaryViewRef, ActiveBlockNot
   }), [handleSave, isDirty, editor, format, data]);
 
   return (
-    <div ref={containerRef} onClick={handleContainerClick} className="flex flex-col w-full">
+    <div ref={containerRef} onClick={handleContainerClick} onKeyDownCapture={handleReferenceShortcut}
+      role="group" aria-label="Meeting summary editor" aria-describedby={onTranscriptRefClick ? shortcutHelpId : undefined}
+      aria-keyshortcuts={onTranscriptRefClick ? 'Alt+Enter' : undefined} className="flex flex-col w-full">
+      {onTranscriptRefClick && <p id={shortcutHelpId} className="px-4 py-1 text-xs text-muted-foreground">
+        Put the caret in a timestamp reference and press Alt+Enter to open the transcript.
+      </p>}
       <div className="w-full">
         <BlockNoteView
           editor={editor}

@@ -125,6 +125,8 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <button
+                      type="button"
+                      aria-label="Start recording"
                       onClick={() => handleStartRecording()}
                       disabled={isProcessing || isStartingRecording}
                       className={`w-12 h-12 flex items-center justify-center ${

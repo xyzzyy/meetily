@@ -412,7 +412,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     );
 
     return (
-        <div ref={scrollRef} data-transcript-scroll-container className="flex flex-col h-full overflow-y-auto px-4 py-2">
+        <div ref={scrollRef} data-transcript-scroll-container role="region" aria-label="Transcript text" tabIndex={0} className="flex flex-col h-full overflow-y-auto px-4 py-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500">
             <AnimatePresence>
                 {isRecording && (
                     <div className="sticky top-0 z-10 bg-white dark:bg-ink-900 pb-2">

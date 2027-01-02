@@ -1,11 +1,11 @@
 'use client';
 
-import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import React, { Suspense, useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   File, Settings, ChevronLeftCircle, ChevronRightCircle, Home, Trash2,
   Mic, Square, Plus, Pencil, NotebookPen, SearchIcon, X, Upload,
 } from 'lucide-react';
-import { useRouter, usePathname } from 'next/navigation';
+import { useRouter, usePathname, useSearchParams } from 'next/navigation';
 import { useSidebar } from './SidebarProvider';
 import type { CurrentMeeting } from '@/components/Sidebar/SidebarProvider';
 import { ConfirmationModal } from '../ConfirmationModel/confirmation-modal';
@@ -28,16 +28,20 @@ function IconTooltipButton({
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <button onClick={onClick} disabled={disabled} className={className}>{children}</button>
+        <button type="button" aria-label={label} onClick={onClick} disabled={disabled} className={className}>{children}</button>
       </TooltipTrigger>
       <TooltipContent side="right"><p>{label}</p></TooltipContent>
     </Tooltip>
   );
 }
 
-const Sidebar: React.FC = () => {
+const SidebarContent: React.FC = () => {
   const router = useRouter();
   const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const routeMeetingId = searchParams?.get('id');
+  const sidebarToggleRef = useRef<HTMLButtonElement>(null);
+  const editTriggerRef = useRef<HTMLElement | null>(null);
   const {
     currentMeeting, setCurrentMeeting, isCollapsed, doodlePath, doodleDate,
     toggleCollapse, handleRecordingToggle, searchTranscripts, searchResults,
@@ -117,8 +121,11 @@ const Sidebar: React.FC = () => {
   return (
     <div className="fixed top-0 left-0 h-screen z-40">
       <button
+        ref={sidebarToggleRef}
+        type="button"
         onClick={toggleCollapse}
         aria-label={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+        aria-expanded={!isCollapsed}
         className="absolute -right-4 top-20 z-50 p-1 bg-white dark:bg-ink-900 hover:bg-gray-100 dark:hover:bg-ink-800 rounded-full shadow-lg border"
       >
         {isCollapsed ? <ChevronRightCircle className="w-6 h-6" /> : <ChevronLeftCircle className="w-6 h-6" />}
@@ -136,7 +143,7 @@ const Sidebar: React.FC = () => {
                     <InputGroupAddon><SearchIcon /></InputGroupAddon>
                     {searchQuery && (
                       <InputGroupAddon align="inline-end">
-                        <InputGroupButton onClick={() => handleSearchChange('')}><X /></InputGroupButton>
+                        <InputGroupButton aria-label="Clear search" onClick={() => handleSearchChange('')}><X /></InputGroupButton>
                       </InputGroupAddon>
                     )}
                   </InputGroup>
@@ -148,14 +155,15 @@ const Sidebar: React.FC = () => {
 
         <div className="flex-1 flex flex-col min-h-0">
           {!isCollapsed && (
-            <div className="flex-shrink-0">
-              <div
+            <div className="flex-shrink-0 flex">
+              <button
+                type="button"
                 onClick={() => router.push('/')}
-                className="p-3 text-lg font-semibold items-center hover:bg-gray-100 dark:hover:bg-ink-800 h-10 flex mx-3 mt-3 rounded-lg cursor-pointer"
+                className="p-3 text-lg font-semibold items-center hover:bg-gray-100 dark:hover:bg-ink-800 h-10 flex flex-1 mx-3 mt-3 rounded-lg cursor-pointer"
               >
                 <Home className="w-4 h-4 mr-2" />
                 <span>Home</span>
-              </div>
+              </button>
             </div>
           )}
 
@@ -200,6 +208,11 @@ const Sidebar: React.FC = () => {
                     {visibleMeetings.map(item => {
                       const isActive = currentMeeting?.id === item.id;
                       const isMeetingItem = item.id.includes('-') && !item.id.startsWith('intro-call');
+                      const isCurrentRoute = item.id.startsWith('intro-call')
+                        ? pathname === '/'
+                        : isMeetingItem
+                          ? pathname === '/meeting-details' && routeMeetingId === item.id
+                          : pathname === `/notes/${encodeURIComponent(item.id)}`;
                       const matchingResult = isMeetingItem && searchQuery.trim() ? searchResultsById.get(item.id) : undefined;
                       const highlight = isActive
                         ? 'bg-blue-100 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300'
@@ -207,22 +220,30 @@ const Sidebar: React.FC = () => {
                       return (
                         <div
                           key={item.id}
-                          className={`flex items-center transition-all duration-150 group pl-6 pr-3 py-2 my-0.5 rounded-md text-sm cursor-pointer ${highlight}`}
-                          onClick={() => {
-                            setCurrentMeeting({ id: item.id, title: item.title });
-                            router.push(item.id.startsWith('intro-call') ? '/' : item.id.includes('-') ? `/meeting-details?id=${item.id}` : `/notes/${item.id}`);
-                          }}
+                          className={`relative flex items-center transition-all duration-150 group pl-6 pr-3 py-2 my-0.5 rounded-md text-sm cursor-pointer ${highlight}`}
                         >
                           <div className="flex flex-col w-full">
                             <div className="flex items-center w-full">
-                              <div className={`flex-shrink-0 flex items-center justify-center w-6 h-6 rounded-full mr-2 ${isMeetingItem ? 'bg-gray-100 dark:bg-ink-800' : 'bg-blue-100 dark:bg-blue-500/15'}`}>
-                                {isMeetingItem ? <File className="w-3.5 h-3.5 text-gray-600 dark:text-ink-300" /> : <Plus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />}
-                              </div>
-                              <span className="flex-1 break-words">{item.title}</span>
+                              {/* The after: layer keeps the whole row clickable. */}
+                              <button
+                                type="button"
+                                className="flex flex-1 min-w-0 items-center text-left rounded after:absolute after:inset-0 after:rounded-md after:content-[''] focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500"
+                                aria-current={isActive && isCurrentRoute ? 'page' : undefined}
+                                onClick={() => {
+                                  setCurrentMeeting({ id: item.id, title: item.title });
+                                  router.push(item.id.startsWith('intro-call') ? '/' : item.id.includes('-')
+                                    ? `/meeting-details?id=${encodeURIComponent(item.id)}` : `/notes/${encodeURIComponent(item.id)}`);
+                                }}
+                              >
+                                <span className={`flex-shrink-0 flex items-center justify-center w-6 h-6 rounded-full mr-2 ${isMeetingItem ? 'bg-gray-100 dark:bg-ink-800' : 'bg-blue-100 dark:bg-blue-500/15'}`}>
+                                  {isMeetingItem ? <File className="w-3.5 h-3.5 text-gray-600 dark:text-ink-300" /> : <Plus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />}
+                                </span>
+                                <span className="flex-1 break-words">{item.title}</span>
+                              </button>
                               {isMeetingItem && (
-                                <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
+                                <div className="relative z-10 flex items-center gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-150">
                                   <button
-                                    onClick={e => { e.stopPropagation(); setEditModal({ meetingId: item.id, title: item.title }); }}
+                                    onClick={e => { e.stopPropagation(); editTriggerRef.current = e.currentTarget; setEditModal({ meetingId: item.id, title: item.title }); }}
                                     className="hover:text-blue-600 dark:hover:text-blue-400 p-1 rounded-md hover:bg-blue-50 dark:hover:bg-blue-500/10 flex-shrink-0"
                                     aria-label="Edit meeting title"
                                   >
@@ -285,6 +306,7 @@ const Sidebar: React.FC = () => {
       </div>
 
       <ConfirmationModal
+        returnFocusRef={sidebarToggleRef}
         isOpen={deleteItemId !== null}
         text="Are you sure you want to delete this meeting? This action cannot be undone."
         onConfirm={() => { if (deleteItemId) void handleDelete(deleteItemId); setDeleteItemId(null); }}
@@ -292,7 +314,10 @@ const Sidebar: React.FC = () => {
       />
 
       <Dialog open={editModal.meetingId !== null} onOpenChange={open => { if (!open) setEditModal({ meetingId: null, title: '' }); }}>
-        <DialogContent className="sm:max-w-[425px]">
+        <DialogContent className="sm:max-w-[425px]" onCloseAutoFocus={event => {
+          event.preventDefault();
+          (editTriggerRef.current?.isConnected ? editTriggerRef.current : sidebarToggleRef.current)?.focus();
+        }}>
           <VisuallyHidden><DialogTitle>Edit Meeting Title</DialogTitle></VisuallyHidden>
           <div className="py-4">
             <h3 className="text-lg font-semibold mb-4">Edit Meeting Title</h3>
@@ -324,5 +349,11 @@ const Sidebar: React.FC = () => {
     </div>
   );
 };
+
+const Sidebar: React.FC = () => (
+  <Suspense fallback={null}>
+    <SidebarContent />
+  </Suspense>
+);
 
 export default Sidebar;

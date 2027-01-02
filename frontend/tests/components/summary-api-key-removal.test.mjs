@@ -290,3 +290,20 @@ test('a pending deletion prevents duplicate actions and does not clear a newly s
     assert.equal(view.keyInput().props.value, 'claude-test-key');
   } finally { await view.unmount(); }
 });
+
+test('API key lock and visibility buttons change action names without a pressed state', async () => {
+  const view = await mount({ provider: 'openai' });
+  try {
+    const button = label => view.root.findAll(node => node.type === 'Button' && node.props['aria-label'] === label)[0];
+    assert.ok(button('Unlock API key'));
+    assert.equal(button('Unlock API key').props['aria-pressed'], undefined);
+    assert.ok(button('Show API key'));
+    assert.equal(button('Show API key').props['aria-pressed'], undefined);
+    await act(async () => button('Unlock API key').props.onClick());
+    assert.ok(button('Lock API key'));
+    assert.equal(button('Lock API key').props['aria-pressed'], undefined);
+    await act(async () => button('Show API key').props.onClick());
+    assert.ok(button('Hide API key'));
+    assert.equal(button('Hide API key').props['aria-pressed'], undefined);
+  } finally { await view.unmount(); }
+});

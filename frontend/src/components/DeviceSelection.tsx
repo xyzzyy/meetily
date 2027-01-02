@@ -135,6 +135,8 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
       <div className="flex items-center justify-between">
         <h4 className="text-sm font-medium text-gray-900 dark:text-ink-100">Audio Devices</h4>
         <button
+          type="button"
+          aria-label="Refresh audio devices"
           onClick={handleRefresh}
           disabled={refreshing || disabled}
           className="h-8 w-8 p-0 inline-flex items-center justify-center rounded-md text-sm font-medium transition-colors hover:bg-gray-100 dark:hover:bg-ink-800 disabled:pointer-events-none disabled:opacity-50"

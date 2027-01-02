@@ -231,6 +231,12 @@ export function BuiltInModelManager({
                   </div>
 
                   <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:ml-4 sm:w-auto sm:justify-end">
+                    {isAvailable && !modelIsDownloading && (
+                      <Button variant="outline" size="sm" aria-pressed={selectedModel === model.name}
+                        onClick={e => { e.stopPropagation(); onModelSelect(model.name); }}>
+                        Use {model.display_name || model.name}
+                      </Button>
+                    )}
                     {modelIsDownloading ? (
                       <Button variant="outline" size="sm" className="min-w-[100px]" onClick={e => { e.stopPropagation(); cancelDownload(model.name); }}>
                         Cancel
@@ -256,6 +262,7 @@ export function BuiltInModelManager({
                       <button
                         className="p-2 rounded hover:bg-gray-100 dark:hover:bg-ink-800 transition-colors text-gray-500 dark:text-ink-400 hover:text-red-600 dark:hover:text-red-400"
                         onClick={e => { e.stopPropagation(); deleteModel(model.name); }}
+                        aria-label={`Delete ${model.display_name || model.name}`}
                         title={`Delete ${model.display_name || model.name}`}
                       >
                         <Trash2 className="h-4 w-4" />
