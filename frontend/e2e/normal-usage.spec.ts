@@ -11,6 +11,19 @@ test('normal session: record, pause, save, summarize, edit, reopen, search, and 
   await page.goto('https://meetily.test/');
   await page.getByRole('button', { name: 'Expand sidebar' }).click();
 
+  await test.step('keep the full Home row clickable within its margins', async () => {
+    const home = page.getByRole('button', { name: 'Home', exact: true });
+    const rowWidth = () => home.evaluate(element => element.parentElement!.getBoundingClientRect().width);
+    await expect.poll(rowWidth).toBeGreaterThan(250);
+    const gaps = await home.evaluate(element => {
+      const button = element.getBoundingClientRect();
+      const row = element.parentElement!.getBoundingClientRect();
+      return { left: button.left - row.left, right: row.right - button.right };
+    });
+    expect(Math.abs(gaps.left - 12)).toBeLessThanOrEqual(1);
+    expect(Math.abs(gaps.right - 12)).toBeLessThanOrEqual(1);
+  });
+
   await test.step('start a meeting and receive its live transcript', async () => {
     await page.getByRole('button', { name: 'Start Recording', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Pause recording', exact: true })).toBeEnabled();

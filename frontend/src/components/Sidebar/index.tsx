@@ -153,11 +153,11 @@ const Sidebar: React.FC = () => {
 
         <div className="flex-1 flex flex-col min-h-0">
           {!isCollapsed && (
-            <div className="flex-shrink-0">
+            <div className="flex-shrink-0 flex">
               <button
                 type="button"
                 onClick={() => router.push('/')}
-                className="p-3 text-lg font-semibold items-center hover:bg-gray-100 dark:hover:bg-ink-800 h-10 flex mx-3 mt-3 rounded-lg cursor-pointer"
+                className="p-3 text-lg font-semibold items-center hover:bg-gray-100 dark:hover:bg-ink-800 h-10 flex flex-1 mx-3 mt-3 rounded-lg cursor-pointer"
               >
                 <Home className="w-4 h-4 mr-2" />
                 <span>Home</span>
