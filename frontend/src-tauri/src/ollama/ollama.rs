@@ -15,6 +15,15 @@ static DOWNLOADING_MODELS: Lazy<Arc<RwLock<HashSet<String>>>> = Lazy::new(|| {
     Arc::new(RwLock::new(HashSet::new()))
 });
 
+/// A pull has no total time limit, because a large model on a slow link can take
+/// hours. It fails only when the server sends nothing for this long.
+const PULL_STALL_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(300)
+};
+const PULL_STALLED_MESSAGE: &str = "The model download stalled. Check the Ollama server and try again.";
+
 // Global cache for model metadata (5 minute TTL)
 static METADATA_CACHE: Lazy<ModelMetadataCache> = Lazy::new(|| {
     ModelMetadataCache::new(Duration::from_secs(300))
@@ -315,16 +324,16 @@ async fn pull_ollama_model_inner<R: Runtime>(
     endpoint: Option<&str>,
 ) -> Result<(), (String, String)> {
     let base_url = endpoint.unwrap_or("http://localhost:11434");
-    let response = crate::http::api_client()
+    let stalled = || (PULL_STALLED_MESSAGE.to_string(), PULL_STALLED_MESSAGE.to_string());
+    let request = crate::http::download_client()
         .post(format!("{}/api/pull", base_url))
         .json(&serde_json::json!({ "name": model_name, "stream": true }))
-        .timeout(Duration::from_secs(600))
-        .send()
+        .send();
+    let response = timeout(PULL_STALL_TIMEOUT, request)
         .await
+        .map_err(|_| stalled())?
         .map_err(|error| {
-            let msg = if error.is_timeout() {
-                format!("Download timed out. The model may be large, please try using the Ollama CLI: ollama pull {}", model_name)
-            } else if error.is_connect() {
+            let msg = if error.is_connect() {
                 request_error(&error).to_string()
             } else {
                 format!("Failed to download model: {}", request_error(&error))
@@ -342,7 +351,10 @@ async fn pull_ollama_model_inner<R: Runtime>(
     let mut buffer = String::new();
     let mut last_progress = 0u8;
 
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = timeout(PULL_STALL_TIMEOUT, stream.next())
+        .await
+        .map_err(|_| stalled())?
+    {
         let chunk = chunk.map_err(|e| {
             let msg = format!("Failed to read stream: {}", request_error(&e));
             (msg.clone(), msg)
@@ -414,6 +426,36 @@ pub async fn get_ollama_model_context(model_name: String, endpoint: Option<Strin
             log::warn!("Failed to fetch context for {}: {}. Returning default 4000", model_name, e);
             Ok(4000)
         }
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn a_pull_that_stops_sending_data_fails_as_stalled() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"status\":\"pulling\"}\n")
+                .await
+                .unwrap();
+            // Keep the connection open and send nothing more.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let app = tauri::test::mock_app();
+
+        let result = pull_ollama_model_inner(app.handle(), "model", Some(&endpoint)).await;
+
+        server.abort();
+        let (message, _) = result.unwrap_err();
+        assert!(message.contains("stalled"), "{message}");
     }
 }
 
