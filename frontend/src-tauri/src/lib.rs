@@ -17,23 +17,9 @@ macro_rules! perf_debug {
     ($($arg:tt)*) => {};
 }
 
-#[allow(unused_macros)]
-#[cfg(debug_assertions)]
-macro_rules! perf_trace {
-    ($($arg:tt)*) => { log::trace!($($arg)*) };
-}
-
-#[allow(unused_macros)]
-#[cfg(not(debug_assertions))]
-macro_rules! perf_trace {
-    ($($arg:tt)*) => {};
-}
-
 // Make these macros available to other modules
 #[allow(unused_imports)]
 pub(crate) use perf_debug;
-#[allow(unused_imports)]
-pub(crate) use perf_trace;
 
 // Re-export async logging macros for external use (removed due to macro conflicts)
 
