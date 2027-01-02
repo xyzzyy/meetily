@@ -67,8 +67,7 @@ async function edit(text) {
   });
 }
 
-async function mount(t, summaryData, onSave = async () => {}) {
-  const ref = React.createRef();
+async function mount(t, summaryData, onSave = async () => {}, ref = React.createRef()) {
   const dirty = [];
   const element = data => React.createElement(BlockNoteSummaryView, {
     ref, summaryData: data, onSave, onDirtyChange: value => dirty.push(value),
@@ -127,13 +126,51 @@ test('an edit made during a save stays dirty and is saved next', async t => {
   assert.equal(summary.ref.current.isDirty, false);
 });
 
-test('a saved edit is still shown when the view mounts again', async t => {
-  const { useMeetingData } = load('hooks/meeting-details/useMeetingData.ts', {
+function loadMeetingData(invoke = async () => {}) {
+  return load('hooks/meeting-details/useMeetingData.ts', {
     '@/components/Sidebar/SidebarProvider': { useSidebar: () => ({ meetings: [] }) },
-    '@tauri-apps/api/core': { invoke: async () => {} },
+    '@tauri-apps/api/core': { invoke },
     sonner: { toast: { success() {}, error() {} } },
     '@/lib/summary-content': { hasVisibleSummaryContent: () => true },
+  }).useMeetingData;
+}
+
+test('a second Save keeps the saved edit and the editor', async t => {
+  const saved = [];
+  let fail = false;
+  const useMeetingData = loadMeetingData(async (_command, { summary }) => {
+    if (fail) throw new Error('disk full');
+    saved.push(summary.summary_json[0].content[0]?.text ?? summary.summary_json[0].content);
   });
+  const meeting = { id: 'm', title: 'Synthetic', transcripts: [] };
+  const summaryData = blocks('old');
+  let data;
+  function Probe() {
+    data = useMeetingData({ meeting, summaryData });
+    return null;
+  }
+  let renderer;
+  await act(async () => { renderer = create(React.createElement(Probe)); });
+  t.after(() => act(() => renderer.unmount()));
+  await mount(t, data.aiSummary, data.handleSaveSummary, data.blockNoteSummaryRef);
+  const editor = view.editor;
+
+  await edit('new');
+  fail = true;
+  await act(() => data.saveAllChanges());
+  assert.equal(data.blockNoteSummaryRef.current.isDirty, true);
+  fail = false;
+  await act(() => data.saveAllChanges());
+  await act(() => data.saveAllChanges());
+
+  assert.deepEqual(saved, ['new']);
+  assert.equal(view.editor, editor);
+  assert.equal(data.aiSummary.markdown.trim(), 'new', 'the page keeps what was saved');
+  assert.equal(shown(), 'new');
+});
+
+test('a saved edit is still shown when the view mounts again', async t => {
+  const useMeetingData = loadMeetingData();
   const meeting = { id: 'm', title: 'Synthetic', transcripts: [] };
   const stored = blocks('old');
   let data;
@@ -161,12 +198,7 @@ test('a saved edit is still shown when the view mounts again', async t => {
 });
 
 test('the meeting stays dirty only if the editor is still dirty after a save', async t => {
-  const { useMeetingData } = load('hooks/meeting-details/useMeetingData.ts', {
-    '@/components/Sidebar/SidebarProvider': { useSidebar: () => ({ meetings: [] }) },
-    '@tauri-apps/api/core': { invoke: async () => {} },
-    sonner: { toast: { success() {}, error() {} } },
-    '@/lib/summary-content': { hasVisibleSummaryContent: () => true },
-  });
+  const useMeetingData = loadMeetingData();
   let data;
   const meeting = { id: 'm', title: 'Synthetic', transcripts: [] };
   function Probe() {
@@ -187,7 +219,7 @@ test('the meeting stays dirty only if the editor is still dirty after a save', a
   }
 });
 
-test('the saved summary stays current, so a second Save does not bring back the old one', async t => {
+test('the saved summary stays current, and a second Save does not write it again', async t => {
   const saved = [];
   const { useMeetingData } = load('hooks/meeting-details/useMeetingData.ts', {
     '@/components/Sidebar/SidebarProvider': { useSidebar: () => ({ meetings: [] }) },
@@ -214,7 +246,8 @@ test('the saved summary stays current, so a second Save does not bring back the 
   await act(() => data.saveAllChanges());
   await act(() => data.saveAllChanges());
 
-  assert.deepEqual(saved, ['new', 'new']);
+  assert.deepEqual(saved, ['new']);
+  assert.equal(data.aiSummary.markdown.trim(), 'new');
   assert.equal(view.editor, editor, 'a save must not mount a new editor');
   assert.equal(shown(), 'new');
 });

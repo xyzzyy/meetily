@@ -325,7 +325,15 @@ impl RecordingSaver {
         create_checkpoints: bool,
     ) -> Result<()> {
         let meeting_folder = create_meeting_folder(base_folder, meeting_name, create_checkpoints)?;
+        self.prepare_storage_in(meeting_folder, meeting_name, create_checkpoints)
+    }
 
+    fn prepare_storage_in(
+        &mut self,
+        meeting_folder: PathBuf,
+        meeting_name: &str,
+        create_checkpoints: bool,
+    ) -> Result<()> {
         let incremental_saver = if create_checkpoints {
             Some(Arc::new(AsyncMutex::new(IncrementalAudioSaver::new(meeting_folder.clone(), 48000)?)))
         } else {
@@ -576,9 +584,7 @@ mod tests {
         let base = directory.path().to_path_buf();
         let folder = create_meeting_folder(&base, "Meeting", true).unwrap();
         std::fs::create_dir(folder.join(".metadata.json.tmp")).unwrap();
-        assert!(saver
-            .initialize_meeting_folder_at(&base, "Meeting", true)
-            .is_err());
+        assert!(saver.prepare_storage_in(folder, "Meeting", true).is_err());
         assert!(saver.get_meeting_folder().is_none());
         assert!(saver.incremental_saver.is_none());
     }

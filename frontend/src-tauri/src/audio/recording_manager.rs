@@ -35,6 +35,13 @@ pub(crate) struct RecordingStopOutcome {
     pub capture_warning: Option<anyhow::Error>,
 }
 
+struct RecordingMetrics {
+    duration: Option<f64>,
+    active_duration: Option<f64>,
+    pause_duration: f64,
+    stats: super::recording_state::RecordingStats,
+}
+
 #[cfg(target_os = "macos")]
 const AUDIO_WAKE_DURATION: Duration = Duration::from_millis(300);
 
@@ -109,6 +116,7 @@ pub struct RecordingManager {
     device_event_receiver: Option<mpsc::UnboundedReceiver<DeviceEvent>>,
     diarization_enabled: bool,
     stem_saver: Option<DiarizationStemSaver>,
+    stopped_metrics: Option<RecordingMetrics>,
 }
 
 // SAFETY: RecordingManager contains types that we've marked as Send
@@ -127,6 +135,7 @@ impl RecordingManager {
             stream_manager,
             pipeline_manager,
             recording_saver: RecordingSaver::new(),
+            stopped_metrics: None,
             device_monitor: Some(device_monitor),
             device_event_receiver: Some(device_event_receiver),
             diarization_enabled: false,
@@ -152,6 +161,7 @@ impl RecordingManager {
         auto_save: bool,
     ) -> std::result::Result<mpsc::UnboundedReceiver<AudioChunk>, RecordingStartError> {
         info!("Starting recording manager (auto_save: {})", auto_save);
+        self.stopped_metrics = None;
 
         // Set up transcription channel
         let (transcription_sender, transcription_receiver) = mpsc::unbounded_channel::<AudioChunk>();
@@ -316,8 +326,22 @@ impl RecordingManager {
             (capture, pipeline) => capture.or(pipeline),
         };
 
-        // CRITICAL: Full cleanup to release all Arc references and resources
-        // This ensures microphone is released even if Drop is delayed
+        // Each platform freezes timing when its capture state stops. Read
+        // statistics after drain so they include the last accepted chunks.
+        if self.stopped_metrics.is_none() {
+            let stats = self.state.get_stats();
+            let duration = self.state.get_recording_duration();
+            // The saved duration is the length of the mixed audio, which the
+            // transcript timestamps use. The recording clock can differ from it:
+            // the mixer can pad a source, and lost capture adds no audio.
+            let active_duration = duration.map(|_| stats.total_duration);
+            self.stopped_metrics = Some(RecordingMetrics {
+                duration,
+                active_duration,
+                pause_duration: self.state.get_total_pause_duration(),
+                stats,
+            });
+        }
         self.state.cleanup();
 
         RecordingStopOutcome { audio_error, transcript_error, capture_warning }
@@ -331,7 +355,7 @@ impl RecordingManager {
         debug!("Saving recording with transcript chunks");
 
         // Get actual recording duration from state
-        let recording_duration = self.state.get_active_recording_duration();
+        let recording_duration = self.get_active_recording_duration();
         info!("Recording duration from state: {:?}s", recording_duration);
 
         // Save the recording and finalize diarization stems concurrently
@@ -369,10 +393,18 @@ impl RecordingManager {
     pub fn resume_recording(&self) -> Result<()> { self.state.resume_recording() }
     pub fn is_paused(&self) -> bool { self.state.is_paused() }
     pub fn is_active(&self) -> bool { self.state.is_active() }
-    pub fn get_stats(&self) -> super::recording_state::RecordingStats { self.state.get_stats() }
-    pub fn get_recording_duration(&self) -> Option<f64> { self.state.get_recording_duration() }
-    pub fn get_active_recording_duration(&self) -> Option<f64> { self.state.get_active_recording_duration() }
-    pub fn get_total_pause_duration(&self) -> f64 { self.state.get_total_pause_duration() }
+    pub fn get_stats(&self) -> super::recording_state::RecordingStats {
+        self.stopped_metrics.as_ref().map_or_else(|| self.state.get_stats(), |m| m.stats.clone())
+    }
+    pub fn get_recording_duration(&self) -> Option<f64> {
+        self.stopped_metrics.as_ref().map_or_else(|| self.state.get_recording_duration(), |m| m.duration)
+    }
+    pub fn get_active_recording_duration(&self) -> Option<f64> {
+        self.stopped_metrics.as_ref().map_or_else(|| self.state.get_active_recording_duration(), |m| m.active_duration)
+    }
+    pub fn get_total_pause_duration(&self) -> f64 {
+        self.stopped_metrics.as_ref().map_or_else(|| self.state.get_total_pause_duration(), |m| m.pause_duration)
+    }
     pub fn get_current_pause_duration(&self) -> Option<f64> { self.state.get_current_pause_duration() }
     pub fn active_stream_count(&self) -> usize { self.stream_manager.active_stream_count() }
     pub fn set_error_callback<F: Fn(&super::recording_state::AudioError) + Send + Sync + 'static>(&self, callback: F) {
@@ -535,6 +567,211 @@ mod wake_tests {
 #[cfg(test)]
 mod stop_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_error_stop_preserves_the_final_pause_before_manager_cleanup() {
+        let mut manager = RecordingManager::new();
+        manager.state.start_recording().unwrap();
+        let microphone = Arc::new(AudioDevice::new(
+            "Test microphone".into(), super::super::devices::DeviceType::Input,
+        ));
+        let system = Arc::new(AudioDevice::new(
+            "Test speakers".into(), super::super::devices::DeviceType::Output,
+        ));
+        let microphone_reference = Arc::downgrade(&microphone);
+        let system_reference = Arc::downgrade(&system);
+        manager.state.set_microphone_device(microphone);
+        manager.state.set_system_device(system);
+        manager.state.pause_recording().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        manager.state.report_error(super::super::recording_state::AudioError::ChannelClosed);
+        assert!(microphone_reference.upgrade().is_none());
+        assert!(system_reference.upgrade().is_none());
+        let duration = manager.state.get_recording_duration();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        manager.stop_streams_and_force_flush().await;
+        let metrics = manager.stopped_metrics.as_ref().unwrap();
+        assert_eq!(metrics.duration, duration);
+        assert!(metrics.pause_duration >= 0.02);
+        assert_eq!(metrics.active_duration, Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn final_timing_includes_capture_shutdown_for_active_and_paused_recordings() {
+        for paused in [false, true] {
+            let mut manager = RecordingManager::new();
+            manager.state.start_recording().unwrap();
+            if paused { manager.state.pause_recording().unwrap(); }
+            manager.device_monitor = Some(AudioDeviceMonitor::with_task_for_test(tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            })));
+            manager.stop_streams_and_force_flush().await;
+            let metrics = manager.stopped_metrics.as_ref().unwrap();
+            assert!(metrics.duration.unwrap() >= 0.05);
+            assert_eq!(metrics.active_duration, Some(0.0));
+            if paused {
+                assert!(metrics.pause_duration >= 0.05);
+            } else {
+                assert_eq!(metrics.pause_duration, 0.0);
+            }
+        }
+    }
+
+    /// Start a recording with a real pipeline and auto-save off.
+    fn recording_with_pipeline(
+        directory: &std::path::Path,
+        recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+    ) -> (RecordingManager, mpsc::UnboundedReceiver<AudioChunk>) {
+        use super::super::device_detection::InputDeviceKind;
+        let mut manager = RecordingManager::new();
+        manager.recording_saver
+            .initialize_meeting_folder_at(&directory.to_path_buf(), "Meeting", false)
+            .unwrap();
+        manager.state.start_recording().unwrap();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        manager.pipeline_manager
+            .start(
+                manager.state.clone(), sender, 1000, 48_000, recording_sender, None,
+                "Test microphone".into(), InputDeviceKind::Wired,
+                "Test speakers".into(), InputDeviceKind::Wired,
+            )
+            .unwrap();
+        (manager, receiver)
+    }
+
+    /// Deliver silent microphone audio at a position on the recording timeline.
+    fn capture(manager: &RecordingManager, start: f64, seconds: f64) {
+        for index in 0..(seconds * 10.0).round() as u64 {
+            manager.state.send_captured_chunk(AudioChunk {
+                data: vec![0.0; 4800], sample_rate: 48_000,
+                timestamp: start + index as f64 / 10.0,
+                end_timestamp: None, chunk_id: index,
+                device_type: super::super::recording_state::DeviceType::Microphone,
+                source_activity: None,
+            }).unwrap();
+        }
+    }
+
+    /// Stop, save, and read the duration from the metadata.
+    async fn saved_duration(manager: &mut RecordingManager) -> f64 {
+        manager.stop_streams_and_force_flush().await;
+        let app = tauri::test::mock_app();
+        manager.save_recording_only(app.handle()).await.unwrap();
+        let folder = manager.get_meeting_folder().unwrap();
+        let metadata: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(folder.join("metadata.json")).unwrap(),
+        )
+        .unwrap();
+        metadata["duration_seconds"].as_f64().unwrap()
+    }
+
+    async fn assert_saved_duration(mut manager: RecordingManager, audio: f64) {
+        let saved = saved_duration(&mut manager).await;
+        assert!((saved - audio).abs() < 1e-6, "saved {saved}, mixed audio {audio}");
+    }
+
+    #[tokio::test]
+    async fn a_pause_after_capture_loss_does_not_shorten_the_saved_duration() {
+        let directory = tempfile::tempdir().unwrap();
+        let (manager, _transcripts) = recording_with_pipeline(directory.path(), None);
+        capture(&manager, 0.0, 1.0);
+        manager.state.pause_recording().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        manager.state.resume_recording().unwrap();
+        assert_saved_duration(manager, 1.0).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_capture_loss_does_not_save_the_wait() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut manager, _transcripts) = recording_with_pipeline(directory.path(), None);
+        capture(&manager, 0.0, 1.0);
+        manager.device_monitor = Some(AudioDeviceMonitor::with_task_for_test(tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        })));
+        assert_saved_duration(manager, 1.0).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_right_after_recovery_keeps_the_gap_and_the_recovered_audio() {
+        let directory = tempfile::tempdir().unwrap();
+        let (manager, _transcripts) = recording_with_pipeline(directory.path(), None);
+        capture(&manager, 0.0, 1.0);
+        capture(&manager, 6.0, 0.5);
+        // Only the Linux mixer places audio by position and fills the gap.
+        let audio = if cfg!(target_os = "linux") { 6.5 } else { 1.5 };
+        assert_saved_duration(manager, audio).await;
+    }
+
+    #[tokio::test]
+    async fn the_saved_duration_matches_the_mixed_samples_of_both_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let (recording_sender, mut recording) = mpsc::unbounded_channel();
+        let (mut manager, _transcripts) =
+            recording_with_pipeline(directory.path(), Some(recording_sender));
+        // The sources deliver different chunk sizes, as real devices do.
+        let sources = [
+            (super::super::recording_state::DeviceType::Microphone, 4800),
+            (super::super::recording_state::DeviceType::System, 4096),
+        ];
+        let mut sent = [0, 0];
+        while sent.iter().any(|&samples| samples < 3 * 48_000) {
+            let source = usize::from(sent[1] < sent[0]);
+            let (device_type, size) = sources[source].clone();
+            manager.state.send_captured_chunk(AudioChunk {
+                data: vec![0.0; size], sample_rate: 48_000,
+                timestamp: sent[source] as f64 / 48_000.0,
+                end_timestamp: None, chunk_id: 0, device_type,
+                source_activity: None,
+            }).unwrap();
+            sent[source] += size;
+        }
+        let saved = saved_duration(&mut manager).await;
+        let mixed: usize = std::iter::from_fn(|| recording.try_recv().ok())
+            .map(|chunk| chunk.data.len())
+            .sum();
+        assert!(mixed >= 3 * 48_000, "mixed samples: {mixed}");
+        let audio = mixed as f64 / 48_000.0;
+        assert!((saved - audio).abs() < 1e-6, "saved {saved}, mixed audio {audio}");
+    }
+
+    #[tokio::test]
+    async fn stop_keeps_final_metrics_after_resource_cleanup() {
+        let mut manager = RecordingManager::new();
+        manager.state.start_recording().unwrap();
+        let microphone = Arc::new(AudioDevice::new(
+            "Test microphone".into(), super::super::devices::DeviceType::Input,
+        ));
+        let device = Arc::downgrade(&microphone);
+        manager.state.set_microphone_device(microphone);
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        manager.state.set_audio_sender(sender);
+        manager.state.send_captured_chunk(AudioChunk {
+            data: vec![0.0], sample_rate: 48_000, timestamp: 0.0,
+            end_timestamp: None, chunk_id: 1,
+            device_type: super::super::recording_state::DeviceType::Microphone,
+            source_activity: None,
+        }).unwrap();
+        manager.state.pause_recording().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        manager.stop_streams_and_force_flush().await;
+        let metrics = manager.stopped_metrics.as_ref().unwrap();
+        let expected = (metrics.duration, metrics.active_duration, metrics.pause_duration);
+        assert!(metrics.duration.unwrap() >= 0.02);
+        assert!(metrics.pause_duration >= 0.02);
+        assert_eq!(metrics.active_duration, Some(0.0));
+        assert_eq!(metrics.stats.chunks_processed, 1);
+        assert!(device.upgrade().is_none(), "metrics must not retain audio devices");
+        assert_eq!(manager.state.get_stats().chunks_processed, 0);
+        assert!(manager.state.get_recording_duration().is_none());
+        assert!(!manager.state.is_recording());
+        assert!(!manager.state.is_paused());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        manager.stop_streams_and_force_flush().await;
+        assert_eq!(manager.get_recording_duration(), expected.0);
+        assert_eq!(manager.get_active_recording_duration(), expected.1);
+        assert_eq!(manager.get_total_pause_duration(), expected.2);
+    }
 
     #[tokio::test]
     async fn final_flush_failure_reaches_the_caller_after_cleanup() {

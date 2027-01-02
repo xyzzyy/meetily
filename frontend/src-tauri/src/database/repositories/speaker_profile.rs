@@ -388,18 +388,42 @@ impl SpeakerProfilesRepository {
         Ok(outcome)
     }
 
-    /// Find a remembered voice by name, ignoring case and surrounding spaces.
+    /// Find a remembered voice by name, ignoring case (Unicode-aware) and surrounding spaces.
     /// If several share the name, the one with the most speech wins.
     pub async fn find_by_name(
         pool: &SqlitePool,
         name: &str,
     ) -> Result<Option<SpeakerProfile>, SqlxError> {
         let wanted = name.trim().to_lowercase();
-        Ok(Self::list(pool)
-            .await?
+        // Scan only lightweight (id, name) ordered by speech_seconds DESC so we skip
+        // loading embedding BLOBs for non-matching rows while keeping Unicode case folding.
+        let candidates: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, name FROM speaker_profiles ORDER BY speech_seconds DESC",
+        )
+        .fetch_all(pool)
+        .await?;
+        let Some((matched_id, _)) = candidates
             .into_iter()
-            .filter(|profile| profile.name.trim().to_lowercase() == wanted)
-            .max_by(|a, b| a.speech_seconds.total_cmp(&b.speech_seconds)))
+            .find(|(_, candidate)| candidate.trim().to_lowercase() == wanted)
+        else {
+            return Ok(None);
+        };
+        let row = sqlx::query_as::<_, SpeakerProfileRow>(
+            "SELECT id, name, embedding, model_version, sample_count, speech_seconds
+             FROM speaker_profiles
+             WHERE id = ?",
+        )
+        .bind(&matched_id)
+        .fetch_optional(pool)
+        .await?;
+        Ok(row.map(|row| SpeakerProfile {
+            id: row.id,
+            name: row.name,
+            embedding: blob_to_embedding(&row.embedding),
+            model_version: row.model_version,
+            sample_count: row.sample_count,
+            speech_seconds: row.speech_seconds,
+        }))
     }
 
     /// Merge remembered voices that share a name (ignoring case and spacing)
@@ -410,6 +434,18 @@ impl SpeakerProfilesRepository {
     /// sample records move to the surviving profile. Returns how many
     /// duplicate profiles were removed.
     pub async fn merge_duplicate_names(pool: &SqlitePool) -> Result<usize, SqlxError> {
+        // Lightweight scan without embedding BLOBs using Rust Unicode case folding.
+        let keys: Vec<(String, String)> =
+            sqlx::query_as("SELECT name, model_version FROM speaker_profiles")
+                .fetch_all(pool)
+                .await?;
+        let mut seen = std::collections::HashSet::with_capacity(keys.len());
+        let has_duplicates = keys
+            .into_iter()
+            .any(|(name, model_version)| !seen.insert((name.trim().to_lowercase(), model_version)));
+        if !has_duplicates {
+            return Ok(0);
+        }
         let mut groups = std::collections::BTreeMap::<(String, String), Vec<SpeakerProfile>>::new();
         for profile in Self::list(pool).await? {
             groups
@@ -882,5 +918,30 @@ mod tests {
                 .unwrap(),
             SampleRemoval::Forgotten
         );
+    }
+
+    #[tokio::test]
+    async fn unicode_case_folding_matches_and_merges_speaker_profiles() {
+        let pool = speaker_store().await;
+        sqlx::query(
+            "INSERT INTO speaker_profiles (id, name, embedding, model_version, sample_count, speech_seconds)
+             VALUES ('p1', 'Élodie', ?, 'v1', 2, 20.0), ('p2', 'élodie', ?, 'v1', 1, 10.0)",
+        )
+        .bind(embedding_to_blob(&[1.0, 0.0]))
+        .bind(embedding_to_blob(&[0.0, 1.0]))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let found = SpeakerProfilesRepository::find_by_name(&pool, "  élodie ")
+            .await
+            .unwrap()
+            .expect("should match Unicode-cased profile");
+        assert_eq!(found.id, "p1");
+
+        let removed = SpeakerProfilesRepository::merge_duplicate_names(&pool)
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
     }
 }
