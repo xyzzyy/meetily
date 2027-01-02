@@ -1163,7 +1163,6 @@ pub(super) mod linux_clock_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::super::device_detection::InputDeviceKind;
     use super::super::pipeline::AudioPipelineManager;
     use super::*;
     use std::time::Duration;
@@ -1179,14 +1178,10 @@ mod tests {
             .start(
                 state.clone(),
                 transcription_sender,
-                600,
                 48000,
                 Some(recording_sender),
                 None,
-                "Test microphone".into(),
-                InputDeviceKind::Wired,
-                "Test system".into(),
-                InputDeviceKind::Wired,
+                true,
             )
             .unwrap();
         let capture = AudioCapture::new(

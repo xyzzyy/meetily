@@ -29,6 +29,9 @@ use super::vad::{ContinuousVadProcessor, SpeechSegment};
 /// during continuous speech is tracked separately in #756.
 const VAD_REDEMPTION_TIME_MS: u32 = 500;
 
+/// Apply RNNoise to the microphone. Disabled because Whisper handles noise well.
+const RNNOISE_APPLY_ENABLED: bool = false;
+
 /// Send final speech segments and preserve flush or delivery errors.
 fn forward_final_segments(
     final_segments: Result<Vec<SpeechSegment>>,
@@ -523,16 +526,11 @@ impl AudioCapture {
         const TARGET_SAMPLE_RATE: u32 = 48000;
         let needs_resampling = sample_rate != TARGET_SAMPLE_RATE;
 
-        // Detect device kind (Bluetooth vs Wired) for adaptive processing
-        // Use reasonable defaults for buffer size (512 samples is typical)
-        let device_kind =
-            super::device_detection::InputDeviceKind::detect(&device.name, 512, sample_rate);
-
         if needs_resampling {
             warn!("⚠️ SAMPLE RATE MISMATCH DETECTED ⚠️");
             warn!(
-                "🔄 [{:?}] Audio device '{}' ({:?}) reports {} Hz (pipeline expects {} Hz)",
-                device_type, device.name, device_kind, sample_rate, TARGET_SAMPLE_RATE
+                "🔄 [{:?}] Audio device '{}' reports {} Hz (pipeline expects {} Hz)",
+                device_type, device.name, sample_rate, TARGET_SAMPLE_RATE
             );
             warn!(
                 "🔄 Automatic resampling will be applied: {} Hz → {} Hz",
@@ -555,8 +553,8 @@ impl AudioCapture {
             info!("   Resampling strategy: {}", strategy);
         } else {
             info!(
-                "✅ [{:?}] Audio device '{}' ({:?}) uses {} Hz (matches pipeline)",
-                device_type, device.name, device_kind, sample_rate
+                "✅ [{:?}] Audio device '{}' uses {} Hz (matches pipeline)",
+                device_type, device.name, sample_rate
             );
         }
 
@@ -567,7 +565,7 @@ impl AudioCapture {
             DeviceType::Microphone
         ) {
             // Initialize noise suppression (RNNoise) at 48kHz - CONDITIONAL based on flag
-            let ns = if super::ffmpeg_mixer::RNNOISE_APPLY_ENABLED {
+            let ns = if RNNOISE_APPLY_ENABLED {
                 match NoiseSuppressionProcessor::new(TARGET_SAMPLE_RATE) {
                     Ok(processor) => {
                         info!("✅ RNNoise noise suppression ENABLED for microphone '{}' (10-15 dB reduction)", device.name);
@@ -1038,7 +1036,6 @@ impl PipelineLogStats {
 pub struct AudioPipeline {
     receiver: mpsc::UnboundedReceiver<AudioChunk>,
     transcription_sender: mpsc::UnboundedSender<AudioChunk>,
-    state: Arc<RecordingState>,
     vad_processor: ContinuousVadProcessor,
     /// Silences each source outside its own speech before the transcription mix.
     source_gate: SourceGatedInput,
@@ -1061,39 +1058,9 @@ impl AudioPipeline {
     pub fn new(
         receiver: mpsc::UnboundedReceiver<AudioChunk>,
         transcription_sender: mpsc::UnboundedSender<AudioChunk>,
-        state: Arc<RecordingState>,
-        target_chunk_duration_ms: u32,
         sample_rate: u32,
-        mic_device_name: String,
-        mic_device_kind: super::device_detection::InputDeviceKind,
-        system_device_name: String,
-        system_device_kind: super::device_detection::InputDeviceKind,
+        system_available: bool,
     ) -> Result<Self> {
-        // Log device characteristics for adaptive buffering
-        info!("🎛️ AudioPipeline initializing with device characteristics:");
-        info!(
-            "   Mic: '{}' ({:?}) - Buffer: {:?}",
-            mic_device_name,
-            mic_device_kind,
-            mic_device_kind.buffer_timeout()
-        );
-        info!(
-            "   System: '{}' ({:?}) - Buffer: {:?}",
-            system_device_name,
-            system_device_kind,
-            system_device_kind.buffer_timeout()
-        );
-
-        // Device kind information can be used for adaptive buffering in the future
-        // For now, we log it for monitoring and potential optimization
-        let system_available = system_device_name != "No System Audio";
-        let _ = (
-            mic_device_name,
-            mic_device_kind,
-            system_device_name,
-            system_device_kind,
-        );
-
         // Create VAD processor. The VAD processor handles 48kHz->16kHz resampling
         // internally.
         //
@@ -1129,13 +1096,9 @@ impl AudioPipeline {
         let ring_buffer = AudioMixerRingBuffer::new(sample_rate);
         let mixer = ProfessionalAudioMixer::new(sample_rate);
 
-        // Note: target_chunk_duration_ms is ignored - VAD controls segmentation now
-        let _ = target_chunk_duration_ms;
-
         Ok(Self {
             receiver,
             transcription_sender,
-            state,
             vad_processor,
             source_gate,
             sample_rate,
@@ -1437,45 +1400,24 @@ impl AudioPipelineManager {
         }
     }
 
-    /// Start the audio pipeline with device information for adaptive buffering
+    /// Start the audio pipeline. `recording_sender` receives the mix that is saved.
     pub fn start(
         &mut self,
         state: Arc<RecordingState>,
         transcription_sender: mpsc::UnboundedSender<AudioChunk>,
-        target_chunk_duration_ms: u32,
         sample_rate: u32,
         recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
         stem_sender: Option<mpsc::UnboundedSender<StemWindow>>,
-        mic_device_name: String,
-        mic_device_kind: super::device_detection::InputDeviceKind,
-        system_device_name: String,
-        system_device_kind: super::device_detection::InputDeviceKind,
+        system_available: bool,
     ) -> Result<()> {
-        // Log device information for adaptive buffering
-        info!("🎙️ Starting pipeline with device info:");
-        info!(
-            "   Microphone: '{}' ({:?})",
-            mic_device_name, mic_device_kind
-        );
-        info!(
-            "   System Audio: '{}' ({:?})",
-            system_device_name, system_device_kind
-        );
-
         // Create audio processing channel
         let (audio_sender, audio_receiver) = mpsc::unbounded_channel::<AudioChunk>();
 
-        // Create and start pipeline with device information for adaptive mixing
         let mut pipeline = AudioPipeline::new(
             audio_receiver,
             transcription_sender,
-            state.clone(),
-            target_chunk_duration_ms,
             sample_rate,
-            mic_device_name,
-            mic_device_kind,
-            system_device_name,
-            system_device_kind,
+            system_available,
         )?;
         state.set_audio_sender(audio_sender.clone());
 
@@ -1574,20 +1516,14 @@ mod policy_tests {
 
     #[tokio::test]
     async fn final_flush_failure_preserves_queued_audio_and_the_partial_window() {
-        use super::super::device_detection::InputDeviceKind;
         let (audio_sender, audio_receiver) = mpsc::unbounded_channel();
         let (transcription_sender, _transcription_receiver) = mpsc::unbounded_channel();
         let (recording_sender, mut recording_receiver) = mpsc::unbounded_channel();
         let mut pipeline = AudioPipeline::new(
             audio_receiver,
             transcription_sender,
-            RecordingState::new(),
-            1000,
             16000,
-            "Test microphone".to_string(),
-            InputDeviceKind::Wired,
-            "No System Audio".to_string(),
-            InputDeviceKind::Wired,
+            false,
         )
         .unwrap();
         pipeline.recording_sender_for_mixed = Some(recording_sender);
@@ -1796,7 +1732,6 @@ mod policy_tests {
         mpsc::UnboundedReceiver<StemWindow>,
         mpsc::UnboundedReceiver<AudioChunk>,
     ) {
-        use super::super::device_detection::InputDeviceKind;
         let (sender, receiver) = mpsc::unbounded_channel();
         let (transcription_sender, transcription_receiver) = mpsc::unbounded_channel();
         let (recording_sender, recording_receiver) = mpsc::unbounded_channel();
@@ -1804,13 +1739,8 @@ mod policy_tests {
         let mut pipeline = AudioPipeline::new(
             receiver,
             transcription_sender,
-            RecordingState::new(),
-            600,
             sample_rate,
-            "Test microphone".into(),
-            InputDeviceKind::Wired,
-            "Test system".into(),
-            InputDeviceKind::Wired,
+            true,
         )
         .unwrap();
         pipeline.recording_sender_for_mixed = Some(recording_sender);
@@ -1986,7 +1916,6 @@ mod policy_tests {
 
     #[tokio::test]
     async fn stop_drains_capture_before_pipeline_closes() {
-        use super::super::device_detection::InputDeviceKind;
         for rate in [16000, 44100, 48000, 96000] {
             let state = RecordingState::new();
             state.start_recording().unwrap();
@@ -1997,14 +1926,10 @@ mod policy_tests {
                 .start(
                     state.clone(),
                     transcription_sender,
-                    600,
                     48000,
                     Some(recording_sender),
                     None,
-                    "Test microphone".into(),
-                    InputDeviceKind::Wired,
-                    "Test system".into(),
-                    InputDeviceKind::Wired,
+                    true,
                 )
                 .unwrap();
             let capture = AudioCapture::new(
@@ -2042,7 +1967,6 @@ mod policy_tests {
     }
     #[tokio::test]
     async fn pipeline_stops_while_a_capture_is_still_stopping() {
-        use super::super::device_detection::InputDeviceKind;
         let state = RecordingState::new();
         state.start_recording().unwrap();
         let (transcription_sender, _transcription) = mpsc::unbounded_channel();
@@ -2052,14 +1976,10 @@ mod policy_tests {
             .start(
                 state.clone(),
                 transcription_sender,
-                600,
                 48000,
                 Some(recording_sender),
                 None,
-                "Test microphone".into(),
-                InputDeviceKind::Wired,
-                "Test system".into(),
-                InputDeviceKind::Wired,
+                true,
             )
             .unwrap();
         let capture = AudioCapture::new(
