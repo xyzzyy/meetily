@@ -431,83 +431,45 @@ fn default_name_impl(
     Ok(result)
 }
 
-// ---------------------------------------------------------------------------
-// Public facades — signatures intentionally identical to the previous free
-// functions in `pulse_linux.rs` so no call site needs to change.
-// ---------------------------------------------------------------------------
-
-pub fn list_sinks() -> Result<Vec<PulseSink>> {
-    let (tx, rx) = mpsc::channel();
-    get_sender()?
-        .send(Request::ListSinks(tx))
-        .map_err(|e| anyhow!("PulseAudio enumerator request failed: {}", e))?;
-
-    let result = rx
-        .recv_timeout(CALLER_TIMEOUT)
-        .map_err(|e| match e {
-            RecvTimeoutError::Timeout => anyhow!(
-                "PulseAudio enumerator response timed out after {:?}",
-                CALLER_TIMEOUT
-            ),
-            RecvTimeoutError::Disconnected => {
-                anyhow!("PulseAudio enumerator thread disconnected")
-            }
-        })?;
-
-    debug!("pulse_linux::list_sinks: got {} sink(s)", result.as_ref().map(|v| v.len()).unwrap_or(0));
-    result
-}
-
-pub fn list_sources() -> Result<Vec<PulseSource>> {
-    let (tx, rx) = mpsc::channel();
-    get_sender()?
-        .send(Request::ListSources(tx))
-        .map_err(|e| anyhow!("PulseAudio enumerator request failed: {}", e))?;
-
-    let result = rx
-        .recv_timeout(CALLER_TIMEOUT)
-        .map_err(|e| match e {
-            RecvTimeoutError::Timeout => anyhow!(
-                "PulseAudio enumerator response timed out after {:?}",
-                CALLER_TIMEOUT
-            ),
-            RecvTimeoutError::Disconnected => {
-                anyhow!("PulseAudio enumerator thread disconnected")
-            }
-        })?;
-
-    debug!(
-        "pulse_linux::list_sources: got {} source(s)",
-        result.as_ref().map(|v| v.len()).unwrap_or(0)
-    );
-    result
-}
-
-fn request_default_name(
-    make: impl FnOnce(mpsc::Sender<Result<Option<String>>>) -> Request,
-) -> Result<Option<String>> {
+/// Send one request to the enumerator thread and wait for its answer.
+fn request<T>(make: impl FnOnce(mpsc::Sender<Result<T>>) -> Request) -> Result<T> {
     let (tx, rx) = mpsc::channel();
     get_sender()?
         .send(make(tx))
         .map_err(|e| anyhow!("PulseAudio enumerator request failed: {}", e))?;
 
-    rx.recv_timeout(CALLER_TIMEOUT)
-        .map_err(|e| match e {
-            RecvTimeoutError::Timeout => anyhow!(
-                "PulseAudio enumerator response timed out after {:?}",
-                CALLER_TIMEOUT
-            ),
-            RecvTimeoutError::Disconnected => {
-                anyhow!("PulseAudio enumerator thread disconnected")
-            }
-        })
-        .and_then(|r| r)
+    rx.recv_timeout(CALLER_TIMEOUT).map_err(|e| match e {
+        RecvTimeoutError::Timeout => anyhow!(
+            "PulseAudio enumerator response timed out after {:?}",
+            CALLER_TIMEOUT
+        ),
+        RecvTimeoutError::Disconnected => anyhow!("PulseAudio enumerator thread disconnected"),
+    })?
 }
 
+/// List all sinks (playback outputs) with their monitor source name, for use as
+/// "System Audio" capture devices. The server answers every call: the persistent
+/// connection does not cache its state.
+pub fn list_sinks() -> Result<Vec<PulseSink>> {
+    let sinks = request(Request::ListSinks)?;
+    debug!("pulse_enumerator: got {} sink(s)", sinks.len());
+    Ok(sinks)
+}
+
+/// List all real input sources. Sink monitors are excluded, because `list_sinks`
+/// offers them as "System Audio" devices.
+pub fn list_sources() -> Result<Vec<PulseSource>> {
+    let sources = request(Request::ListSources)?;
+    debug!("pulse_enumerator: got {} source(s)", sources.len());
+    Ok(sources)
+}
+
+/// Exact name of the server's default input source, if any.
 pub fn default_source_name() -> Result<Option<String>> {
-    request_default_name(Request::DefaultSourceName)
+    request(Request::DefaultSourceName)
 }
 
+/// Exact name of the server's default sink, if any.
 pub fn default_sink_name() -> Result<Option<String>> {
-    request_default_name(Request::DefaultSinkName)
+    request(Request::DefaultSinkName)
 }
