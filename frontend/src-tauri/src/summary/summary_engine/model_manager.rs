@@ -206,7 +206,7 @@ impl ModelManager {
         Ok(())
     }
 
-    pub async fn list_models(&self) -> Vec<ModelInfo> {
+    pub fn list_models(&self) -> Vec<ModelInfo> {
         let models = lock(&self.available_models);
         get_available_models()
             .iter()
@@ -214,7 +214,7 @@ impl ModelManager {
             .collect()
     }
 
-    pub async fn get_model_info(&self, model_name: &str) -> Option<ModelInfo> {
+    pub fn get_model_info(&self, model_name: &str) -> Option<ModelInfo> {
         lock(&self.available_models).get(model_name).cloned()
     }
 
@@ -222,10 +222,10 @@ impl ModelManager {
         if refresh && self.scan_models().await.is_err() {
             return false;
         }
-        self.get_model_info(model_name).await.is_some_and(|i| i.status == ModelStatus::Available)
+        self.get_model_info(model_name).is_some_and(|i| i.status == ModelStatus::Available)
     }
 
-    pub async fn download_model_detailed(
+    pub async fn download_model(
         &self,
         model_name: &str,
         progress_callback: Option<Box<dyn Fn(DownloadProgress) + Send>>,
@@ -361,11 +361,10 @@ impl ModelManager {
         }
     }
 
-    pub async fn cancel_download(&self, model_name: &str) -> Result<()> {
+    pub fn cancel_download(&self, model_name: &str) {
         if let Some(cancel) = lock(&self.active_downloads).get(model_name) {
             cancel.store(true, Ordering::SeqCst);
         }
-        Ok(())
     }
 
     pub async fn delete_model(&self, model_name: &str) -> Result<()> {
@@ -379,7 +378,6 @@ impl ModelManager {
         if !part_path.exists()
             && self
                 .get_model_info(model_name)
-                .await
                 .is_some_and(|info| !info.path.starts_with(&self.models_dir))
         {
             return Err(anyhow!("Shared models are read-only and cannot be deleted"));
@@ -423,7 +421,7 @@ mod tests {
         manager.init().await.unwrap();
         assert!(!manager.is_model_ready(MODEL, true).await);
         assert!(matches!(
-            manager.get_model_info(MODEL).await.unwrap().status,
+            manager.get_model_info(MODEL).unwrap().status,
             ModelStatus::Corrupted { .. }
         ));
         create_sparse(&path, model.size_bytes);
@@ -456,9 +454,9 @@ mod tests {
             assert!(result.is_err());
             assert!(manager.finish_download(&model_def, &cancel, result.map_err(Into::into)).await.is_err());
             assert!(!lock(&manager.active_downloads).contains_key(name));
-            let model = manager.list_models().await.into_iter().find(|model| model.name == name).unwrap();
+            let model = manager.list_models().into_iter().find(|model| model.name == name).unwrap();
             assert!(matches!(model.status, ModelStatus::Error { .. }));
-            let wire = serde_json::to_value(manager.list_models().await).unwrap();
+            let wire = serde_json::to_value(manager.list_models()).unwrap();
             let status = &wire.as_array().unwrap().iter().find(|model| model["name"] == name).unwrap()["status"];
             assert_eq!(status["type"], "error");
             assert!(!status["Error"].as_str().unwrap().is_empty());
@@ -476,7 +474,7 @@ mod tests {
         for _ in 0..2 {
             assert!(manager.download_model_from_definition(&model, None).await.is_err());
             assert!(lock(&manager.active_downloads).is_empty());
-            let wire = serde_json::to_value(manager.list_models().await).unwrap();
+            let wire = serde_json::to_value(manager.list_models()).unwrap();
             let entry = wire.as_array().unwrap().iter().find(|entry| entry["name"] == model.name).unwrap();
             assert_eq!(entry["status"]["type"], "error");
             assert!(entry["status"]["Error"].as_str().unwrap().contains("builder error"));
@@ -520,7 +518,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"abcdef");
         assert!(!partial(&path).exists());
         assert_eq!(lock(&reports).last(), Some(&100));
-        assert_eq!(manager.get_model_info(MODEL).await.unwrap().status, ModelStatus::Available);
+        assert_eq!(manager.get_model_info(MODEL).unwrap().status, ModelStatus::Available);
     }
 
     #[tokio::test]
@@ -574,7 +572,7 @@ mod tests {
         let download = manager.download_model_from_definition(&model, None);
         let cancel = async {
             ready.await.unwrap();
-            manager.cancel_download(&model.name).await.unwrap();
+            manager.cancel_download(&model.name);
             // A real chunk arrives after cancellation was requested.
             release.send(()).unwrap();
         };
@@ -582,7 +580,7 @@ mod tests {
         server.await.unwrap();
         assert!(result.unwrap_err().to_string().starts_with("CANCELLED:"));
         assert!(lock(&manager.active_downloads).is_empty());
-        assert_eq!(manager.get_model_info(&model.name).await.unwrap().status, ModelStatus::NotDownloaded);
+        assert_eq!(manager.get_model_info(&model.name).unwrap().status, ModelStatus::NotDownloaded);
     }
 
     #[tokio::test]
@@ -595,7 +593,7 @@ mod tests {
         let error = manager.delete_model(MODEL).await.unwrap_err();
         assert!(error.to_string().contains("still downloading"));
         assert!(lock(&manager.active_downloads).contains_key(MODEL));
-        assert!(manager.get_model_info(MODEL).await.is_some());
+        assert!(manager.get_model_info(MODEL).is_some());
     }
 
     #[tokio::test]
@@ -614,7 +612,7 @@ mod tests {
         let manager = ModelManager::new(owned.clone(), Some(shared));
         manager.init().await.unwrap();
 
-        let info = manager.get_model_info(&model_def.name).await.unwrap();
+        let info = manager.get_model_info(&model_def.name).unwrap();
         assert_eq!(info.path, shared_model);
         assert_eq!(info.status, ModelStatus::Available);
         assert!(manager.is_model_ready(&model_def.name, true).await);
@@ -629,12 +627,12 @@ mod tests {
         let owned_model = owned.join(&model_def.gguf_file);
         std::fs::write(&owned_model, b"incomplete branch model").unwrap();
         manager.scan_models().await.unwrap();
-        let info = manager.get_model_info(&model_def.name).await.unwrap();
+        let info = manager.get_model_info(&model_def.name).unwrap();
         assert_eq!(info.path, owned_model);
         assert!(matches!(info.status, ModelStatus::Corrupted { .. }));
         manager.delete_model(&model_def.name).await.unwrap();
         assert!(!owned_model.exists());
-        let info = manager.get_model_info(&model_def.name).await.unwrap();
+        let info = manager.get_model_info(&model_def.name).unwrap();
         assert_eq!(info.path, shared_model);
         assert_eq!(info.status, ModelStatus::Available);
         assert_eq!(
@@ -659,14 +657,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = ModelManager::new(dir.path().to_path_buf(), None);
         manager.init().await.unwrap();
-        assert!(!manager.get_model_info(MODEL).await.unwrap().has_partial_download);
+        assert!(!manager.get_model_info(MODEL).unwrap().has_partial_download);
         let mut model = get_model_by_name(MODEL).unwrap();
         model.download_url = format!("http://{endpoint}/model");
         assert!(manager.download_model_from_definition(&model, None).await.is_err());
         server.await.unwrap();
 
         assert_eq!(std::fs::read(partial(&dir.path().join(&model.gguf_file))).unwrap(), b"abc");
-        let wire = serde_json::to_value(manager.get_model_info(MODEL).await.unwrap()).unwrap();
+        let wire = serde_json::to_value(manager.get_model_info(MODEL).unwrap()).unwrap();
         assert_eq!(wire["status"]["type"], "error");
         assert_eq!(wire["has_partial_download"], true);
     }
@@ -678,11 +676,11 @@ mod tests {
         std::fs::write(&part, b"abc").unwrap();
         let manager = ModelManager::new(dir.path().to_path_buf(), None);
         manager.init().await.unwrap();
-        assert!(manager.get_model_info(MODEL).await.unwrap().has_partial_download);
+        assert!(manager.get_model_info(MODEL).unwrap().has_partial_download);
 
         manager.delete_model(MODEL).await.unwrap();
         assert!(!part.exists());
-        let info = manager.get_model_info(MODEL).await.unwrap();
+        let info = manager.get_model_info(MODEL).unwrap();
         assert_eq!(info.status, ModelStatus::NotDownloaded);
         assert!(!info.has_partial_download);
     }
@@ -700,13 +698,13 @@ mod tests {
         std::fs::write(&part, b"abc").unwrap();
         let manager = ModelManager::new(owned, Some(shared));
         manager.init().await.unwrap();
-        let info = manager.get_model_info(MODEL).await.unwrap();
+        let info = manager.get_model_info(MODEL).unwrap();
         assert_eq!(info.status, ModelStatus::Available);
         assert!(info.has_partial_download);
 
         manager.delete_model(MODEL).await.unwrap();
         assert!(!part.exists() && shared_model.exists());
-        let info = manager.get_model_info(MODEL).await.unwrap();
+        let info = manager.get_model_info(MODEL).unwrap();
         assert_eq!(info.status, ModelStatus::Available);
         assert!(!info.has_partial_download);
         assert!(manager.delete_model(MODEL).await.is_err());
@@ -720,7 +718,6 @@ mod tests {
         manager.init().await.unwrap();
         let listed: Vec<String> = manager
             .list_models()
-            .await
             .into_iter()
             .map(|model| model.name)
             .collect();

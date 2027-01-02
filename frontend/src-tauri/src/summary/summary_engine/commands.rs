@@ -85,19 +85,12 @@ async fn require_manager(state: &State<'_, ModelManagerState>) -> Result<Arc<Mod
         .ok_or_else(|| "Model manager not initialized".to_string())
 }
 
-pub async fn init_model_manager<R: Runtime>(app: &AppHandle<R>) -> anyhow::Result<()> {
-    let state: State<ModelManagerState> = app.state();
-    ensure_manager(app, &state).await.map_err(anyhow::Error::msg)?;
-    log::info!("Built-in AI model manager initialized");
-    Ok(())
-}
-
 #[tauri::command]
 pub async fn builtin_ai_list_models<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, ModelManagerState>,
 ) -> Result<Vec<ModelInfo>, String> {
-    Ok(ensure_manager(&app, &state).await?.list_models().await)
+    Ok(ensure_manager(&app, &state).await?.list_models())
 }
 
 #[tauri::command]
@@ -123,7 +116,7 @@ pub async fn builtin_ai_download_model<R: Runtime>(
         );
     });
 
-    match manager.download_model_detailed(&model_name, Some(progress_callback)).await {
+    match manager.download_model(&model_name, Some(progress_callback)).await {
         Ok(_) => {
             let _ = app.emit(
                 "builtin-ai-download-progress",
@@ -160,11 +153,8 @@ pub async fn builtin_ai_cancel_download(
     state: State<'_, ModelManagerState>,
     model_name: String,
 ) -> Result<(), String> {
-    require_manager(&state)
-        .await?
-        .cancel_download(&model_name)
-        .await
-        .map_err(|e| e.to_string())
+    require_manager(&state).await?.cancel_download(&model_name);
+    Ok(())
 }
 
 #[tauri::command]
@@ -191,9 +181,8 @@ pub async fn builtin_ai_is_model_ready<R: Runtime>(
 }
 
 pub async fn init_model_manager_at_startup<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    init_model_manager(app)
-        .await
-        .map_err(|e| format!("Failed to initialize ModelManager: {}", e))
+    ensure_manager(app, &app.state::<ModelManagerState>()).await?;
+    Ok(())
 }
 
 
