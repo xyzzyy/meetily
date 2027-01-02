@@ -613,16 +613,6 @@ impl WhisperEngine {
         Ok(())
     }
 
-    pub async fn transcribe_audio(
-        &self,
-        audio_data: Vec<f32>,
-        language: Option<String>,
-    ) -> Result<String> {
-        self.transcribe_with_param_overrides(audio_data, language, false, None, |params| {
-            params.set_temperature(0.3);
-        }).await.map(|(text, _, _)| text)
-    }
-    
     pub async fn get_models_directory(&self) -> PathBuf {
         self.models_dir.clone()
     }

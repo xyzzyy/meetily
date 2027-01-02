@@ -82,15 +82,10 @@ export function getModelTagline(modelName: string, speed: ProcessingSpeed, accur
 export class WhisperAPI {
   static init = (): Promise<void> => invoke('whisper_init');
   static getAvailableModels = (): Promise<ModelInfo[]> => invoke('whisper_get_available_models');
-  static loadModel = (modelName: string): Promise<void> => invoke('whisper_load_model', { modelName });
-  static getCurrentModel = (): Promise<string | null> => invoke('whisper_get_current_model');
-  static isModelLoaded = (): Promise<boolean> => invoke('whisper_is_model_loaded');
-  static transcribeAudio = (audioData: number[]): Promise<string> => invoke('whisper_transcribe_audio', { audioData });
   static getModelsDirectory = (): Promise<string> => invoke('whisper_get_models_directory');
   static downloadModel = (modelName: string): Promise<void> => invoke('whisper_download_model', { modelName });
   static cancelDownload = (modelName: string): Promise<CancelDownloadOutcome> => invoke('whisper_cancel_download', { modelName });
   static deleteCorruptedModel = (modelName: string): Promise<string> => invoke('whisper_delete_corrupted_model', { modelName });
   static hasAvailableModels = (): Promise<boolean> => invoke('whisper_has_available_models');
-  static validateModelReady = (): Promise<string> => invoke('whisper_validate_model_ready');
   static openModelsFolder = (): Promise<void> => invoke('open_models_folder');
 }

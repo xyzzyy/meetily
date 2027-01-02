@@ -6,7 +6,6 @@ export interface AudioDevice {
   device_type: 'Input' | 'Output';
   /** Human-readable label. Absent on macOS/Windows. */
   label?: string;
-  is_default?: boolean;
 }
 
 export interface SelectedDevices {
@@ -37,12 +36,6 @@ export function decodeDeviceOption(value: string): string | null | undefined {
 export function deviceLabel(device: Pick<AudioDevice, 'name' | 'label'>): string {
   const label = device.label?.trim();
   return label ? label : device.name;
-}
-
-export function labelForId(devices: readonly AudioDevice[], id: string | null): string | null {
-  if (id === null) return null;
-  const match = devices.find((d) => d.name === id);
-  return match ? deviceLabel(match) : id;
 }
 
 export function isDeviceAvailable(

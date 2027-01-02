@@ -610,11 +610,6 @@ impl ParakeetEngine {
         .map_err(|e| anyhow!("Parakeet transcription task failed: {}", e))?
     }
 
-    /// Get the models directory path
-    pub async fn get_models_directory(&self) -> PathBuf {
-        self.models_dir.clone()
-    }
-
     /// Delete a corrupted model
     pub async fn delete_model(&self, model_name: &str) -> Result<String> {
         log::info!("Attempting to delete Parakeet model: {}", model_name);

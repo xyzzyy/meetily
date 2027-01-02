@@ -81,10 +81,6 @@ impl FunAsrEngine {
             .unwrap_or_else(|| artifact_url(artifact))
     }
 
-    pub fn owned_directory(&self) -> PathBuf {
-        self.owned_models_root.join(MODEL_DIR)
-    }
-
     fn resolve_for_read(&self, relative: &Path) -> PathBuf {
         let owned = self.owned_models_root.join(relative);
         if owned.is_file() {
@@ -817,7 +813,7 @@ mod tests {
             recording.get_current_model().await.as_deref(),
             Some(MODELS[0].id)
         );
-        assert_eq!(batch.owned_directory(), recording.owned_directory());
+        assert_eq!(batch.owned_models_root, recording.owned_models_root);
     }
 
     #[tokio::test]
