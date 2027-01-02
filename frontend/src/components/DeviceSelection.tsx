@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import { RefreshCw, Mic, Speaker, CircleHelp } from 'lucide-react';
-import { AudioBackendSelector } from './AudioBackendSelector';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Label } from '@/components/ui/label';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -178,11 +177,6 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
           selected: selectedDevices.systemDevice,
           field: 'systemDevice',
         })}
-        {!disabled && (
-          <div className="pt-3 border-t border-gray-100 dark:border-ink-800">
-            <AudioBackendSelector disabled={disabled} />
-          </div>
-        )}
       </div>
 
       <div className="text-xs text-gray-500 dark:text-ink-400 space-y-1">

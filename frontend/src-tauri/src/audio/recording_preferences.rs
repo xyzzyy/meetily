@@ -431,49 +431,6 @@ pub async fn select_recording_folder<R: Runtime>(
     Ok(None)
 }
 
-// Backend selection commands
-
-/// Get available audio capture backends for the current platform
-#[tauri::command]
-pub async fn get_available_audio_backends() -> Result<Vec<String>, String> {
-    Ok(vec![BACKEND_ID.to_string()])
-}
-
-#[tauri::command]
-pub async fn get_current_audio_backend() -> Result<String, String> {
-    Ok(BACKEND_ID.to_string())
-}
-
-#[tauri::command]
-pub async fn set_audio_backend(backend: String) -> Result<(), String> {
-    validate_backend(&backend)
-}
-
-/// Get backend information (name and description)
-#[derive(Serialize)]
-pub struct BackendInfo {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-}
-
-#[tauri::command]
-pub async fn get_audio_backend_info() -> Result<Vec<BackendInfo>, String> {
-    #[cfg(target_os = "macos")]
-    let (name, description) = (
-        "Core Audio",
-        "Direct Core Audio API - Lower latency, more control over audio pipeline",
-    );
-    #[cfg(not(target_os = "macos"))]
-    let (name, description) = ("ScreenCaptureKit", "Default system audio capture");
-
-    Ok(vec![BackendInfo {
-        id: BACKEND_ID.to_string(),
-        name: name.to_string(),
-        description: description.to_string(),
-    }])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
