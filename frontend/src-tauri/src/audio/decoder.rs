@@ -45,6 +45,9 @@ impl DecodedAudio {
     /// Performs mono conversion, normalization, and resampling. Large files
     /// (>5 min at 48kHz) use chunked sinc resampling to keep memory bounded
     /// while preserving audio quality for downstream VAD and transcription.
+    ///
+    /// Returns no samples if resampling fails. Audio at the wrong rate would be
+    /// transcribed as if it were 16 kHz.
     pub fn to_whisper_format(&self) -> Vec<f32> {
         self.to_whisper_format_with_progress(None)
     }
@@ -92,7 +95,7 @@ impl DecodedAudio {
                     self.sample_rate,
                     WHISPER_SAMPLE_RATE
                 );
-                resample_audio(&mono_samples, self.sample_rate, WHISPER_SAMPLE_RATE)
+                resample_to_whisper(&mono_samples, self.sample_rate, WHISPER_SAMPLE_RATE)
             };
 
             // Clamp after resampling: the sinc resampler can overshoot
@@ -106,6 +109,18 @@ impl DecodedAudio {
             mono_samples
         }
     }
+}
+
+/// Resample to the Whisper rate, or return no samples if resampling fails.
+fn resample_to_whisper(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+    finish_resample(resample(input, from_rate, to_rate), from_rate)
+}
+
+fn finish_resample(result: Result<Vec<f32>>, from_rate: u32) -> Vec<f32> {
+    result.unwrap_or_else(|e| {
+        error!("Resampling from {}Hz failed: {}", from_rate, e);
+        Vec::new()
+    })
 }
 
 /// Resample large audio files in fixed-size chunks through the sinc resampler.
@@ -727,6 +742,12 @@ mod tests {
         assert!(!result.is_empty(), "Result should not be empty");
         assert!(result.len() > 1000 && result.len() < 2000,
             "Expected ~1600 samples, got {}", result.len());
+    }
+
+    #[test]
+    fn resample_failure_returns_no_audio_at_the_wrong_rate() {
+        let result = finish_resample(Err(anyhow!("resampler rejected the ratio")), 48000);
+        assert!(result.is_empty());
     }
 
     #[test]
