@@ -52,7 +52,6 @@ struct SidecarRequest {
 struct SidecarSource {
     kind: String,
     path: String,
-    forced_speaker_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -579,7 +578,6 @@ pub(crate) async fn prepare_enhancement_from_turns<R: Runtime>(
     let sources = vec![SidecarSource {
         kind: "mixed".to_string(),
         path: find_meeting_audio(folder)?.to_string_lossy().into_owned(),
-        forced_speaker_id: None,
     }];
     let intervals = turns
         .iter()
@@ -971,12 +969,10 @@ fn discover_sources(folder: &Path) -> Result<(Vec<SidecarSource>, Vec<String>)> 
                     // A microphone can capture a room. The presence of a
                     // system stem (which can contain only silence) does not
                     // establish that exactly one person used the microphone.
-                    forced_speaker_id: None,
                 },
                 SidecarSource {
                     kind: "system".to_string(),
                     path: system.to_string_lossy().into_owned(),
-                    forced_speaker_id: None,
                 },
             ],
             Vec::new(),
@@ -987,7 +983,6 @@ fn discover_sources(folder: &Path) -> Result<(Vec<SidecarSource>, Vec<String>)> 
             vec![SidecarSource {
                 kind: "microphone".to_string(),
                 path: mic.to_string_lossy().into_owned(),
-                forced_speaker_id: None,
             }],
             vec!["single_source".to_string()],
         ));
@@ -997,7 +992,6 @@ fn discover_sources(folder: &Path) -> Result<(Vec<SidecarSource>, Vec<String>)> 
         vec![SidecarSource {
             kind: "mixed".to_string(),
             path: mixed.to_string_lossy().into_owned(),
-            forced_speaker_id: None,
         }],
         vec!["mixed_audio".to_string()],
     ))
@@ -2270,7 +2264,6 @@ mod tests {
         let sources = vec![SidecarSource {
             kind: "mixed".into(),
             path: path.to_string_lossy().into(),
-            forced_speaker_id: None,
         }];
         let windows = vec![speaker_window("alice", 60.0, 500.0)];
         let samples = load_profile_samples(
@@ -2297,12 +2290,10 @@ mod tests {
             SidecarSource {
                 kind: "microphone".into(),
                 path: microphone.to_string_lossy().into(),
-                forced_speaker_id: None,
             },
             SidecarSource {
                 kind: "system".into(),
                 path: system.to_string_lossy().into(),
-                forced_speaker_id: None,
             },
         ];
         let mut mic = speaker_window("alice", 60.0, 61.0);
@@ -2418,9 +2409,8 @@ mod tests {
         std::fs::write(stems.join("system.flac"), []).unwrap();
         let (sources, _) = discover_sources(directory.path()).unwrap();
         assert_eq!(sources.len(), 2);
-        assert!(sources
-            .iter()
-            .all(|source| source.forced_speaker_id.is_none()));
+        let request = serde_json::to_string(&sources).unwrap();
+        assert!(!request.contains("forcedSpeakerId"));
     }
 
     #[test]
