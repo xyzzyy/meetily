@@ -1,11 +1,11 @@
 'use client';
 
-import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import React, { Suspense, useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   File, Settings, ChevronLeftCircle, ChevronRightCircle, Home, Trash2,
   Mic, Square, Plus, Pencil, NotebookPen, SearchIcon, X, Upload,
 } from 'lucide-react';
-import { useRouter, usePathname } from 'next/navigation';
+import { useRouter, usePathname, useSearchParams } from 'next/navigation';
 import { useSidebar } from './SidebarProvider';
 import type { CurrentMeeting } from '@/components/Sidebar/SidebarProvider';
 import { ConfirmationModal } from '../ConfirmationModel/confirmation-modal';
@@ -35,9 +35,11 @@ function IconTooltipButton({
   );
 }
 
-const Sidebar: React.FC = () => {
+const SidebarContent: React.FC = () => {
   const router = useRouter();
   const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const routeMeetingId = searchParams?.get('id');
   const sidebarToggleRef = useRef<HTMLButtonElement>(null);
   const editTriggerRef = useRef<HTMLElement | null>(null);
   const {
@@ -209,7 +211,7 @@ const Sidebar: React.FC = () => {
                       const isCurrentRoute = item.id.startsWith('intro-call')
                         ? pathname === '/'
                         : isMeetingItem
-                          ? Boolean(pathname?.includes('/meeting-details'))
+                          ? pathname === '/meeting-details' && routeMeetingId === item.id
                           : pathname === `/notes/${encodeURIComponent(item.id)}`;
                       const matchingResult = isMeetingItem && searchQuery.trim() ? searchResultsById.get(item.id) : undefined;
                       const highlight = isActive
@@ -347,5 +349,11 @@ const Sidebar: React.FC = () => {
     </div>
   );
 };
+
+const Sidebar: React.FC = () => (
+  <Suspense fallback={null}>
+    <SidebarContent />
+  </Suspense>
+);
 
 export default Sidebar;

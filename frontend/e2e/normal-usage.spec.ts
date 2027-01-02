@@ -44,6 +44,11 @@ test('normal session: record, pause, save, summarize, edit, reopen, search, and 
     const state = await readDesktopState(page);
     expect(state.meeting.transcripts).toHaveLength(1);
     expect(state.meeting.transcripts[0].text).toBe(transcriptText);
+    await page.getByRole('button', { name: 'Home', exact: true }).click();
+    await expect(page).toHaveURL('https://meetily.test/');
+    await expect(page.getByRole('button', { name: 'Start Recording', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: state.meeting.title, exact: true }).click();
+    await expect(page).toHaveURL(new RegExp(`/meeting-details\\?id=${meetingId}`));
   });
 
   await test.step('generate, edit, and save meeting notes', async () => {
