@@ -1,5 +1,3 @@
-// Commit name to recover the serial whisper engine processing for smaller meetings [Slower processing but dooes not fail] - "before parallel processing implementation"
-
 use std::path::{PathBuf};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -89,41 +87,20 @@ pub struct WhisperEngine {
     current_context: Arc<RwLock<Option<LoadedWhisper>>>,
     current_model: Arc<RwLock<Option<String>>>,
     available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
-    // A model remains active until its owning worker has completed cleanup.
+    // Lock order: active_downloads, then available_models.
     active_downloads: Arc<Mutex<HashMap<String, Arc<ActiveDownload>>>>,
     #[cfg(test)]
     download_state_test_hook: std::sync::Mutex<Option<Arc<DownloadStateTestHook>>>,
 }
 
 impl WhisperEngine {
-
-    pub fn new() -> Result<Self> {
-        Self::new_with_models_dir(None)
-    }
-
     pub fn new_with_models_dir(models_dir: Option<PathBuf>) -> Result<Self> {
         // These C libraries log outside the Rust logger. Keep errors only.
         std::env::set_var("GGML_METAL_LOG_LEVEL", "1");
         std::env::set_var("WHISPER_LOG_LEVEL", "1");
 
-        let models_dir = match models_dir {
-            Some(dir) => dir,
-            None if cfg!(debug_assertions) => {
-                let cwd = std::env::current_dir().map_err(|e| anyhow!("Failed to get current directory: {}", e))?;
-                if cwd.join("models").exists() {
-                    cwd.join("models")
-                } else if cwd.join("../models").exists() {
-                    cwd.join("../models")
-                } else {
-                    cwd.join("models")
-                }
-            }
-            None => dirs::data_dir()
-                .or_else(dirs::home_dir)
-                .ok_or_else(|| anyhow!("Could not find system data directory"))?
-                .join("Meetily")
-                .join("models"),
-        };
+        let models_dir =
+            models_dir.ok_or_else(|| anyhow!("Whisper model directory is not configured"))?;
 
         log::info!(
             "WhisperEngine using models directory: {} (backend={})",
@@ -253,21 +230,18 @@ impl WhisperEngine {
 
         match model_info.status {
             ModelStatus::Available => {
-                // FIX 5: Check if this model is already loaded
                 if let Some(current_model) = self.current_model.read().await.as_ref() {
                     if current_model == model_name {
                         log::info!("Model {} is already loaded, skipping reload", model_name);
                         return Ok(());
                     }
 
-                    // FIX 5: Unload current model before loading new one
                     log::info!("Unloading current model '{}' before loading '{}'", current_model, model_name);
                     self.unload_model().await;
                 }
 
                 log::info!("Loading model: {}", model_name);
 
-                // PERFORMANCE OPTIMIZATION: Use comprehensive hardware profile for optimal GPU configuration
                 let hardware_profile = crate::audio::HardwareProfile::detect();
                 let adaptive_config = hardware_profile.get_whisper_config();
                 let acceleration = whisper_context_acceleration_for(
@@ -308,15 +282,11 @@ impl WhisperEngine {
                 .await
                 .map_err(|e| anyhow!("Model load task failed: {}", e))??;
 
-                // Update current context and model
                 *self.current_context.write().await = Some(loaded);
                 *self.current_model.write().await = Some(model_name.to_string());
 
-                // Enhanced acceleration status reporting
-                let acceleration_status = acceleration.status_label();
-
-                log::info!("Successfully loaded model: {} with {} (Performance Tier: {:?}, Beam Size: {}, Threads: {:?})",
-                          model_name, acceleration_status, hardware_profile.performance_tier,
+                log::info!("Successfully loaded model: {} (Performance Tier: {:?}, Beam Size: {}, Threads: {:?})",
+                          model_name, hardware_profile.performance_tier,
                           adaptive_config.beam_size, adaptive_config.max_threads);
                 Ok(())
             },
