@@ -63,10 +63,6 @@ export function RetranscribeDialog({
     transcriptReviewText(review.original.map(row => row.transcript)),
     transcriptReviewText(review.proposed.map(row => row.text))) : null, [review]);
   const [error, setError] = useState<string | null>(null);
-  const errorRef = useRef(error);
-  errorRef.current = error;
-  const endedRunRef = useRef(endedRun);
-  endedRunRef.current = endedRun;
   const [selectedLang, setSelectedLang] = useState(selectedLanguage || 'auto');
 
   const enhancementPreferences = readEnhancementPreferences();
@@ -227,9 +223,10 @@ export function RetranscribeDialog({
 
   const handleCancel = async () => {
     if (isProcessing) {
-      if (await cancelEnhancement()) {
+      const result = await cancelEnhancement();
+      if (result === 'cancelled') {
         toast.info('Retranscription cancelled');
-      } else if (errorRef.current || endedRunRef.current?.status === 'failed') {
+      } else if (result === 'failed') {
         // Keep the popup open to show a failure that arrived while cancel was in flight.
         return;
       }

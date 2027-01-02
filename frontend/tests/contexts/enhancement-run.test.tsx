@@ -83,7 +83,7 @@ test('a failure while minimized is kept for the popup', async () => {
 
 test('a cancelled run keeps the meeting busy until the backend stops it', async () => {
   await act(async () => ctx.markStarted('meeting'));
-  await act(async () => { expect(await ctx.cancelEnhancement()).toBe(true); });
+  await act(async () => { expect(await ctx.cancelEnhancement()).toBe('cancelled'); });
   expect(invoke).toHaveBeenCalledWith('cancel_retranscription_command');
   expect(ctx.run?.status).toBe('running');
   await send('retranscription-progress', progress(60));
@@ -94,7 +94,7 @@ test('a cancelled run keeps the meeting busy until the backend stops it', async 
   await send('retranscription-progress', progress(5));
   expect(ctx.run?.status).toBe('running');
   // A run that finishes before the cancel lands ends quietly too.
-  await act(async () => { expect(await ctx.cancelEnhancement()).toBe(true); });
+  await act(async () => { expect(await ctx.cancelEnhancement()).toBe('cancelled'); });
   await send('retranscription-complete', { meeting_id: 'meeting', warning: null });
   expect(ctx.run).toBeNull();
   expect(success).not.toHaveBeenCalled();
@@ -102,7 +102,7 @@ test('a cancelled run keeps the meeting busy until the backend stops it', async 
 
 test('a pending cancel does not hide a failure the backend says was not cancelled', async () => {
   await act(async () => ctx.markStarted('meeting'));
-  await act(async () => { expect(await ctx.cancelEnhancement()).toBe(true); });
+  await act(async () => { expect(await ctx.cancelEnhancement()).toBe('cancelled'); });
   await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed', cancelled: false });
   expect(ctx.run).toBeNull();
   expect(ctx.endedRuns.meeting).toEqual({ meetingId: 'meeting', status: 'failed', progress: null, error: 'Model crashed' });
@@ -112,7 +112,7 @@ test('a pending cancel does not hide a failure the backend says was not cancelle
 test('a rejected cancel leaves the run tracked', async () => {
   invoke.mockImplementationOnce(async () => { throw new Error('No retranscription in progress'); });
   await act(async () => ctx.markStarted('meeting'));
-  await act(async () => { expect(await ctx.cancelEnhancement()).toBe(false); });
+  await act(async () => { expect(await ctx.cancelEnhancement()).toBe('rejected'); });
   expect(ctx.run?.status).toBe('running');
   await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed' });
   expect(error).toHaveBeenCalledTimes(1);

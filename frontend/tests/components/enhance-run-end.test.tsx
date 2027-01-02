@@ -166,6 +166,30 @@ test('reopening mid-run clears review loading so Start works after cancellation'
   expect(startButton!.props.disabled).toBe(false);
 });
 
+test('an accepted cancel keeps the popup open when a failure arrives in flight', async () => {
+  let releaseCancel!: () => void;
+  cancelGate = new Promise<void>(resolve => { releaseCancel = resolve; });
+
+  await act(async () => { ctx.openEnhancement('meeting', '/audio'); ctx.markStarted('meeting'); });
+  const cancelButton = renderer.root.findAllByType('button').find(button =>
+    button.children.includes('Cancel'));
+  expect(cancelButton).toBeDefined();
+
+  let cancelCall!: Promise<void>;
+  await act(async () => { cancelCall = cancelButton!.props.onClick(); });
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed', cancelled: false });
+  await act(async () => {
+    releaseCancel();
+    await cancelCall;
+  });
+
+  expect(ctx.dialog?.open).toBe(true);
+  expect(text()).toContain('Model crashed');
+  expect(text()).not.toContain('Retranscribing');
+  expect(error).not.toHaveBeenCalled();
+  expect(success).not.toHaveBeenCalled();
+});
+
 test('a rejected cancel keeps the popup open when a failure arrives in flight', async () => {
   let releaseCancel!: () => void;
   cancelGate = new Promise<void>(resolve => { releaseCancel = resolve; });
