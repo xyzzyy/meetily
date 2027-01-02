@@ -24,12 +24,8 @@ const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(3600);
 // ============================================================================
 
 /// Detailed download progress info (MB-based with speed)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct DownloadProgress {
-    /// Bytes downloaded so far
-    pub downloaded_bytes: u64,
-    /// Total file size in bytes
-    pub total_bytes: u64,
     /// Downloaded in MB (for display)
     pub downloaded_mb: f64,
     /// Total size in MB (for display)
@@ -41,15 +37,13 @@ pub struct DownloadProgress {
 }
 
 impl DownloadProgress {
-    pub fn new(downloaded: u64, total: u64, speed_mbps: f64) -> Self {
+    fn new(downloaded: u64, total: u64, speed_mbps: f64) -> Self {
         let percent = if total > 0 {
             ((downloaded as f64 / total as f64) * 100.0) as u8
         } else {
             0
         };
         Self {
-            downloaded_bytes: downloaded,
-            total_bytes: total,
             downloaded_mb: downloaded as f64 / MIB,
             total_mb: total as f64 / MIB,
             speed_mbps,

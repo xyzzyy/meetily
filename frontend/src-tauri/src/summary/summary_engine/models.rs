@@ -2,7 +2,7 @@
 // Designed for easy extension - just add new entries to get_available_models()
 
 use anyhow::{anyhow, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::path::PathBuf;
 
 // ============================================================================
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 // ============================================================================
 
 /// Sampling parameters supported by the built-in AI -> llama-helper pipeline.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SamplingParams {
     /// Temperature - 0.0 triggers greedy decoding in llama-helper.
     pub temperature: f32,
@@ -89,7 +89,7 @@ impl SamplingParams {
 }
 
 /// Definition of a built-in AI model with all metadata
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ModelDef {
     /// Model name in format "family:variant" (e.g., "gemma3:1b")
     /// This is what's stored in database as model field when provider="builtin-ai"
@@ -119,9 +119,6 @@ pub struct ModelDef {
     /// Context window size in tokens (configurable per model!)
     /// This is used for chunking in processor.rs
     pub context_size: u32,
-
-    /// Model layer count (for GPU offloading calculation)
-    pub layer_count: u32,
 
     /// Sampling parameters for this model
     pub sampling: SamplingParams,
@@ -157,7 +154,6 @@ pub fn get_available_models() -> Vec<ModelDef> {
             sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
             official_size_bytes: None,
             context_size: 32768,
-            layer_count: 32,
             sampling: SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]),
             description: "High-quality Qwen 3.5 model for built-in summaries. Best local Qwen option in the current lineup.".to_string(),
         },
@@ -172,7 +168,6 @@ pub fn get_available_models() -> Vec<ModelDef> {
             sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
             official_size_bytes: None,
             context_size: 32768,
-            layer_count: 24,
             sampling: SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]),
             description: "Balanced Qwen 3.5 model for built-in summaries. Higher quality with modest local requirements.".to_string(),
         },
@@ -187,7 +182,6 @@ pub fn get_available_models() -> Vec<ModelDef> {
             sha256: "4996030242583a40aa151ff93f49ed787ac8c25e4120c3ae4588b2e2a7d1ae94",
             official_size_bytes: Some(2_489_894_016),
             context_size: 32768,
-            layer_count: 35,
             sampling: SamplingParams::gemma3_instruct(vec!["<end_of_turn>".to_string()]),
             description: "Balanced model. Great quality/speed trade-off. Requires ~3.5GB RAM.".to_string(),
         },
@@ -202,7 +196,6 @@ pub fn get_available_models() -> Vec<ModelDef> {
             sha256: "375e12a4a18929a641f9744b060d4a7cf4e279530750555828ec0c117870bc96",
             official_size_bytes: Some(1_069_306_400),
             context_size: 32768,
-            layer_count: 26,
             sampling: SamplingParams::gemma3_instruct(vec!["<end_of_turn>".to_string()]),
             description: "Fastest model. Runs on any hardware with ~1GB RAM. Good for quick summaries.".to_string(),
         },
@@ -343,7 +336,6 @@ mod tests {
         assert_eq!(qwen_2b.size_mb(), 1221);
         assert_eq!(qwen_2b.sha256, "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223");
         assert_eq!(qwen_2b.context_size, 32768);
-        assert_eq!(qwen_2b.layer_count, 24);
         assert_eq!(qwen_2b.sampling, SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]));
 
         let qwen_4b = get_model_by_name("qwen3.5:4b").expect("qwen 4b model should exist");
@@ -358,7 +350,6 @@ mod tests {
         assert_eq!(qwen_4b.size_mb(), 2613);
         assert_eq!(qwen_4b.sha256, "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4");
         assert_eq!(qwen_4b.context_size, 32768);
-        assert_eq!(qwen_4b.layer_count, 32);
         assert_eq!(qwen_4b.sampling, SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]));
     }
 

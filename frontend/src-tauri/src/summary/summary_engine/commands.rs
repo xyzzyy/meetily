@@ -10,17 +10,7 @@ use super::model_manager::{DownloadProgress, ModelInfo, ModelManager};
 
 const QWEN35_4B_RECOMMENDED_RAM_GB: u64 = 14;
 
-pub(crate) fn summary_model_priority(model_name: &str) -> u8 {
-    match model_name {
-        "qwen3.5:4b" => 4,
-        "qwen3.5:2b" => 3,
-        "gemma3:4b" => 2,
-        "gemma3:1b" => 1,
-        _ => 0,
-    }
-}
-
-pub(crate) fn recommend_summary_model(_is_macos: bool, system_ram_gb: u64) -> &'static str {
+fn recommend_summary_model(system_ram_gb: u64) -> &'static str {
     if system_ram_gb >= QWEN35_4B_RECOMMENDED_RAM_GB {
         "qwen3.5:4b"
     } else {
@@ -32,15 +22,14 @@ pub(crate) fn get_recommended_summary_model_for_current_system() -> Result<&'sta
     let mut system = sysinfo::System::new();
     system.refresh_memory();
     let system_ram_gb = system.total_memory() / (1024 * 1024 * 1024);
-    let is_macos = cfg!(target_os = "macos");
+    let recommended = recommend_summary_model(system_ram_gb);
 
     log::info!(
-        "System RAM detected: {} GB, Platform: {}",
+        "Recommended summary model for {} GB RAM: {}",
         system_ram_gb,
-        if is_macos { "macOS" } else { "other" }
+        recommended
     );
-
-    Ok(recommend_summary_model(is_macos, system_ram_gb))
+    Ok(recommended)
 }
 
 // ============================================================================
@@ -109,15 +98,6 @@ pub async fn builtin_ai_list_models<R: Runtime>(
     state: State<'_, ModelManagerState>,
 ) -> Result<Vec<ModelInfo>, String> {
     Ok(ensure_manager(&app, &state).await?.list_models().await)
-}
-
-#[tauri::command]
-pub async fn builtin_ai_get_model_info<R: Runtime>(
-    app: AppHandle<R>,
-    state: State<'_, ModelManagerState>,
-    model_name: String,
-) -> Result<Option<ModelInfo>, String> {
-    Ok(ensure_manager(&app, &state).await?.get_model_info(&model_name).await)
 }
 
 #[tauri::command]
@@ -210,25 +190,6 @@ pub async fn builtin_ai_is_model_ready<R: Runtime>(
     Ok(manager.is_model_ready(&model_name, refresh.unwrap_or(false)).await)
 }
 
-#[tauri::command]
-pub async fn builtin_ai_get_available_summary_model<R: Runtime>(
-    app: AppHandle<R>,
-    state: State<'_, ModelManagerState>,
-) -> Result<Option<String>, String> {
-    let manager = ensure_manager(&app, &state).await?;
-    manager
-        .scan_models()
-        .await
-        .map_err(|e| format!("Failed to scan models: {}", e))?;
-    Ok(manager
-        .list_models()
-        .await
-        .into_iter()
-        .filter(|m| matches!(m.status, crate::summary::summary_engine::model_manager::ModelStatus::Available))
-        .max_by_key(|m| summary_model_priority(&m.name))
-        .map(|m| m.name))
-}
-
 pub async fn init_model_manager_at_startup<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     init_model_manager(app)
         .await
@@ -236,19 +197,11 @@ pub async fn init_model_manager_at_startup<R: Runtime>(app: &AppHandle<R>) -> Re
 }
 
 
-/// Get recommended summary model based on platform and system RAM.
-/// macOS → qwen3.5:4b
-/// non-macOS + <8GB RAM → qwen3.5:2b
-/// non-macOS + >=8GB RAM → qwen3.5:4b
+/// Get recommended summary model based on system RAM.
 #[tauri::command]
 pub async fn builtin_ai_get_recommended_model() -> Result<String, String> {
-    let recommended = get_recommended_summary_model_for_current_system()?;
-
-    log::info!("Recommended summary model: {}", recommended);
-    Ok(recommended.to_string())
+    get_recommended_summary_model_for_current_system().map(str::to_string)
 }
-
-/// Get total system RAM in gigabytes
 
 #[cfg(test)]
 mod tests {
@@ -256,21 +209,12 @@ mod tests {
 
     #[test]
     fn recommended_summary_model_uses_qwen2b_below_effective_16gb_floor() {
-        assert_eq!(recommend_summary_model(true, 13), "qwen3.5:2b");
-        assert_eq!(recommend_summary_model(false, 13), "qwen3.5:2b");
+        assert_eq!(recommend_summary_model(13), "qwen3.5:2b");
     }
 
     #[test]
     fn recommended_summary_model_uses_qwen4b_at_effective_16gb_floor() {
-        assert_eq!(recommend_summary_model(true, 14), "qwen3.5:4b");
-        assert_eq!(recommend_summary_model(false, 14), "qwen3.5:4b");
-    }
-
-    #[test]
-    fn available_summary_model_priority_prefers_qwen_over_gemma() {
-        assert!(summary_model_priority("qwen3.5:4b") > summary_model_priority("qwen3.5:2b"));
-        assert!(summary_model_priority("qwen3.5:2b") > summary_model_priority("gemma3:4b"));
-        assert!(summary_model_priority("gemma3:4b") > summary_model_priority("gemma3:1b"));
+        assert_eq!(recommend_summary_model(14), "qwen3.5:4b");
     }
 
     #[tokio::test]
