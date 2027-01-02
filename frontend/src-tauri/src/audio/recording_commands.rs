@@ -1377,12 +1377,8 @@ fn spawn_device_event_processor<R: Runtime>(
                         if linux_audio_loss_expired(&mut audio_loss_since, all_ended, tokio::time::Instant::now())
                             && !MIC_SWAP_IN_PROGRESS.load(Ordering::SeqCst)
                         {
-                            let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": "Audio capture is unavailable. Stopping and saving this recording."}));
-                            let result = stop_recording_session(app.clone(), Some(session.clone()), None, true, false).await;
-                            if let Err(e) = result {
-                                error!("Automatic recording shutdown failed: {}", e);
-                                let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": format!("Could not finish saving the recording: {}", e)}));
-                            }
+                            let message = "Audio capture is unavailable. Stopping and saving this recording.".to_string();
+                            stop_after_capture_failure(app.clone(), session.clone(), message).await;
                             break;
                         }
                     }
