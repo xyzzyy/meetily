@@ -16,7 +16,7 @@
 
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// The `-wal` file SQLite pairs with `database`.
@@ -51,16 +51,7 @@ pub(crate) fn set_aside_orphaned_files(database: &Path) -> std::io::Result<Vec<P
 
 /// Move companion files aside when the main file cannot hold committed data.
 pub(crate) fn move_companions_aside(database: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let orphan = unused_orphan_path(database);
-    let mut moved = Vec::new();
-    for suffix in ["-wal", "-journal"] {
-        let file = companion(database, suffix);
-        if file.exists() {
-            let target = companion(&orphan, suffix);
-            std::fs::rename(&file, &target)?;
-            moved.push(target);
-        }
-    }
+    let moved = move_aside(database, &["-wal", "-journal"])?;
     // The -shm file is an index SQLite rebuilds from the WAL; it holds no data.
     match std::fs::remove_file(shm_path(database)) {
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
@@ -69,12 +60,47 @@ pub(crate) fn move_companions_aside(database: &Path) -> std::io::Result<Vec<Path
     Ok(moved)
 }
 
+fn move_aside(database: &Path, suffixes: &[&str]) -> std::io::Result<Vec<PathBuf>> {
+    let orphan = unused_orphan_path(database);
+    let mut moved = Vec::new();
+    for suffix in suffixes {
+        let file = companion(database, suffix);
+        if file.exists() {
+            let target = companion(&orphan, suffix);
+            std::fs::rename(&file, &target)?;
+            moved.push(target);
+        }
+    }
+    Ok(moved)
+}
+
+/// Whether the header of `database` says it uses a rollback journal. Such a
+/// database never needs a `-wal` file.
+fn uses_rollback_journal(database: &Path) -> std::io::Result<bool> {
+    let mut header = Vec::new();
+    std::fs::File::open(database)?
+        .take(20)
+        .read_to_end(&mut header)?;
+    // The file format write and read versions: 1 is rollback journal, 2 is WAL.
+    Ok(header.get(18..20) == Some(&[1, 1][..]))
+}
+
 /// Fold every committed change of an existing `database` into its main file.
 /// A hot rollback journal is rolled back and a WAL is checkpointed, so the main
-/// file alone holds the old state. Only then are the companion files removed;
-/// a failure or crash before the main file is replaced still leaves all
-/// committed data visible.
+/// file alone holds the old state. SQLite removes the companion files it has
+/// used; any other is moved aside, not deleted. This fails, and leaves the WAL
+/// in place, while another connection has a WAL database open. The database is
+/// left in rollback journal mode.
 pub(crate) async fn fold_into_main(database: &Path) -> sqlx::Result<()> {
+    // SQLite deletes the companions of an empty file, and applies a WAL it
+    // finds next to a rollback journal database. Move them before it can.
+    if std::fs::metadata(database)?.len() == 0 {
+        move_companions_aside(database)?;
+        return Ok(());
+    }
+    if uses_rollback_journal(database)? {
+        move_aside(database, &["-wal"])?;
+    }
     let mut connection = SqliteConnectOptions::new()
         .filename(database)
         .create_if_missing(false)
@@ -85,11 +111,12 @@ pub(crate) async fn fold_into_main(database: &Path) -> sqlx::Result<()> {
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sqlite_master")
             .fetch_one(&mut connection)
             .await?;
-        let (busy, _, _): (i64, i64, i64) =
-            sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
-                .fetch_one(&mut connection)
-                .await?;
-        if busy != 0 {
+        // Leaving WAL mode needs the database to itself. SQLite then
+        // checkpoints the WAL and removes it.
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode=DELETE")
+            .fetch_one(&mut connection)
+            .await?;
+        if mode != "delete" {
             return Err(sqlx::Error::Protocol(format!(
                 "the database at {} is busy",
                 database.display()
@@ -101,13 +128,7 @@ pub(crate) async fn fold_into_main(database: &Path) -> sqlx::Result<()> {
     let closed = connection.close().await;
     result?;
     closed?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        match std::fs::remove_file(companion(database, suffix)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(sqlx::Error::Io(error)),
-        }
-    }
+    move_companions_aside(database)?;
     Ok(())
 }
 
@@ -271,5 +292,116 @@ mod tests {
 
         assert!(!is_readable(&database).await.unwrap());
         assert_eq!(std::fs::read(&database).unwrap(), bytes);
+    }
+
+    async fn connect(database: &Path) -> sqlx::sqlite::SqliteConnection {
+        SqliteConnectOptions::new()
+            .filename(database)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap()
+    }
+
+    async fn run(connection: &mut sqlx::sqlite::SqliteConnection, sql: &str) {
+        sqlx::query(sql).execute(connection).await.unwrap();
+    }
+
+    /// The bytes of the moved-aside file with this suffix.
+    fn moved_aside(dir: &Path, suffix: &str) -> Option<Vec<u8>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                let name = path.to_string_lossy();
+                name.contains(".orphaned-") && name.ends_with(suffix)
+            })
+            .map(|path| std::fs::read(path).unwrap())
+    }
+
+    /// A WAL with a committed table, as another database file left it.
+    async fn leftover_wal(dir: &Path) -> Vec<u8> {
+        let other = dir.join("other.db");
+        let mut connection = connect(&other).await;
+        run(&mut connection, "PRAGMA journal_mode=WAL").await;
+        run(&mut connection, "CREATE TABLE other (id INTEGER)").await;
+        let wal = std::fs::read(wal_path(&other)).unwrap();
+        connection.close().await.unwrap();
+        wal
+    }
+
+    #[tokio::test]
+    async fn folding_an_empty_file_moves_its_companions_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("empty.sqlite");
+        let wal = leftover_wal(dir.path()).await;
+        std::fs::write(&database, b"").unwrap();
+        std::fs::write(wal_path(&database), &wal).unwrap();
+        std::fs::write(companion(&database, "-journal"), b"journal").unwrap();
+
+        fold_into_main(&database).await.unwrap();
+
+        assert_eq!(moved_aside(dir.path(), "-wal"), Some(wal));
+        assert_eq!(
+            moved_aside(dir.path(), "-journal"),
+            Some(b"journal".to_vec())
+        );
+        assert_eq!(std::fs::read(&database).unwrap(), b"");
+    }
+
+    #[tokio::test]
+    async fn folding_a_rollback_database_moves_a_leftover_wal_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("rollback.sqlite");
+        let wal = leftover_wal(dir.path()).await;
+        let mut connection = connect(&database).await;
+        run(&mut connection, "CREATE TABLE meetings (id INTEGER)").await;
+        connection.close().await.unwrap();
+        let main = std::fs::read(&database).unwrap();
+        std::fs::write(wal_path(&database), &wal).unwrap();
+
+        fold_into_main(&database).await.unwrap();
+
+        assert_eq!(moved_aside(dir.path(), "-wal"), Some(wal));
+        assert_eq!(std::fs::read(&database).unwrap(), main);
+    }
+
+    #[tokio::test]
+    async fn folding_keeps_a_journal_that_sqlite_did_not_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("persist.sqlite");
+        let mut connection = connect(&database).await;
+        run(&mut connection, "CREATE TABLE meetings (id INTEGER)").await;
+        connection.close().await.unwrap();
+        // A zeroed header marks a journal SQLite does not play back.
+        std::fs::write(companion(&database, "-journal"), [0; 512]).unwrap();
+
+        fold_into_main(&database).await.unwrap();
+
+        assert_eq!(moved_aside(dir.path(), "-journal"), Some(vec![0; 512]));
+    }
+
+    #[tokio::test]
+    async fn folding_fails_while_another_connection_holds_the_wal_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("held.sqlite");
+        let mut holder = connect(&database).await;
+        run(&mut holder, "PRAGMA journal_mode=WAL").await;
+        run(&mut holder, "CREATE TABLE meetings (id INTEGER)").await;
+
+        let result = fold_into_main(&database).await;
+
+        assert!(result.is_err(), "the open database was folded");
+        assert!(wal_path(&database).exists());
+        assert!(shm_path(&database).exists());
+        run(&mut holder, "INSERT INTO meetings VALUES (1)").await;
+        let mut reader = connect(&database).await;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meetings")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        reader.close().await.unwrap();
+        holder.close().await.unwrap();
     }
 }
