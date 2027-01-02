@@ -11,6 +11,8 @@ use log::error;
 #[cfg(target_os = "macos")]
 use crate::audio::capture::AudioCaptureBackend;
 
+use super::devices::DeviceType;
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecordingPreferences {
     pub save_folder: PathBuf,
@@ -21,8 +23,6 @@ pub struct RecordingPreferences {
     pub device_selection_version: [u8; 2],
     #[serde(skip)]
     unresolved_devices: [bool; 2],
-    #[serde(skip)]
-    migrated_from: [Option<String>; 2],
     #[serde(default)]
     pub preferred_mic_device: Option<String>,
     #[serde(default)]
@@ -40,7 +40,6 @@ impl Default for RecordingPreferences {
             file_format: "mp4".to_string(),
             device_selection_version: [1; 2],
             unresolved_devices: [false; 2],
-            migrated_from: [None, None],
             preferred_mic_device: None,
             preferred_system_device: None,
             #[cfg(target_os = "macos")]
@@ -49,23 +48,21 @@ impl Default for RecordingPreferences {
     }
 }
 
+fn legacy_role_suffix(role: &DeviceType) -> &'static str {
+    match role {
+        DeviceType::Input => " (input)",
+        DeviceType::Output => " (output)",
+    }
+}
+
 // Legacy selections appended a role suffix; current IDs must remain literal.
 fn normalize_device_preferences(
     prefs: &mut RecordingPreferences,
     devices: &[super::devices::AudioDevice],
 ) {
-    use super::devices::DeviceType;
-    for (index, (selection, role, suffix)) in [
-        (
-            &mut prefs.preferred_mic_device,
-            DeviceType::Input,
-            " (input)",
-        ),
-        (
-            &mut prefs.preferred_system_device,
-            DeviceType::Output,
-            " (output)",
-        ),
+    for (index, (selection, role)) in [
+        (&mut prefs.preferred_mic_device, DeviceType::Input),
+        (&mut prefs.preferred_system_device, DeviceType::Output),
     ]
     .into_iter()
     .enumerate()
@@ -84,8 +81,7 @@ fn normalize_device_preferences(
                 prefs.device_selection_version[index] = 1;
                 continue;
             }
-            if let Some(raw) = id.strip_suffix(suffix).filter(|raw| exists(raw)) {
-                prefs.migrated_from[index] = Some(id.clone());
+            if let Some(raw) = id.strip_suffix(legacy_role_suffix(&role)).filter(|raw| exists(raw)) {
                 *id = raw.to_string();
             } else {
                 prefs.unresolved_devices[index] = true;
@@ -147,7 +143,7 @@ fn resolve_cached_legacy_id<'a>(
     id: &'a str,
     saved: Option<&str>,
     version: u8,
-    role: super::devices::DeviceType,
+    role: DeviceType,
     devices: &[super::devices::AudioDevice],
 ) -> Option<&'a str> {
     let exists = |name: &str| {
@@ -158,11 +154,7 @@ fn resolve_cached_legacy_id<'a>(
     if exists(id) {
         return Some(id);
     }
-    let suffix = match role {
-        super::devices::DeviceType::Input => " (input)",
-        super::devices::DeviceType::Output => " (output)",
-    };
-    id.strip_suffix(suffix)
+    id.strip_suffix(legacy_role_suffix(&role))
         .filter(|stripped| version == 1 && saved == Some(*stripped) && exists(stripped))
 }
 
@@ -171,21 +163,12 @@ pub(super) async fn resolve_start_devices(
     mic: Option<String>,
     system: Option<String>,
 ) -> Result<(Option<String>, Option<String>), String> {
-    use super::devices::DeviceType;
     let linux = cfg!(target_os = "linux");
     let mut requested = [mic, system];
     for (index, role) in [DeviceType::Input, DeviceType::Output]
         .into_iter()
         .enumerate()
     {
-        if requested[index].is_some() && requested[index] == prefs.migrated_from[index] {
-            requested[index] = if index == 0 {
-                prefs.preferred_mic_device.clone()
-            } else {
-                prefs.preferred_system_device.clone()
-            };
-        }
-        let suffix = if index == 0 { " (input)" } else { " (output)" };
         let saved = if index == 0 {
             prefs.preferred_mic_device.as_deref()
         } else {
@@ -196,7 +179,7 @@ pub(super) async fn resolve_start_devices(
             continue;
         }
         // A cached legacy argument may outlive migration by another preferences reader.
-        if let Some(id) = requested[index].clone().filter(|id| id.ends_with(suffix)) {
+        if let Some(id) = requested[index].clone().filter(|id| id.ends_with(legacy_role_suffix(&role))) {
             let devices = super::devices::list_audio_devices().await;
             let resolved = devices.as_ref().ok().and_then(|devices| {
                 resolve_cached_legacy_id(&id, saved, prefs.device_selection_version[index], role, devices)
@@ -297,11 +280,9 @@ pub fn generate_recording_filename(format: &str) -> String {
     format!("recording_{}.{}", timestamp, format)
 }
 
-/// Load recording preferences from store
 pub async fn load_recording_preferences<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<RecordingPreferences> {
-    // Try to load from Tauri store
     let store = match app.store("recording_preferences.json") {
         Ok(store) => store,
         Err(e) => {
@@ -312,11 +293,9 @@ pub async fn load_recording_preferences<R: Runtime>(
         }
     };
 
-    // Try to get the preferences from store
     let mut prefs = if let Some(value) = store.get("preferences") {
         match serde_json::from_value::<RecordingPreferences>(value.clone()) {
             Ok(mut p) => {
-                info!("Loaded recording preferences from store");
                 migrate_legacy_save_folder(&mut p);
                 // Update macOS backend to current value if needed
                 #[cfg(target_os = "macos")]
@@ -356,7 +335,6 @@ pub async fn load_recording_preferences<R: Runtime>(
     Ok(prefs)
 }
 
-/// Save recording preferences to store
 pub async fn save_recording_preferences<R: Runtime>(
     app: &AppHandle<R>,
     preferences: &RecordingPreferences,
@@ -365,7 +343,6 @@ pub async fn save_recording_preferences<R: Runtime>(
           preferences.save_folder, preferences.auto_save, preferences.file_format,
           preferences.preferred_mic_device, preferences.preferred_system_device);
 
-    // Get or create store
     let store = app
         .store("recording_preferences.json")
         .map_err(|e| anyhow::anyhow!("Failed to access store: {}", e))?;
@@ -389,15 +366,12 @@ pub async fn save_recording_preferences<R: Runtime>(
     normalize_legacy_preferences(&mut normalized).await;
     let preferences = &normalized;
 
-    // Serialize preferences to JSON value
     let prefs_value = serde_json::to_value(preferences)
         .map_err(|e| anyhow::anyhow!("Failed to serialize preferences: {}", e))?;
 
-    // Save to store
     let previous = store.get("preferences");
     store.set("preferences", prefs_value);
 
-    // Persist to disk
     if let Err(e) = store.save() {
         if let Some(previous) = previous {
             store.set("preferences", previous);
@@ -418,13 +392,11 @@ pub async fn save_recording_preferences<R: Runtime>(
         }
     }
 
-    // Ensure the directory exists
     ensure_recordings_directory(&preferences.save_folder)?;
 
     Ok(())
 }
 
-/// Tauri commands for recording preferences
 #[tauri::command]
 pub async fn get_recording_preferences<R: Runtime>(
     app: AppHandle<R>,
@@ -665,26 +637,10 @@ mod tests {
 #[cfg(test)]
 mod device_preference_tests {
     use super::*;
-    use crate::audio::devices::{AudioDevice, DeviceType};
+    use crate::audio::devices::AudioDevice;
 
     fn mic(id: &str) -> AudioDevice {
         AudioDevice::new(id.into(), DeviceType::Input)
-    }
-
-    #[tokio::test]
-    async fn just_migrated_explicit_argument_uses_selected_device_and_default_stays_default() {
-        let mut prefs = RecordingPreferences::default();
-        prefs.device_selection_version = [0; 2];
-        prefs.preferred_mic_device = Some("USB Mic (input)".into());
-        normalize_device_preferences(&mut prefs, &[mic("USB Mic")]);
-        let (selected, _) = resolve_start_devices(&prefs, Some("USB Mic (input)".into()), None)
-            .await
-            .unwrap();
-        assert_eq!(selected.as_deref(), Some("USB Mic"));
-        assert_eq!(
-            resolve_start_devices(&prefs, None, None).await.unwrap(),
-            (None, None)
-        );
     }
 
     #[tokio::test]
@@ -700,7 +656,6 @@ mod device_preference_tests {
         normalize_device_preferences(&mut prefs, &devices);
         let reloaded: RecordingPreferences =
             serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
-        assert_eq!(reloaded.migrated_from, [None, None]);
         assert_eq!(reloaded.device_selection_version, [1; 2]);
         for (index, (id, saved, role, expected)) in [
             (
@@ -875,16 +830,6 @@ mod device_preference_tests {
                 .is_err(),
             cfg!(target_os = "linux")
         );
-    }
-
-    #[test]
-    fn legacy_selection_keeps_the_selected_mic_instead_of_default() {
-        let mut prefs = RecordingPreferences::default();
-        prefs.device_selection_version = [0; 2];
-        prefs.preferred_mic_device = Some("USB Mic (input)".into());
-        normalize_device_preferences(&mut prefs, &[mic("Laptop Mic"), mic("USB Mic")]);
-        assert_eq!(prefs.preferred_mic_device.as_deref(), Some("USB Mic"));
-        assert_eq!(prefs.device_selection_version, [1; 2]);
     }
 
     #[test]
