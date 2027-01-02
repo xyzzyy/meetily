@@ -1,5 +1,3 @@
-// database/repositories/speaker_profile.rs
-//
 // CRUD for persistent voice profiles (speaker identification).
 // Embeddings are stored as f32 little-endian BLOBs.
 
@@ -27,6 +25,19 @@ pub struct SpeakerProfile {
     pub model_version: String,
     pub sample_count: i64,
     pub speech_seconds: f64,
+}
+
+impl From<SpeakerProfileRow> for SpeakerProfile {
+    fn from(row: SpeakerProfileRow) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            embedding: blob_to_embedding(&row.embedding),
+            model_version: row.model_version,
+            sample_count: row.sample_count,
+            speech_seconds: row.speech_seconds,
+        }
+    }
 }
 
 pub fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
@@ -98,17 +109,7 @@ impl SpeakerProfilesRepository {
         .fetch_all(pool)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| SpeakerProfile {
-                id: r.id,
-                name: r.name,
-                embedding: blob_to_embedding(&r.embedding),
-                model_version: r.model_version,
-                sample_count: r.sample_count,
-                speech_seconds: r.speech_seconds,
-            })
-            .collect())
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 
     /// Create a profile from one meeting speaker's voice and record that sample.
@@ -347,14 +348,7 @@ impl SpeakerProfilesRepository {
         .fetch_all(&mut *transaction)
         .await?;
         let outcome = if remaining.is_empty() {
-            for statement in [
-                "DELETE FROM speaker_profile_samples WHERE profile_id = ?",
-                "UPDATE transcript_speakers SET speaker_profile_id = NULL WHERE speaker_profile_id = ?",
-                "UPDATE speaker_segments SET speaker_profile_id = NULL WHERE speaker_profile_id = ?",
-                "DELETE FROM speaker_profiles WHERE id = ?",
-            ] {
-                sqlx::query(statement).bind(profile_id).execute(&mut *transaction).await?;
-            }
+            Self::forget(&mut transaction, profile_id).await?;
             SampleRemoval::Forgotten
         } else {
             let mut embedding: Vec<f32> = Vec::new();
@@ -493,18 +487,25 @@ impl SpeakerProfilesRepository {
     }
 
     pub async fn delete(pool: &SqlitePool, id: &str) -> Result<(), SqlxError> {
-        // Speakers keep their names but are no longer linked to the voice,
-        // matching what removing a voice's last recording does.
         let mut transaction = pool.begin().await?;
+        Self::forget(&mut transaction, id).await?;
+        transaction.commit().await
+    }
+
+    /// Delete a voice and its samples. Meeting speakers keep their names but are
+    /// no longer linked to the voice.
+    async fn forget(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: &str,
+    ) -> Result<(), SqlxError> {
         for statement in [
             "DELETE FROM speaker_profile_samples WHERE profile_id = ?",
             "UPDATE transcript_speakers SET speaker_profile_id = NULL WHERE speaker_profile_id = ?",
             "UPDATE speaker_segments SET speaker_profile_id = NULL WHERE speaker_profile_id = ?",
             "DELETE FROM speaker_profiles WHERE id = ?",
         ] {
-            sqlx::query(statement).bind(id).execute(&mut *transaction).await?;
+            sqlx::query(statement).bind(id).execute(&mut **transaction).await?;
         }
-        transaction.commit().await?;
         Ok(())
     }
 
@@ -517,20 +518,14 @@ impl SpeakerProfilesRepository {
         .fetch_optional(pool)
         .await?;
 
-        Ok(row.map(|row| SpeakerProfile {
-            id: row.id,
-            name: row.name,
-            embedding: blob_to_embedding(&row.embedding),
-            model_version: row.model_version,
-            sample_count: row.sample_count,
-            speech_seconds: row.speech_seconds,
-        }))
+        Ok(row.map(Into::into))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::speaker_store::memory_pool;
 
     #[test]
     fn blob_roundtrip() {
@@ -549,19 +544,9 @@ mod tests {
         assert!((blended[0] / blended[1] - 3.0).abs() < 1e-5);
     }
 
-    async fn speaker_store() -> SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
-        pool
-    }
-
     #[tokio::test]
     async fn adding_a_sample_grows_the_profile_once_per_meeting_speaker() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let source = || SampleSource { meeting_id: "meeting-1", speaker_id: "speaker-a" };
         let id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Alice", &[1.0, 0.0], "v1", 2, 20.0, source(),
@@ -589,7 +574,7 @@ mod tests {
 
     #[tokio::test]
     async fn samples_from_another_speaker_model_are_rejected() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Alice", &[1.0, 0.0], "v1", 1, 10.0,
             SampleSource { meeting_id: "m1", speaker_id: "s1" },
@@ -606,7 +591,7 @@ mod tests {
 
     #[tokio::test]
     async fn names_match_ignoring_case_and_spacing() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         SpeakerProfilesRepository::create_from_sample(
             &pool, "Scrum Master Madior", &[1.0, 0.0], "v1", 1, 10.0,
             SampleSource { meeting_id: "m1", speaker_id: "s1" },
@@ -623,7 +608,7 @@ mod tests {
     #[tokio::test]
     async fn rename_rejects_another_voices_name_without_changing_either_voice() {
         for model_version in ["v1", "v2"] {
-            let pool = speaker_store().await;
+            let pool = memory_pool().await;
             let alice = SpeakerProfilesRepository::create_from_sample(
                 &pool, "  Élodie  ", &[1.0, 0.0], "v1", 2, 20.0,
                 SampleSource { meeting_id: "m1", speaker_id: "S1" },
@@ -654,7 +639,7 @@ mod tests {
 
     #[tokio::test]
     async fn rename_allows_a_new_name_and_changes_to_its_own_case() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Élodie", &[1.0, 0.0], "v1", 2, 20.0,
             SampleSource { meeting_id: "m1", speaker_id: "S1" },
@@ -671,7 +656,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_names_merge_into_one_voice_with_all_their_data() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let first = SpeakerProfilesRepository::create_from_sample(
             &pool, "Scrum Master Madior", &[1.0, 0.0], "v1", 7, 30.0,
             SampleSource { meeting_id: "m1", speaker_id: "S1" },
@@ -747,7 +732,7 @@ mod tests {
 
     #[tokio::test]
     async fn removing_a_sample_rebuilds_the_voice_from_the_rest() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Alice", &[1.0, 0.0], "v1", 2, 20.0,
             SampleSource { meeting_id: "m1", speaker_id: "S1" },
@@ -790,7 +775,7 @@ mod tests {
 
     #[tokio::test]
     async fn forgetting_a_voice_unlinks_its_speakers_but_keeps_their_names() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Alice", &[1.0, 0.0], "v1", 2, 20.0,
             SampleSource { meeting_id: "m1", speaker_id: "S1" },
@@ -810,7 +795,7 @@ mod tests {
 
     #[tokio::test]
     async fn removing_the_last_sample_forgets_the_voice() {
-        let pool = speaker_store().await;
+        let pool = memory_pool().await;
         let id = SpeakerProfilesRepository::create_from_sample(
             &pool, "Alice", &[1.0, 0.0], "v1", 2, 20.0,
             SampleSource { meeting_id: "m1", speaker_id: "S1" },

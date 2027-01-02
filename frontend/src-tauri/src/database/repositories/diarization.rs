@@ -482,14 +482,13 @@ pub(crate) fn diarization_status_to_database_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::speaker_store::memory_pool;
     use crate::diarization::types::{DiarizationStatus, SpeakerAssignment};
-    use sqlx::sqlite::SqlitePoolOptions;
 
     #[tokio::test]
     async fn speaker_model_defaults_and_round_trips() {
         use crate::database::models::SpeakerModel;
-        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
+        let pool = memory_pool().await;
         assert_eq!(DiarizationRepository::get_settings(&pool).await.unwrap().model, SpeakerModel::Wespeaker);
         for model in [SpeakerModel::NemotronInt8, SpeakerModel::NemotronFp16, SpeakerModel::Pyannote, SpeakerModel::Wespeaker] {
             DiarizationRepository::save_settings(&pool, true, "live_plus_post_call", true, true,
@@ -501,84 +500,8 @@ mod tests {
         }
     }
 
-    async fn transcript_test_pool() -> SqlitePool {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("test pool should connect");
-
-        sqlx::query(
-            "CREATE TABLE transcript_speakers (
-                transcript_id TEXT PRIMARY KEY,
-                meeting_id TEXT NOT NULL,
-                audio_start_time REAL,
-                audio_end_time REAL,
-                speaker_id TEXT,
-                speaker_label TEXT,
-                speaker_profile_id TEXT,
-                speaker_source TEXT,
-                speaker_color TEXT,
-                is_overlap INTEGER NOT NULL DEFAULT 0,
-                candidate_speaker_ids TEXT,
-                diarization_status TEXT NOT NULL DEFAULT 'none',
-                diarization_method TEXT,
-                diarization_confidence REAL,
-                published INTEGER NOT NULL DEFAULT 1,
-                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )",
-        )
-        .execute(&pool)
-        .await
-        .expect("transcripts table should be created");
-
-        sqlx::raw_sql(include_str!(
-            "../../../speaker-migrations/20261019000000_speaker_colors.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-        pool
-    }
-
     async fn speaker_test_pool() -> SqlitePool {
-        let pool = transcript_test_pool().await;
-
-        sqlx::query("CREATE TABLE speaker_profile_samples (
-            profile_id TEXT NOT NULL, meeting_id TEXT NOT NULL, speaker_id TEXT NOT NULL,
-            embedding BLOB, sample_count INTEGER NOT NULL DEFAULT 0, speech_seconds REAL NOT NULL,
-            PRIMARY KEY (profile_id, meeting_id, speaker_id))")
-            .execute(&pool).await.unwrap();
-
-        sqlx::query(
-            "CREATE TABLE speaker_segments (
-                id TEXT PRIMARY KEY,
-                meeting_id TEXT NOT NULL,
-                source TEXT NOT NULL,
-                start_time REAL NOT NULL,
-                end_time REAL NOT NULL,
-                speaker_id TEXT,
-                speaker_label TEXT,
-                confidence REAL,
-                is_overlap INTEGER NOT NULL DEFAULT 0,
-                diarization_status TEXT NOT NULL,
-                diarization_method TEXT,
-                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )",
-        )
-        .execute(&pool)
-        .await
-        .expect("speaker_segments table should be created");
-
-        sqlx::query(
-            "CREATE TABLE meeting_diarization_status (
-                meeting_id TEXT PRIMARY KEY NOT NULL,
-                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )",
-        )
-        .execute(&pool)
-        .await
-        .expect("meeting_diarization_status table should be created");
+        let pool = memory_pool().await;
 
         sqlx::query("INSERT INTO meeting_diarization_status (meeting_id) VALUES ('meeting-1')")
             .execute(&pool)
@@ -669,7 +592,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_transcript_assignment_persists_assignment_fields() {
-        let pool = transcript_test_pool().await;
+        let pool = memory_pool().await;
         let assignment = SpeakerAssignment {
             speaker_id: Some("speaker-1".to_string()),
             speaker_label: Some("Speaker 1".to_string()),
