@@ -96,6 +96,35 @@ impl BatchEngine {
     }
 }
 
+/// Unload the shared engine that recordings and batch jobs use. It takes no lifecycle
+/// lock and ignores active recordings, so the recording stop path can call it.
+pub(crate) async fn unload_shared_engine(engine: BatchEngine) {
+    match engine {
+        BatchEngine::Parakeet => {
+            let engine = crate::parakeet_engine::commands::PARAKEET_ENGINE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(engine) = engine {
+                engine.unload_model().await;
+            }
+        }
+        BatchEngine::Whisper => {
+            let engine = crate::whisper_engine::commands::WHISPER_ENGINE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(engine) = engine {
+                engine.unload_model().await;
+            }
+        }
+        BatchEngine::FunAsr | BatchEngine::Nemotron | BatchEngine::Cohere => {
+            // Batch helpers belong to the job and stop when its provider drops.
+            // Never unload the global recording engine here.
+        }
+    }
+}
+
 /// Unload the transcription engine after a batch job (import or retranscription).
 /// Skips unloading if a live recording is currently in progress, since recording
 /// uses the same global engine instances.
@@ -103,36 +132,10 @@ pub(crate) async fn unload_engine_after_batch(engine: BatchEngine) {
     let _engine_lifecycle_guard = acquire_engine_lifecycle_lock().await;
 
     if crate::audio::recording_commands::is_recording().await {
-        log::info!("Skipping model unload after batch: recording in progress");
+        info!("Skipping model unload after batch: recording in progress");
         return;
     }
-
-    match engine {
-        BatchEngine::Parakeet => {
-            use crate::parakeet_engine::commands::PARAKEET_ENGINE;
-            let engine = {
-                let guard = PARAKEET_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-                guard.as_ref().cloned()
-            };
-            if let Some(e) = engine {
-                e.unload_model().await;
-            }
-        }
-        BatchEngine::FunAsr | BatchEngine::Nemotron | BatchEngine::Cohere => {
-            // Batch helpers belong to the job and stop when its provider drops.
-            // Never unload the global recording engine here.
-        }
-        BatchEngine::Whisper => {
-            use crate::whisper_engine::commands::WHISPER_ENGINE;
-            let engine = {
-                let guard = WHISPER_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-                guard.as_ref().cloned()
-            };
-            if let Some(e) = engine {
-                e.unload_model().await;
-            }
-        }
-    }
+    unload_shared_engine(engine).await;
 }
 
 /// Load the exact requested or saved model in a job-owned FUN-ASR engine.
