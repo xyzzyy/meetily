@@ -145,7 +145,7 @@ export function BuiltInModelManager({
       );
       if (!confirmed) return;
       await invoke('builtin_ai_delete_model', { modelName });
-      toast.success(`Model ${modelName} deleted`);
+      toast.success(isPartial ? `Partial download of ${modelName} deleted` : `Model ${modelName} deleted`);
       // Deleting a partial download does not change whether the model is usable.
       if (!isPartial && selectedModel === modelName) onModelSelect('');
       fetchModels();

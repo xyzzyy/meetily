@@ -22,7 +22,8 @@ mock.module('@tauri-apps/api/event', () => ({ ...events, listen: async (_name: s
   return () => {};
 } }));
 mock.module('@tauri-apps/plugin-dialog', () => ({ ...dialogs, confirm }));
-mock.module('sonner', () => ({ ...notifications, toast: { error: mock(() => {}), success: mock(() => {}), info: mock(() => {}) } }));
+const success = mock((_message: string) => {});
+mock.module('sonner', () => ({ ...notifications, toast: { error: mock(() => {}), success, info: mock(() => {}) } }));
 mock.module('../../src/components/ui/button', () => ({ ...buttonModule,
   Button: ({ children, ...props }: any) => <button {...props}>{children}</button>,
 }));
@@ -56,7 +57,7 @@ async function clickDelete() {
   const button = buttons().find(item => item.props.title === 'Delete partial download of Gemma')!;
   await act(async () => { await button.props.onClick({ stopPropagation() {} }); });
 }
-beforeEach(() => { invoke.mockClear(); confirm.mockClear(); selected.mockClear(); });
+beforeEach(() => { invoke.mockClear(); confirm.mockClear(); selected.mockClear(); success.mockClear(); });
 afterEach(async () => { await act(async () => renderer.unmount()); });
 
 test.each([
@@ -78,6 +79,7 @@ test('deleting a partial download restores the Download action and keeps the sel
   expect(confirm.mock.calls[0][1]).toMatchObject({ title: 'Delete partial download?' });
   expect(invoke).toHaveBeenCalledWith('builtin_ai_delete_model', { modelName: 'gemma' });
   expect(labels()).toEqual(['Download']);
+  expect(success).toHaveBeenCalledWith('Partial download of gemma deleted');
   expect(selected).not.toHaveBeenCalled();
 });
 
