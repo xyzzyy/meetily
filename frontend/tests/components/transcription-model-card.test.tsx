@@ -48,6 +48,15 @@ test('the owned model delete control explains a selected model', () => {
   expect(remove.props['aria-disabled']).toBe(true);
 });
 
+test('partial cleanup of a selected shared model stays available', () => {
+  const { buttons } = render({
+    selected: true, isShared: true, canDelete: true, partialCleanup: true,
+  });
+  const remove = buttons().find(button => button.props.title === 'Delete partial download')!;
+  expect(remove.props['aria-disabled']).toBe(false);
+  expect(remove.props['aria-label']).toBe('Delete partial download of Model');
+});
+
 test('partial and failed downloads offer the same recovery controls', () => {
   const partial = render({ status: { kind: 'missing', partial: true } });
   expect(partial.buttons().some(button => button.props.children?.[1] === 'Resume')).toBe(true);

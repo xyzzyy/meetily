@@ -321,6 +321,7 @@ export function FunAsrModelManager({
             key={model.name}
             displayName={model.display_name}
             canDelete={!model.decoder_is_shared || model.has_partial_download}
+            partialCleanup={Boolean(model.decoder_is_shared && model.has_partial_download)}
             storageNote={funAsrStorageNote(model)}
             description={model.description}
             details={[`${model.decoder_size_mb} MB decoder`, `${model.size_mb} MB first install`]}

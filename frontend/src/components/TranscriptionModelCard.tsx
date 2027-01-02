@@ -45,6 +45,8 @@ interface TranscriptionModelCardProps {
   isShared?: boolean;
   storageNote?: string;
   canDelete?: boolean;
+  /** Delete removes only partial download files, so it stays available while selected. */
+  partialCleanup?: boolean;
   icon?: string;
   description?: string;
   details?: string[];
@@ -69,6 +71,7 @@ export function TranscriptionModelCard({
   isShared,
   storageNote,
   canDelete,
+  partialCleanup = false,
   icon,
   description,
   details = [],
@@ -144,10 +147,10 @@ export function TranscriptionModelCard({
               {deletionAllowed && <Button
                 variant="ghost"
                 size="icon"
-                className={`h-8 w-8 ${deleteIconClass} ${isSelected ? 'opacity-50' : ''}`}
-                aria-disabled={isSelected || selectionLocked}
-                aria-label={`Delete ${displayName}`}
-                title={isSelected ? 'Select another model before deleting this one' : 'Delete model'}
+                className={`h-8 w-8 ${deleteIconClass} ${isSelected && !partialCleanup ? 'opacity-50' : ''}`}
+                aria-disabled={selectionLocked || (isSelected && !partialCleanup)}
+                aria-label={partialCleanup ? `Delete partial download of ${displayName}` : `Delete ${displayName}`}
+                title={partialCleanup ? 'Delete partial download' : isSelected ? 'Select another model before deleting this one' : 'Delete model'}
                 onClick={selectionLocked ? undefined : onDelete}
               >
                 <Trash2 className="h-4 w-4" />

@@ -270,8 +270,10 @@ for (const selectedModel of ['previous', model.name]) {
     test(`Branch partial cleanup preserves a ready shared model (selected=${selectedModel}, encoderShared=${encoderShared})`, async () => {
       available = [{ ...model, encoder_is_shared: encoderShared, decoder_is_shared: true, has_partial_download: true }];
       await show(selectedModel);
-      const remove = renderer!.root.findAllByType('button').find(button => button.props['aria-label'] === 'Delete Nano Q4');
+      const remove = renderer!.root.findAllByType('button').find(button => button.props['aria-label'] === 'Delete partial download of Nano Q4');
       expect(remove).toBeDefined();
+      expect(remove!.props['aria-disabled']).toBe(false);
+      expect(remove!.props.title).toBe('Delete partial download');
       await act(async () => { await remove!.props.onClick(); });
       expect(confirm.mock.calls[0]?.[0]).toContain('partial');
       expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: model.name, partialOnly: true });
