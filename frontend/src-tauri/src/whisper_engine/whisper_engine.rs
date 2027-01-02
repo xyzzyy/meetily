@@ -158,6 +158,15 @@ impl WhisperEngine {
     }
     
     pub async fn discover_models(&self) -> Result<Vec<ModelInfo>> {
+        // Hold this during the disk scan too, so a download that finishes
+        // meanwhile cannot be replaced by an older scan result.
+        let active_downloads = self.active_downloads.lock().await;
+        #[cfg(test)]
+        if let Some(hook) = self.test_hook() {
+            hook.discovery_active_lock_acquired.notify_one();
+            hook.continue_discovery.notified().await;
+        }
+
         let mut models = Vec::new();
         // Use centralized model catalog from config.rs
         let model_configs = WHISPER_MODEL_CATALOG;
@@ -219,12 +228,6 @@ impl WhisperEngine {
             models.push(model_info);
         }
         
-        let active_downloads = self.active_downloads.lock().await;
-        #[cfg(test)]
-        if let Some(hook) = self.test_hook() {
-            hook.discovery_active_lock_acquired.notify_one();
-            hook.continue_discovery.notified().await;
-        }
         let mut available_models = self.available_models.write().await;
         for model in &mut models {
             if active_downloads.contains_key(&model.name) {
@@ -1030,6 +1033,34 @@ mod tests {
             .iter()
             .find(|model| model.name == "tiny")
             .expect("tiny should be present in the Whisper model catalog")
+    }
+
+    #[tokio::test]
+    async fn discovery_reads_the_files_after_a_download_releases_its_lock() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            WhisperEngine::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap(),
+        );
+
+        // A download holds this lock while it publishes its file.
+        let download = engine.active_downloads.lock().await;
+        let discovery = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.discover_models().await }
+        });
+        // Let discovery run until it waits for the lock.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let mut file = std::fs::File::create(dir.path().join("ggml-tiny.bin")).unwrap();
+        file.write_all(b"ggml\0\0\0\0").unwrap();
+        file.set_len(75 * 1024 * 1024).unwrap();
+        drop(file);
+        drop(download);
+
+        let models = discovery.await.unwrap().unwrap();
+        assert!(matches!(tiny_model(&models).status, ModelStatus::Available));
     }
 
     #[tokio::test]
