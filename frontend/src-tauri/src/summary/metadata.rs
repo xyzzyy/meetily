@@ -5,12 +5,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::processor::language_name_from_code;
+use crate::database::repositories::meeting::MeetingsRepository;
 
 const SUMMARY_LANGUAGE_FIELD: &str = "summary_language";
 const DETECTED_SUMMARY_LANGUAGE_FIELD: &str = "detected_summary_language";
 const METADATA_FILE: &str = "metadata.json";
 const METADATA_TEMP_FILE_PREFIX: &str = ".metadata.json.";
 static METADATA_WRITE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+/// Returns None for a meeting that has no recording folder.
+pub(crate) async fn resolve_meeting_folder(
+    pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+) -> std::result::Result<Option<PathBuf>, String> {
+    let meeting = MeetingsRepository::get_meeting_metadata(pool, meeting_id)
+        .await
+        .map_err(|e| format!("Failed to load meeting metadata: {}", e))?
+        .ok_or_else(|| format!("Meeting not found: {}", meeting_id))?;
+    Ok(meeting
+        .folder_path
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from))
+}
 
 pub(crate) fn read_summary_language_from_metadata(folder: &Path) -> Result<Option<String>> {
     read_language_field_from_metadata(folder, SUMMARY_LANGUAGE_FIELD)

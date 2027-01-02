@@ -1,20 +1,22 @@
 use crate::database::repositories::{
-    meeting::MeetingsRepository, setting::SettingsRepository, summary::SummaryProcessesRepository,
+    setting::SettingsRepository, summary::SummaryProcessesRepository,
 };
-use crate::summary::llm_client::LLMProvider;
+use crate::summary::llm_client::{LLMProvider, LlmConnection};
 use crate::summary::language_detection::detect_summary_language;
-use crate::summary::metadata::read_detected_summary_language_from_metadata;
+use crate::summary::metadata::{
+    read_detected_summary_language_from_metadata, resolve_meeting_folder,
+};
 use crate::summary::processor::{
     clean_llm_markdown_detailed, extract_meeting_name_from_markdown, generate_meeting_summary,
-    language_name_from_code, require_visible_markdown,
+    language_name_from_code, require_visible_markdown, rough_token_count,
+    usable_transcript_tokens, ANSWER_RESERVE_TOKENS,
 };
 use crate::summary::templates::{self, Template};
-use crate::ollama::metadata::ModelMetadataCache;
+use crate::ollama::metadata::{ModelMetadataCache, ULTIMATE_FALLBACK};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -33,27 +35,22 @@ struct RegisteredCancellation {
 static CANCELLATION_REGISTRY: LazyLock<Arc<Mutex<HashMap<String, RegisteredCancellation>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(HashMap::new())));
 
-/// Strips the first `#` heading line; returns "" if no `#` is found.
-fn strip_leading_title(markdown: &str) -> String {
-    if let Some(hash_pos) = markdown.find('#') {
-        let body_start = markdown[hash_pos..]
-            .find('\n')
-            .map_or(markdown.len(), |line_end| hash_pos + line_end);
-        markdown[body_start..].trim_start().to_string()
-    } else {
-        String::new()
-    }
+/// Context window to ask Ollama for: room for this input and the answer, up to the
+/// model's limit. A larger window than needed would only cost memory.
+fn ollama_context_window(input_tokens: usize, context_limit: usize) -> usize {
+    const SMALLEST_WINDOW: usize = 8192;
+    (input_tokens + ANSWER_RESERVE_TOKENS)
+        .next_multiple_of(1024)
+        .clamp(SMALLEST_WINDOW.min(context_limit), context_limit)
 }
 
 /// Strips the leading H1 (`# Title\n...`) only when the markdown starts with one.
 /// No-op on already-stripped values, values starting with `## Subheading`, or values
-/// without any heading. Avoids the silent-empty-return case where `strip_leading_title`
-/// returns "" for input lacking a leading `#`.
-fn strip_title_if_present(markdown: &str) -> String {
-    if markdown.trim_start().starts_with("# ") {
-        strip_leading_title(markdown)
-    } else {
-        markdown.to_string()
+/// without any heading.
+fn strip_title_if_present(markdown: &str) -> &str {
+    match markdown.trim_start().strip_prefix("# ") {
+        Some(rest) => rest.split_once('\n').map_or("", |(_, body)| body.trim_start()),
+        None => markdown,
     }
 }
 
@@ -266,15 +263,19 @@ impl SummaryService {
     }
 
     async fn read_detected_summary_language(pool: &SqlitePool, meeting_id: &str) -> Option<String> {
-        let meeting = MeetingsRepository::get_meeting_metadata(pool, meeting_id)
-            .await
-            .map_err(|e| warn!("Failed to read meeting metadata for detected summary language (meeting_id={}): {}", meeting_id, e))
-            .ok()??;
-        let folder_path = meeting.folder_path.filter(|p| !p.trim().is_empty())?;
-        read_detected_summary_language_from_metadata(Path::new(&folder_path))
-            .map_err(|e| warn!("Failed to read detected summary language metadata for meeting_id={}: {}", meeting_id, e))
-            .ok()
-            .flatten()
+        let language = match resolve_meeting_folder(pool, meeting_id).await {
+            Ok(Some(folder)) => read_detected_summary_language_from_metadata(&folder)
+                .map_err(|e| e.to_string()),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        language.unwrap_or_else(|e| {
+            warn!(
+                "Failed to read detected summary language for meeting_id={}: {}",
+                meeting_id, e
+            );
+            None
+        })
     }
 
     pub async fn process_transcript_background<R: tauri::Runtime>(
@@ -372,20 +373,36 @@ impl SummaryService {
                 (None, None, None, None)
             };
 
+        let mut ollama_context_size = None;
         let token_threshold = match provider {
-            LLMProvider::Ollama => METADATA_CACHE
-                .get_or_fetch(model_name, ollama_endpoint.as_deref())
-                .await
-                .map(|m| m.context_size.saturating_sub(300))
-                .unwrap_or_else(|e| {
-                    warn!("Failed to fetch context for {}: {}. Using default 4000", model_name, e);
-                    4000
-                }),
+            LLMProvider::Ollama => {
+                let context_limit = METADATA_CACHE
+                    .get_or_fetch(model_name, ollama_endpoint.as_deref())
+                    .await
+                    .map(|m| m.context_size)
+                    .unwrap_or_else(|e| {
+                        warn!(
+                            "Failed to fetch context for {}: {}. Using default {}",
+                            model_name, e, ULTIMATE_FALLBACK
+                        );
+                        ULTIMATE_FALLBACK
+                    });
+                let window = ollama_context_window(
+                    rough_token_count(text) + rough_token_count(custom_prompt),
+                    context_limit,
+                );
+                info!(
+                    "✓ Using a context of {} tokens for {} (limit: {})",
+                    window, model_name, context_limit
+                );
+                ollama_context_size = Some(window);
+                usable_transcript_tokens(window)
+            }
             LLMProvider::BuiltInAI => crate::summary::summary_engine::models::get_model_by_name(model_name)
-                .map(|m| m.context_size.saturating_sub(300) as usize)
+                .map(|m| usable_transcript_tokens(m.context_size as usize))
                 .unwrap_or_else(|| {
                     warn!("Unknown model: {}, using default 2048", model_name);
-                    1748
+                    usable_transcript_tokens(1748)
                 }),
             _ => 100000,
         };
@@ -416,11 +433,28 @@ impl SummaryService {
         };
 
         static CLIENT: once_cell::sync::Lazy<reqwest::Client> = once_cell::sync::Lazy::new(reqwest::Client::new);
+        let connection = LlmConnection {
+            client: &CLIENT,
+            provider: &provider,
+            model_name,
+            api_key: &final_api_key,
+            ollama_endpoint: ollama_endpoint.as_deref(),
+            ollama_context_size,
+            custom_openai_endpoint: custom_endpoint.as_deref(),
+            max_tokens: custom_max_tokens,
+            temperature: custom_temperature,
+            top_p: custom_top_p,
+            app_data_dir: app_data_dir.as_ref(),
+            cancellation_token: Some(cancellation_token),
+        };
         let generated = generate_meeting_summary(
-            &CLIENT, &provider, model_name, &final_api_key, text, custom_prompt,
-            template_id, &template, token_threshold, ollama_endpoint.as_deref(), custom_endpoint.as_deref(),
-            custom_max_tokens, custom_temperature, custom_top_p, app_data_dir.as_ref(),
-            Some(cancellation_token), summary_language, detected_summary_language.as_deref(),
+            &connection,
+            text,
+            custom_prompt,
+            &template,
+            token_threshold,
+            summary_language,
+            detected_summary_language.as_deref(),
             cached_english.as_deref(),
         )
         .await?;
@@ -473,45 +507,16 @@ mod tests {
     }
 
     #[test]
-    fn test_strip_leading_title_with_body() {
-        let input = "# Meeting Title\nThis is the body.\nMore content.";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "This is the body.\nMore content.");
-    }
-
-    #[test]
-    fn test_strip_leading_title_only() {
-        let input = "# Meeting Title";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_strip_leading_title_no_heading() {
-        let input = "No heading here.\nJust body.";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_strip_leading_title_multiline_body() {
-        let input = "# Title\n## Subheading\nParagraph 1\n\nParagraph 2";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "## Subheading\nParagraph 1\n\nParagraph 2");
-    }
-
-    #[test]
-    fn test_strip_leading_title_empty_after_heading() {
-        let input = "# Title\n";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_strip_leading_title_whitespace_after_heading() {
-        let input = "# Title\n   \n Body with leading spaces";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "Body with leading spaces");
+    fn ollama_window_holds_the_input_and_the_answer_when_the_model_allows() {
+        for (input, limit, window) in [
+            (100, 131072, 8192),
+            (15_000, 131072, 19456),
+            (15_000, 16384, 16384),
+            (100, 2048, 2048),
+        ] {
+            assert_eq!(ollama_context_window(input, limit), window);
+        }
+        assert!(usable_transcript_tokens(ollama_context_window(15_000, 131072)) >= 15_000);
     }
 
     #[test]
@@ -526,7 +531,6 @@ mod tests {
 
     #[test]
     fn test_strip_title_if_present_no_heading_preserved() {
-        // Distinct from strip_leading_title which returns "" — this preserves input.
         assert_eq!(strip_title_if_present("Just body text"), "Just body text");
     }
 

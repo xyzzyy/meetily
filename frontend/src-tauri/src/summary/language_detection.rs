@@ -3,8 +3,6 @@ use std::collections::HashMap;
 use serde::Serialize;
 use whatlang::{detect, Lang};
 
-use super::processor::language_name_from_code;
-
 const MIN_MEANINGFUL_CHARS: usize = 20;
 const MIN_RELIABLE_CONFIDENCE: f64 = 0.25;
 
@@ -42,7 +40,6 @@ pub(crate) fn detect_summary_language(transcript_texts: &[String]) -> SummaryLan
             continue;
         };
         let Some(code) = summary_code_from_whatlang(info.lang())
-            .filter(|code| language_name_from_code(code).is_some())
         else {
             if reason == Empty {
                 reason = Unsupported;
@@ -128,6 +125,7 @@ fn summary_code_from_whatlang(lang: Lang) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::summary::processor::language_name_from_code;
 
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| s.to_string()).collect()
