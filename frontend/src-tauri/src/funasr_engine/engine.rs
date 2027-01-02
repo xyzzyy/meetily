@@ -641,6 +641,11 @@ impl FunAsrEngine {
                 spec.display_name
             ));
         }
+        // With no decoder files, only encoder files can go, so keeping them for a
+        // download is a failure and not a finished deletion.
+        let only_encoder = !partial_only && !decoder.is_file() && !decoder_partial.is_file();
+        let encoder_in_use =
+            || anyhow!("The shared encoder is in use. Try cleanup after the download stops.");
         if !partial_only
             && decoder.is_file()
             && self.current_model.read().await.as_deref() == Some(model_id)
@@ -658,11 +663,18 @@ impl FunAsrEngine {
         // A different model can be downloading the shared encoder. Leave it
         // alone rather than wait for that transfer to finish.
         let Ok(_encoder_guard) = self.encoder_download_lock.try_lock() else {
-            return Ok(());
+            return if only_encoder {
+                Err(encoder_in_use())
+            } else {
+                Ok(())
+            };
         };
         // Hold the registration lock until removal finishes. A new download
         // must see the resulting file state when it decides what to fetch.
         let downloads = self.cancellation_tokens.lock().await;
+        if !downloads.is_empty() && only_encoder {
+            return Err(encoder_in_use());
+        }
         if downloads.is_empty() {
             let decoder_needs_encoder = self.has_decoder_files();
             if !partial_only && !decoder_needs_encoder && encoder.is_file() {
@@ -1074,6 +1086,33 @@ mod tests {
             .await
             .iter()
             .all(|model| !model.has_orphaned_encoder));
+    }
+
+    #[tokio::test]
+    async fn encoder_cleanup_reports_failure_when_a_download_keeps_the_encoder() {
+        let owned = tempfile::tempdir().unwrap();
+        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
+        let encoder = owned.path().join(encoder_relative_path());
+        let encoder_partial = partial_path(&encoder);
+        write_file(&encoder, b"encoder");
+        write_file(&encoder_partial, b"partial");
+        write_file(
+            &partial_path(&owned.path().join(decoder_relative_path(&MODELS[1]))),
+            b"decoder part",
+        );
+        engine.cancellation_tokens.lock().await.insert(
+            MODELS[1].id.to_string(),
+            ActiveDownload {
+                token: CancellationToken::new(),
+                progress: Arc::new(AtomicU8::new(0)),
+            },
+        );
+        // The button can still be on screen just after the other download starts.
+        assert!(engine.delete_model(MODELS[0].id).await.is_err());
+        let encoder_guard = engine.encoder_download_lock.lock().await;
+        assert!(engine.delete_model(MODELS[0].id).await.is_err());
+        drop(encoder_guard);
+        assert!(encoder.is_file() && encoder_partial.is_file());
     }
 
     #[tokio::test]
