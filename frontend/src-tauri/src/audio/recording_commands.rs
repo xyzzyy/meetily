@@ -890,7 +890,7 @@ async fn run_stop<R: Runtime>(
 
         let save_error = match tokio::time::timeout(
             std::time::Duration::from_secs(300),
-            manager.save_recording_only(&app),
+            manager.save_recording_only(),
         )
         .await
         {

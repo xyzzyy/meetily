@@ -2,7 +2,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use tokio::sync::Mutex as AsyncMutex;
 use anyhow::{Context, Result};
 use log::{info, warn, error};
-use tauri::{AppHandle, Runtime, Emitter};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use serde::{Serialize, Deserialize};
@@ -219,12 +218,10 @@ impl RecordingSaver {
             .meeting_name
             .clone()
             .context("Meeting name is missing")?;
+        let base_folder = super::recording_preferences::get_default_recordings_folder();
         self.initialize_meeting_folder(&name, auto_save)
             .with_context(|| {
-                format!(
-                    "Failed to prepare the recording folder in {}",
-                    super::recording_preferences::get_default_recordings_folder().display()
-                )
+                format!("Failed to prepare the recording folder in {}", base_folder.display())
             })
     }
 
@@ -374,43 +371,14 @@ impl RecordingSaver {
         Self::write_atomic(folder, "metadata.json", serde_json::to_string_pretty(metadata)?.as_bytes())
     }
 
-    pub fn get_stats(&self) -> (usize, u32) {
-        let count = self
-            .incremental_saver
-            .as_ref()
-            .and_then(|s| s.try_lock().ok())
-            .map_or(0, |g| g.get_checkpoint_count() as usize);
-        (count, 48000)
-    }
-
     /// Stop and save using incremental saving approach
     ///
-    /// # Arguments
-    /// * `app` - Tauri app handle for emitting events
-    /// * `recording_duration` - Actual recording duration in seconds (from RecordingState)
-    pub async fn stop_and_save<R: Runtime>(
+    /// `recording_duration` is the recorded length in seconds, without pauses.
+    pub async fn stop_and_save(
         &mut self,
-        app: &AppHandle<R>,
         recording_duration: Option<f64>,
     ) -> Result<Option<String>, String> {
-        let result = self.finish_save(recording_duration).await;
-        match result {
-            Ok(final_audio_path) => {
-                let save_event = serde_json::json!({
-                    "audio_file": final_audio_path,
-                    "transcript_file": self.get_meeting_folder()
-                        .map(|f| f.join("transcripts.json").to_string_lossy().to_string()),
-                    "meeting_name": self.meeting_name,
-                    "meeting_folder": self.get_meeting_folder()
-                        .map(|f| f.to_string_lossy().to_string())
-                });
-                if let Err(error) = app.emit("recording-saved", &save_event) {
-                    warn!("Failed to emit recording-saved event: {error}");
-                }
-                Ok(final_audio_path)
-            }
-            Err(error) => Err(error),
-        }
+        self.finish_save(recording_duration).await
     }
 
     /// Save final files and mark metadata as an error if any step fails.
@@ -457,16 +425,8 @@ impl RecordingSaver {
         if let Some(folder) = self.get_meeting_folder() {
             if let Err(e) = self.transcript.write_transcripts_json(folder) {
                 error!("Failed to write final transcripts");
-                return Err(format!("Failed to save transcripts: {}", e));
+                return Err(format!("Failed to save transcripts: {e:#}"));
             }
-
-            // Verify transcripts were written correctly
-            let transcript_path = folder.join("transcripts.json");
-            if !transcript_path.exists() {
-                error!("Transcript file was not created");
-                return Err("Transcript file verification failed".to_string());
-            }
-            info!("Transcripts saved and verified");
         }
 
         // Update metadata to completed status with actual recording duration
@@ -484,11 +444,6 @@ impl RecordingSaver {
                 error!("Failed to update metadata to completed");
                 return Err(format!("Failed to update metadata: {}", e));
             }
-
-            info!(
-                "✅ Metadata updated with duration: {:?}s",
-                metadata.duration_seconds
-            );
         }
 
         // Keep checkpoints until all final files have been saved.
