@@ -1,9 +1,11 @@
 use crate::database::repositories::{
-    meeting::MeetingsRepository, setting::SettingsRepository, summary::SummaryProcessesRepository,
+    setting::SettingsRepository, summary::SummaryProcessesRepository,
 };
-use crate::summary::llm_client::LLMProvider;
+use crate::summary::llm_client::{LLMProvider, LlmConnection};
 use crate::summary::language_detection::detect_summary_language;
-use crate::summary::metadata::read_detected_summary_language_from_metadata;
+use crate::summary::metadata::{
+    read_detected_summary_language_from_metadata, resolve_meeting_folder,
+};
 use crate::summary::processor::{
     clean_llm_markdown_detailed, extract_meeting_name_from_markdown, generate_meeting_summary,
     language_name_from_code, require_visible_markdown, rough_token_count,
@@ -15,7 +17,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -43,27 +44,13 @@ fn ollama_context_window(input_tokens: usize, context_limit: usize) -> usize {
         .clamp(SMALLEST_WINDOW.min(context_limit), context_limit)
 }
 
-/// Strips the first `#` heading line; returns "" if no `#` is found.
-fn strip_leading_title(markdown: &str) -> String {
-    if let Some(hash_pos) = markdown.find('#') {
-        let body_start = markdown[hash_pos..]
-            .find('\n')
-            .map_or(markdown.len(), |line_end| hash_pos + line_end);
-        markdown[body_start..].trim_start().to_string()
-    } else {
-        String::new()
-    }
-}
-
 /// Strips the leading H1 (`# Title\n...`) only when the markdown starts with one.
 /// No-op on already-stripped values, values starting with `## Subheading`, or values
-/// without any heading. Avoids the silent-empty-return case where `strip_leading_title`
-/// returns "" for input lacking a leading `#`.
-fn strip_title_if_present(markdown: &str) -> String {
-    if markdown.trim_start().starts_with("# ") {
-        strip_leading_title(markdown)
-    } else {
-        markdown.to_string()
+/// without any heading.
+fn strip_title_if_present(markdown: &str) -> &str {
+    match markdown.trim_start().strip_prefix("# ") {
+        Some(rest) => rest.split_once('\n').map_or("", |(_, body)| body.trim_start()),
+        None => markdown,
     }
 }
 
@@ -276,15 +263,19 @@ impl SummaryService {
     }
 
     async fn read_detected_summary_language(pool: &SqlitePool, meeting_id: &str) -> Option<String> {
-        let meeting = MeetingsRepository::get_meeting_metadata(pool, meeting_id)
-            .await
-            .map_err(|e| warn!("Failed to read meeting metadata for detected summary language (meeting_id={}): {}", meeting_id, e))
-            .ok()??;
-        let folder_path = meeting.folder_path.filter(|p| !p.trim().is_empty())?;
-        read_detected_summary_language_from_metadata(Path::new(&folder_path))
-            .map_err(|e| warn!("Failed to read detected summary language metadata for meeting_id={}: {}", meeting_id, e))
-            .ok()
-            .flatten()
+        let language = match resolve_meeting_folder(pool, meeting_id).await {
+            Ok(Some(folder)) => read_detected_summary_language_from_metadata(&folder)
+                .map_err(|e| e.to_string()),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        language.unwrap_or_else(|e| {
+            warn!(
+                "Failed to read detected summary language for meeting_id={}: {}",
+                meeting_id, e
+            );
+            None
+        })
     }
 
     pub async fn process_transcript_background<R: tauri::Runtime>(
@@ -442,12 +433,28 @@ impl SummaryService {
         };
 
         static CLIENT: once_cell::sync::Lazy<reqwest::Client> = once_cell::sync::Lazy::new(reqwest::Client::new);
+        let connection = LlmConnection {
+            client: &CLIENT,
+            provider: &provider,
+            model_name,
+            api_key: &final_api_key,
+            ollama_endpoint: ollama_endpoint.as_deref(),
+            ollama_context_size,
+            custom_openai_endpoint: custom_endpoint.as_deref(),
+            max_tokens: custom_max_tokens,
+            temperature: custom_temperature,
+            top_p: custom_top_p,
+            app_data_dir: app_data_dir.as_ref(),
+            cancellation_token: Some(cancellation_token),
+        };
         let generated = generate_meeting_summary(
-            &CLIENT, &provider, model_name, &final_api_key, text, custom_prompt,
-            template_id, &template, token_threshold, ollama_endpoint.as_deref(),
-            ollama_context_size, custom_endpoint.as_deref(),
-            custom_max_tokens, custom_temperature, custom_top_p, app_data_dir.as_ref(),
-            Some(cancellation_token), summary_language, detected_summary_language.as_deref(),
+            &connection,
+            text,
+            custom_prompt,
+            &template,
+            token_threshold,
+            summary_language,
+            detected_summary_language.as_deref(),
             cached_english.as_deref(),
         )
         .await?;
@@ -500,48 +507,6 @@ mod tests {
     }
 
     #[test]
-    fn test_strip_leading_title_with_body() {
-        let input = "# Meeting Title\nThis is the body.\nMore content.";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "This is the body.\nMore content.");
-    }
-
-    #[test]
-    fn test_strip_leading_title_only() {
-        let input = "# Meeting Title";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_strip_leading_title_no_heading() {
-        let input = "No heading here.\nJust body.";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_strip_leading_title_multiline_body() {
-        let input = "# Title\n## Subheading\nParagraph 1\n\nParagraph 2";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "## Subheading\nParagraph 1\n\nParagraph 2");
-    }
-
-    #[test]
-    fn test_strip_leading_title_empty_after_heading() {
-        let input = "# Title\n";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_strip_leading_title_whitespace_after_heading() {
-        let input = "# Title\n   \n Body with leading spaces";
-        let result = strip_leading_title(input);
-        assert_eq!(result, "Body with leading spaces");
-    }
-
-    #[test]
     fn ollama_window_holds_the_input_and_the_answer_when_the_model_allows() {
         for (input, limit, window) in [
             (100, 131072, 8192),
@@ -566,7 +531,6 @@ mod tests {
 
     #[test]
     fn test_strip_title_if_present_no_heading_preserved() {
-        // Distinct from strip_leading_title which returns "" — this preserves input.
         assert_eq!(strip_title_if_present("Just body text"), "Just body text");
     }
 

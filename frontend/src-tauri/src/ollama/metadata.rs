@@ -8,13 +8,10 @@ use regex::Regex;
 use once_cell::sync::Lazy;
 use crate::http_error::request_error;
 
-/// Model metadata containing context size and other details
+/// Model metadata containing context size
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelMetadata {
-    pub name: String,
     pub context_size: usize,
-    pub parameter_count: String,
-    pub family: String,
 }
 
 /// Response structure from Ollama /api/show endpoint
@@ -31,8 +28,6 @@ struct OllamaShowResponse {
 struct ModelDetails {
     #[serde(default)]
     family: String,
-    #[serde(default)]
-    parameter_size: String,
 }
 
 /// Cache entry with timestamp for TTL management
@@ -190,12 +185,7 @@ async fn fetch_model_info(
         family,
     );
 
-    Ok(ModelMetadata {
-        name: model_name.to_string(),
-        context_size,
-        parameter_count: show_response.details.parameter_size,
-        family: show_response.details.family,
-    })
+    Ok(ModelMetadata { context_size })
 }
 
 /// `configured` is the `num_ctx` the user set in the Modelfile. `trained` is the most the model supports.
@@ -273,24 +263,11 @@ fn family_context_size(model_or_family: &str) -> usize {
 fn get_fallback_metadata(model_name: &str) -> ModelMetadata {
     let context_size = family_context_size(model_name);
 
-    // Extract family name from model name (first part before colon or hyphen)
-    let family = model_name
-        .split(':')
-        .next()
-        .or_else(|| model_name.split('-').next())
-        .unwrap_or("unknown")
-        .to_string();
-
     log::warn!("Using fallback metadata for {}: context_size={}",
     model_name,
     context_size);
 
-    ModelMetadata {
-        name: model_name.to_string(),
-        context_size,
-        parameter_count: "unknown".to_string(),
-        family,
-    }
+    ModelMetadata { context_size }
 }
 
 #[cfg(test)]
@@ -420,7 +397,6 @@ mod tests {
     fn test_fallback_metadata_llama() {
         let metadata = get_fallback_metadata("llama3.2:1b");
         assert_eq!(metadata.context_size, 4096);
-        assert_eq!(metadata.name, "llama3.2:1b");
     }
 
     #[test]
