@@ -5,46 +5,21 @@ After analyzing the src-tauri codebase, I've identified several areas requiring 
 
 ## Key Issues Identified
 
-### 1. **Legacy Code Presence**
-- **`lib_old_complex.rs`** (2,437 lines) - Large legacy file that appears to contain old implementation
-- **Dual Audio Systems** - Both `audio/` and `audio_v2/` modules exist, indicating migration in progress
+### 1. **Wildcard Imports**
 - Multiple `pub use *` wildcard imports creating unclear dependency boundaries
 
-### 2. **Incomplete Implementation Areas**
-- **20+ TODO comments** across audio_v2 modules indicating incomplete features
-- Substantial placeholder code in audio_v2 system (Phase 2, 3, 4 implementations pending)
-- Debug logging scattered throughout codebase (9 occurrences of println!/dbg!)
-
-### 3. **Module Organization Issues**
+### 2. **Module Organization Issues**
 - **Redundant module patterns** - Many modules follow identical structure (mod.rs with single pub use *)
-- **Unclear boundaries** between audio systems
 - **Command/handler duplication** in multiple modules
 
-### 4. **Dependency Management**
+### 3. **Dependency Management**
 - **122 lines in Cargo.toml** with some potentially unused dependencies
 - Git dependencies that could be moved to stable releases
 - Complex feature flags for hardware acceleration (currently disabled)
 
 ## Cleanup Plan (Phased Approach)
 
-### Phase 1: Remove Dead Code & Legacy Systems
-**Priority: High | Risk: Low | Estimated: 2-3 hours**
-
-1. **Remove legacy file**
-   - Delete `lib_old_complex.rs` after ensuring no active dependencies
-   - Update any remaining references
-
-2. **Consolidate audio systems**
-   - Evaluate audio_v2 completion status
-   - Either complete audio_v2 migration or remove incomplete modules
-   - Maintain single, clear audio system architecture
-
-3. **Clean up TODO markers**
-   - Address or document 20+ TODO/FIXME comments
-   - Remove placeholder implementations that won't be completed
-   - Convert remaining TODOs to proper issue tracking
-
-### Phase 2: Refactor Module Organization
+### Phase 1: Refactor Module Organization
 **Priority: Medium | Risk: Medium | Estimated: 4-5 hours**
 
 1. **Simplify module structure**
@@ -62,7 +37,7 @@ After analyzing the src-tauri codebase, I've identified several areas requiring 
    - Create clear public APIs for each module
    - Remove unused imports and dead code markers
 
-### Phase 3: Optimize Dependencies & Configuration
+### Phase 2: Optimize Dependencies & Configuration
 **Priority: Medium | Risk: Low | Estimated: 2-3 hours**
 
 1. **Dependency audit**
@@ -81,7 +56,7 @@ After analyzing the src-tauri codebase, I've identified several areas requiring 
    - Centralize shared configuration logic
    - Improve error handling consistency
 
-### Phase 4: Code Quality Improvements
+### Phase 3: Code Quality Improvements
 **Priority: Low | Risk: Low | Estimated: 3-4 hours**
 
 1. **Error handling standardization**
@@ -101,7 +76,7 @@ After analyzing the src-tauri codebase, I've identified several areas requiring 
 
 ## Risk Assessment
 - **Low Risk**: Dependency cleanup, documentation, removing TODOs
-- **Medium Risk**: Module restructuring, audio system consolidation
+- **Medium Risk**: Module restructuring
 - **High Risk**: None identified - changes are mostly additive or clearly isolated
 
 ## Success Metrics
@@ -112,9 +87,8 @@ After analyzing the src-tauri codebase, I've identified several areas requiring 
 - Ensure all existing functionality remains intact
 
 ## Recommended Execution Order
-1. Start with Phase 1 (dead code removal) - safest changes
-2. Proceed to Phase 3 (dependencies) - independent of code structure
-3. Execute Phase 2 (refactoring) - requires most careful attention
-4. Complete with Phase 4 (quality improvements) - adds polish
+1. Start with Phase 2 (dependencies) - independent of code structure
+2. Execute Phase 1 (refactoring) - requires most careful attention
+3. Complete with Phase 3 (quality improvements) - adds polish
 
 This plan will significantly improve code maintainability while preserving all existing functionality.
