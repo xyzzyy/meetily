@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
-use super::buffer_pool::AudioBufferPool;
 use super::devices::AudioDevice;
 
 /// Device type for audio chunks
@@ -55,13 +54,8 @@ pub enum AudioError {
     #[cfg(target_os = "linux")]
     LinuxCapture(String),
     ProcessingFailed,
-    TranscriptionFailed,
     ChannelClosed,
-    InitializationFailed,
-    ConfigurationError,
     PermissionDenied,
-    BufferOverflow,
-    SampleRateUnsupported,
 }
 
 impl AudioError {
@@ -74,13 +68,8 @@ impl AudioError {
             #[cfg(target_os = "linux")]
             AudioError::LinuxCapture(_) => true,
             AudioError::ProcessingFailed => true,
-            AudioError::TranscriptionFailed => true,
             AudioError::ChannelClosed => false,
-            AudioError::InitializationFailed => false,
-            AudioError::ConfigurationError => false,
             AudioError::PermissionDenied => false,
-            AudioError::BufferOverflow => true,
-            AudioError::SampleRateUnsupported => false,
         }
     }
 
@@ -92,23 +81,10 @@ impl AudioError {
             #[cfg(target_os = "linux")]
             AudioError::LinuxCapture(message) => message,
             AudioError::ProcessingFailed => "Audio processing failed",
-            AudioError::TranscriptionFailed => "Speech transcription failed",
             AudioError::ChannelClosed => "Audio channel was closed unexpectedly",
-            AudioError::InitializationFailed => "Failed to initialize audio system",
-            AudioError::ConfigurationError => "Audio configuration error",
             AudioError::PermissionDenied => "Microphone permission denied",
-            AudioError::BufferOverflow => "Audio buffer overflow",
-            AudioError::SampleRateUnsupported => "Audio sample rate not supported",
         }
     }
-}
-
-/// Recording statistics
-#[derive(Debug, Default)]
-pub struct RecordingStats {
-    pub chunks_processed: u64,
-    pub total_duration: f64,
-    pub last_activity: Option<Instant>,
 }
 
 /// Unified state management for audio recording
@@ -128,17 +104,10 @@ pub struct RecordingState {
     // Audio pipeline
     audio_sender: Mutex<Option<mpsc::UnboundedSender<AudioChunk>>>,
 
-    // Memory optimization
-    buffer_pool: AudioBufferPool,
-
     // Error handling
-    error_count: AtomicU32,
     recoverable_error_count: AtomicU32,
     last_error: Mutex<Option<AudioError>>,
     error_callback: Mutex<Option<Box<dyn Fn(&AudioError) + Send + Sync>>>,
-
-    // Statistics
-    stats: Mutex<RecordingStats>,
 
     // Recording start time for accurate timestamps
     recording_start: Mutex<Option<Instant>>,
@@ -158,12 +127,9 @@ impl RecordingState {
             microphone_device: Mutex::new(None),
             system_device: Mutex::new(None),
             audio_sender: Mutex::new(None),
-            buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
-            error_count: AtomicU32::new(0),
             recoverable_error_count: AtomicU32::new(0),
             last_error: Mutex::new(None),
             error_callback: Mutex::new(None),
-            stats: Mutex::new(RecordingStats::default()),
             recording_start: Mutex::new(None),
             pause_start: Mutex::new(None),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
@@ -178,7 +144,6 @@ impl RecordingState {
     pub fn start_recording(&self) -> Result<()> {
         self.is_recording.store(true, Ordering::SeqCst);
         *self.recording_start.lock().unwrap() = Some(Instant::now());
-        self.error_count.store(0, Ordering::SeqCst);
         self.recoverable_error_count.store(0, Ordering::SeqCst);
         *self.last_error.lock().unwrap() = None;
         Ok(())
@@ -288,11 +253,6 @@ impl RecordingState {
             return Err(anyhow::anyhow!("Failed to send audio chunk: channel closed"));
         }
         drop(sender);
-
-        // Update statistics
-        let mut stats = self.stats.lock().unwrap();
-        stats.chunks_processed += 1;
-        stats.last_activity = Some(Instant::now());
         Ok(())
     }
 
@@ -304,77 +264,40 @@ impl RecordingState {
         *self.error_callback.lock().unwrap() = Some(Box::new(callback));
     }
 
+    /// Record an error and pass it to the callback. A non-recoverable error or the
+    /// 10th recoverable one stops capture first, so the callback can check
+    /// `is_recording()` and end the session.
     pub fn report_error(&self, error: AudioError) {
         #[cfg(target_os = "linux")]
         let supervisor_managed = matches!(&error, AudioError::LinuxCapture(_));
         #[cfg(not(target_os = "linux"))]
         let supervisor_managed = false;
 
-        let count = if supervisor_managed {
+        if supervisor_managed {
             // Native recovery and total-loss shutdown belong to the Linux supervisor.
             log::warn!("Supervisor-managed audio error: {:?}", error);
-            0
-        } else {
-            let count = self.error_count.fetch_add(1, Ordering::SeqCst) + 1;
+        } else if error.is_recoverable() {
+            let recoverable_count = self.recoverable_error_count.fetch_add(1, Ordering::SeqCst) + 1;
+            log::warn!("Recoverable audio error ({}): {:?}", recoverable_count, error);
 
-            // Track recoverable vs non-recoverable errors separately
-            if error.is_recoverable() {
-                let recoverable_count = self.recoverable_error_count.fetch_add(1, Ordering::SeqCst) + 1;
-                log::warn!("Recoverable audio error ({}): {:?}", recoverable_count, error);
-
-                // Allow more recoverable errors before stopping
-                if recoverable_count >= 10 {
-                    log::error!("Too many recoverable errors ({}), stopping recording", recoverable_count);
-                    self.stop_recording();
-                }
-            } else {
-                log::error!("Non-recoverable audio error: {:?}", error);
-                // Stop immediately for non-recoverable errors
+            if recoverable_count >= 10 {
+                log::error!("Too many recoverable errors ({}), stopping recording", recoverable_count);
                 self.stop_recording();
             }
-            count
-        };
+        } else {
+            log::error!("Non-recoverable audio error: {:?}", error);
+            self.stop_recording();
+        }
 
         *self.last_error.lock().unwrap() = Some(error.clone());
 
-        // Call error callback if set
         if let Some(callback) = self.error_callback.lock().unwrap().as_ref() {
             callback(&error);
         }
-
-        // Fallback: stop recording after too many total errors
-        if count >= 15 {
-            log::error!(
-                "Too many total audio errors ({}), stopping recording",
-                count
-            );
-            self.stop_recording();
-        }
-    }
-
-    pub fn get_error_count(&self) -> u32 {
-        self.error_count.load(Ordering::SeqCst)
-    }
-
-    pub fn get_recoverable_error_count(&self) -> u32 {
-        self.recoverable_error_count.load(Ordering::SeqCst)
     }
 
     pub fn get_last_error(&self) -> Option<AudioError> {
         self.last_error.lock().unwrap().clone()
-    }
-
-    pub fn has_fatal_error(&self) -> bool {
-        if let Some(error) = &*self.last_error.lock().unwrap() {
-            !error.is_recoverable() && self.error_count.load(Ordering::SeqCst) > 0
-        } else {
-            false
-        }
-    }
-
-    // Statistics
-    pub fn get_stats(&self) -> RecordingStats {
-        self.stats.lock().unwrap().clone()
     }
 
     pub fn get_recording_duration(&self) -> Option<f64> {
@@ -416,39 +339,15 @@ impl RecordingState {
         }
     }
 
-    // Memory management
-    pub fn get_buffer_pool(&self) -> AudioBufferPool {
-        self.buffer_pool.clone()
-    }
-
     // Cleanup
     pub fn cleanup(&self) {
         self.stop_recording();
-        *self.microphone_device.lock().unwrap() = None;
-        *self.system_device.lock().unwrap() = None;
         *self.audio_sender.lock().unwrap() = None;
         *self.last_error.lock().unwrap() = None;
         *self.error_callback.lock().unwrap() = None;
-        *self.stats.lock().unwrap() = RecordingStats::default();
         *self.recording_start.lock().unwrap() = None;
-        *self.pause_start.lock().unwrap() = None;
         *self.total_pause_duration.lock().unwrap() = std::time::Duration::ZERO;
-        self.error_count.store(0, Ordering::SeqCst);
         self.recoverable_error_count.store(0, Ordering::SeqCst);
-
-        // Clear buffer pool to free memory
-        self.buffer_pool.clear();
-    }
-}
-
-// Thread-safe cloning for RecordingStats
-impl Clone for RecordingStats {
-    fn clone(&self) -> Self {
-        Self {
-            chunks_processed: self.chunks_processed,
-            total_duration: self.total_duration,
-            last_activity: self.last_activity,
-        }
     }
 }
 
@@ -486,9 +385,7 @@ mod linux_capture_error_tests {
             state.report_error(AudioError::LinuxCapture(message.clone()));
 
             assert!(state.is_active());
-            assert_eq!(state.get_error_count(), 0);
-            assert_eq!(state.get_recoverable_error_count(), 0);
-            assert!(!state.has_fatal_error());
+            assert_eq!(state.recoverable_error_count.load(Ordering::SeqCst), 0);
             assert!(matches!(
                 state.get_last_error(),
                 Some(AudioError::LinuxCapture(actual)) if actual == message
@@ -516,8 +413,7 @@ mod linux_capture_error_tests {
             state.report_error(AudioError::LinuxCapture("Native capture failed".to_owned()));
 
             assert!(state.is_active());
-            assert_eq!(state.get_error_count(), count);
-            assert_eq!(state.get_recoverable_error_count(), count);
+            assert_eq!(state.recoverable_error_count.load(Ordering::SeqCst), count);
             assert_eq!(callbacks.load(Ordering::SeqCst), count * 2);
             assert!(matches!(
                 state.get_last_error(),
@@ -530,8 +426,7 @@ mod linux_capture_error_tests {
         state.report_error(AudioError::ProcessingFailed);
 
         assert!(!state.is_recording());
-        assert_eq!(state.get_error_count(), 10);
-        assert_eq!(state.get_recoverable_error_count(), 10);
+        assert_eq!(state.recoverable_error_count.load(Ordering::SeqCst), 10);
         assert_eq!(callbacks.load(Ordering::SeqCst), 19);
         assert!(matches!(
             state.get_last_error(),

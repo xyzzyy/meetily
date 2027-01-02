@@ -4,7 +4,7 @@
 // Delegates to transcription and recording modules for actual implementation.
 
 use anyhow::Result;
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicBool;
@@ -1351,38 +1351,26 @@ fn spawn_device_event_processor<R: Runtime>(
                 continue;
             }
 
-            match event {
-                DeviceEvent::DeviceDisconnected { ref device_name, ref device_type } => {
-                    info!("[DEVICE_EVENTS] Device disconnected: '{}' ({:?})", device_name, device_type);
-                    // The only automatic mid-recording mic change allowed:
-                    // when the active microphone dies, fall back to the
-                    // system default input. Triggered after the device
-                    // monitor's polling threshold fires.
-                    #[cfg(target_os = "linux")]
-                    {
-                        let microphone = matches!(device_type, DeviceMonitorType::Microphone);
-                        let index = if microphone { 0 } else { 1 };
-                        repair_linux_stream(&app, &session, microphone, &mut default_attempts[index], Some(device_name)).await;
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    if matches!(device_type, DeviceMonitorType::Microphone) {
-                        let name = device_name.clone();
-                        let app_clone = app.clone();
-                        let session = session.clone();
-                        tokio::spawn(async move {
-                            trigger_mic_fallback_to_default(app_clone, name, session).await;
-                        });
-                    }
-                }
-                DeviceEvent::DeviceReconnected { ref device_name, ref device_type } => {
-                    // Per product decision: once we have fallen back to the
-                    // built-in mic we stay there for the rest of the meeting.
-                    // This is intentional — just log and do nothing.
-                    info!("[DEVICE_EVENTS] Device reconnected: '{}' ({:?}) — staying on current mic (fallback is sticky)", device_name, device_type);
-                }
-                DeviceEvent::DeviceListChanged => {
-                    debug!("[DEVICE_EVENTS] Device list changed");
-                }
+            let DeviceEvent::DeviceDisconnected { device_name, device_type } = event;
+            info!("[DEVICE_EVENTS] Device disconnected: '{}' ({:?})", device_name, device_type);
+            // The only automatic mid-recording mic change allowed:
+            // when the active microphone dies, fall back to the
+            // system default input. Triggered after the device
+            // monitor's polling threshold fires.
+            #[cfg(target_os = "linux")]
+            {
+                let microphone = matches!(device_type, DeviceMonitorType::Microphone);
+                let index = if microphone { 0 } else { 1 };
+                repair_linux_stream(&app, &session, microphone, &mut default_attempts[index], Some(device_name.as_str())).await;
+            }
+            #[cfg(not(target_os = "linux"))]
+            if matches!(device_type, DeviceMonitorType::Microphone) {
+                let name = device_name;
+                let app_clone = app.clone();
+                let session = session.clone();
+                tokio::spawn(async move {
+                    trigger_mic_fallback_to_default(app_clone, name, session).await;
+                });
             }
         }
         info!("[DEVICE_EVENTS] Background event processor stopped (channel closed)");

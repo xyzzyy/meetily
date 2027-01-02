@@ -369,7 +369,6 @@ impl RecordingManager {
     pub fn resume_recording(&self) -> Result<()> { self.state.resume_recording() }
     pub fn is_paused(&self) -> bool { self.state.is_paused() }
     pub fn is_active(&self) -> bool { self.state.is_active() }
-    pub fn get_stats(&self) -> super::recording_state::RecordingStats { self.state.get_stats() }
     pub fn get_recording_duration(&self) -> Option<f64> { self.state.get_recording_duration() }
     pub fn get_active_recording_duration(&self) -> Option<f64> { self.state.get_active_recording_duration() }
     pub fn get_total_pause_duration(&self) -> f64 { self.state.get_total_pause_duration() }
@@ -377,11 +376,6 @@ impl RecordingManager {
     pub fn active_stream_count(&self) -> usize { self.stream_manager.active_stream_count() }
     pub fn set_error_callback<F: Fn(&super::recording_state::AudioError) + Send + Sync + 'static>(&self, callback: F) {
         self.state.set_error_callback(callback);
-    }
-
-    /// Check if there's a fatal error
-    pub fn has_fatal_error(&self) -> bool {
-        self.state.has_fatal_error()
     }
 
     /// Set the meeting name for this recording session
