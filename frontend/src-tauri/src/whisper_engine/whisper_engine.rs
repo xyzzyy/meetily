@@ -30,7 +30,6 @@ pub enum ModelStatus {
     Available,
     Missing,
     Downloading { progress: u8 },
-    Error(String),
     Corrupted { file_size: u64, expected_min_size: u64 },
 }
 
@@ -325,9 +324,6 @@ impl WhisperEngine {
             },
             ModelStatus::Downloading { .. } => {
                 Err(anyhow!("Model {} is currently downloading", model_name))
-            },
-            ModelStatus::Error(ref err) => {
-                Err(anyhow!("Model {} has error: {}", model_name, err))
             },
             ModelStatus::Corrupted { .. } => {
                 Err(anyhow!("Model {} is corrupted and cannot be loaded", model_name))
