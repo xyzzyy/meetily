@@ -107,6 +107,17 @@ impl SamplingConfig {
     }
 }
 
+/// Shortest answer worth returning when the context fills before the model finishes.
+const MIN_PARTIAL_TOKENS: i32 = 256;
+
+/// Rejects an answer that a full context cut after only a few tokens.
+fn ensure_partial_answer(generated: i32) -> Result<()> {
+    if generated < MIN_PARTIAL_TOKENS {
+        anyhow::bail!("The prompt leaves too little room in the model context for an answer");
+    }
+    Ok(())
+}
+
 /// Memory left free on each GPU for the system and other apps.
 const GPU_MEMORY_MARGIN: usize = 1 << 30;
 
@@ -396,6 +407,7 @@ impl ModelState {
 
             // Keep the output when the context is full. One more decode fails.
             if n_cur as u32 >= ctx.n_ctx() {
+                ensure_partial_answer(n_cur - n_prompt_tokens)?;
                 eprintln!("✓ Reached the context limit");
                 break;
             }
@@ -557,6 +569,12 @@ mod tests {
         assert!(ensure_prompt_fits(32767, 32768).is_ok());
         let error = ensure_prompt_fits(32768, 32768).unwrap_err();
         assert!(error.to_string().starts_with("Prompt is too long"));
+    }
+
+    #[test]
+    fn full_context_keeps_only_a_useful_answer() {
+        assert!(ensure_partial_answer(255).is_err());
+        assert!(ensure_partial_answer(256).is_ok());
     }
 
     #[test]
