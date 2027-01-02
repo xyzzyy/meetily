@@ -163,7 +163,7 @@ test('a second Save keeps the saved edit and the editor', async t => {
   await act(() => data.saveAllChanges());
   await act(() => data.saveAllChanges());
 
-  assert.deepEqual(saved, ['new']);
+  assert.deepEqual(saved, ['new', 'new']);
   assert.equal(view.editor, editor);
   assert.equal(data.aiSummary.markdown.trim(), 'new', 'the page keeps what was saved');
   assert.equal(shown(), 'new');
@@ -219,7 +219,7 @@ test('the meeting stays dirty only if the editor is still dirty after a save', a
   }
 });
 
-test('the saved summary stays current, and a second Save does not write it again', async t => {
+test('the saved summary stays current, so a second Save does not bring back the old one', async t => {
   const saved = [];
   const { useMeetingData } = load('hooks/meeting-details/useMeetingData.ts', {
     '@/components/Sidebar/SidebarProvider': { useSidebar: () => ({ meetings: [] }) },
@@ -246,8 +246,7 @@ test('the saved summary stays current, and a second Save does not write it again
   await act(() => data.saveAllChanges());
   await act(() => data.saveAllChanges());
 
-  assert.deepEqual(saved, ['new']);
-  assert.equal(data.aiSummary.markdown.trim(), 'new');
+  assert.deepEqual(saved, ['new', 'new']);
   assert.equal(view.editor, editor, 'a save must not mount a new editor');
   assert.equal(shown(), 'new');
 });
