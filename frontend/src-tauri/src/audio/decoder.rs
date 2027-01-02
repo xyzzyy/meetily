@@ -594,6 +594,21 @@ pub fn decode_audio_file_with_progress(
 mod tests {
     use super::*;
 
+    #[test]
+    fn chunked_resampling_keeps_the_boundary_and_partial_tail() {
+        let mut input = vec![0.0; 61 * 8_000];
+        input[60 * 8_000] = 1.0;
+        *input.last_mut().unwrap() = 1.0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let progress: ProgressCallback = Box::new(move |percent, _| tx.send(percent).unwrap());
+
+        let output = chunked_resample_with_progress(&input, 8_000, 16_000, Some(progress));
+        assert_eq!(output.len(), 61 * 16_000);
+        assert!(output[60 * 16_000].abs() > 0.4);
+        assert!(output[output.len() - 2].abs() > 0.4);
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), [50, 100]);
+    }
+
     /// Imported files can sit on read-only media, so conversion must not write
     /// anything next to the source. Checked directly by watching the source
     /// folder while the converted file exists, rather than by simulating

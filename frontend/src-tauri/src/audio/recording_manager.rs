@@ -183,46 +183,15 @@ impl RecordingManager {
         // Start recording state first
         self.state.start_recording()?;
 
-        // Get device information for adaptive mixing
-        // The pipeline uses device kind (Bluetooth vs Wired) to apply adaptive buffering:
-        // - Bluetooth: Larger buffers (80-200ms) to handle jitter
-        // - Wired: Smaller buffers (20-50ms) for low latency
-        let (mic_name, mic_kind) = if let Some(ref mic) = microphone_device {
-            let device_kind =
-                super::device_detection::InputDeviceKind::detect(&mic.name, 512, 48000);
-            (mic.name.clone(), device_kind)
-        } else {
-            (
-                "No Microphone".to_string(),
-                super::device_detection::InputDeviceKind::Unknown,
-            )
-        };
-
-        let (sys_name, sys_kind) = if let Some(ref sys) = system_device {
-            let device_kind =
-                super::device_detection::InputDeviceKind::detect(&sys.name, 512, 48000);
-            (sys.name.clone(), device_kind)
-        } else {
-            (
-                "No System Audio".to_string(),
-                super::device_detection::InputDeviceKind::Unknown,
-            )
-        };
-
-        // Start the audio processing pipeline with FFmpeg adaptive mixer
-        // Pipeline will: 1) Mix mic+system audio with adaptive buffering, 2) Send mixed to recording_sender,
-        // 3) Apply VAD and send speech segments to transcription
         if let Err(error) = self.pipeline_manager.start(
             self.state.clone(),
             transcription_sender,
-            0,                      // Ignored - using dynamic sizing internally
             48000,                  // 48kHz sample rate
             Some(recording_sender), // CRITICAL: Pass recording sender to receive pre-mixed audio
             stem_sender,
-            mic_name,
-            mic_kind,
-            sys_name,
-            sys_kind,
+            system_device
+                .as_ref()
+                .is_some_and(|device| device.name != "No System Audio"),
         ) {
             self.state.stop_recording();
             return Err(RecordingStartError::TranscriptionRuntime(error));
@@ -238,7 +207,10 @@ impl RecordingManager {
 
         // Start audio streams - they send RAW unmixed chunks to pipeline for mixing
         // Pipeline handles mixing and distribution to both recording and transcription
-        if let Err(e) = self.stream_manager.start_streams(microphone_device.clone(), system_device.clone(), None).await {
+        if let Err(e) = self.stream_manager
+            .start_streams(microphone_device.clone(), system_device.clone())
+            .await
+        {
             self.cleanup_without_save().await;
             return Err(e.into());
         }
