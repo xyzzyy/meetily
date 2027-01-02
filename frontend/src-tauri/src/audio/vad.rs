@@ -259,26 +259,18 @@ impl ContinuousVadProcessor {
     /// Improved resampling from input sample rate to 16kHz with anti-aliasing
     /// Uses linear interpolation and basic low-pass filtering for better quality
     fn resample_to_16k(&self, samples: &[f32]) -> Result<Vec<f32>> {
-        if self.sample_rate == 16000 {
-            return Ok(samples.to_vec());
-        }
-
         // Calculate downsampling ratio
         let ratio = self.sample_rate as f64 / 16000.0;
         let output_len = (samples.len() as f64 / ratio) as usize;
         let mut resampled = Vec::with_capacity(output_len);
 
         // Apply simple low-pass filter before downsampling to reduce aliasing
-        let cutoff_freq = 0.4; // Normalized frequency (0.4 * Nyquist)
+        // (a moving average over this many samples on each side)
+        const FILTER_RADIUS: usize = 2;
         let mut filtered_samples = Vec::with_capacity(samples.len());
-        
-        // Simple moving average filter (basic low-pass)
-        let filter_size = (self.sample_rate as f64 / (cutoff_freq * self.sample_rate as f64)) as usize;
-        let filter_size = std::cmp::max(1, std::cmp::min(filter_size, 5)); // Limit filter size
-        
         for i in 0..samples.len() {
-            let start = if i >= filter_size { i - filter_size } else { 0 };
-            let end = std::cmp::min(i + filter_size + 1, samples.len());
+            let start = i.saturating_sub(FILTER_RADIUS);
+            let end = std::cmp::min(i + FILTER_RADIUS + 1, samples.len());
             let sum: f32 = samples[start..end].iter().sum();
             filtered_samples.push(sum / (end - start) as f32);
         }
