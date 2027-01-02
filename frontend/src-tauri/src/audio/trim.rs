@@ -103,14 +103,22 @@ pub struct TrimRange {
 }
 
 impl TrimRange {
-    fn validate(self, duration: f64) -> Result<()> {
+    fn check_bounds(self) -> Result<()> {
         if !self.start_seconds.is_finite()
             || !self.end_seconds.is_finite()
-            || !duration.is_finite()
             || self.start_seconds < 0.0
             || self.end_seconds <= self.start_seconds
-            || self.end_seconds > duration
         {
+            bail!(
+                "Set a start and end time within the recording. The end must be after the start."
+            );
+        }
+        Ok(())
+    }
+
+    fn validate(self, duration: f64) -> Result<()> {
+        self.check_bounds()?;
+        if !duration.is_finite() || self.end_seconds > duration {
             bail!(
                 "Set a start and end time within the recording. The end must be after the start."
             );
@@ -590,6 +598,55 @@ fn run_cancellable(mut command: Command, cancelled: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+/// Stream-decode only the selected range of a Symphonia-supported file into a
+/// temporary `.f32le` file inside `staging`, checking `cancelled` on every
+/// packet. Returns the temp file, sample rate, channel count, and the full
+/// decoded source duration.
+fn decode_symphonia_range(
+    source: &Path,
+    staging: &Path,
+    range: TrimRange,
+    cancelled: &AtomicBool,
+) -> Result<(tempfile::TempPath, u32, u16, f64)> {
+    range.check_bounds()?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".meetily_trim_")
+        .suffix(".f32le")
+        .tempfile_in(staging)?;
+    let mut writer = std::io::BufWriter::new(temp.as_file_mut());
+    let mut frame_index: u64 = 0;
+    let mut written_frames: u64 = 0;
+    let (sample_rate, channels, total_frames) =
+        super::decoder::stream_symphonia_audio(source, Some(cancelled), |samples, rate, ch| {
+            let frame_len = ch as usize;
+            let block_frames = (samples.len() / frame_len) as u64;
+            let block_start = frame_index;
+            let block_end = frame_index + block_frames;
+            let start_frame = (range.start_seconds * rate as f64).floor().max(0.0) as u64;
+            let end_frame = (range.end_seconds * rate as f64).round().max(0.0) as u64;
+            let write_start = block_start.max(start_frame);
+            let write_end = block_end.min(end_frame);
+            if write_start < write_end {
+                let slice_start = (write_start - block_start) as usize * frame_len;
+                let slice_end = (write_end - block_start) as usize * frame_len;
+                for sample in &samples[slice_start..slice_end] {
+                    writer.write_all(&sample.to_le_bytes())?;
+                }
+                written_frames += write_end - write_start;
+            }
+            frame_index = block_end;
+            Ok(())
+        })?;
+    writer.flush()?;
+    drop(writer);
+    let decoded_duration = total_frames as f64 / sample_rate as f64;
+    range.validate(decoded_duration)?;
+    if written_frames == 0 {
+        bail!("The trimmed audio has an invalid duration. The saved recording was kept.");
+    }
+    Ok((temp.into_temp_path(), sample_rate, channels, decoded_duration))
+}
+
 /// Trim the saved recording. The caller owns the meeting edit and
 /// retranscription guards. `transcribe` receives a folder that holds only the
 /// selected audio. Nothing saved changes until it returns new text, so a failure
@@ -613,8 +670,7 @@ where
     let (mut staging, filename, audio_hash, duration) =
         tokio::task::spawn_blocking(move || -> Result<_> {
             let source = source_audio(&prepare_folder)?;
-            let info = super::import::validate_audio_file(&source)?;
-            range.validate(info.duration_seconds)?;
+            range.check_bounds()?;
             let original_hash = hash_file(&source)?;
             // Check metadata before the transcription, which can take a long time.
             let metadata = prepare_folder.join("metadata.json");
@@ -640,46 +696,42 @@ where
             // Cut on the transcript timeline and track. For FFmpeg-decoded
             // formats, keep the source timestamps and fill a delayed start with
             // silence, letting FFmpeg choose its default audio stream. For
-            // Symphonia-decoded formats, decode with the same Symphonia path
-            // first so gapless handling and padding match transcription.
+            // Symphonia-decoded formats, stream-decode only the selected range
+            // into `.trim-staged` so gapless handling and padding match
+            // transcription without buffering the whole file in memory.
             let mut command = Command::new(ffmpeg);
             command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
-            let (_decoded_pcm, timeline) = if super::decoder::needs_ffmpeg_conversion(&source) {
-                command.arg("-copyts").arg("-i").arg(&source);
-                (None, "aresample=async=1000:first_pts=0,")
+            let decoded_pcm = if super::decoder::needs_ffmpeg_conversion(&source) {
+                let source_duration = super::decoder::decoded_duration(&source)?;
+                range.validate(source_duration)?;
+                command
+                    .arg("-copyts")
+                    .arg("-i")
+                    .arg(&source)
+                    .args(["-vn", "-af"])
+                    .arg(format!(
+                        "aresample=async=1000:first_pts=0,atrim=start={}:end={},asetpts=PTS-STARTPTS",
+                        range.start_seconds, range.end_seconds
+                    ));
+                None
             } else {
-                let decoded = super::decoder::decode_audio_file(&source)?;
-                let mut temp = tempfile::Builder::new()
-                    .prefix(".meetily_trim_")
-                    .suffix(".f32le")
-                    .tempfile()?;
-                {
-                    let mut writer = std::io::BufWriter::new(temp.as_file_mut());
-                    for sample in &decoded.samples {
-                        writer.write_all(&sample.to_le_bytes())?;
-                    }
-                    writer.flush()?;
-                }
-                let temp_path = temp.into_temp_path();
+                let (temp_path, sample_rate, channels, _) =
+                    decode_symphonia_range(&source, &staging, range, cancelled)?;
                 command
                     .args([
                         "-f",
                         "f32le",
                         "-ar",
-                        &decoded.sample_rate.to_string(),
+                        &sample_rate.to_string(),
                         "-ac",
-                        &decoded.channels.to_string(),
+                        &channels.to_string(),
                         "-i",
                     ])
-                    .arg(&temp_path);
-                (Some(temp_path), "")
+                    .arg(&temp_path)
+                    .arg("-vn");
+                Some(temp_path)
             };
             command
-                .args(["-vn", "-af"])
-                .arg(format!(
-                    "{timeline}atrim=start={}:end={},asetpts=PTS-STARTPTS",
-                    range.start_seconds, range.end_seconds
-                ))
                 .args([
                     "-c:a",
                     "aac",
@@ -692,6 +744,7 @@ where
                 ])
                 .arg(&staged);
             run_cancellable(command, cancelled)?;
+            drop(decoded_pcm);
             let actual = super::import::validate_audio_file(&staged)?.duration_seconds;
             let expected = range.end_seconds - range.start_seconds;
             // The measured AAC length can include 1024 priming samples, which
@@ -770,7 +823,7 @@ pub async fn get_recording_trim_info<R: Runtime>(
         .await
         .map_err(|error| error.to_string())?;
     tokio::task::spawn_blocking(move || -> Result<f64> {
-        Ok(super::import::validate_audio_file(&source_audio(&folder)?)?.duration_seconds)
+        super::decoder::decoded_duration(&source_audio(&folder)?)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1801,5 +1854,144 @@ mod tests {
                 assert_eq!(rows, count, "{table}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn vbr_mp3_without_xing_header_uses_decoded_duration() {
+        let fixture = Fixture::new().await;
+        let ffmpeg = super::super::ffmpeg::find_ffmpeg_path().unwrap();
+        let source = fixture.folder.join("original.mp3");
+        // High-bitrate noise at the start followed by low-bitrate silence causes
+        // Symphonia's metadata estimate (without a Xing header) to be far shorter
+        // than the real decoded length.
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "anoisesrc=d=1:r=16000:a=0.3",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=d=29:r=16000",
+                "-filter_complex",
+                "[0:a][1:a]concat=n=2:v=0:a=1[out]",
+                "-map",
+                "[out]",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "0",
+                "-write_xing",
+                "0",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let estimated = super::super::import::validate_audio_file(&source)
+            .unwrap()
+            .duration_seconds;
+        let decoded = super::super::decoder::decoded_duration(&source).unwrap();
+        assert!(
+            decoded - estimated > 10.0,
+            "expected VBR estimate ({estimated:.2}s) to underestimate decoded length ({decoded:.2}s)"
+        );
+
+        let range = TrimRange {
+            start_seconds: 1.0,
+            end_seconds: decoded,
+        };
+        trim(&fixture, range, &NOT_CANCELLED).await.unwrap();
+        let after = super::super::decoder::decode_audio_to_16k_mono(
+            &fixture.folder.join("audio.mp4"),
+            None,
+        )
+        .unwrap();
+        assert!(
+            (after.duration_seconds - (decoded - 1.0)).abs() < 0.2,
+            "expected ~{:.2}s after trim, got {:.2}s",
+            decoded - 1.0,
+            after.duration_seconds
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_removes_leftover_temp_pcm_inside_staging() {
+        let fixture = Fixture::new().await;
+        fixture.intent().await;
+        let leftover = fixture
+            .folder
+            .join(STAGING)
+            .join(".meetily_trim_leftover.f32le");
+        fs::write(&leftover, b"leftover raw audio").unwrap();
+        recover(&fixture.core, &fixture.feature).await.unwrap();
+        fixture.assert_cleared().await;
+        assert!(!leftover.exists());
+        assert!(!fixture.folder.join(STAGING).exists());
+    }
+
+    #[test]
+    fn symphonia_range_writes_only_selected_audio_inside_staging_and_cancels_mid_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("long.wav");
+        let staging = dir.path().join(STAGING);
+        fs::create_dir(&staging).unwrap();
+        let ffmpeg = super::super::ffmpeg::find_ffmpeg_path().unwrap();
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=16000:duration=10",
+                "-ac",
+                "2",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let (temp_path, sample_rate, channels, decoded_duration) = decode_symphonia_range(
+            &source,
+            &staging,
+            TrimRange {
+                start_seconds: 1.0,
+                end_seconds: 2.0,
+            },
+            &NOT_CANCELLED,
+        )
+        .unwrap();
+        assert_eq!(sample_rate, 16000);
+        assert_eq!(channels, 2);
+        assert!((decoded_duration - 10.0).abs() < 0.05);
+        assert_eq!(temp_path.parent(), Some(staging.as_path()));
+        let expected_bytes = 16000u64 * 2 * 4;
+        assert_eq!(fs::metadata(&temp_path).unwrap().len(), expected_bytes);
+        drop(temp_path);
+
+        let cancel_flag = AtomicBool::new(false);
+        let mut calls = 0usize;
+        let error = super::super::decoder::stream_symphonia_audio(
+            &source,
+            Some(&cancel_flag),
+            |_, _, _| {
+                calls += 1;
+                cancel_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Trim cancelled"), "{error}");
+        assert_eq!(calls, 1, "decode loop must stop on the next packet after cancel");
     }
 }

@@ -349,17 +349,134 @@ pub fn decode_audio_to_16k_mono(
     Ok(DecodedAudio { samples, sample_rate: 16000, channels: 1, duration_seconds })
 }
 
-/// The length of the decoded audio. FFmpeg output is counted as it arrives, so
-/// memory use does not grow with the length of the file.
+/// The length of the decoded audio. Output is counted as it arrives, so memory
+/// use does not grow with the length of the file.
 pub(crate) fn decoded_duration(path: &Path) -> Result<f64> {
     if !needs_ffmpeg_conversion(path) {
-        return Ok(decode_audio_file(path)?.duration_seconds);
+        let (sample_rate, _, total_frames) =
+            stream_symphonia_audio(path, None, |_, _, _| Ok(()))?;
+        return Ok(total_frames as f64 / sample_rate as f64);
     }
     let frames = read_ffmpeg_audio(path, |pipe| count_wav_frames(pipe))?;
     if frames == 0 {
         return Err(empty_ffmpeg_output());
     }
     Ok(frames as f64 / 16000.0)
+}
+
+/// Decode a Symphonia-supported file packet by packet without buffering all
+/// samples in memory. Calls `on_samples` with interleaved `f32` samples, the
+/// actual decoded sample rate, and the actual channel count.
+pub(crate) fn stream_symphonia_audio(
+    path: &Path,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    mut on_samples: impl FnMut(&[f32], u32, u16) -> Result<()>,
+) -> Result<(u32, u16, u64)> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| anyhow!("Failed to open audio file '{}': {}", path.display(), e))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| anyhow!("Failed to probe audio format: {}", e))?;
+
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| anyhow!("No audio track found in file"))?;
+    let track_id = track.id;
+
+    let mut sample_rate = track
+        .codec_params
+        .sample_rate
+        .ok_or_else(|| anyhow!("Unknown sample rate"))?;
+    let mut channels = track
+        .codec_params
+        .channels
+        .map(|c| c.count() as u16)
+        .unwrap_or(1);
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| anyhow!("Failed to create decoder: {}", e))?;
+
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut total_frames: u64 = 0;
+
+    loop {
+        if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+            return Err(anyhow!("Trim cancelled. The saved recording was kept."));
+        }
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(symphonia::core::errors::Error::IoError(ref e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(e) => {
+                warn!("Error reading packet: {}", e);
+                break;
+            }
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                if sample_buf.is_none() {
+                    let spec = *decoded.spec();
+                    let duration = decoded.capacity() as u64;
+                    let actual_channels = spec.channels.count() as u16;
+                    if actual_channels != channels {
+                        info!(
+                            "Channel count corrected: metadata={} actual={} (using actual)",
+                            channels, actual_channels
+                        );
+                        channels = actual_channels;
+                    }
+                    let actual_rate = spec.rate;
+                    if actual_rate != sample_rate {
+                        info!(
+                            "Sample rate corrected: metadata={} actual={} (using actual)",
+                            sample_rate, actual_rate
+                        );
+                        sample_rate = actual_rate;
+                    }
+                    sample_buf = Some(SampleBuffer::<f32>::new(duration, spec));
+                }
+                if let Some(ref mut buf) = sample_buf {
+                    buf.copy_interleaved_ref(decoded);
+                    let samples = buf.samples();
+                    let frames = (samples.len() / channels as usize) as u64;
+                    on_samples(samples, sample_rate, channels)?;
+                    total_frames += frames;
+                }
+            }
+            Err(e) => {
+                warn!("Error decoding packet: {}", e);
+                continue;
+            }
+        }
+    }
+
+    if total_frames == 0 {
+        return Err(anyhow!("No audio samples decoded from file"));
+    }
+
+    Ok((sample_rate, channels, total_frames))
 }
 
 fn empty_ffmpeg_output() -> anyhow::Error {
