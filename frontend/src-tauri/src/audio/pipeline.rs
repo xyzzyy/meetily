@@ -1250,6 +1250,8 @@ impl AudioPipeline {
         self.transcribe_gated(&gated_mic, &gated_sys);
 
         // STEP 4: Send mixed audio for recording (WAV file)
+        self.state
+            .add_mixed_audio(mixed_with_gain.len() as f64 / self.sample_rate as f64);
         if let Some(ref sender) = self.recording_sender_for_mixed {
             let recording_chunk = AudioChunk {
                 data: mixed_with_gain.clone(),
