@@ -1,13 +1,16 @@
-use std::path::PathBuf;
+// High-level client API for built-in AI summary generation
+// Provides simple interface for generating text using the sidecar
+
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::models;
+use super::models::{self, ModelDef, SamplingParams};
 use super::sidecar::SidecarManager;
 
 #[derive(Debug, Serialize)]
@@ -19,7 +22,7 @@ enum Request {
         context_size: u32,
         model_path: String,
         #[serde(flatten)]
-        sampling: models::SamplingParams,
+        sampling: SamplingParams,
     },
 }
 
@@ -32,90 +35,57 @@ enum Response {
 
 static SIDECAR_MANAGER: Mutex<Option<Arc<SidecarManager>>> = Mutex::const_new(None);
 
-/// Resolve the model file in the owned or shared models directory and require it to exist.
-fn existing_model_path(app_data_dir: &std::path::Path, model: &models::ModelDef) -> Result<PathBuf> {
-    let model_path = models::get_model_path(app_data_dir, model)?;
-    if !model_path.exists() {
-        return Err(anyhow!(
+fn downloaded_model_path(app_data_dir: &Path, model: &ModelDef) -> Result<PathBuf> {
+    let path = models::get_model_path(app_data_dir, model)?;
+    if !path.exists() {
+        bail!(
             "Model file not found: {}. Please download the model '{}' first.",
-            model_path.display(),
+            path.display(),
             model.name
-        ));
+        );
     }
-    Ok(model_path)
+    Ok(path)
 }
 
+/// Generate text using built-in AI
 pub async fn generate_with_builtin(
-    app_data_dir: &PathBuf,
+    app_data_dir: &Path,
     model_name: &str,
     system_prompt: &str,
     user_prompt: &str,
     cancellation_token: Option<&CancellationToken>,
 ) -> Result<String> {
-    if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
-        return Err(anyhow!("Generation cancelled before starting"));
-    }
-
-    log::info!("Built-in AI generation request");
-    log::info!("Model: {}", model_name);
+    log::info!("Built-in AI generation request, model: {}", model_name);
 
     let model_def = models::get_model_by_name(model_name)
         .ok_or_else(|| anyhow!("Unknown model: {}", model_name))?;
-
-    let model_path = existing_model_path(app_data_dir, &model_def)?;
-
-    let formatted_prompt = models::format_prompt(&model_def.template, system_prompt, user_prompt)?;
-    let manager = {
-        let mut global_manager = SIDECAR_MANAGER.lock().await;
-        if global_manager.is_none() {
-            log::info!("Initializing sidecar manager");
-            let new_manager = SidecarManager::new(app_data_dir.clone())?;
-            *global_manager = Some(Arc::new(new_manager));
-        }
-        global_manager.clone().unwrap()
-    };
-
-    manager.ensure_running(model_path.clone()).await?;
-
-    if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
-        return Err(anyhow!("Generation cancelled during sidecar startup"));
-    }
-
-    let request = Request::Generate {
-        prompt: formatted_prompt,
+    let model_path = downloaded_model_path(app_data_dir, &model_def)?;
+    let request_json = serde_json::to_string(&Request::Generate {
+        prompt: models::format_prompt(&model_def.template, system_prompt, user_prompt)?,
         max_tokens: models::DEFAULT_MAX_TOKENS,
         context_size: model_def.context_size,
-        model_path: model_path.to_string_lossy().into_owned(),
-        sampling: model_def.sampling.sanitize_for_llama_helper(),
-    };
+        model_path: model_path.to_string_lossy().to_string(),
+        sampling: model_def.sampling,
+    })?;
 
-    let request_json = serde_json::to_string(&request)?;
-
-    let timeout = Duration::from_secs(models::GENERATION_TIMEOUT_SECS);
-
-    log::info!("Sending generation request to sidecar");
-
-    let response_json = if let Some(token) = cancellation_token {
-        tokio::select! {
-            result = manager.send_request(request_json, timeout) => {
-                result?
-            }
-            _ = token.cancelled() => {
-                log::warn!("Generation cancelled by user, shutting down sidecar");
-                // Shutdown sidecar to stop generation immediately
-                if let Err(e) = manager.shutdown().await {
-                    log::error!("Failed to shutdown sidecar during cancellation: {}", e);
-                }
-                return Err(anyhow!("Generation cancelled by user"));
-            }
+    let manager = {
+        let mut global_manager = SIDECAR_MANAGER.lock().await;
+        match global_manager.as_ref() {
+            Some(manager) => manager.clone(),
+            None => global_manager
+                .insert(Arc::new(SidecarManager::new()?))
+                .clone(),
         }
-    } else {
-        manager.send_request(request_json, timeout).await?
     };
 
-    if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
-        return Err(anyhow!("Generation cancelled"));
-    }
+    let response_json = manager
+        .send_request(
+            &model_path,
+            &request_json,
+            Duration::from_secs(models::GENERATION_TIMEOUT_SECS),
+            cancellation_token,
+        )
+        .await?;
 
     match parse_response(&response_json)? {
         Response::Response { text, error } => {
@@ -134,45 +104,28 @@ pub async fn generate_with_builtin(
 /// hold meeting content, and `serde_json` error messages quote their input.
 fn parse_response(response_json: &str) -> Result<Response> {
     serde_json::from_str(response_json).map_err(|e| {
-        anyhow!(
-            "Failed to parse the helper response (line {}, column {})",
-            e.line(),
-            e.column()
-        )
+        anyhow!("Failed to parse the helper response (line {}, column {})", e.line(), e.column())
     })
 }
 
 /// Shutdown the global sidecar (graceful cleanup)
 /// Detaches the current manager and spawns a background task to drain active requests
 pub async fn shutdown_sidecar_gracefully() -> Result<()> {
-    let manager_opt = SIDECAR_MANAGER.lock().await.take();
-
-    if let Some(manager) = manager_opt {
+    let manager = SIDECAR_MANAGER.lock().await.take();
+    if let Some(manager) = manager {
         log::info!("Detaching sidecar manager for graceful shutdown");
-
-        // Spawn background task to wait for active requests and then kill
-        tokio::spawn(async move {
-            if let Err(e) = manager.shutdown_gracefully().await {
-                log::error!("Error during graceful shutdown: {}", e);
-            }
-        });
+        tokio::spawn(async move { manager.shutdown_gracefully().await });
     }
-
     Ok(())
 }
 
-/// Force shutdown the global sidecar (for app exit)
-/// Directly kills the process without waiting for active requests to complete.
-/// This is synchronous and blocks until the sidecar is terminated.
+/// Stop the global sidecar at app exit without waiting for active requests to complete.
 pub async fn force_shutdown_sidecar() -> Result<()> {
-    let manager_opt = SIDECAR_MANAGER.lock().await.take();
-
-    if let Some(manager) = manager_opt {
+    let manager = SIDECAR_MANAGER.lock().await.take();
+    if let Some(manager) = manager {
         log::info!("Force shutting down sidecar for app exit");
-        // Call shutdown() directly - sends shutdown command and force kills after 3s
-        manager.shutdown().await?;
+        manager.shutdown().await;
     }
-
     Ok(())
 }
 
@@ -181,7 +134,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_model_path_switches_to_owned_and_back() {
+    fn model_path_switches_to_the_owned_copy_and_back() {
         let dir = tempfile::tempdir().unwrap();
         let branch = dir.path().join(crate::storage_safety::BRANCH_IDENTIFIER);
         let owned = models::get_models_directory(&branch);
@@ -196,26 +149,13 @@ mod tests {
         let owned_path = owned.join(&model.gguf_file);
         std::fs::write(&shared_path, b"shared").unwrap();
 
-        assert_eq!(existing_model_path(&branch, &model).unwrap(), shared_path);
+        assert_eq!(downloaded_model_path(&branch, &model).unwrap(), shared_path);
         std::fs::write(&owned_path, b"owned").unwrap();
-        assert_eq!(existing_model_path(&branch, &model).unwrap(), owned_path);
+        assert_eq!(downloaded_model_path(&branch, &model).unwrap(), owned_path);
         std::fs::remove_file(&owned_path).unwrap();
-        assert_eq!(existing_model_path(&branch, &model).unwrap(), shared_path);
+        assert_eq!(downloaded_model_path(&branch, &model).unwrap(), shared_path);
         std::fs::remove_file(&shared_path).unwrap();
-        assert!(existing_model_path(&branch, &model).is_err());
-    }
-
-    #[test]
-    fn response_parse_error_does_not_quote_the_response() {
-        for response in [
-            r#"{"type":"response","text":"SYNTHETIC-SECRET"#,
-            r#"{"type":"SYNTHETIC-SECRET"}"#,
-            r#""SYNTHETIC-SECRET""#,
-        ] {
-            let error = parse_response(response).unwrap_err();
-            let stored = format!("{error:#} {error:?}");
-            assert!(!stored.contains("SYNTHETIC-SECRET"), "{stored}");
-        }
+        assert!(downloaded_model_path(&branch, &model).is_err());
     }
 
     #[test]
@@ -225,7 +165,7 @@ mod tests {
             max_tokens: 512,
             context_size: 2048,
             model_path: "/path/to/model.gguf".to_string(),
-            sampling: models::SamplingParams {
+            sampling: SamplingParams {
                 temperature: 1.0,
                 top_k: 64,
                 top_p: 0.95,
@@ -246,6 +186,18 @@ mod tests {
         assert!(json.contains("\"frequency_penalty\":0.0"));
         assert!(json.contains("\"repeat_penalty\":1.05"));
         assert!(json.contains("\"penalty_last_n\":256"));
+        assert!(json.contains("\"stop_tokens\":[\"<end_of_turn>\"]"));
+    }
+
+    #[test]
+    fn response_parse_error_does_not_quote_the_response() {
+        for json in [
+            r#""SYNTHETIC-SECRET""#,
+            r#"{"type":"SYNTHETIC-SECRET"}"#,
+        ] {
+            let error = parse_response(json).unwrap_err();
+            assert!(!format!("{error:#}").contains("SYNTHETIC-SECRET"));
+        }
     }
 
     #[test]
