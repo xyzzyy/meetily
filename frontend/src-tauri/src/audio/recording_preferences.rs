@@ -315,17 +315,7 @@ pub async fn load_recording_preferences<R: Runtime>(
     // Try to get the preferences from store
     let mut prefs = if let Some(value) = store.get("preferences") {
         match serde_json::from_value::<RecordingPreferences>(value.clone()) {
-            Ok(mut p) => {
-                info!("Loaded recording preferences from store");
-                migrate_legacy_save_folder(&mut p);
-                // Update macOS backend to current value if needed
-                #[cfg(target_os = "macos")]
-                {
-                    let backend = crate::audio::capture::get_current_backend();
-                    p.system_audio_backend = Some(backend.to_string());
-                }
-                p
-            }
+            Ok(p) => p,
             Err(e) => {
                 warn!("Failed to deserialize preferences: {}, using defaults", e);
                 RecordingPreferences::default()
