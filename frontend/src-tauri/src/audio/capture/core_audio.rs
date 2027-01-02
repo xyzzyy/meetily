@@ -10,7 +10,7 @@ use ringbuf::{
     traits::{Consumer, Producer, Split},
     HeapCons, HeapProd, HeapRb,
 };
-use log::{error, info, warn};
+use log::{info, warn};
 
 use cidre::{arc, av, cat, cf, core_audio as ca, os};
 
@@ -34,7 +34,7 @@ pub struct CoreAudioStream {
     _tap: ca::TapGuard,
     waker_state: Arc<Mutex<WakerState>>,
     current_sample_rate: Arc<AtomicU32>,
-    // Set by stop_and_drain: the end of the stream is expected, not buffer pressure.
+    // Set by stop_and_drain. The stream ends only then.
     stopped: bool,
 }
 
@@ -52,45 +52,27 @@ struct AudioContext {
 impl CoreAudioCapture {
     /// Create a new Core Audio capture for system audio
     pub fn new() -> Result<Self> {
-        info!("🎙️ CoreAudio: Starting Core Audio capture initialization...");
-
         // Note: Audio Capture permission (NSAudioCaptureUsageDescription) is required for macOS 14.4+
         // The permission dialog is automatically triggered when creating the Core Audio tap.
         // If permission is denied, the tap will return silence (all zeros).
 
         // Get default output device
-        info!("🎙️ CoreAudio: Getting default output device...");
         let output_device = ca::System::default_output_device()
-            .map_err(|e| {
-                error!("❌ CoreAudio: Failed to get default output device: {:?}", e);
-                anyhow::anyhow!("Failed to get default output device: {:?}", e)
-            })?;
-
-        info!("✅ CoreAudio: Got default output device");
+            .map_err(|e| anyhow::anyhow!("Failed to get default output device: {:?}", e))?;
 
         let output_uid = output_device.uid()
-            .map_err(|e| {
-                error!("❌ CoreAudio: Failed to get device UID: {:?}", e);
-                anyhow::anyhow!("Failed to get device UID: {:?}", e)
-            })?;
+            .map_err(|e| anyhow::anyhow!("Failed to get device UID: {:?}", e))?;
 
         // Get device name for better debugging
         let device_name = output_device.name().unwrap_or_else(|_| cf::String::from_str("Unknown"));
         info!("✅ CoreAudio: Default output device: '{}' (UID: {:?})", device_name, output_uid);
-
-        // IMPORTANT: We do NOT create a sub_device dictionary here
-        // When using a tap, the tap provides all the audio we need
-        // Including both the tap AND the device creates duplicate audio (echo issue)
 
         // Create process tap with mono global tap, excluding no processes
         // Note: Mono tap is more reliable for system audio capture on macOS
         info!("🎙️ CoreAudio: Creating process tap (global mono tap)...");
         let tap_desc = ca::TapDesc::with_mono_global_tap_excluding_processes(&cidre::ns::Array::new());
         let tap = tap_desc.create_process_tap()
-            .map_err(|e| {
-                error!("❌ CoreAudio: Failed to create process tap: {:?}", e);
-                anyhow::anyhow!("Failed to create process tap: {:?}", e)
-            })?;
+            .map_err(|e| anyhow::anyhow!("Failed to create process tap: {:?}", e))?;
 
         // Get tap information
         let tap_uid = tap.uid().unwrap_or_else(|_| cf::Uuid::new().to_cf_string());
@@ -114,10 +96,8 @@ impl CoreAudioCapture {
         );
 
         // Create aggregate device descriptor
-        // CRITICAL FIX: Use ONLY the tap, NOT the output device + tap
-        // Previous configuration included both sub_device_list (output device) and tap_list (tap of same device)
-        // This caused duplicate audio capture, resulting in echo (YouTube audio appeared twice)
-        // The tap alone provides all the system audio we need
+        // Use only the tap. An aggregate that also lists the output device captures
+        // everything twice, which is heard as an echo.
         let agg_desc = cf::DictionaryOf::with_keys_values(
             &[
                 ca::aggregate_device_keys::is_private(),
@@ -126,7 +106,6 @@ impl CoreAudioCapture {
                 ca::aggregate_device_keys::name(),
                 ca::aggregate_device_keys::main_sub_device(),
                 ca::aggregate_device_keys::uid(),
-                // REMOVED: sub_device_list (was causing duplicate audio)
                 ca::aggregate_device_keys::tap_list(),
             ],
             &[
@@ -136,13 +115,9 @@ impl CoreAudioCapture {
                 cf::str!(c"meetily-audio-tap").as_type_ref(),
                 &output_uid,
                 &cf::Uuid::new().to_cf_string(),
-                // REMOVED: sub_device array (was causing echo)
                 &cf::ArrayOf::from_slice(&[sub_tap.as_ref()]),
             ],
         );
-
-        info!("✅ CoreAudio: Aggregate device descriptor created");
-        info!("✅ CoreAudio: Core Audio capture initialized successfully!");
 
         Ok(Self { tap, agg_desc })
     }
@@ -163,7 +138,8 @@ impl CoreAudioCapture {
         ) -> os::Status {
             let ctx = ctx.unwrap();
 
-            // Check for sample rate changes
+            // The device delivers samples at its nominal rate, which can change while
+            // recording. The reader adapts its resampler to the current rate.
             let after = device
                 .nominal_sample_rate()
                 .unwrap_or(ctx.format.absd().sample_rate) as u32;
@@ -198,34 +174,17 @@ impl CoreAudioCapture {
         }
 
         // Create aggregate device
-        info!("🎙️ CoreAudio: Creating aggregate device...");
         let agg_device = ca::AggregateDevice::with_desc(&self.agg_desc)
-            .map_err(|e| {
-                error!("❌ CoreAudio: Failed to create aggregate device: {:?}", e);
-                anyhow::anyhow!("Failed to create aggregate device: {:?}", e)
-            })?;
-
-        info!("✅ CoreAudio: Aggregate device created");
+            .map_err(|e| anyhow::anyhow!("Failed to create aggregate device: {:?}", e))?;
 
         // Create IO proc ID for audio processing
-        info!("🎙️ CoreAudio: Creating IO proc...");
         let proc_id = agg_device.create_io_proc_id(audio_proc, Some(ctx))
-            .map_err(|e| {
-                error!("❌ CoreAudio: Failed to create IO proc: {:?}", e);
-                anyhow::anyhow!("Failed to create IO proc: {:?}", e)
-            })?;
-
-        info!("✅ CoreAudio: IO proc created with ID: {:?}", proc_id);
+            .map_err(|e| anyhow::anyhow!("Failed to create IO proc: {:?}", e))?;
 
         // Start the device
         info!("🎙️ CoreAudio: Starting audio device...");
         let started_device = ca::device_start(agg_device, Some(proc_id))
-            .map_err(|e| {
-                error!("❌ CoreAudio: Failed to start device: {:?}", e);
-                anyhow::anyhow!("Failed to start device: {:?}", e)
-            })?;
-
-        info!("✅ CoreAudio: Audio device started successfully!");
+            .map_err(|e| anyhow::anyhow!("Failed to start device: {:?}", e))?;
 
         // Get device sample rate
         let device_ref = started_device.as_ref();
@@ -245,20 +204,12 @@ impl CoreAudioCapture {
     }
 
     fn create_stream(self, recording_state: Option<Arc<crate::audio::recording_state::RecordingState>>) -> Result<CoreAudioStream> {
-        info!("🎙️ CoreAudio: Creating CoreAudioStream...");
-
         // Get tap audio format
         let asbd = self.tap.asbd()
-            .map_err(|e| {
-                error!("❌ CoreAudio: Failed to get tap ASBD: {:?}", e);
-                anyhow::anyhow!("Failed to get tap ASBD: {:?}", e)
-            })?;
+            .map_err(|e| anyhow::anyhow!("Failed to get tap ASBD: {:?}", e))?;
 
         let format = av::AudioFormat::with_asbd(&asbd)
-            .ok_or_else(|| {
-                error!("❌ CoreAudio: Failed to create audio format");
-                anyhow::anyhow!("Failed to create audio format")
-            })?;
+            .ok_or_else(|| anyhow::anyhow!("Failed to create audio format"))?;
 
         info!("✅ CoreAudio: Tap audio format: {} Hz, {} channels", asbd.sample_rate, asbd.channels_per_frame);
 
@@ -273,7 +224,6 @@ impl CoreAudioCapture {
         }));
 
         let current_sample_rate = Arc::new(AtomicU32::new(asbd.sample_rate as u32));
-        info!("✅ CoreAudio: Initial sample rate: {} Hz", asbd.sample_rate);
 
         let mut ctx = Box::new(AudioContext {
             format,
@@ -285,10 +235,7 @@ impl CoreAudioCapture {
             recording_state,
         });
 
-        info!("🎙️ CoreAudio: Starting audio device...");
         let device = self.start_device(&mut ctx)?;
-
-        info!("✅ CoreAudio: CoreAudioStream created successfully!");
 
         Ok(CoreAudioStream {
             consumer,
@@ -310,8 +257,6 @@ fn process_audio_data(ctx: &mut AudioContext, data: &[f32]) {
     {
         return;
     }
-    // Push raw samples directly to ring buffer
-    // Let the pipeline handle all gain adjustments (post-mix 3x gain + mic normalization)
     let buffer_size = data.len();
     let pushed = ctx.producer.push_slice(data);
 
@@ -369,7 +314,6 @@ impl Stream for CoreAudioStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        // Try to pop a sample from the ring buffer
         if let Some(sample) = self.consumer.try_pop() {
             return Poll::Ready(Some(sample));
         }
