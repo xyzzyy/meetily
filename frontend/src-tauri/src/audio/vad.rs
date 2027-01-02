@@ -8,6 +8,13 @@ use std::time::Duration;
 /// sample count and timestamp inside this module is expressed in it.
 const VAD_SAMPLE_RATE: u32 = 16000;
 
+/// First delay after repeated VAD session failures. The first failed session is
+/// replaced at once so a transient failure keeps the following frames. Later
+/// failures back off up to the cap, so a persistent failure does not rebuild
+/// the ONNX session on every audio window.
+const VAD_RETRY_BACKOFF_BASE_SAMPLES: usize = VAD_SAMPLE_RATE as usize; // 1 s
+const VAD_RETRY_BACKOFF_MAX_SAMPLES: usize = VAD_SAMPLE_RATE as usize * 30; // 30 s
+
 /// Represents a complete speech segment detected by VAD
 #[derive(Debug, Clone)]
 pub struct SpeechSegment {
@@ -183,6 +190,11 @@ pub struct ContinuousVadProcessor {
     session_start_sample: usize,
     /// `session` failed and could not be replaced yet.
     session_failed: bool,
+    /// Consecutive failed sessions since the last successful frame. Spaces out
+    /// session replacement attempts while inference keeps failing.
+    failed_sessions: u32,
+    /// `processed_samples` at which the failed session may be replaced again.
+    retry_not_before_sample: usize,
     #[cfg(test)]
     replacement_attempts: usize,
     chunk_size: usize,
@@ -220,6 +232,8 @@ impl ContinuousVadProcessor {
             config,
             session_start_sample: 0,
             session_failed: false,
+            failed_sessions: 0,
+            retry_not_before_sample: 0,
             #[cfg(test)]
             replacement_attempts: 0,
             chunk_size: vad_chunk_size,
@@ -288,15 +302,23 @@ impl ContinuousVadProcessor {
             offset += self.chunk_size;
 
             // A new session loads the model again, so try to replace it at most
-            // once for each call. Without a session, only advance the clock.
+            // once for each call and only when its retry delay has passed.
+            // Without a session, only advance the clock.
             if self.session_failed {
-                if !replacement_tried {
+                if !replacement_tried
+                    && self.processed_samples >= self.retry_not_before_sample
+                {
                     replacement_tried = true;
                     if let Err(err) = self.replace_session() {
                         first_error.get_or_insert(err);
                     }
                 }
                 if self.session_failed {
+                    if !replacement_tried {
+                        first_error.get_or_insert_with(|| {
+                            anyhow!("VAD session failed; waiting before retry")
+                        });
+                    }
                     self.processed_samples += frame.len();
                     continue;
                 }
@@ -337,6 +359,21 @@ impl ContinuousVadProcessor {
         self.large_speech_buffer_warned = false;
         self.processed_samples += frame_len;
         self.session_failed = true;
+        self.note_session_failure(true);
+    }
+
+    /// Count a failed session and schedule the next replacement. Only the first
+    /// failure retries at once; later failures wait with exponential backoff.
+    fn note_session_failure(&mut self, immediate_retry_allowed: bool) {
+        self.failed_sessions = self.failed_sessions.saturating_add(1);
+        if immediate_retry_allowed && self.failed_sessions == 1 {
+            self.retry_not_before_sample = self.processed_samples;
+            return;
+        }
+        let shift = self.failed_sessions.saturating_sub(1).min(5);
+        let delay = (VAD_RETRY_BACKOFF_BASE_SAMPLES << shift)
+            .min(VAD_RETRY_BACKOFF_MAX_SAMPLES);
+        self.retry_not_before_sample = self.processed_samples.saturating_add(delay);
     }
 
     fn replace_session(&mut self) -> Result<()> {
@@ -344,11 +381,18 @@ impl ContinuousVadProcessor {
         {
             self.replacement_attempts += 1;
         }
-        self.session = VadSession::new(self.config)
-            .map_err(|e| anyhow!("Could not replace the failed VAD session: {e:?}"))?;
-        self.session_start_sample = self.processed_samples;
-        self.session_failed = false;
-        Ok(())
+        match VadSession::new(self.config) {
+            Ok(session) => {
+                self.session = session;
+                self.session_start_sample = self.processed_samples;
+                self.session_failed = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.note_session_failure(false);
+                Err(anyhow!("Could not replace the failed VAD session: {e:?}"))
+            }
+        }
     }
 
     /// End the open speech before Silero reports its end.
@@ -480,6 +524,8 @@ impl ContinuousVadProcessor {
         }
 
         let transitions = self.session.process(chunk).context("VAD processing failed")?;
+        self.failed_sessions = 0;
+        self.retry_not_before_sample = 0;
         let session_start_ms = self.session_start_sample * 1000 / VAD_SAMPLE_RATE as usize;
 
         // Handle VAD transitions
@@ -1054,7 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_session_replacement_is_tried_once_for_each_call_and_reported() {
+    fn a_failed_session_replacement_backs_off_and_is_reported() {
         let mut processor = ContinuousVadProcessor::new(16_000, 500).unwrap();
         // Silero rejects this rate, so no new session can start.
         processor.config.sample_rate = 44_100;
@@ -1064,14 +1110,60 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(processor.replacement_attempts, 1);
 
+        // The next window is inside the backoff: the clock still advances and
+        // the error is reported, but the session is not rebuilt again.
         assert!(processor.process_audio(&[0.0; 20 * FRAME]).is_err());
-        assert_eq!(processor.replacement_attempts, 2);
+        assert_eq!(processor.replacement_attempts, 1);
         assert_eq!(processor.processed_samples, 40 * FRAME);
         assert!(processor.buffer.is_empty());
 
+        // Stop still reports the flush failure and tries once more.
         processor.buffer = vec![0.0; 100];
         assert!(processor.flush().is_err());
-        assert_eq!(processor.replacement_attempts, 3);
+        assert_eq!(processor.replacement_attempts, 2);
+    }
+
+    #[test]
+    fn persistent_inference_failure_backs_off_session_replacement() {
+        let mut processor = ContinuousVadProcessor::new(16_000, 500).unwrap();
+        const WINDOWS: usize = 16; // 9.6 s of 600 ms audio windows.
+        const FRAMES_PER_WINDOW: usize = 20;
+        for _ in 0..WINDOWS {
+            processor
+                .buffer
+                .extend_from_slice(&[0.0; FRAMES_PER_WINDOW * FRAME]);
+            let result = processor.drain_buffered_frames(|_, _| {
+                Err(anyhow!("synthetic VAD inference failure"))
+            });
+            assert!(result.is_err());
+        }
+        assert_eq!(
+            processor.processed_samples,
+            WINDOWS * FRAMES_PER_WINDOW * FRAME
+        );
+        assert!(
+            (2..=4).contains(&processor.replacement_attempts),
+            "rebuilt the VAD session {} times in {WINDOWS} windows",
+            processor.replacement_attempts
+        );
+    }
+
+    #[test]
+    fn a_transient_inference_failure_recovers_on_the_next_window() {
+        let mut processor = ContinuousVadProcessor::new(16_000, 500).unwrap();
+        processor.buffer.resize(FRAME, 0.0);
+        let result = processor.drain_buffered_frames(|_, _| {
+            Err(anyhow!("synthetic VAD inference failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(processor.replacement_attempts, 0);
+
+        let audio = generate_test_audio_with_speech(3.0, 16000);
+        let mut segments = processor.process_audio(&audio).unwrap();
+        segments.extend(processor.flush().unwrap());
+        assert_eq!(processor.replacement_attempts, 1);
+        assert!(!segments.is_empty());
+        assert_eq!(processor.processed_samples, FRAME + audio.len());
     }
 
     #[test]
