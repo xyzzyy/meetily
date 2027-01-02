@@ -320,6 +320,20 @@ pub fn audio_to_mono(audio: &[f32], channels: u16) -> Vec<f32> {
     mono_samples
 }
 
+/// Reject sample rates that no real recording uses. A damaged file can declare
+/// any rate, and the FFT resampler sizes its buffers from it (gigabytes).
+pub(super) fn check_sample_rate(sample_rate: u32) -> Result<()> {
+    const SUPPORTED: std::ops::RangeInclusive<u32> = 1_000..=768_000;
+    anyhow::ensure!(
+        SUPPORTED.contains(&sample_rate),
+        "Unsupported audio sample rate: {} Hz (supported: {} to {} Hz)",
+        sample_rate,
+        SUPPORTED.start(),
+        SUPPORTED.end()
+    );
+    Ok(())
+}
+
 /// High-quality audio resampling with adaptive parameters based on sample rate ratio
 ///
 /// This function automatically selects the best resampling parameters based on:
@@ -337,6 +351,9 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
     if from_sample_rate == to_sample_rate {
         return Ok(input.to_vec());
     }
+
+    check_sample_rate(from_sample_rate)?;
+    check_sample_rate(to_sample_rate)?;
 
     let ratio = to_sample_rate as f64 / from_sample_rate as f64;
 
@@ -469,6 +486,19 @@ mod terminal_drain_tests {
         for length in [1, 127, 480, 1457] {
             let input = vec![0.25; length];
             assert_eq!(normalizer.normalize_loudness(&input).len(), length);
+        }
+    }
+
+    #[test]
+    fn resample_rejects_impossible_sample_rates() {
+        for rate in [0, 999, 768_001, 1_000_000_001, u32::MAX] {
+            for (from, to) in [(rate, 16_000), (16_000, rate)] {
+                let error = resample(&[0.0; 128], from, to).unwrap_err();
+                assert!(error.to_string().contains("Unsupported audio sample rate"), "{error}");
+            }
+        }
+        for rate in [1_000, 768_000] {
+            assert!(resample(&[0.0; 128], rate, 16_000).is_ok());
         }
     }
 

@@ -16,7 +16,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-use super::audio_processing::{audio_to_mono, resample, resample_audio};
+use super::audio_processing::{audio_to_mono, check_sample_rate, resample, resample_audio};
 use super::ffmpeg::find_ffmpeg_path;
 
 /// Use FFmpeg for AAC containers too, preserving packet timing and SBR audio.
@@ -570,6 +570,8 @@ pub fn decode_audio_file_with_progress(
     if all_samples.is_empty() {
         return Err(anyhow!("No audio samples decoded from file"));
     }
+    // Later conversion cannot report an error, so reject the file here.
+    check_sample_rate(sample_rate)?;
 
     let total_frames = all_samples.len() / channels as usize;
     let duration_seconds = total_frames as f64 / sample_rate as f64;
@@ -825,6 +827,34 @@ mod tests {
             max_diff < 0.15,
             "Max sample difference too large: {}",
             max_diff
+        );
+    }
+
+    #[test]
+    fn decoding_rejects_an_impossible_wav_sample_rate() {
+        let rate = 1_000_000_001_u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&548_u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&512_u32.to_le_bytes());
+        wav.resize(556, 0);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("impossible-rate.wav");
+        std::fs::write(&path, wav).unwrap();
+
+        let error = decode_audio_file(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("Unsupported audio sample rate: 1000000001 Hz"),
+            "{error}"
         );
     }
 
