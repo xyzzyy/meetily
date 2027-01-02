@@ -1,4 +1,3 @@
-use crate::config::WHISPER_MODEL_CATALOG;
 use crate::whisper_engine::{
     is_download_cancelled, CancelDownloadOutcome, ModelInfo, ModelStatus, WhisperEngine,
 };
@@ -46,41 +45,12 @@ pub async fn whisper_init() -> Result<(), String> {
 
 #[command]
 pub async fn whisper_get_available_models() -> Result<Vec<ModelInfo>, String> {
-    if let Ok(engine) = engine() {
-        engine
-            .discover_models()
-            .await
-            .map_err(|e| format!("Failed to discover models: {}", e))
-    } else {
-        discover_models_standalone()
-    }
-}
-
-fn discover_models_standalone() -> Result<Vec<ModelInfo>, String> {
-    let whisper_dir =
-        get_models_directory().ok_or_else(|| "Models directory not initialized".to_string())?;
-    let shared = SHARED_MODELS_DIR.lock().unwrap().clone();
-    let mut models = Vec::with_capacity(WHISPER_MODEL_CATALOG.len());
-
-    for &(name, filename, size_mb, accuracy, speed, description) in WHISPER_MODEL_CATALOG {
-        let model_path =
-            crate::model_storage::resolve_model_for_read(&whisper_dir, shared.as_deref(), filename)?;
-        let status = std::fs::metadata(&model_path)
-            .ok()
-            .filter(|m| m.len() / (1024 * 1024) >= 1)
-            .map_or(ModelStatus::Missing, |_| ModelStatus::Available);
-
-        models.push(ModelInfo {
-            name: name.to_string(),
-            path: model_path,
-            size_mb,
-            status,
-            accuracy: accuracy.to_string(),
-            speed: speed.to_string(),
-            description: description.to_string(),
-        });
-    }
-    Ok(models)
+    // Settings can ask before the startup task has created the engine.
+    whisper_init().await?;
+    engine()?
+        .discover_models()
+        .await
+        .map_err(|e| format!("Failed to discover models: {}", e))
 }
 
 #[command]
@@ -186,7 +156,8 @@ pub async fn whisper_transcribe_audio(audio_data: Vec<f32>) -> Result<String, St
 
 #[command]
 pub async fn whisper_get_models_directory() -> Result<String, String> {
-    Ok(engine()?.get_models_directory().await.to_string_lossy().to_string())
+    let path = engine()?.get_models_directory().await;
+    Ok(path.to_string_lossy().to_string())
 }
 
 #[command]
