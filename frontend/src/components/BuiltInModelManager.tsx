@@ -14,6 +14,7 @@ import { formatSummaryModelSizeLabelFromMb } from '@/lib/onboarding-summary-mode
 interface ModelInfo {
   name: string;
   display_name: string;
+  is_shared?: boolean;
   status: {
     type: 'not_downloaded' | 'downloading' | 'available' | 'corrupted' | 'error';
     progress?: number;
@@ -95,7 +96,7 @@ export function BuiltInModelManager({
         if (status === 'completed') toast.success(`Model ${model} downloaded successfully`);
       } else if (status === 'error') {
         removeDownloadState(model);
-        setModels(prev => prev.map(m => (m.name === model ? { ...m, status: { type: 'error', progress: 0 } as any } : m)));
+        fetchModels();
       }
     }).then(fn => {
       if (disposed) fn();
@@ -240,19 +241,24 @@ export function BuiltInModelManager({
                         <Download className="mr-2 h-4 w-4" />Download
                       </Button>
                     ) : isError ? (
-                      <Button variant="outline" size="sm" className="min-w-[100px]" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
-                        <RefreshCw className="mr-2 h-4 w-4" />Retry
-                      </Button>
+                      <>
+                        <Button variant="outline" size="sm" className="min-w-[100px]" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
+                          <RefreshCw className="mr-2 h-4 w-4" />Retry
+                        </Button>
+                        {!model.is_shared && <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); deleteModel(model.name); }}>
+                          <Trash2 className="mr-2 h-4 w-4" />Delete
+                        </Button>}
+                      </>
                     ) : isCorrupted ? (
                       <>
                         <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
                           <RefreshCw className="mr-2 h-4 w-4" />Retry
                         </Button>
-                        <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); deleteModel(model.name); }}>
+                        {!model.is_shared && <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); deleteModel(model.name); }}>
                           <Trash2 className="mr-2 h-4 w-4" />Delete
-                        </Button>
+                        </Button>}
                       </>
-                    ) : isAvailable && (
+                    ) : isAvailable && !model.is_shared && (
                       <button
                         className="p-2 rounded hover:bg-gray-100 dark:hover:bg-ink-800 transition-colors text-gray-500 dark:text-ink-400 hover:text-red-600 dark:hover:text-red-400"
                         onClick={e => { e.stopPropagation(); deleteModel(model.name); }}
@@ -266,11 +272,19 @@ export function BuiltInModelManager({
 
                 <div className="text-sm text-gray-600 dark:text-ink-300">
                   {model.description && <p className="mb-1">{model.description}</p>}
+                  {!modelIsDownloading && model.is_shared !== undefined && (
+                    <p className="mb-1 text-xs text-gray-500 dark:text-ink-400">
+                      {model.is_shared ? 'Shared from official Meetily. Read-only in Branch.'
+                        : isAvailable || isCorrupted ? 'Saved in Meetily Branch.' : 'Downloads are saved in Meetily Branch.'}
+                    </p>
+                  )}
                   {(isError || isCorrupted) && (
                     <p className="mb-1 text-xs text-red-600 dark:text-red-400">
                       {isError && typeof model.status === 'object' && 'Error' in model.status
                         ? (model.status as any).Error
-                        : isCorrupted ? 'File is corrupted. Retry download or delete.' : 'An error occurred'}
+                        : isCorrupted
+                          ? model.is_shared ? 'The shared model files are damaged. Retry to download a copy for Branch.' : 'File is corrupted. Retry download or delete.'
+                          : 'An error occurred'}
                     </p>
                   )}
                   <div className="text-xs text-gray-500 dark:text-ink-400">

@@ -87,6 +87,9 @@ pub struct ModelInfo {
 
     /// File path (if available)
     pub path: PathBuf,
+    /// True when the resolved file is outside Branch-owned model storage.
+    #[serde(default)]
+    pub is_shared: bool,
 
     /// Size in MB
     pub size_mb: u64,
@@ -179,6 +182,7 @@ impl ModelManager {
                     name: model_def.name,
                     display_name: model_def.display_name,
                     status,
+                    is_shared: !model_path.starts_with(&self.models_dir),
                     path: model_path,
                     size_mb: model_def.size_mb,
                     context_size: model_def.context_size,
@@ -373,6 +377,7 @@ impl ModelManager {
         if let Some(info) = self.available_models.write().await.get_mut(model_name) {
             info.status = ModelStatus::Available;
             info.path = file_path;
+            info.is_shared = false;
         }
         Ok(())
     }
@@ -384,7 +389,14 @@ impl ModelManager {
             result
         };
         if let Err(error) = &result {
+            let owned_path = get_model_by_name(model_name)
+                .map(|def| self.models_dir.join(def.gguf_file))
+                .filter(|path| path.exists());
             if let Some(model) = self.available_models.write().await.get_mut(model_name) {
+                if let Some(path) = owned_path {
+                    model.path = path;
+                    model.is_shared = false;
+                }
                 model.status = if error.to_string().starts_with("CANCELLED:") {
                     ModelStatus::NotDownloaded
                 } else {
@@ -568,6 +580,7 @@ mod tests {
 
         let info = manager.get_model_info(&model_def.name).await.unwrap();
         assert_eq!(info.path, shared_model);
+        assert!(info.is_shared);
         assert_eq!(info.status, ModelStatus::Available);
         assert!(manager.is_model_ready(&model_def.name, true).await);
         assert!(manager
@@ -583,6 +596,7 @@ mod tests {
         manager.scan_models().await.unwrap();
         let info = manager.get_model_info(&model_def.name).await.unwrap();
         assert_eq!(info.path, owned_model);
+        assert!(!info.is_shared);
         assert!(matches!(info.status, ModelStatus::Corrupted { .. }));
         manager.delete_model(&model_def.name).await.unwrap();
         assert!(!owned_model.exists());
@@ -590,5 +604,53 @@ mod tests {
             std::fs::metadata(&shared_model).unwrap().len(),
             expected_size
         );
+    }
+
+    #[tokio::test]
+    async fn interrupted_retry_of_damaged_official_model_switches_to_branch_storage() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            socket.read(&mut request).await.unwrap();
+            // Send an incomplete chunked body so reqwest reports a stream error
+            // after writing partial data to the Branch file.
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\npartial\r\n")
+                .await
+                .unwrap();
+            drop(socket);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let owned = dir.path().join("owned");
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let mut model_def = get_model_by_name("gemma3:1b").unwrap();
+        model_def.download_url = format!("http://{endpoint}/model");
+        let shared_model = shared.join(&model_def.gguf_file);
+        std::fs::write(&shared_model, b"bad").unwrap();
+
+        let manager = ModelManager::new(owned.clone(), Some(shared));
+        manager.init().await.unwrap();
+        let info = manager.get_model_info(&model_def.name).await.unwrap();
+        assert!(info.is_shared);
+        assert!(matches!(info.status, ModelStatus::Corrupted { .. }));
+
+        let result = manager.download_model_from_definition(&model_def, None).await;
+        server.await.unwrap();
+        assert!(result.is_err());
+
+        let owned_model = owned.join(&model_def.gguf_file);
+        assert_eq!(std::fs::read(&owned_model).unwrap(), b"partial");
+        let info = manager.get_model_info(&model_def.name).await.unwrap();
+        assert!(!info.is_shared);
+        assert_eq!(info.path, owned_model);
+        assert!(matches!(info.status, ModelStatus::Error { .. }));
+
+        manager.delete_model(&model_def.name).await.unwrap();
+        assert!(!owned_model.exists());
+        assert_eq!(std::fs::read(&shared_model).unwrap(), b"bad");
     }
 }

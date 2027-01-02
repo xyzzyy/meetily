@@ -112,20 +112,35 @@ impl FunAsrEngine {
     /// A completed branch encoder can outlive its last decoder if deletion
     /// overlaps another download. Keep it reachable for cleanup, but never
     /// treat an official encoder or one needed by a decoder as an orphan.
-    fn has_orphaned_encoder_files(&self) -> bool {
+    async fn has_orphaned_encoder_files(&self) -> bool {
         self.owned_models_root
             .join(encoder_relative_path())
             .is_file()
-            && !MODELS.iter().any(|spec| {
-                self.resolve_for_read(&decoder_relative_path(spec))
-                    .is_file()
-                    || partial_path(&self.owned_models_root.join(decoder_relative_path(spec)))
-                        .is_file()
-            })
+            && !self.has_decoder_files().await
+    }
+
+    async fn has_decoder_files(&self) -> bool {
+        for spec in MODELS {
+            let owned_decoder = self.owned_models_root.join(decoder_relative_path(spec));
+            if owned_decoder.is_file() || partial_path(&owned_decoder).is_file() {
+                return true;
+            }
+            if let Some(official) = &self.official_models_root {
+                let official_decoder = official.join(decoder_relative_path(spec));
+                if validate_artifact(&official_decoder, spec.decoder, false)
+                    .await
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub async fn discover_models(&self) -> Vec<ModelInfo> {
-        let encoder_ready = validate_artifact(&self.encoder_path(), ENCODER, false)
+        let encoder_path = self.encoder_path();
+        let encoder_ready = validate_artifact(&encoder_path, ENCODER, false)
             .await
             .is_ok();
         let active: HashMap<String, u8> = self
@@ -139,9 +154,10 @@ impl FunAsrEngine {
             partial_path(&self.owned_models_root.join(encoder_relative_path())).is_file();
         let has_orphaned_encoder = active.is_empty()
             && self.get_current_model().await.is_none()
-            && self.has_orphaned_encoder_files();
+            && self.has_orphaned_encoder_files().await;
         let mut models = Vec::with_capacity(MODELS.len());
         for spec in MODELS {
+            let owned_decoder_path = self.owned_models_root.join(decoder_relative_path(spec));
             let decoder_path = self.resolve_for_read(&decoder_relative_path(spec));
             let decoder_ready = validate_artifact(&decoder_path, spec.decoder, false)
                 .await
@@ -149,12 +165,14 @@ impl FunAsrEngine {
             models.push(ModelInfo {
                 name: spec.id.to_string(),
                 display_name: spec.display_name.to_string(),
+                encoder_is_shared: !encoder_path.starts_with(&self.owned_models_root),
+                decoder_is_shared: !decoder_path.starts_with(&self.owned_models_root),
+                has_owned_decoder: owned_decoder_path.is_file(),
                 path: decoder_path,
                 encoder_available: encoder_ready,
                 has_orphaned_encoder,
                 has_partial_download: encoder_partial
-                    || partial_path(&self.owned_models_root.join(decoder_relative_path(spec)))
-                        .is_file(),
+                    || partial_path(&owned_decoder_path).is_file(),
                 size_mb: (ENCODER.size + spec.decoder.size) / 1_000_000,
                 decoder_size_mb: spec.decoder.size / 1_000_000,
                 encoder_size_mb: ENCODER.size / 1_000_000,
@@ -557,9 +575,48 @@ impl FunAsrEngine {
         }
     }
 
-    pub async fn delete_model(&self, model_id: &str) -> Result<()> {
-        let spec =
-            model_spec(model_id).ok_or_else(|| anyhow!("Unknown FUN-ASR model: {model_id}"))?;
+    pub async fn delete_model(&self, model_id: &str) -> Result<bool> {
+        self.delete_model_files(model_id, false).await
+    }
+
+    pub async fn delete_partial_files(&self, model_id: &str) -> Result<bool> {
+        self.delete_model_files(model_id, true).await
+    }
+
+    pub async fn delete_unused_encoder(&self) -> Result<bool> {
+        let encoder = self.owned_models_root.join(encoder_relative_path());
+        let encoder_partial = partial_path(&encoder);
+        let _encoder_guard = self.encoder_download_lock.try_lock().map_err(|_| {
+            anyhow!("The shared encoder is in use. Try cleanup after the download stops.")
+        })?;
+        let downloads = self.cancellation_tokens.lock().await;
+        let _lifecycle_guard = self.model_lifecycle_lock.try_lock().map_err(|_| {
+            anyhow!("The shared encoder is in use. Try cleanup after the model stops.")
+        })?;
+        if !downloads.is_empty() || self.current_model.read().await.is_some() {
+            return Err(anyhow!(
+                "The shared encoder is in use. Try cleanup after the model or download stops."
+            ));
+        }
+        if !encoder.is_file() {
+            return Err(anyhow!(
+                "The shared encoder is not installed in this app's model folder."
+            ));
+        }
+        if self.has_decoder_files().await {
+            return Err(anyhow!(
+                "The shared encoder is in use by a decoder and cannot be deleted."
+            ));
+        }
+        fs::remove_file(&encoder).await?;
+        if encoder_partial.is_file() {
+            fs::remove_file(&encoder_partial).await?;
+        }
+        Ok(true)
+    }
+
+    async fn delete_model_files(&self, model_id: &str, partial_only: bool) -> Result<bool> {
+        let spec = model_spec(model_id).ok_or_else(|| anyhow!("Unknown FUN-ASR model: {model_id}"))?;
         if self.cancellation_tokens.lock().await.contains_key(model_id) {
             return Err(anyhow!(
                 "Cancel the download and wait for it to stop before deleting its files."
@@ -583,27 +640,14 @@ impl FunAsrEngine {
         let decoder_partial = partial_path(&decoder);
         let encoder = self.owned_models_root.join(encoder_relative_path());
         let encoder_partial = partial_path(&encoder);
-        let encoder_only_cleanup =
-            !decoder.is_file() && !decoder_partial.is_file() && !encoder_partial.is_file();
-        if encoder_only_cleanup {
+        let encoder_only_cleanup = !decoder.is_file()
+            && !decoder_partial.is_file()
+            && (!encoder_partial.is_file() || self.has_orphaned_encoder_files().await);
+        if encoder_only_cleanup && !partial_only {
             // Recheck under both locks before removing an encoder-only orphan.
             // A new download must not register until cleanup has finished.
-            if self.has_orphaned_encoder_files() {
-                let _encoder_guard = self.encoder_download_lock.try_lock().map_err(|_| {
-                    anyhow!("The shared encoder is in use. Try cleanup after the download stops.")
-                })?;
-                let downloads = self.cancellation_tokens.lock().await;
-                let _lifecycle_guard = self.model_lifecycle_lock.try_lock().map_err(|_| {
-                    anyhow!("The shared encoder is in use. Try cleanup after the model stops.")
-                })?;
-                if !downloads.is_empty()
-                    || self.current_model.read().await.is_some()
-                    || !self.has_orphaned_encoder_files()
-                {
-                    return Err(anyhow!("The shared encoder is in use. Try cleanup after the model or download stops."));
-                }
-                fs::remove_file(&encoder).await?;
-                return Ok(());
+            if self.has_orphaned_encoder_files().await {
+                return self.delete_unused_encoder().await;
             }
 
             let official_decoder = self
@@ -612,46 +656,73 @@ impl FunAsrEngine {
                 .map(|root| root.join(decoder_relative_path(spec)));
             if official_decoder.as_ref().is_some_and(|path| path.is_file()) {
                 return Err(anyhow!(
-                    "{} is provided by the official Meetily installation and cannot be deleted from this app.",
-                    spec.display_name
-                ));
+                        "{} is provided by the official Meetily installation and cannot be deleted from this app.",
+                        spec.display_name
+                    ));
             }
             return Err(anyhow!(
                 "{} is not installed in this app's model folder.",
                 spec.display_name
             ));
         }
-        if self.current_model.read().await.as_deref() == Some(model_id) {
+        let encoder_in_use =
+            || anyhow!("The shared encoder is in use. Try cleanup after the download stops.");
+        // Partial cleanup never deletes a complete Branch decoder; the picker
+        // offers full deletion for an owned decoder.
+        let remove_decoder = !partial_only && decoder.is_file();
+        if remove_decoder
+            && self.current_model.read().await.as_deref() == Some(model_id)
+        {
             self.unload_model().await;
         }
+        let mut removed_decoder_file = false;
         for file in [&decoder, &decoder_partial] {
+            if file == &decoder && !remove_decoder {
+                continue;
+            }
             if file.is_file() {
                 fs::remove_file(file).await?;
+                removed_decoder_file = true;
             }
         }
+        // With no decoder files removed, only encoder files can go, so keeping
+        // them for a download is a failure and not a finished deletion.
+        let only_encoder = !removed_decoder_file;
         // A different model can be downloading the shared encoder. Leave it
         // alone rather than wait for that transfer to finish.
         let Ok(_encoder_guard) = self.encoder_download_lock.try_lock() else {
-            return Ok(());
+            return if only_encoder {
+                Err(encoder_in_use())
+            } else {
+                Ok(true)
+            };
         };
-        let any_owned_decoder = MODELS.iter().any(|candidate| {
-            let path = self
-                .owned_models_root
-                .join(decoder_relative_path(candidate));
-            path.is_file() || partial_path(&path).is_file()
-        });
         // Hold the registration lock until removal finishes. A new download
         // must see the resulting file state when it decides what to fetch.
         let downloads = self.cancellation_tokens.lock().await;
-        if !any_owned_decoder && downloads.is_empty() {
-            for file in [&encoder, &encoder_partial] {
-                if file.is_file() {
-                    fs::remove_file(file).await?;
-                }
+        if !downloads.is_empty() && only_encoder {
+            return Err(encoder_in_use());
+        }
+        let mut removed_encoder_file = false;
+        if downloads.is_empty() {
+            let decoder_needs_encoder = self.has_decoder_files().await;
+            if !partial_only && !decoder_needs_encoder && encoder.is_file() {
+                fs::remove_file(&encoder).await?;
+                removed_encoder_file = true;
+            }
+            // A ready model never reads a partial artifact. No download uses
+            // the Branch encoder partial once the registry is empty, even
+            // when a complete or shared decoder keeps the complete encoder.
+            // Keep complete files and the current helper even if a download
+            // finished after the dialog was opened.
+            if encoder_partial.is_file() {
+                fs::remove_file(&encoder_partial).await?;
+                removed_encoder_file = true;
             }
         }
-        Ok(())
+        Ok(removed_decoder_file || removed_encoder_file)
     }
+
 }
 
 async fn validate_artifact(path: &Path, spec: ArtifactSpec, hash: bool) -> Result<()> {
@@ -805,6 +876,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_reports_encoder_and_decoder_storage_independently() {
+        for encoder_shared in [false, true] {
+            for decoder_shared in [false, true] {
+                let owned = tempfile::tempdir().unwrap();
+                let official = tempfile::tempdir().unwrap();
+                let encoder_root = if encoder_shared { official.path() } else { owned.path() };
+                let decoder_root = if decoder_shared { official.path() } else { owned.path() };
+                let encoder = encoder_root.join(encoder_relative_path());
+                let decoder = decoder_root.join(decoder_relative_path(&MODELS[0]));
+                for (path, size) in [(&encoder, ENCODER.size), (&decoder, MODELS[0].decoder.size)] {
+                    write_file(path, b"GGUF");
+                    std::fs::OpenOptions::new().write(true).open(path).unwrap().set_len(size).unwrap();
+                }
+                let engine = FunAsrEngine::new(owned.path().to_path_buf(), Some(official.path().to_path_buf())).unwrap();
+                let info = engine.discover_models().await.remove(0);
+                assert!(matches!(info.status, ModelStatus::Available));
+                assert_eq!(info.encoder_is_shared, encoder_shared);
+                assert_eq!(info.decoder_is_shared, decoder_shared);
+                let deleted = engine.delete_model(MODELS[0].id).await;
+                if decoder_shared {
+                    assert!(deleted.is_err());
+                    assert!(decoder.is_file());
+                } else {
+                    deleted.unwrap();
+                    assert!(!decoder.exists());
+                }
+                if encoder_shared { assert!(encoder.is_file()); }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_shared_ownership_for_damaged_official_files() {
+        let owned = tempfile::tempdir().unwrap();
+        let official = tempfile::tempdir().unwrap();
+        let encoder = official.path().join(encoder_relative_path());
+        let decoder = official.path().join(decoder_relative_path(&MODELS[0]));
+        write_file(&encoder, b"damaged shared encoder");
+        write_file(&decoder, b"GGUF");
+        std::fs::OpenOptions::new().write(true).open(&decoder).unwrap()
+            .set_len(MODELS[0].decoder.size).unwrap();
+        let engine = FunAsrEngine::new(owned.path().to_path_buf(), Some(official.path().to_path_buf())).unwrap();
+        let info = engine.discover_models().await.remove(0);
+        assert!(matches!(info.status, ModelStatus::Missing));
+        assert!(!info.encoder_available);
+        assert!(info.encoder_is_shared);
+        assert!(info.decoder_is_shared);
+        assert_eq!(info.path, decoder);
+        assert_eq!(std::fs::read(&encoder).unwrap(), b"damaged shared encoder");
+    }
+
+    #[tokio::test]
     async fn batch_session_model_changes_and_cleanup_do_not_change_the_recording_session() {
         let owned = tempfile::tempdir().unwrap();
         let recording = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
@@ -888,7 +1011,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partial_cleanup_keeps_files_needed_by_other_variants_and_never_changes_official_files()
+    async fn partial_cleanup_keeps_complete_encoder_and_other_variants_and_never_changes_official_files()
     {
         let owned = tempfile::tempdir().unwrap();
         let official = tempfile::tempdir().unwrap();
@@ -897,22 +1020,172 @@ mod tests {
             Some(official.path().to_path_buf()),
         )
         .unwrap();
-        let encoder = partial_path(&owned.path().join(encoder_relative_path()));
+        let encoder = owned.path().join(encoder_relative_path());
+        let encoder_partial = partial_path(&encoder);
         let first = partial_path(&owned.path().join(decoder_relative_path(&MODELS[0])));
         let second = partial_path(&owned.path().join(decoder_relative_path(&MODELS[1])));
         let official_decoder = official.path().join(decoder_relative_path(&MODELS[0]));
-        write_file(&encoder, b"encoder part");
+        write_file(&encoder, b"encoder");
+        write_file(&encoder_partial, b"encoder part");
         write_file(&first, b"first part");
         write_file(&second, b"second part");
-        write_file(&official_decoder, b"official");
+        write_file(&official_decoder, b"GGUF");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&official_decoder)
+            .unwrap()
+            .set_len(MODELS[0].decoder.size)
+            .unwrap();
         engine.delete_model(MODELS[0].id).await.unwrap();
         assert!(!first.exists());
         assert!(second.is_file());
+        assert!(!encoder_partial.exists());
         assert!(encoder.is_file());
         engine.delete_model(MODELS[1].id).await.unwrap();
         assert!(!second.exists());
+        // The official decoder still needs the complete encoder from Branch.
+        assert!(encoder.is_file());
+        assert_eq!(
+            std::fs::metadata(&official_decoder).unwrap().len(),
+            MODELS[0].decoder.size
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_cleanup_keeps_owned_decoder_and_removes_partials() {
+        for damaged_decoder in [false, true] {
+            let owned = tempfile::tempdir().unwrap();
+            let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
+            let decoder = owned.path().join(decoder_relative_path(&MODELS[0]));
+            write_file(&decoder, if damaged_decoder { b"damaged" } else { b"GGUF" });
+            if !damaged_decoder {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&decoder)
+                    .unwrap()
+                    .set_len(MODELS[0].decoder.size)
+                    .unwrap();
+            }
+            let encoder_partial = partial_path(&owned.path().join(encoder_relative_path()));
+            let decoder_partial = partial_path(&decoder);
+            write_file(&encoder_partial, b"encoder part");
+            write_file(&decoder_partial, b"decoder part");
+
+            let info = engine.discover_models().await.remove(0);
+            assert!(matches!(info.status, ModelStatus::Missing));
+            assert!(info.has_owned_decoder);
+            assert!(info.has_partial_download);
+
+            engine.delete_partial_files(MODELS[0].id).await.unwrap();
+
+            assert!(decoder.is_file());
+            assert!(!decoder_partial.exists());
+            assert!(!encoder_partial.exists());
+            let info = engine.discover_models().await.remove(0);
+            assert!(info.has_owned_decoder);
+            assert!(!info.has_partial_download);
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_cleanup_keeps_damaged_owned_decoder_until_full_delete() {
+        let owned = tempfile::tempdir().unwrap();
+        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
+        let encoder = owned.path().join(encoder_relative_path());
+        write_file(&encoder, b"GGUF");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&encoder)
+            .unwrap()
+            .set_len(ENCODER.size)
+            .unwrap();
+        let decoder = owned.path().join(decoder_relative_path(&MODELS[0]));
+        let decoder_partial = partial_path(&decoder);
+        write_file(&decoder, b"damaged");
+        write_file(&decoder_partial, b"decoder part");
+
+        let info = engine.discover_models().await.remove(0);
+        assert!(info.has_owned_decoder);
+        assert!(!info.has_orphaned_encoder);
+
+        engine.delete_partial_files(MODELS[0].id).await.unwrap();
+
+        assert!(decoder.is_file());
+        assert!(!decoder_partial.exists());
+        let info = engine.discover_models().await.remove(0);
+        assert!(info.has_owned_decoder);
+        assert!(!info.has_orphaned_encoder);
+        engine.delete_model(MODELS[0].id).await.unwrap();
+        assert!(!decoder.exists());
         assert!(!encoder.exists());
-        assert_eq!(std::fs::read(&official_decoder).unwrap(), b"official");
+    }
+
+    #[tokio::test]
+    async fn partial_cleanup_reports_error_when_encoder_partial_is_in_use() {
+        let owned = tempfile::tempdir().unwrap();
+        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
+        let encoder_partial = partial_path(&owned.path().join(encoder_relative_path()));
+        write_file(&encoder_partial, b"encoder part");
+
+        let encoder_guard = engine.encoder_download_lock.lock().await;
+        let err = engine.delete_partial_files(MODELS[0].id).await.unwrap_err();
+        assert!(err.to_string().contains("in use"));
+        drop(encoder_guard);
+        assert!(encoder_partial.is_file());
+
+        engine.cancellation_tokens.lock().await.insert(
+            MODELS[1].id.to_string(),
+            ActiveDownload {
+                token: CancellationToken::new(),
+                progress: Arc::new(AtomicU8::new(0)),
+            },
+        );
+        let err = engine.delete_partial_files(MODELS[0].id).await.unwrap_err();
+        assert!(err.to_string().contains("in use"));
+        assert!(encoder_partial.is_file());
+    }
+
+    #[tokio::test]
+    async fn unused_encoder_cleanup_rejects_when_decoder_was_installed() {
+        let owned = tempfile::tempdir().unwrap();
+        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
+        let encoder = owned.path().join(encoder_relative_path());
+        let decoder = owned.path().join(decoder_relative_path(&MODELS[0]));
+        write_file(&encoder, b"encoder");
+        write_file(&decoder, b"decoder");
+
+        let err = engine.delete_unused_encoder().await.unwrap_err();
+        assert!(err.to_string().contains("decoder"));
+        assert!(encoder.is_file());
+        assert!(decoder.is_file());
+    }
+
+    #[tokio::test]
+    async fn missing_unshared_variant_removes_unused_branch_encoder_partial_and_keeps_shared_decoder()
+    {
+        let owned = tempfile::tempdir().unwrap();
+        let official = tempfile::tempdir().unwrap();
+        let shared_decoder = official.path().join(decoder_relative_path(&MODELS[0]));
+        write_file(&shared_decoder, b"official");
+        let encoder_partial = partial_path(&owned.path().join(encoder_relative_path()));
+        write_file(&encoder_partial, b"encoder part");
+        let engine = FunAsrEngine::new(
+            owned.path().to_path_buf(),
+            Some(official.path().to_path_buf()),
+        )
+        .unwrap();
+
+        let models = engine.discover_models().await;
+        assert!(models[0].decoder_is_shared);
+        assert!(!models[1].decoder_is_shared);
+        assert!(matches!(models[1].status, ModelStatus::Missing));
+        assert!(models[1].has_partial_download);
+
+        engine.delete_model(MODELS[1].id).await.unwrap();
+
+        assert!(!encoder_partial.exists());
+        assert!(!engine.discover_models().await[1].has_partial_download);
+        assert_eq!(std::fs::read(&shared_decoder).unwrap(), b"official");
     }
 
     #[tokio::test]
@@ -962,6 +1235,59 @@ mod tests {
             .await
             .iter()
             .all(|model| !model.has_orphaned_encoder));
+    }
+
+    #[tokio::test]
+    async fn encoder_cleanup_reports_failure_when_a_download_keeps_the_encoder() {
+        let owned = tempfile::tempdir().unwrap();
+        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
+        let encoder = owned.path().join(encoder_relative_path());
+        let encoder_partial = partial_path(&encoder);
+        write_file(&encoder, b"encoder");
+        write_file(&encoder_partial, b"partial");
+        write_file(
+            &partial_path(&owned.path().join(decoder_relative_path(&MODELS[1]))),
+            b"decoder part",
+        );
+        engine.cancellation_tokens.lock().await.insert(
+            MODELS[1].id.to_string(),
+            ActiveDownload {
+                token: CancellationToken::new(),
+                progress: Arc::new(AtomicU8::new(0)),
+            },
+        );
+        // The button can still be on screen just after the other download starts.
+        assert!(engine.delete_model(MODELS[0].id).await.is_err());
+        let encoder_guard = engine.encoder_download_lock.lock().await;
+        assert!(engine.delete_model(MODELS[0].id).await.is_err());
+        drop(encoder_guard);
+        assert!(encoder.is_file() && encoder_partial.is_file());
+    }
+
+    #[tokio::test]
+    async fn orphaned_encoder_with_a_partial_deletes_only_what_the_action_says() {
+        let owned = tempfile::tempdir().unwrap();
+        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
+        let encoder = owned.path().join(encoder_relative_path());
+        let encoder_partial = partial_path(&encoder);
+        write_file(&encoder, b"encoder");
+        write_file(&encoder_partial, b"partial");
+        let models = engine.discover_models().await;
+        assert!(models[0].has_orphaned_encoder && models[0].has_partial_download);
+
+        engine.delete_partial_files(MODELS[0].id).await.unwrap();
+        assert!(encoder.is_file());
+        assert!(!encoder_partial.exists());
+
+        write_file(&encoder_partial, b"partial");
+        let encoder_guard = engine.encoder_download_lock.lock().await;
+        assert!(engine.delete_model(MODELS[0].id).await.is_err());
+        assert!(encoder.is_file() && encoder_partial.is_file());
+        drop(encoder_guard);
+
+        engine.delete_model(MODELS[0].id).await.unwrap();
+        assert!(!encoder.exists());
+        assert!(!encoder_partial.exists());
     }
 
     #[tokio::test]
@@ -1030,7 +1356,13 @@ mod tests {
         let encoder = owned.path().join(encoder_relative_path());
         write_file(&encoder, b"owned encoder");
         let official_decoder = official.path().join(decoder_relative_path(&MODELS[1]));
-        write_file(&official_decoder, b"official decoder");
+        write_file(&official_decoder, b"GGUF");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&official_decoder)
+            .unwrap()
+            .set_len(MODELS[1].decoder.size)
+            .unwrap();
         assert!(engine
             .discover_models()
             .await
@@ -1281,6 +1613,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleting_an_owned_decoder_keeps_the_encoder_needed_by_a_shared_decoder() {
+        let owned = tempfile::tempdir().unwrap();
+        let official = tempfile::tempdir().unwrap();
+        let encoder = owned.path().join(encoder_relative_path());
+        let first = owned.path().join(decoder_relative_path(&MODELS[0]));
+        let shared = official.path().join(decoder_relative_path(&MODELS[1]));
+        for (path, size) in [
+            (&encoder, ENCODER.size),
+            (&first, MODELS[0].decoder.size),
+            (&shared, MODELS[1].decoder.size),
+        ] {
+            write_file(path, b"GGUF");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(size)
+                .unwrap();
+        }
+        let engine = FunAsrEngine::new(
+            owned.path().to_path_buf(),
+            Some(official.path().to_path_buf()),
+        )
+        .unwrap();
+        assert!(matches!(
+            engine.discover_models().await[1].status,
+            ModelStatus::Available
+        ));
+        engine.delete_model(MODELS[0].id).await.unwrap();
+        assert!(
+            encoder.is_file(),
+            "the shared decoder still needs the Branch encoder"
+        );
+        assert!(!first.exists());
+        assert!(matches!(
+            engine.discover_models().await[1].status,
+            ModelStatus::Available
+        ));
+        assert_eq!(
+            engine.validate_model(MODELS[1].id).await.unwrap(),
+            (encoder, shared)
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_cleanup_keeps_complete_files_and_the_current_model() {
+        for encoder_shared in [false, true] {
+            for decoder_arrived in [false, true] {
+                let owned = tempfile::tempdir().unwrap();
+                let official = tempfile::tempdir().unwrap();
+                let encoder_root = if encoder_shared {
+                    official.path()
+                } else {
+                    owned.path()
+                };
+                let encoder = encoder_root.join(encoder_relative_path());
+                let shared_decoder = official.path().join(decoder_relative_path(&MODELS[0]));
+                for (path, size) in [
+                    (&encoder, ENCODER.size),
+                    (&shared_decoder, MODELS[0].decoder.size),
+                ] {
+                    write_file(path, b"GGUF");
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(path)
+                        .unwrap()
+                        .set_len(size)
+                        .unwrap();
+                }
+                let decoder = owned.path().join(decoder_relative_path(&MODELS[0]));
+                let decoder_partial = partial_path(&decoder);
+                let encoder_partial = partial_path(&owned.path().join(encoder_relative_path()));
+                write_file(&decoder_partial, b"decoder part");
+                write_file(&encoder_partial, b"encoder part");
+                // Another window can finish a download while confirmation is
+                // open. A partial-only request must still keep that new file.
+                if decoder_arrived {
+                    write_file(&decoder, b"GGUF");
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&decoder)
+                        .unwrap()
+                        .set_len(MODELS[0].decoder.size)
+                        .unwrap();
+                }
+                let engine = FunAsrEngine::new(
+                    owned.path().to_path_buf(),
+                    Some(official.path().to_path_buf()),
+                )
+                .unwrap();
+                *engine.current_model.write().await = Some(MODELS[0].id.into());
+                engine.delete_partial_files(MODELS[0].id).await.unwrap();
+                assert_eq!(
+                    engine.get_current_model().await.as_deref(),
+                    Some(MODELS[0].id)
+                );
+                assert!(!decoder_partial.exists());
+                assert!(!encoder_partial.exists());
+                assert_eq!(decoder.is_file(), decoder_arrived);
+                assert!(encoder.is_file());
+                assert!(shared_decoder.is_file());
+                assert!(matches!(
+                    engine.discover_models().await[0].status,
+                    ModelStatus::Available
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_cleanup_removes_branch_encoder_partial_when_both_decoders_are_shared() {
+        let owned = tempfile::tempdir().unwrap();
+        let official = tempfile::tempdir().unwrap();
+        let shared_decoders: Vec<_> = MODELS
+            .iter()
+            .take(2)
+            .map(|spec| official.path().join(decoder_relative_path(spec)))
+            .collect();
+        for decoder in &shared_decoders {
+            write_file(decoder, b"official");
+        }
+        let encoder_partial = partial_path(&owned.path().join(encoder_relative_path()));
+        write_file(&encoder_partial, b"encoder part");
+        let engine = FunAsrEngine::new(
+            owned.path().to_path_buf(),
+            Some(official.path().to_path_buf()),
+        )
+        .unwrap();
+
+        assert!(engine.delete_partial_files(MODELS[0].id).await.unwrap());
+        assert!(!engine.delete_partial_files(MODELS[1].id).await.unwrap());
+
+        assert!(!encoder_partial.exists());
+        for decoder in &shared_decoders {
+            assert_eq!(std::fs::read(decoder).unwrap(), b"official");
+        }
+    }
+
+    #[tokio::test]
     async fn deletion_never_touches_official_fallback_files() {
         let owned = tempfile::tempdir().unwrap();
         let official = tempfile::tempdir().unwrap();
@@ -1312,5 +1783,96 @@ mod tests {
             error.to_string().contains("not installed"),
             "unexpected error: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_reports_owned_decoder_for_missing_variants_and_delete_clears_it() {
+        for damaged_decoder in [false, true] {
+            let owned = tempfile::tempdir().unwrap();
+            let official = tempfile::tempdir().unwrap();
+            let encoder_partial = partial_path(&owned.path().join(encoder_relative_path()));
+            let owned_decoder = owned.path().join(decoder_relative_path(&MODELS[0]));
+            let shared_decoder = official.path().join(decoder_relative_path(&MODELS[1]));
+            write_file(&encoder_partial, b"encoder part");
+            write_file(&shared_decoder, b"official");
+            if damaged_decoder {
+                write_file(&owned_decoder, b"damaged");
+            } else {
+                write_file(&owned_decoder, b"GGUF");
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&owned_decoder)
+                    .unwrap()
+                    .set_len(MODELS[0].decoder.size)
+                    .unwrap();
+            }
+            let engine = FunAsrEngine::new(
+                owned.path().to_path_buf(),
+                Some(official.path().to_path_buf()),
+            )
+            .unwrap();
+
+            let models = engine.discover_models().await;
+            assert!(matches!(models[0].status, ModelStatus::Missing));
+            assert!(!models[0].decoder_is_shared);
+            assert!(models[0].has_owned_decoder);
+            assert!(models[0].has_partial_download);
+            assert!(models[1].decoder_is_shared);
+            assert!(!models[1].has_owned_decoder);
+            assert!(!models[2].has_owned_decoder);
+
+            engine.delete_model(MODELS[0].id).await.unwrap();
+            assert!(!owned_decoder.exists());
+            assert!(!encoder_partial.exists());
+            assert_eq!(std::fs::read(&shared_decoder).unwrap(), b"official");
+        }
+    }
+
+    #[tokio::test]
+    async fn damaged_official_decoder_does_not_hide_orphaned_branch_encoder() {
+        let owned = tempfile::tempdir().unwrap();
+        let official = tempfile::tempdir().unwrap();
+        let encoder = owned.path().join(encoder_relative_path());
+        let official_decoder = official.path().join(decoder_relative_path(&MODELS[0]));
+        write_file(&encoder, b"GGUF");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&encoder)
+            .unwrap()
+            .set_len(ENCODER.size)
+            .unwrap();
+        write_file(&official_decoder, b"damaged");
+
+        let engine = FunAsrEngine::new(
+            owned.path().to_path_buf(),
+            Some(official.path().to_path_buf()),
+        )
+        .unwrap();
+
+        let models = engine.discover_models().await;
+        assert!(models.iter().all(|model| model.has_orphaned_encoder));
+        engine.delete_unused_encoder().await.unwrap();
+        assert!(!encoder.exists());
+        assert_eq!(std::fs::read(&official_decoder).unwrap(), b"damaged");
+
+        // A valid official decoder still protects the Branch encoder.
+        write_file(&encoder, b"GGUF");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&encoder)
+            .unwrap()
+            .set_len(ENCODER.size)
+            .unwrap();
+        write_file(&official_decoder, b"GGUF");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&official_decoder)
+            .unwrap()
+            .set_len(MODELS[0].decoder.size)
+            .unwrap();
+        let models = engine.discover_models().await;
+        assert!(models.iter().all(|model| !model.has_orphaned_encoder));
+        assert!(engine.delete_unused_encoder().await.is_err());
+        assert!(encoder.is_file());
     }
 }

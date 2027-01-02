@@ -8,6 +8,7 @@ import {
   FunAsrModelInfo,
   FunAsrModelStatus,
   funAsrProgress,
+  funAsrStorageNote,
 } from '@/lib/funasr';
 import { useModelSelection } from '@/hooks/useModelSelection';
 import { Button } from './ui/button';
@@ -233,11 +234,19 @@ export function FunAsrModelManager({
 
   const deletionPendingRef = useRef(false);
 
-  const deleteModel = async (model: FunAsrModelInfo) => {
+  const isPartialOnlyDeletion = (model: FunAsrModelInfo) => Boolean(
+    model.has_partial_download &&
+    (model.decoder_is_shared || (model.status !== 'Available' && !model.has_owned_decoder))
+  );
+
+  // An unused encoder can have a partial download too, so the clicked action,
+  // not the file state, says whether to delete the encoder or only the partial.
+  const deleteModel = async (model: FunAsrModelInfo, unusedEncoder = false) => {
+    const partialOnly = !unusedEncoder && isPartialOnlyDeletion(model);
     // A ready selected model must be replaced before it is removed. Damaged or
     // partial files of the selected model can still be deleted: that selection
     // was already unusable, and SelectedModelNote says so.
-    if (selectedModel === model.name && model.status === 'Available') {
+    if (selectedModel === model.name && model.status === 'Available' && !partialOnly) {
       toast.error('Select another model before deleting this one');
       return;
     }
@@ -245,21 +254,35 @@ export function FunAsrModelManager({
     deletionPendingRef.current = true;
     try {
       const accepted = await confirm(
-        model.has_orphaned_encoder
+        unusedEncoder
           ? 'Delete the unused shared FUN-ASR encoder? No model uses it. You will need to download it again to install a FUN-ASR model.'
-          : `Delete transcription model ${model.display_name}, including any partial download? The shared encoder is kept while another FUN-ASR variant needs it.`,
+          : partialOnly
+            ? `Delete partial downloads for ${model.display_name}? Installed model files stay unchanged.`
+            : `Delete the Branch files for ${model.display_name}, including partial downloads? Files from official Meetily stay unchanged. The Branch encoder can also be removed if no installed decoder needs it.`,
         {
-          title: model.has_orphaned_encoder ? 'Delete unused encoder?' : 'Delete transcription model?',
+          title: unusedEncoder ? 'Delete unused encoder?'
+            : partialOnly ? 'Delete partial downloads?' : 'Delete transcription model?',
           kind: 'warning',
           okLabel: 'Delete',
           cancelLabel: 'Cancel',
         }
       );
       if (!accepted) return;
-      await FunAsrAPI.deleteModel(model.name);
-      toast.success(model.has_orphaned_encoder
-        ? 'Unused FUN-ASR encoder deleted'
-        : `${model.display_name} deleted`, { description: 'Model removed to free up space' });
+      const result = await FunAsrAPI.deleteModel(model.name, partialOnly, unusedEncoder);
+      if (typeof result === 'string' && result.startsWith('Nothing to delete')) {
+        toast.info(
+          unusedEncoder
+            ? 'No unused FUN-ASR encoder found'
+            : partialOnly ? `No partial downloads to remove for ${model.display_name}`
+              : `No Branch files to remove for ${model.display_name}`,
+          { description: 'Files from official Meetily stay unchanged' }
+        );
+      } else {
+        toast.success(unusedEncoder
+          ? 'Unused FUN-ASR encoder deleted'
+          : partialOnly ? `Partial downloads for ${model.display_name} deleted`
+            : `Branch files for ${model.display_name} deleted`, { description: 'Files from official Meetily stay unchanged' });
+      }
       await refresh().catch(error => toast.error('Could not refresh FUN-ASR models', { description: String(error) }));
     } catch (error) {
       toast.error(`Failed to delete ${model.display_name}`, { description: errorMessage(error) });
@@ -302,7 +325,7 @@ export function FunAsrModelManager({
             <span>No model uses this encoder. You can delete it to free disk space.</span>
             <Button variant="outline" size="sm" title="Delete unused encoder"
               className="hover:text-red-600 dark:hover:text-red-400 transition-colors"
-              onClick={() => deleteModel(orphanedEncoderModel)}>
+              onClick={() => deleteModel(orphanedEncoderModel, true)}>
               <Trash2 className="h-4 w-4" />
               Delete unused encoder
             </Button>
@@ -311,10 +334,15 @@ export function FunAsrModelManager({
       </div>
       {models.map((model) => {
         const detail = downloadDetails[model.name];
+        const partialOnly = isPartialOnlyDeletion(model);
         return (
           <TranscriptionModelCard
             key={model.name}
             displayName={model.display_name}
+            canDelete={!model.decoder_is_shared || model.has_partial_download}
+            partialCleanup={partialOnly}
+            allowDeleteWithoutPartial={Boolean(model.has_owned_decoder)}
+            storageNote={funAsrStorageNote(model)}
             description={model.description}
             details={[`${model.decoder_size_mb} MB decoder`, `${model.size_mb} MB first install`]}
             recommended={model.recommended}

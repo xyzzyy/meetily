@@ -78,6 +78,7 @@ export function ModelManager({
   const renderCard = (model: ModelInfo) => (
     <TranscriptionModelCard
       key={model.name}
+      isShared={model.is_shared}
       displayName={getDisplayName(model.name)}
       icon={getModelIcon(model.accuracy)}
       description={getModelTagline(model.name, model.speed, model.accuracy)}

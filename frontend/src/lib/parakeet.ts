@@ -5,6 +5,7 @@ import type { CancelDownloadOutcome, ModelAccuracy, ModelStatus } from './whispe
 export interface ParakeetModelInfo {
   name: string;
   path: string;
+  is_shared?: boolean;
   size_mb: number;
   accuracy: ModelAccuracy;
   speed: ProcessingSpeed;

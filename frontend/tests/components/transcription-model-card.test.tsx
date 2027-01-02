@@ -40,12 +40,21 @@ test('a model that is not installed cannot be selected', () => {
   expect(buttons().some(button => button.props.children?.[1] === 'Download')).toBe(true);
 });
 
-test('the delete control is always present and explains a selected model', () => {
+test('the owned model delete control explains a selected model', () => {
   const unselected = render({});
   expect(unselected.buttons().some(button => button.props.title === 'Delete model')).toBe(true);
   const chosen = render({ selected: true });
   const remove = chosen.buttons().find(button => button.props.title === 'Select another model before deleting this one')!;
   expect(remove.props['aria-disabled']).toBe(true);
+});
+
+test('partial cleanup of a selected shared model stays available', () => {
+  const { buttons } = render({
+    selected: true, isShared: true, canDelete: true, partialCleanup: true,
+  });
+  const remove = buttons().find(button => button.props.title === 'Delete partial download')!;
+  expect(remove.props['aria-disabled']).toBe(false);
+  expect(remove.props['aria-label']).toBe('Delete partial download of Model');
 });
 
 test('partial and failed downloads offer the same recovery controls', () => {
@@ -64,4 +73,32 @@ test('a cancellation request replaces Cancel with its pending state', () => {
   const cancelling = render({ status: { kind: 'downloading', progress: 40, cancelling: true } });
   expect(cancelling.buttons().some(button => button.props.title === 'Cancel download')).toBe(false);
   expect(cancelling.text()).toContain('Cancellation requested');
+});
+
+for (const status of [{ kind: 'available' }, { kind: 'corrupted' }] as const) {
+  test(`shared ${status.kind} files stay usable without a delete control`, () => {
+    const shared = render({ isShared: true, status });
+    expect(shared.text()).toContain('Shared from official Meetily. Read-only in Branch.');
+    expect(shared.buttons().some(button => button.props['aria-label']?.startsWith('Delete'))).toBe(false);
+    if (status.kind === 'available') {
+      expect(shared.buttons()[0].props.disabled).toBe(false);
+      shared.buttons()[0].props.onClick();
+      expect(shared.handlers.onSelect).toHaveBeenCalled();
+    } else {
+      expect(shared.text()).toContain('Download a copy for Branch');
+      shared.buttons()[1].props.onClick();
+      expect(shared.handlers.onDownload).toHaveBeenCalled();
+    }
+    const owned = render({ isShared: false, status });
+    expect(owned.text()).toContain('Saved in Meetily Branch.');
+    expect(owned.buttons().some(button => button.props['aria-label']?.startsWith('Delete'))).toBe(true);
+  });
+}
+
+test('shared files reported as missing still explain ownership without claiming absent Branch files exist', () => {
+  const shared = render({ isShared: true, status: { kind: 'missing' } });
+  expect(shared.text()).toContain('Shared from official Meetily. Read-only in Branch.');
+  const missing = render({ isShared: false, status: { kind: 'missing' } });
+  expect(missing.text()).not.toContain('Saved in Meetily Branch.');
+  expect(missing.text()).toContain('Downloads are saved in Meetily Branch.');
 });

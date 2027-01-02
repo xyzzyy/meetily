@@ -10,6 +10,7 @@ export interface ManagedLocalModel {
   name: string;
   size_mb: number;
   status: ModelStatus;
+  is_shared?: boolean;
 }
 
 interface UseLocalModelManagerOptions<T extends ManagedLocalModel> {
@@ -117,6 +118,8 @@ export function useLocalModelManager<T extends ManagedLocalModel>(options: UseLo
           removeFromSet(setDownloadingModels, modelName);
           progressThrottleRef.current.delete(modelName);
           setModelStatus(modelName, 'Available');
+          // A finished download is always a Branch copy.
+          setModels(prev => prev.map(m => (m.name === modelName ? { ...m, is_shared: false } : m)));
           toast.success(`${displayName(modelName)} is ready`, {
             description: 'Select it to use it for transcription.',
             duration: 4000,
