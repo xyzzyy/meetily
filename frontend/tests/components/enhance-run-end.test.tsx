@@ -28,6 +28,7 @@ const invoke = mock(async (command: string): Promise<any> => {
 });
 const success = mock((_title: string, _options?: any) => 'toast');
 const error = mock((_title: string, _options?: any) => 'toast');
+const info = mock((_title: string, _options?: any) => 'toast');
 mock.module('@tauri-apps/api/core', () => ({ ...core, invoke }));
 mock.module('@tauri-apps/api/event', () => ({ ...events, listen: async (name: string, handler: any) => {
   if (registrationPending) return new Promise(() => {});
@@ -35,7 +36,7 @@ mock.module('@tauri-apps/api/event', () => ({ ...events, listen: async (name: st
   handlers.get(name)!.add(handler);
   return () => handlers.get(name)!.delete(handler);
 } }));
-mock.module('sonner', () => ({ ...notices, toast: { success, error, warning: success, info: success } }));
+mock.module('sonner', () => ({ ...notices, toast: { success, error, warning: success, info } }));
 mock.module('next/navigation', () => ({ ...navigation, useRouter: () => ({ push() {} }) }));
 
 const plain = (tag: string) => ({ children }: any) => React.createElement(tag, null, children);
@@ -79,7 +80,7 @@ const reopenAsItEnds = async () => {
 };
 
 beforeEach(async () => {
-  handlers.clear(); success.mockClear(); error.mockClear(); review = null; reviewError = null; reviewGate = null; cancelGate = null; cancelError = null; selectedModel = undefined; registrationPending = false;
+  handlers.clear(); success.mockClear(); error.mockClear(); info.mockClear(); review = null; reviewError = null; reviewGate = null; cancelGate = null; cancelError = null; selectedModel = undefined; registrationPending = false;
   (globalThis as any).window = { location: { pathname: '/settings', search: '' }, localStorage: { getItem: () => null } };
   await act(async () => { renderer = create(<EnhancementRunProvider><Probe /><EnhancementDialog /></EnhancementRunProvider>); });
 });
@@ -211,4 +212,87 @@ test('a rejected cancel keeps the popup open when a failure arrives in flight', 
   expect(ctx.dialog?.open).toBe(true);
   expect(text()).toContain('Model crashed');
   expect(error).not.toHaveBeenCalled();
+});
+
+test('an accepted cancel does not claim cancellation before the backend event', async () => {
+  await act(async () => { ctx.openEnhancement('meeting', '/audio'); ctx.markStarted('meeting'); });
+  const cancelButton = renderer.root.findAllByType('button').find(button =>
+    button.children.includes('Cancel'));
+  expect(cancelButton).toBeDefined();
+
+  await act(async () => { await cancelButton!.props.onClick(); });
+  expect(info).not.toHaveBeenCalled();
+
+  await send('retranscription-complete', { meeting_id: 'meeting', warning: null });
+  expect(success).toHaveBeenCalledTimes(1);
+  expect(info).not.toHaveBeenCalled();
+  expect(error).not.toHaveBeenCalled();
+});
+
+test('two overlapping cancels keep the popup open when the first rejects after a failure', async () => {
+  let rejectFirst!: (reason: Error) => void;
+  let resolveSecond!: () => void;
+  let callCount = 0;
+  invoke.mockImplementation(async (command: string): Promise<any> => {
+    if (command === 'cancel_retranscription_command') {
+      callCount += 1;
+      if (callCount === 1) return new Promise<void>((_, reject) => { rejectFirst = reject; });
+      return new Promise<void>(resolve => { resolveSecond = resolve; });
+    }
+    return review;
+  });
+
+  await act(async () => { ctx.openEnhancement('meeting', '/audio'); ctx.markStarted('meeting'); });
+  const cancelButton = renderer.root.findAllByType('button').find(button =>
+    button.children.includes('Cancel'));
+  expect(cancelButton).toBeDefined();
+
+  let firstCancel!: Promise<void>;
+  let secondCancel!: Promise<void>;
+  await act(async () => {
+    firstCancel = cancelButton!.props.onClick();
+    secondCancel = cancelButton!.props.onClick();
+  });
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed', cancelled: false });
+  await act(async () => {
+    rejectFirst(new Error('Cancel failed'));
+    resolveSecond();
+    await Promise.all([firstCancel, secondCancel]);
+  });
+
+  expect(ctx.dialog?.open).toBe(true);
+  expect(text()).toContain('Model crashed');
+  expect(error).not.toHaveBeenCalled();
+});
+
+test('a pending cancel from a minimized meeting does not close another meeting popup', async () => {
+  let releaseCancel!: () => void;
+  cancelGate = new Promise<void>(resolve => { releaseCancel = resolve; });
+  invoke.mockImplementation(async (command: string): Promise<any> => {
+    if (command === 'cancel_retranscription_command') {
+      if (cancelGate) await cancelGate;
+      if (cancelError) throw new Error(cancelError);
+      return undefined;
+    }
+    if (command !== 'get_enhancement_review') return undefined;
+    if (reviewGate) await reviewGate;
+    if (reviewError) throw new Error(reviewError);
+    return review;
+  });
+
+  await act(async () => { ctx.openEnhancement('meeting-a', '/a'); ctx.markStarted('meeting-a'); });
+  const cancelButton = renderer.root.findAllByType('button').find(button =>
+    button.children.includes('Cancel'));
+  expect(cancelButton).toBeDefined();
+
+  let cancelCall!: Promise<void>;
+  await act(async () => { cancelCall = cancelButton!.props.onClick(); });
+  await act(async () => ctx.setDialogOpen(false));
+  await act(async () => ctx.openEnhancement('meeting-b', '/b'));
+  await act(async () => {
+    releaseCancel();
+    await cancelCall;
+  });
+
+  expect(ctx.dialog).toEqual({ meetingId: 'meeting-b', meetingFolderPath: '/b', open: true });
 });

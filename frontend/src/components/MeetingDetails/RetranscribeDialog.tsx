@@ -224,9 +224,7 @@ export function RetranscribeDialog({
   const handleCancel = async () => {
     if (isProcessing) {
       const result = await cancelEnhancement();
-      if (result === 'cancelled') {
-        toast.info('Retranscription cancelled');
-      } else if (result === 'ended') {
+      if (result === 'ended') {
         // Keep the popup open to show how the run ended while cancel was in flight.
         return;
       }
@@ -398,12 +396,13 @@ export function RetranscribeDialog({
 export function EnhancementDialog() {
   const { dialog, setDialogOpen } = useEnhancementRun();
   if (!dialog) return null;
+  const meetingId = dialog.meetingId;
   return (
     <RetranscribeDialog
-      key={dialog.meetingId}
+      key={meetingId}
       open={dialog.open}
-      onOpenChange={setDialogOpen}
-      meetingId={dialog.meetingId}
+      onOpenChange={open => setDialogOpen(open, meetingId)}
+      meetingId={meetingId}
       meetingFolderPath={dialog.meetingFolderPath}
     />
   );

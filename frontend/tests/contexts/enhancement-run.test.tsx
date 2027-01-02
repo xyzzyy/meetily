@@ -10,13 +10,14 @@ const handlers = new Map<string, (event: any) => void>();
 const invoke = mock(async (_command: string, _args?: unknown): Promise<any> => undefined);
 const success = mock((_title: string, _options?: any) => 'toast');
 const error = mock((_title: string, _options?: any) => 'toast');
+const info = mock((_title: string, _options?: any) => 'toast');
 const push = mock((_href: string) => {});
 mock.module('@tauri-apps/api/core', () => ({ ...core, invoke }));
 mock.module('@tauri-apps/api/event', () => ({ ...events, listen: async (name: string, handler: any) => {
   handlers.set(name, handler);
   return () => handlers.delete(name);
 } }));
-mock.module('sonner', () => ({ ...notices, toast: { success, error } }));
+mock.module('sonner', () => ({ ...notices, toast: { success, error, info } }));
 mock.module('next/navigation', () => ({ ...navigation, useRouter: () => ({ push }) }));
 const { EnhancementRunProvider, useEnhancementRun } = await import('../../src/contexts/EnhancementRunContext');
 
@@ -27,7 +28,7 @@ const send = async (event: string, payload: any) => { await act(async () => hand
 const progress = (percent: number) => ({ meeting_id: 'meeting', stage: 'transcribing', progress_percentage: percent, message: 'Transcribing audio...' });
 
 beforeEach(async () => {
-  handlers.clear(); invoke.mockClear(); success.mockClear(); error.mockClear(); push.mockClear();
+  handlers.clear(); invoke.mockClear(); success.mockClear(); error.mockClear(); info.mockClear(); push.mockClear();
   (globalThis as any).window = { location: { pathname: '/settings', search: '' } };
   await act(async () => { renderer = create(<EnhancementRunProvider><Probe /></EnhancementRunProvider>); });
 });
@@ -148,4 +149,27 @@ test('native cancellation clears a discovered run without a failure notice', asy
   await send('retranscription-error', { meeting_id: 'meeting', error: 'Final speaker refinement was cancelled', cancelled: true });
   expect(ctx.run).toBeNull();
   expect(error).not.toHaveBeenCalled();
+  expect(info).toHaveBeenCalledWith('Retranscription cancelled');
+});
+
+test('overlapping cancels all report ended when a failure arrives in flight', async () => {
+  let rejectFirst!: (reason: Error) => void;
+  let resolveSecond!: () => void;
+  invoke.mockImplementationOnce(async () => new Promise<void>((_, reject) => { rejectFirst = reject; }));
+  invoke.mockImplementationOnce(async () => new Promise<void>(resolve => { resolveSecond = resolve; }));
+
+  await act(async () => ctx.markStarted('meeting'));
+  let first!: Promise<string>;
+  let second!: Promise<string>;
+  await act(async () => {
+    first = ctx.cancelEnhancement();
+    second = ctx.cancelEnhancement();
+  });
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed', cancelled: false });
+  await act(async () => {
+    rejectFirst(new Error('Cancel failed'));
+    resolveSecond();
+    expect(await Promise.all([first, second])).toEqual(['ended', 'ended']);
+  });
+  expect(ctx.endedRuns.meeting).toEqual({ meetingId: 'meeting', status: 'failed', progress: null, error: 'Model crashed' });
 });

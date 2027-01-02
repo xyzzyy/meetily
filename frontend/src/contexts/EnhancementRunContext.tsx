@@ -38,7 +38,7 @@ interface EnhancementRunContextType {
   endedRuns: Partial<Record<string, EnhancementRun>>;
   dialog: EnhancementDialogState | null;
   openEnhancement: (meetingId: string, meetingFolderPath?: string | null) => void;
-  setDialogOpen: (open: boolean) => void;
+  setDialogOpen: (open: boolean, meetingId?: string) => void;
   markStarted: (meetingId: string) => void;
   markStartFailed: (meetingId: string) => void;
   dismissResult: (meetingId: string) => void;
@@ -79,9 +79,9 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
     showDialog({ meetingId, meetingFolderPath: folderPaths.current.get(meetingId) ?? null, open: true });
   }, [showDialog]);
 
-  const setDialogOpen = useCallback((open: boolean) => {
+  const setDialogOpen = useCallback((open: boolean, meetingId?: string) => {
     const current = dialogRef.current;
-    if (current) showDialog({ ...current, open });
+    if (current && (!meetingId || current.meetingId === meetingId)) showDialog({ ...current, open });
   }, [showDialog]);
 
   const viewMeeting = useCallback((meetingId: string) => {
@@ -116,7 +116,10 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
     const meetingId = run?.status === 'running' ? run.meetingId : null;
     if (!meetingId) return 'rejected';
     // The run keeps the meeting locked until the backend reports that it stopped.
-    const attempt = { meetingId, ended: false };
+    // Reuse the pending attempt for this meeting so overlapping cancel clicks all see its end.
+    const attempt = pendingCancelRef.current?.meetingId === meetingId
+      ? pendingCancelRef.current
+      : { meetingId, ended: false };
     pendingCancelRef.current = attempt;
     try {
       await invoke('cancel_retranscription_command');
@@ -175,6 +178,7 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
           if (cancelled === true) {
             finishCancelled(meetingId);
             clearRun(meetingId);
+            toast.info('Retranscription cancelled');
             return;
           }
           if (cancelled === false) {
@@ -183,6 +187,7 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
             if (pending) pending.ended = true;
           } else if (finishCancelled(meetingId)) {
             clearRun(meetingId);
+            toast.info('Retranscription cancelled');
             return;
           }
           keepResult({ meetingId, status: 'failed', progress: null, error });
