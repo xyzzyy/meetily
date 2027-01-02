@@ -437,9 +437,6 @@ pub async fn get_or_init_whisper<R: Runtime>(
                 crate::whisper_engine::ModelStatus::Downloading { progress } => {
                     return Err(format!("Model '{}' is currently downloading ({}%). Please wait for it to complete.", model_to_load, progress));
                 }
-                crate::whisper_engine::ModelStatus::Error(ref err) => {
-                    return Err(format!("Model '{}' has an error: {}. Please check the model or try downloading it again.", model_to_load, err));
-                }
                 crate::whisper_engine::ModelStatus::Corrupted { .. } => {
                     return Err(format!("Model '{}' is corrupted. Please delete it and download again from the settings.", model_to_load));
                 }
