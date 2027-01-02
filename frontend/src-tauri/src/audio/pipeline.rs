@@ -1273,7 +1273,8 @@ mod tests {
                 ring.system_buffer.extend(system.iter().copied());
                 let mut mic_reference = std::collections::VecDeque::from(mic);
                 let mut system_reference = std::collections::VecDeque::from(system);
-                // Drain to the end: covers partial final windows and empty buffers.
+                // Drain full windows; covers a partial or empty buffer while the other has a full window.
+                // When both buffers are shorter than a window, the tail stays for extract_remaining().
                 while let Some((mic_window, system_window)) = ring.extract_window() {
                     assert_eq!(mic_window, reference_window(&mut mic_reference, window));
                     assert_eq!(system_window, reference_window(&mut system_reference, window));

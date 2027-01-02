@@ -87,6 +87,13 @@ pub(crate) fn batch_speech_segments(
     Ok(analyze_speech_with_progress(samples_16k, redemption_time_ms, progress)?.segments)
 }
 
+/// Check if batch speech detection should call the progress/cancel callback.
+/// Calls at every percent change, at the end, and at least every 100 frames
+/// (3.2 s at 16 kHz) so long files stay responsive to cancellation.
+fn should_report_progress(index: usize, count: usize, pct: u32, last_pct: u32) -> bool {
+    index % 100 == 0 || pct != last_pct || index + 1 == count
+}
+
 fn analyze_speech_with_progress(
     samples_16k: &[f32],
     redemption_time_ms: u32,
@@ -166,7 +173,7 @@ fn analyze_speech_with_progress(
         // The callback is also the cancel check. One percent of a long file is
         // many seconds of audio, so also call it every 100 frames (3.2 s).
         let pct = ((index + 1) * 100 / count) as u32;
-        if index % 100 == 0 || pct != last_pct || index + 1 == count {
+        if should_report_progress(index, count, pct, last_pct) {
             last_pct = pct;
             if !progress(pct, segments.len()) {
                 return Err(anyhow!(
@@ -373,7 +380,9 @@ impl ContinuousVadProcessor {
             self.retry_not_before_sample = self.processed_samples;
             return;
         }
-        let shift = self.failed_sessions.saturating_sub(1).min(5);
+        // failed_sessions == 1 with immediate_retry_allowed returned above,
+        // so the first delayed retry (failed_sessions == 2) uses shift 0 (1 s).
+        let shift = self.failed_sessions.saturating_sub(2).min(5);
         let delay = (VAD_RETRY_BACKOFF_BASE_SAMPLES << shift)
             .min(VAD_RETRY_BACKOFF_MAX_SAMPLES);
         self.retry_not_before_sample = self.processed_samples.saturating_add(delay);
@@ -1113,11 +1122,11 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(processor.replacement_attempts, 1);
 
-        // The next window is inside the backoff: the clock still advances and
-        // the error is reported, but the session is not rebuilt again.
-        assert!(processor.process_audio(&[0.0; 20 * FRAME]).is_err());
+        // The next window (320 ms) is inside the 1 s backoff: the clock still
+        // advances and the error is reported, but the session is not rebuilt again.
+        assert!(processor.process_audio(&[0.0; 10 * FRAME]).is_err());
         assert_eq!(processor.replacement_attempts, 1);
-        assert_eq!(processor.processed_samples, 40 * FRAME);
+        assert_eq!(processor.processed_samples, 30 * FRAME);
         assert!(processor.buffer.is_empty());
 
         // Stop still reports the flush failure and tries once more.
@@ -1218,16 +1227,38 @@ mod tests {
     }
 
     #[test]
+    fn note_session_failure_backs_off_from_one_second_to_thirty_seconds() {
+        let mut processor = ContinuousVadProcessor::new(16_000, 500).unwrap();
+        let expected_seconds = [0, 1, 2, 4, 8, 16, 30, 30];
+        let mut actual_seconds = Vec::with_capacity(expected_seconds.len());
+        for _ in 0..expected_seconds.len() {
+            processor.note_session_failure(true);
+            actual_seconds.push(
+                (processor.retry_not_before_sample - processor.processed_samples)
+                    / VAD_SAMPLE_RATE as usize,
+            );
+        }
+        assert_eq!(actual_seconds, expected_seconds);
+    }
+
+    #[test]
     fn batch_detection_checks_for_cancel_at_least_every_100_frames() {
-        const BATCH_FRAME: usize = 512;
-        // Long enough that one percent is more than 100 frames.
-        let audio = vec![0.0; 12_500 * BATCH_FRAME];
-        let mut calls = 0;
-        batch_speech_segments(&audio, 2000, |_, _| {
-            calls += 1;
-            true
-        })
-        .unwrap();
-        assert!(calls >= 125, "only {calls} cancel checks");
+        const COUNT: usize = 12_500;
+        let mut last_pct = u32::MAX;
+        let mut last_check = 0usize;
+        let mut max_interval = 0usize;
+        for index in 0..COUNT {
+            let pct = ((index + 1) * 100 / COUNT) as u32;
+            if should_report_progress(index, COUNT, pct, last_pct) {
+                last_pct = pct;
+                max_interval = max_interval.max(index - last_check);
+                last_check = index;
+            }
+        }
+        assert_eq!(last_check, COUNT - 1);
+        assert!(
+            max_interval <= 100,
+            "cancel check interval reached {max_interval} frames"
+        );
     }
 }
