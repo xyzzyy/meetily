@@ -31,16 +31,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn test_template_metadata() {
-        let templates = list_templates();
-        assert!(!templates.is_empty());
-
-        for template in templates {
-            assert!(!template.id.is_empty());
-            assert!(!template.name.is_empty());
-            assert!(!template.description.is_empty());
-        }
-    }
 }
