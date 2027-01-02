@@ -832,6 +832,8 @@ pub struct AudioPipeline {
     source_activity: VecDeque<SourceActivityWindow>,
     source_timeline_seconds: f64,
     system_available: bool,
+    /// Counts the mixed audio length of the recording. Unset in tests of the pipeline alone.
+    state: Option<Arc<RecordingState>>,
 }
 
 impl AudioPipeline {
@@ -868,6 +870,7 @@ impl AudioPipeline {
             source_activity: VecDeque::new(),
             source_timeline_seconds: 0.0,
             system_available,
+            state: None,
         })
     }
 
@@ -968,6 +971,9 @@ impl AudioPipeline {
         self.transcribe_gated(&gated_mic, &gated_sys);
 
         // STEP 4: Send mixed audio for recording (WAV file)
+        if let Some(state) = &self.state {
+            state.add_mixed_audio(mixed_with_gain.len() as f64 / self.sample_rate as f64);
+        }
         if let Some(ref sender) = self.recording_sender_for_mixed {
             let recording_chunk = AudioChunk {
                 data: mixed_with_gain,
@@ -1194,6 +1200,7 @@ impl AudioPipelineManager {
         // This ensures both mic AND system audio are captured in recordings
         pipeline.recording_sender_for_mixed = recording_sender;
         pipeline.stem_sender = stem_sender;
+        pipeline.state = Some(state.clone());
 
         let handle = tokio::spawn(async move { pipeline.run().await });
 
