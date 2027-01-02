@@ -132,10 +132,12 @@ async fn install_state(
     )
     .await
     .map_err(|e| format!("{context}: {e}"))?;
-    app.manage(AppState {
+    if !app.manage(AppState {
         db_manager,
         speaker_store,
-    });
+    }) {
+        return Err("The database is already initialized.".to_string());
+    }
     Ok(())
 }
 
@@ -145,6 +147,9 @@ pub async fn import_and_initialize_database(
     app: AppHandle,
     legacy_db_path: String,
 ) -> Result<(), String> {
+    if app.try_state::<AppState>().is_some() {
+        return Err("The database is already initialized.".to_string());
+    }
     let db_manager = DatabaseManager::import_legacy_database(&app, &legacy_db_path)
         .await
         .map_err(|e| user_message("Failed to import database", e))?;

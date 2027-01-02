@@ -142,19 +142,44 @@ impl DatabaseManager {
     }
 }
 
-/// Import a selected legacy database directly into the app's new database file.
-/// The legacy files in the app folder stay as they are, so another legacy
-/// database is not overwritten when one is selected.
-async fn import_legacy_database_into(dir: &Path, source: &Path) -> Result<DatabaseManager> {
-    fs::create_dir_all(dir).map_err(sqlx::Error::Io)?;
-    let database = dir.join("meeting_minutes.sqlite");
-    stage_legacy_database(source, &database).await?;
-    let legacy = dir.join("meeting_minutes.db");
-    DatabaseManager::open(&database, &legacy.to_string_lossy()).await
+static IMPORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn refuse_existing_database(database: &Path) -> Result<()> {
+    match fs::symlink_metadata(database) {
+        Ok(_) => Err(sqlx::Error::Protocol(format!(
+            "The database at {} already exists. Refusing to overwrite it.",
+            database.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(sqlx::Error::Io(error)),
+    }
 }
 
-/// Put the selected database where startup imports it from. The app can select
-/// that file itself, which then needs no copy.
+/// Import a selected legacy database directly into the app's new database file.
+/// The legacy files in the app folder stay as they are, so another legacy
+/// database is not overwritten when one is selected. Refuses to overwrite an
+/// existing `meeting_minutes.sqlite`.
+async fn import_legacy_database_into(dir: &Path, source: &Path) -> Result<DatabaseManager> {
+    let _guard = IMPORT_LOCK.lock().await;
+    fs::create_dir_all(dir).map_err(sqlx::Error::Io)?;
+    let database = dir.join("meeting_minutes.sqlite");
+    refuse_existing_database(&database)?;
+    stage_legacy_database(source, &database).await?;
+    let legacy = dir.join("meeting_minutes.db");
+    match DatabaseManager::open(&database, &legacy.to_string_lossy()).await {
+        Ok(manager) => Ok(manager),
+        Err(error) => {
+            // Remove the file this call created so a retry is not blocked.
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let _ = fs::remove_file(recovery::companion(&database, suffix));
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Copy `source` to `staged` through SQLite, skipping the copy when both paths
+/// refer to the same file.
 async fn stage_legacy_database(source: &Path, staged: &Path) -> Result<()> {
     if matches!((source.canonicalize(), staged.canonicalize()), (Ok(a), Ok(b)) if a == b) {
         return Ok(());
@@ -452,6 +477,105 @@ mod tests {
             .unwrap();
         check.close().await.unwrap();
         assert_eq!(count, 3);
+    }
+
+    #[tokio::test]
+    async fn import_refuses_to_overwrite_an_existing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app-data");
+        let database = app_dir.join("meeting_minutes.sqlite");
+        let source = dir.path().join("other.db");
+
+        app_database(&database).await;
+        let mut connection = connect(&database).await;
+        add_meetings(&mut connection, 0, 2).await;
+        connection.close().await.unwrap();
+        let before = contents(&database);
+
+        app_database(&source).await;
+        let mut connection = connect(&source).await;
+        add_meetings(&mut connection, 100, 3).await;
+        connection.close().await.unwrap();
+
+        let error = import_legacy_database_into(&app_dir, &source).await.err().unwrap();
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert_eq!(contents(&database), before);
+
+        let mut check = connect(&database).await;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meetings")
+            .fetch_one(&mut check)
+            .await
+            .unwrap();
+        check.close().await.unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_imports_create_the_database_once_and_reject_the_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app-data");
+        let source_a = dir.path().join("a.db");
+        let source_b = dir.path().join("b.db");
+
+        app_database(&source_a).await;
+        let mut connection = connect(&source_a).await;
+        add_meetings(&mut connection, 0, 2).await;
+        connection.close().await.unwrap();
+
+        app_database(&source_b).await;
+        let mut connection = connect(&source_b).await;
+        add_meetings(&mut connection, 100, 3).await;
+        connection.close().await.unwrap();
+
+        let (first, second) = tokio::join!(
+            import_legacy_database_into(&app_dir, &source_a),
+            import_legacy_database_into(&app_dir, &source_b),
+        );
+
+        let (winner, error) = match (first, second) {
+            (Ok(manager), Err(error)) | (Err(error), Ok(manager)) => (manager, error),
+            (Ok(_), Ok(_)) => panic!("both concurrent imports succeeded"),
+            (Err(a), Err(b)) => panic!("both concurrent imports failed: {a}; {b}"),
+        };
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert_eq!(quick_check(&winner).await, "ok");
+        assert!(matches!(meeting_count(&winner).await, 2 | 3));
+        winner.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_import_does_not_block_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app-data");
+        let database = app_dir.join("meeting_minutes.sqlite");
+        let damaged = dir.path().join("damaged.db");
+        let bad_migration = dir.path().join("bad_migration.db");
+        let valid = dir.path().join("valid.db");
+
+        fs::write(&damaged, b"This file is not a SQLite database.").unwrap();
+
+        app_database(&bad_migration).await;
+        let mut connection = connect(&bad_migration).await;
+        run(&mut connection, "UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = (SELECT MIN(version) FROM _sqlx_migrations)").await;
+        connection.close().await.unwrap();
+
+        app_database(&valid).await;
+        let mut connection = connect(&valid).await;
+        add_meetings(&mut connection, 0, 2).await;
+        connection.close().await.unwrap();
+
+        let error = import_legacy_database_into(&app_dir, &damaged).await.err().unwrap();
+        assert!(error.to_string().contains("Could not make a safe copy"), "{error}");
+        assert!(!database.exists());
+
+        let error = import_legacy_database_into(&app_dir, &bad_migration).await.err().unwrap();
+        assert!(!error.to_string().contains("already exists"), "{error}");
+        assert!(!database.exists(), "a failed open after copy must not block retry");
+
+        let manager = import_legacy_database_into(&app_dir, &valid).await.unwrap();
+        assert_eq!(quick_check(&manager).await, "ok");
+        assert_eq!(meeting_count(&manager).await, 2);
+        manager.pool.close().await;
     }
 
     #[tokio::test]
