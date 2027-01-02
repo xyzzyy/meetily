@@ -59,9 +59,50 @@ async fn copy_checked(source: &Path, destination: &Path) -> sqlx::Result<()> {
         .open(&staged)?
         .sync_all()?;
 
-    recovery::set_aside_orphaned_files(destination)?;
+    let has_companions = ["-wal", "-shm", "-journal"]
+        .iter()
+        .any(|suffix| recovery::companion(destination, suffix).exists());
+    if destination.exists() && has_companions {
+        match recovery::fold_into_main(destination).await {
+            Ok(()) => {}
+            Err(error) if recovery::is_not_a_database(&error) => {
+                // The old file is not a database, so its companions cannot hold
+                // committed changes that a replacement would lose.
+                recovery::move_companions_aside(destination)?;
+            }
+            Err(error) => return Err(error),
+        }
+    } else if !destination.exists() {
+        recovery::set_aside_orphaned_files(destination)?;
+    }
+    #[cfg(test)]
+    if take_fail_before_rename(destination) {
+        return Err(sqlx::Error::Protocol(
+            "simulated stop before rename".into(),
+        ));
+    }
     std::fs::rename(&staged, destination)?;
     Ok(())
+}
+
+#[cfg(test)]
+static FAIL_BEFORE_RENAME: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn fail_before_rename(destination: &Path) {
+    *FAIL_BEFORE_RENAME.lock().unwrap() = Some(destination.to_path_buf());
+}
+
+#[cfg(test)]
+fn take_fail_before_rename(destination: &Path) -> bool {
+    let mut pending = FAIL_BEFORE_RENAME.lock().unwrap();
+    if pending.as_deref() == Some(destination) {
+        *pending = None;
+        true
+    } else {
+        false
+    }
 }
 
 async fn connect(database: &Path, read_only: bool) -> sqlx::Result<SqliteConnection> {

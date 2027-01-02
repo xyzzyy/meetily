@@ -34,12 +34,23 @@ pub(crate) fn companion(database: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Before `database` is created or copied into place, move aside a WAL or
-/// rollback journal that was left behind by an earlier file of the same name, so
-/// SQLite cannot apply it to the new file. Each is renamed to pair with
+/// Before `database` is created, move aside a WAL or rollback journal that was
+/// left behind by an earlier file of the same name, so SQLite cannot apply it to
+/// the new file. Each is renamed to pair with
 /// `<name>.orphaned-<time>.<extension>`, so it still opens with its original
 /// main file if that is ever put back under that name. Returns the new paths.
+///
+/// A companion file next to an existing main file can hold committed data, so
+/// this does nothing while `database` exists. Call [`fold_into_main`] first.
 pub(crate) fn set_aside_orphaned_files(database: &Path) -> std::io::Result<Vec<PathBuf>> {
+    if database.exists() {
+        return Ok(Vec::new());
+    }
+    move_companions_aside(database)
+}
+
+/// Move companion files aside when the main file cannot hold committed data.
+pub(crate) fn move_companions_aside(database: &Path) -> std::io::Result<Vec<PathBuf>> {
     let orphan = unused_orphan_path(database);
     let mut moved = Vec::new();
     for suffix in ["-wal", "-journal"] {
@@ -56,6 +67,59 @@ pub(crate) fn set_aside_orphaned_files(database: &Path) -> std::io::Result<Vec<P
         _ => {}
     }
     Ok(moved)
+}
+
+/// Fold every committed change of an existing `database` into its main file.
+/// A hot rollback journal is rolled back and a WAL is checkpointed, so the main
+/// file alone holds the old state. Only then are the companion files removed;
+/// a failure or crash before the main file is replaced still leaves all
+/// committed data visible.
+pub(crate) async fn fold_into_main(database: &Path) -> sqlx::Result<()> {
+    let mut connection = SqliteConnectOptions::new()
+        .filename(database)
+        .create_if_missing(false)
+        .connect()
+        .await?;
+    let result = async {
+        // Reading the schema rolls back a hot rollback journal.
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sqlite_master")
+            .fetch_one(&mut connection)
+            .await?;
+        let (busy, _, _): (i64, i64, i64) =
+            sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+                .fetch_one(&mut connection)
+                .await?;
+        if busy != 0 {
+            return Err(sqlx::Error::Protocol(format!(
+                "the database at {} is busy",
+                database.display()
+            )));
+        }
+        Ok(())
+    }
+    .await;
+    let closed = connection.close().await;
+    result?;
+    closed?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        match std::fs::remove_file(companion(database, suffix)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(sqlx::Error::Io(error)),
+        }
+    }
+    Ok(())
+}
+
+/// Whether an error says the file is not a SQLite database (SQLITE_NOTADB).
+pub(crate) fn is_not_a_database(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Database(error) => error
+            .code()
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| code & 0xff == 26),
+        _ => false,
+    }
 }
 
 fn unused_orphan_path(database: &Path) -> PathBuf {

@@ -403,6 +403,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replacement_that_stops_before_renaming_keeps_all_committed_meetings() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live.db");
+        let source = dir.path().join("old.db");
+        let staged = dir.path().join("meeting_minutes.db");
+        app_database(&live).await;
+        let mut writer = connect(&live).await;
+        run(&mut writer, "PRAGMA wal_autocheckpoint=0").await;
+        add_meetings(&mut writer, 0, 1).await;
+        run(&mut writer, "PRAGMA wal_checkpoint(TRUNCATE)").await;
+        add_meetings(&mut writer, 1, 1).await;
+        // The old database as a crash leaves it: one meeting in the main file,
+        // one only in the WAL.
+        fs::copy(&live, &staged).unwrap();
+        fs::copy(recovery::wal_path(&live), recovery::wal_path(&staged)).unwrap();
+        writer.close().await.unwrap();
+
+        app_database(&source).await;
+        let mut source_connection = connect(&source).await;
+        add_meetings(&mut source_connection, 0, 3).await;
+        source_connection.close().await.unwrap();
+
+        snapshot::fail_before_rename(&staged);
+        let error = stage_legacy_database(&source, &staged).await.unwrap_err();
+        assert!(error.to_string().contains("simulated stop"), "{error}");
+
+        let mut check = connect(&staged).await;
+        let quick: String = sqlx::query_scalar("PRAGMA quick_check").fetch_one(&mut check).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meetings").fetch_one(&mut check).await.unwrap();
+        check.close().await.unwrap();
+        assert_eq!(quick, "ok");
+        assert_eq!(count, 2, "the old database keeps all committed meetings");
+    }
+
+    #[tokio::test]
+    async fn a_replacement_that_stops_before_renaming_keeps_a_hot_journal_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live.db");
+        let source = dir.path().join("old.db");
+        let staged = dir.path().join("meeting_minutes.db");
+        let writer = unfinished_write(&live).await;
+        fs::copy(&live, &staged).unwrap();
+        fs::copy(recovery::companion(&live, "-journal"), recovery::companion(&staged, "-journal")).unwrap();
+        writer.close().await.unwrap();
+
+        app_database(&source).await;
+        let mut source_connection = connect(&source).await;
+        add_meetings(&mut source_connection, 0, 3).await;
+        source_connection.close().await.unwrap();
+
+        snapshot::fail_before_rename(&staged);
+        let error = stage_legacy_database(&source, &staged).await.unwrap_err();
+        assert!(error.to_string().contains("simulated stop"), "{error}");
+
+        let mut check = connect(&staged).await;
+        let quick: String = sqlx::query_scalar("PRAGMA quick_check").fetch_one(&mut check).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meetings").fetch_one(&mut check).await.unwrap();
+        let uncommitted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meetings WHERE title LIKE '%uncommitted%'")
+            .fetch_one(&mut check)
+            .await
+            .unwrap();
+        check.close().await.unwrap();
+        assert_eq!(quick, "ok");
+        assert_eq!(count, 20_000);
+        assert_eq!(uncommitted, 0, "the interrupted write is rolled back");
+    }
+
+    #[tokio::test]
     async fn companions_of_a_replaced_file_are_not_applied_to_the_new_copy() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("old.db");
