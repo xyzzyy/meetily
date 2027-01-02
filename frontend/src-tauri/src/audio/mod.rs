@@ -50,8 +50,8 @@ pub mod retranscription;
 pub mod import;
 
 pub use devices::{
-    default_input_device, default_output_device, device_from_id, get_device_and_config,
-    list_audio_devices, trigger_audio_permission, AudioDevice, DeviceType,
+    default_input_device, default_output_device, device_from_id, list_audio_devices,
+    trigger_audio_permission, AudioDevice, DeviceType,
 };
 
 // Export new simplified components
@@ -67,9 +67,7 @@ pub use recording_commands::{
 pub use recording_manager::RecordingManager;
 pub use recording_preferences::{get_default_recordings_folder, RecordingPreferences};
 pub use recording_saver::RecordingSaver;
-pub use recording_state::{
-    AudioChunk, AudioError, DeviceType as RecordingDeviceType, RecordingState,
-};
+pub use recording_state::{AudioChunk, RecordingState};
 pub use stream::AudioStreamManager;
 
 // Export device detection

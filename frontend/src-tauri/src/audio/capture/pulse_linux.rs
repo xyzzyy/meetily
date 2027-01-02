@@ -22,7 +22,9 @@ use libpulse_binding::{context::{Context, FlagSet as ContextFlags, State as Cont
 use std::time::{Duration, Instant};
 use log::{debug, warn};
 
-use super::pulse_enumerator;
+pub use super::pulse_enumerator::{
+    default_sink_name, default_source_name, list_sinks, list_sources,
+};
 
 /// A PulseAudio sink, with the metadata needed to offer it as a "System Audio"
 /// capture device: a real display description and its monitor source name.
@@ -52,24 +54,10 @@ pub struct PulseSource {
 /// to know the sink's native sample rate or channel count.
 const CAPTURE_SAMPLE_RATE: u32 = 48000;
 
-/// List all sinks (playback outputs) with their monitor source name, for use as
-/// "System Audio" capture devices. Descriptions come straight from the server
-/// and are refreshed on every call: a persistent connection does not cache
-/// server state, it only avoids the repeated connect/handshake/disconnect churn
-/// (see TECH-02).
-pub fn list_sinks() -> Result<Vec<PulseSink>> {
-    debug!("pulse_linux::list_sinks: requesting");
-    let result = pulse_enumerator::list_sinks();
-    if let Ok(ref sinks) = result {
-        debug!("pulse_linux::list_sinks: got {} sink(s)", sinks.len());
-    }
-    result
-}
-
 /// The sink the server currently routes playback to (`default_sink_name`), or
 /// `None` if the server reports no default or the sink has no monitor source.
 pub fn default_sink() -> Result<Option<PulseSink>> {
-    let Some(default_name) = pulse_enumerator::default_sink_name()? else {
+    let Some(default_name) = default_sink_name()? else {
         return Ok(None);
     };
     let sink = list_sinks()?.into_iter().find(|s| s.name == default_name);
@@ -99,17 +87,6 @@ fn not_found_error(name: &str) -> anyhow::Error {
     anyhow!("Audio device '{}' not found; select an available device", name)
 }
 
-/// List all real input sources (sink monitors excluded — those are offered as
-/// "System Audio" devices via `list_sinks`).
-pub fn list_sources() -> Result<Vec<PulseSource>> {
-    debug!("pulse_linux::list_sources: requesting");
-    let result = pulse_enumerator::list_sources();
-    if let Ok(ref sources) = result {
-        debug!("pulse_linux::list_sources: got {} source(s)", sources.len());
-    }
-    result
-}
-
 /// Resolve a source by its exact PulseAudio name. A missing source is an
 /// error: there is deliberately no fallback to another endpoint.
 pub fn find_source_by_name(name: &str) -> Result<PulseSource> {
@@ -121,16 +98,6 @@ fn pick_source(sources: Vec<PulseSource>, name: &str) -> Result<PulseSource> {
         .into_iter()
         .find(|source| source.source_name == name)
         .ok_or_else(|| not_found_error(name))
-}
-
-/// Exact name of the server's default input source, if any.
-pub fn default_source_name() -> Result<Option<String>> {
-    pulse_enumerator::default_source_name()
-}
-
-/// Exact name of the server's default sink, if any.
-pub fn default_sink_name() -> Result<Option<String>> {
-    pulse_enumerator::default_sink_name()
 }
 
 /// Capture configuration is Send; all libpulse objects are created and destroyed

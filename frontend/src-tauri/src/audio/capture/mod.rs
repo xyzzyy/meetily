@@ -1,6 +1,3 @@
-// Audio capture implementations module
-
-pub mod backend_config;
 
 #[cfg(target_os = "macos")]
 pub mod core_audio;
