@@ -94,6 +94,8 @@ impl FbankComputer {
 
         let mut frame = vec![0.0f32; FFT_SIZE];
         let mut spectrum = self.fft.make_output_vec();
+        let mut scratch = self.fft.make_scratch_vec();
+        let mut power = vec![0.0f32; spectrum.len()];
         let mut features = Vec::with_capacity(num_frames);
 
         for f in 0..num_frames {
@@ -117,16 +119,22 @@ impl FbankComputer {
                 *s *= w;
             }
 
-            // realfft requires a fresh scratch-free call; process ignores prior content
-            if self.fft.process(&mut frame, &mut spectrum).is_err() {
+            if self
+                .fft
+                .process_with_scratch(&mut frame, &mut spectrum, &mut scratch)
+                .is_err()
+            {
                 continue;
+            }
+            for (dst, c) in power.iter_mut().zip(spectrum.iter()) {
+                *dst = c.norm_sqr();
             }
 
             let mut mel_energies = [0.0f32; NUM_MEL_BINS];
             for (bin, weights) in self.filterbank.iter().enumerate() {
                 let mut energy = 0.0f32;
                 for &(fft_bin, weight) in weights {
-                    energy += weight * spectrum[fft_bin].norm_sqr();
+                    energy += weight * power[fft_bin];
                 }
                 mel_energies[bin] = energy.max(f32::EPSILON).ln();
             }

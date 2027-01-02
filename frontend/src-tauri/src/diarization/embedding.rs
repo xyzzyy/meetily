@@ -4,7 +4,6 @@
 // (input: kaldi fbank features [1, T, 80], output: 512-dim embedding).
 
 use super::fbank::{FbankComputer, NUM_MEL_BINS};
-use ndarray::Array3;
 use ort::execution_providers::CPUExecutionProvider;
 use ort::inputs;
 use ort::session::builder::GraphOptimizationLevel;
@@ -73,15 +72,12 @@ impl EmbeddingExtractor {
         }
 
         let num_frames = features.len();
-        let mut feats = Array3::<f32>::zeros((1, num_frames, NUM_MEL_BINS));
-        for (t, frame) in features.iter().enumerate() {
-            for (f, &v) in frame.iter().enumerate() {
-                feats[[0, t, f]] = v;
-            }
-        }
+        let flat: Vec<f32> = features.into_iter().flatten().collect();
+        let feats = ndarray::ArrayView3::from_shape((1, num_frames, NUM_MEL_BINS), &flat)
+            .map_err(|_| EmbeddingError::AudioTooShort)?;
 
         let inputs = inputs![
-            self.input_name.as_str() => TensorRef::from_array_view(feats.view())?,
+            self.input_name.as_str() => TensorRef::from_array_view(feats)?,
         ];
         let outputs = self.session.run(inputs)?;
 

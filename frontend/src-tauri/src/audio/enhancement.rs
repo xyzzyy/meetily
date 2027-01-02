@@ -197,85 +197,90 @@ impl RecognitionInput {
 /// Prefer the retained lossless capture when it still matches the recording.
 /// Both tracks are required so choosing source audio cannot omit one side.
 pub(crate) fn decode_enhancement_audio(path: &std::path::Path) -> Result<EnhancementAudio> {
-    let primary = super::decoder::decode_audio_file(path)?;
-    if !path
+    let can_use_stems = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| ["mp4", "m4a", "aac"].contains(&e.to_ascii_lowercase().as_str()))
-    {
-        return Ok(EnhancementAudio {
-            mixed: primary,
-            tracks: Vec::new(),
-        });
-    }
-    let Some(folder) = path.parent() else {
-        return Ok(EnhancementAudio {
-            mixed: primary,
-            tracks: Vec::new(),
-        });
-    };
-    let microphone = folder.join(".diarization/microphone.flac");
-    let system = folder.join(".diarization/system.flac");
-    if !microphone.is_file() || !system.is_file() {
-        return Ok(EnhancementAudio {
-            mixed: primary,
-            tracks: Vec::new(),
-        });
-    }
-    let sources = (|| -> Result<EnhancementAudio> {
-        let primary_time = std::fs::metadata(path)?.modified()?;
-        for source in [&microphone, &system] {
-            if primary_time
-                .duration_since(std::fs::metadata(source)?.modified()?)
-                .unwrap_or_default()
-                > std::time::Duration::from_secs(5)
-            {
-                return Err(anyhow!(
-                    "the recording changed after the retained source audio"
-                ));
+        .is_some_and(|e| ["mp4", "m4a", "aac"].contains(&e.to_ascii_lowercase().as_str()));
+    if can_use_stems {
+        if let Some(folder) = path.parent() {
+            let microphone = folder.join(".diarization/microphone.flac");
+            let system = folder.join(".diarization/system.flac");
+            if microphone.is_file() && system.is_file() {
+                let sources = (|| -> Result<EnhancementAudio> {
+                    let primary_time = std::fs::metadata(path)?.modified()?;
+                    for source in [&microphone, &system] {
+                        if primary_time
+                            .duration_since(std::fs::metadata(source)?.modified()?)
+                            .unwrap_or_default()
+                            > std::time::Duration::from_secs(5)
+                        {
+                            return Err(anyhow!(
+                                "the recording changed after the retained source audio"
+                            ));
+                        }
+                    }
+                    // Use the header duration when it matches the decoded timeline, to
+                    // avoid a full decode (~1.4 GB/hr WAV).
+                    let primary_duration = super::decoder::probe_media_header(path)
+                        .and_then(|header| header.audio_duration());
+                    let (mic_res, sys_res) = rayon::join(
+                        || super::decoder::decode_audio_file(&microphone),
+                        || super::decoder::decode_audio_file(&system),
+                    );
+                    let mic = mic_res?;
+                    let sys = sys_res?;
+                    let duration_matches = match primary_duration {
+                        Some(dur) => (mic.duration_seconds - dur).abs() <= 0.15,
+                        None => {
+                            let primary = super::decoder::decode_audio_file(path)?;
+                            (mic.duration_seconds - primary.duration_seconds).abs() <= 0.1
+                        }
+                    };
+                    if mic.sample_rate != 16000
+                        || sys.sample_rate != 16000
+                        || mic.channels != 1
+                        || sys.channels != 1
+                        || mic.samples.len() != sys.samples.len()
+                        || mic.samples.is_empty()
+                        || !duration_matches
+                    {
+                        return Err(anyhow!("retained source tracks do not match the recording"));
+                    }
+                    let samples = mic
+                        .samples
+                        .iter()
+                        .zip(&sys.samples)
+                        .map(|(mic, sys)| (mic + sys).clamp(-1.0, 1.0))
+                        .collect();
+                    Ok(EnhancementAudio {
+                        mixed: super::decoder::DecodedAudio {
+                            samples,
+                            sample_rate: 16000,
+                            channels: 1,
+                            duration_seconds: mic.duration_seconds,
+                        },
+                        tracks: vec![("microphone".into(), mic), ("system".into(), sys)],
+                    })
+                })();
+                match sources {
+                    Ok(source) => {
+                        log::info!(
+                            "Enhance is using the retained lossless microphone and system tracks"
+                        );
+                        return Ok(source);
+                    }
+                    Err(error) => {
+                        log::warn!("Enhance kept the mixed recording because {error}");
+                    }
+                }
             }
         }
-        let mic = super::decoder::decode_audio_file(&microphone)?;
-        let sys = super::decoder::decode_audio_file(&system)?;
-        if mic.sample_rate != 16000
-            || sys.sample_rate != 16000
-            || mic.channels != 1
-            || sys.channels != 1
-            || mic.samples.len() != sys.samples.len()
-            || mic.samples.is_empty()
-            || (mic.duration_seconds - primary.duration_seconds).abs() > 0.1
-        {
-            return Err(anyhow!("retained source tracks do not match the recording"));
-        }
-        let samples = mic
-            .samples
-            .iter()
-            .zip(&sys.samples)
-            .map(|(mic, sys)| (mic + sys).clamp(-1.0, 1.0))
-            .collect();
-        Ok(EnhancementAudio {
-            mixed: super::decoder::DecodedAudio {
-                samples,
-                sample_rate: 16000,
-                channels: 1,
-                duration_seconds: mic.duration_seconds,
-            },
-            tracks: vec![("microphone".into(), mic), ("system".into(), sys)],
-        })
-    })();
-    match sources {
-        Ok(source) => {
-            log::info!("Enhance is using the retained lossless microphone and system tracks");
-            Ok(source)
-        }
-        Err(error) => {
-            log::warn!("Enhance kept the mixed recording because {error}");
-            Ok(EnhancementAudio {
-                mixed: primary,
-                tracks: Vec::new(),
-            })
-        }
     }
+    let primary = super::decoder::decode_audio_file(path)?;
+    Ok(EnhancementAudio {
+        mixed: primary,
+        tracks: Vec::new(),
+    })
 }
 
 /// Fraction of a track's typical speech level below which audio is faint.
@@ -405,13 +410,24 @@ pub(crate) fn use_mixed_capture(audio: &EnhancementAudio) -> bool {
     false
 }
 
-/// Detect speech on each retained input. A quiet microphone must not change
-/// the words decoded from the system input. Keep both inputs on one timeline.
+#[cfg(test)]
 pub(crate) fn recognition_inputs(
     audio: &EnhancementAudio,
     engine: super::common::BatchEngine,
     pause_ms: u32,
     known_speech: &[Transcript],
+    progress: impl FnMut(u32, usize) -> bool,
+) -> Result<Vec<RecognitionInput>> {
+    let use_mixed = use_mixed_capture(audio);
+    recognition_inputs_with_mode(audio, engine, pause_ms, known_speech, use_mixed, progress)
+}
+
+pub(crate) fn recognition_inputs_with_mode(
+    audio: &EnhancementAudio,
+    engine: super::common::BatchEngine,
+    pause_ms: u32,
+    known_speech: &[Transcript],
+    use_mixed: bool,
     mut progress: impl FnMut(u32, usize) -> bool,
 ) -> Result<Vec<RecognitionInput>> {
     let policy = engine.enhancement_input_policy();
@@ -427,7 +443,7 @@ pub(crate) fn recognition_inputs(
         .map(RecognitionInput::mixed)
         .collect())
     };
-    if use_mixed_capture(audio) {
+    if use_mixed {
         return mixed_inputs(&mut progress);
     }
     let mut inputs = Vec::new();
@@ -475,7 +491,12 @@ pub(crate) fn recognition_inputs(
     }
     // Quiet speech missed on both inputs still gets a recognition pass. Do not
     // copy all baseline regions onto both tracks: this would decode silence.
-    let mixed = audio.mixed.to_whisper_format();
+    let mixed: std::borrow::Cow<'_, [f32]> =
+        if audio.mixed.sample_rate == 16000 && audio.mixed.channels == 1 {
+            std::borrow::Cow::Borrowed(&audio.mixed.samples)
+        } else {
+            std::borrow::Cow::Owned(audio.mixed.to_whisper_format())
+        };
     let mut missed = Vec::new();
     for row in known_speech {
         let (Some(start), Some(end)) = (row.audio_start_time, row.audio_end_time) else {
@@ -632,8 +653,7 @@ fn outside_inputs(
         .collect()
 }
 
-/// Use the full-quality batch conversion for every engine. Capture-rate audio
-/// is resampled once; retained 16 kHz source tracks need no extra conversion.
+#[cfg(test)]
 pub(crate) fn recognition_speech_segments(
     decoded: &super::decoder::DecodedAudio,
     pause_ms: u32,
@@ -1095,6 +1115,7 @@ async fn restore_core(core: &SqlitePool, publication: &Publication) -> Result<()
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn publish(
     core: &SqlitePool,
     feature: &SqlitePool,
@@ -1597,6 +1618,37 @@ mod tests {
                 actual.samples, expected.samples,
                 "{problem}: fallback must keep the complete recording"
             );
+        }
+    }
+
+    /// The MP4 header of a delayed recording says 1 s, but the decoded timeline
+    /// is 1.5 s. Only tracks that cover the decoded timeline are complete.
+    #[test]
+    fn enhancement_compares_tracks_with_the_decoded_timeline_of_a_delayed_recording() {
+        for (track_seconds, accepted) in [("1.5", true), ("1", false)] {
+            let folder = lossless_source_fixture();
+            let primary = folder.path().join("audio.mp4");
+            let ffmpeg = super::super::ffmpeg::find_ffmpeg_path().unwrap();
+            let run = |args: &[&str], output: &std::path::Path| {
+                let status = std::process::Command::new(&ffmpeg)
+                    .args(["-v", "error", "-y"])
+                    .args(args)
+                    .arg(output)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            };
+            let plain = folder.path().join("plain.m4a");
+            run(&["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac"], &plain);
+            let plain = plain.to_str().unwrap();
+            run(&["-itsoffset", "0.5", "-i", plain, "-c", "copy", "-copyts"], &primary);
+            let source = format!("sine=sample_rate=16000:duration={track_seconds}");
+            for name in ["microphone", "system"] {
+                let track = folder.path().join(format!(".diarization/{name}.flac"));
+                run(&["-f", "lavfi", "-i", &source, "-c:a", "flac"], &track);
+            }
+            let decoded = decode_enhancement_audio(&primary).unwrap();
+            assert_eq!(!decoded.tracks.is_empty(), accepted, "{track_seconds} s tracks");
         }
     }
 
