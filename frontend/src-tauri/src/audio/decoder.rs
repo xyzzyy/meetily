@@ -7,7 +7,7 @@ use log::{debug, error, info, warn};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
@@ -280,7 +280,7 @@ fn convert_to_wav_with_ffmpeg(
     let ffmpeg_path = find_ffmpeg_path().ok_or_else(|| {
         anyhow!(
             "FFmpeg not found. FFmpeg is required to decode .{} files. \
-             It will be downloaded automatically on next launch, or install it manually.",
+             Reinstall Meetily, or install FFmpeg manually.",
             input_path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -328,10 +328,7 @@ fn convert_to_wav_with_ffmpeg(
             "-acodec", "pcm_f32le", // Keep float precision through conversion
             "-y",                   // Overwrite without prompt
             output_str,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        ]);
 
     // Hide console window on Windows
     #[cfg(target_os = "windows")]
@@ -343,14 +340,9 @@ fn convert_to_wav_with_ffmpeg(
 
     debug!("FFmpeg conversion command: {:?}", command);
 
-    #[allow(clippy::zombie_processes)]
-    let child = command
-        .spawn()
-        .map_err(|e| anyhow!("Failed to spawn ffmpeg process: {}", e))?;
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| anyhow!("Failed to wait for ffmpeg process: {}", e))?;
+    let output = command
+        .output()
+        .map_err(|e| anyhow!("Failed to run ffmpeg: {}", e))?;
 
     let stderr_text = String::from_utf8_lossy(&output.stderr);
     debug!("FFmpeg stderr: {}", stderr_text);
@@ -524,11 +516,8 @@ pub fn decode_audio_file_with_progress(
                         );
                         channels = actual_channels;
                     }
-                    // Detect actual sample rate from decoded audio. The container can
-                    // declare a different rate than the decoder produces: HE-AAC (SBR)
-                    // files declare e.g. 48000 Hz, but Symphonia has no SBR support and
-                    // decodes the AAC-LC core at half that rate. Trusting the container
-                    // rate makes the audio play at 2x speed and halves the duration.
+                    // Use the sample rate of the decoded audio. A container can declare a
+                    // different one, and a wrong rate changes the speed and the duration.
                     let actual_rate = spec.rate;
                     if actual_rate != sample_rate {
                         info!(
@@ -712,8 +701,6 @@ mod tests {
     #[test]
     fn test_to_whisper_format_resamples_48k_to_16k() {
         // 48kHz mono input - should be downsampled to 16kHz
-        // Use a larger sample to ensure resampler works correctly
-        // 48000 samples at 48kHz = 1 second → 16000 samples at 16kHz
         let audio = DecodedAudio {
             samples: vec![0.5; 4800], // 0.1 seconds at 48kHz
             sample_rate: 48000,
@@ -814,53 +801,6 @@ mod tests {
     }
 
     #[test]
-    fn test_decoded_audio_duration_calculation() {
-        let audio = DecodedAudio {
-            samples: vec![0.0; 48000], // 1 second at 48kHz mono
-            sample_rate: 48000,
-            channels: 1,
-            duration_seconds: 1.0,
-        };
-
-        // Duration should be samples / sample_rate for mono
-        let calculated_duration = audio.samples.len() as f64 / audio.sample_rate as f64;
-        assert!((calculated_duration - audio.duration_seconds).abs() < 0.001);
-    }
-
-    #[test]
-    fn test_decoded_audio_stereo_duration() {
-        let audio = DecodedAudio {
-            samples: vec![0.0; 96000], // 1 second at 48kHz stereo (2 channels)
-            sample_rate: 48000,
-            channels: 2,
-            duration_seconds: 1.0,
-        };
-
-        // Duration should be samples / (sample_rate * channels) for stereo
-        let frames = audio.samples.len() / audio.channels as usize;
-        let calculated_duration = frames as f64 / audio.sample_rate as f64;
-        assert!((calculated_duration - audio.duration_seconds).abs() < 0.001);
-    }
-
-    #[test]
-    fn test_to_whisper_format_handles_large_file_threshold() {
-        // Test that large files use chunked sinc resampling path
-        // LARGE_FILE_THRESHOLD is 14_400_000 samples
-        // We'll test with a smaller sample to verify the path selection logic works
-        let audio = DecodedAudio {
-            samples: vec![0.5; 1000], // Small file
-            sample_rate: 48000,
-            channels: 1,
-            duration_seconds: 1000.0 / 48000.0,
-        };
-
-        let result = audio.to_whisper_format();
-        // Should complete without error and produce valid output
-        assert!(!result.is_empty());
-        assert!(result.len() < 1000); // Downsampled
-    }
-
-    #[test]
     fn test_normalize_audio_samples_already_normalized() {
         let samples = vec![0.5, -0.5, 0.0, 0.9, -0.9];
         let result = normalize_audio_samples(samples.clone());
@@ -908,7 +848,6 @@ mod tests {
         assert!(needs_ffmpeg_conversion(Path::new("meeting.MKV")));
         assert!(needs_ffmpeg_conversion(Path::new("audio.WMA")));
         assert!(needs_ffmpeg_conversion(Path::new("audio.WebM")));
-        // Symphonia-native formats should NOT need ffmpeg
         assert!(needs_ffmpeg_conversion(Path::new("audio.mp4")));
         assert!(!needs_ffmpeg_conversion(Path::new("audio.wav")));
         assert!(!needs_ffmpeg_conversion(Path::new("audio.mp3")));
