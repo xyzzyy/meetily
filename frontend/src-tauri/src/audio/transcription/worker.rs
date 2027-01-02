@@ -90,76 +90,31 @@ fn emit_worker_log_snapshot(stats: WorkerLogStats, final_summary: bool) {
         stats.confidence_total / stats.confidence_count as f64
     };
 
-    if final_summary {
-        info!(
-            "transcription worker final summary queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
-            stats.queued,
-            stats.completed,
-            stats.emitted,
-            stats.empty,
-            stats.too_short,
-            stats.failed,
-            stats.model_not_loaded_failures,
-            stats.engine_failures,
-            stats.unsupported_language_failures,
-            stats.speech_detected_emit_failures,
-            stats.transcript_update_emit_failures,
-            stats.max_queue_depth,
-            stats.total_processing_duration.as_millis(),
-            confidence_average,
-            stats.confidence_count
-        );
-        if stats.failed > 0 {
-            warn!(
-                "transcription worker final failures={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} queued={} completed={}",
-                stats.failed,
-                stats.model_not_loaded_failures,
-                stats.engine_failures,
-                stats.unsupported_language_failures,
-                stats.speech_detected_emit_failures,
-                stats.transcript_update_emit_failures,
-                stats.queued,
-                stats.completed
-            );
-        }
-    } else if stats.failed > 0 {
-        warn!(
-            "transcription worker summary queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
-            stats.queued,
-            stats.completed,
-            stats.emitted,
-            stats.empty,
-            stats.too_short,
-            stats.failed,
-            stats.model_not_loaded_failures,
-            stats.engine_failures,
-            stats.unsupported_language_failures,
-            stats.speech_detected_emit_failures,
-            stats.transcript_update_emit_failures,
-            stats.max_queue_depth,
-            stats.total_processing_duration.as_millis(),
-            confidence_average,
-            stats.confidence_count
-        );
+    let label = if final_summary { "final summary" } else { "summary" };
+    let message = format!(
+        "transcription worker {label} queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
+        stats.queued,
+        stats.completed,
+        stats.emitted,
+        stats.empty,
+        stats.too_short,
+        stats.failed,
+        stats.model_not_loaded_failures,
+        stats.engine_failures,
+        stats.unsupported_language_failures,
+        stats.speech_detected_emit_failures,
+        stats.transcript_update_emit_failures,
+        stats.max_queue_depth,
+        stats.total_processing_duration.as_millis(),
+        confidence_average,
+        stats.confidence_count
+    );
+    if stats.failed > 0 {
+        warn!("{message}");
+    } else if final_summary {
+        info!("{message}");
     } else {
-        debug!(
-            "transcription worker summary queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
-            stats.queued,
-            stats.completed,
-            stats.emitted,
-            stats.empty,
-            stats.too_short,
-            stats.failed,
-            stats.model_not_loaded_failures,
-            stats.engine_failures,
-            stats.unsupported_language_failures,
-            stats.speech_detected_emit_failures,
-            stats.transcript_update_emit_failures,
-            stats.max_queue_depth,
-            stats.total_processing_duration.as_millis(),
-            confidence_average,
-            stats.confidence_count
-        );
+        debug!("{message}");
     }
 }
 
@@ -368,24 +323,15 @@ fn resolve_transcript_timing(chunk: &AudioChunk) -> (f64, f64, f64) {
 // NOTE: get_transcript_history and get_recording_meeting_name functions
 // have been moved to recording_commands.rs where they have access to RECORDING_MANAGER
 
-/// Join every worker and pass failures to the recording stop command.
-async fn wait_for_transcription_workers(
-    workers: Vec<tokio::task::JoinHandle<()>>,
+/// Join the worker and pass a failure to the recording stop command.
+async fn wait_for_transcription_worker(
+    worker: tokio::task::JoinHandle<()>,
 ) -> Result<(), String> {
-    let mut failure = None;
-    for (worker_id, handle) in workers.into_iter().enumerate() {
-        if let Err(error) = handle.await {
-            let message = format!("Transcription worker {worker_id} failed: {error}");
-            error!("{message}");
-            failure.get_or_insert(message);
-        } else {
-            info!("Worker {worker_id} completed successfully");
-        }
-    }
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    worker.await.map_err(|error| {
+        let message = format!("Transcription worker failed: {error}");
+        error!("{message}");
+        message
+    })
 }
 
 /// Add the segment to the recording and show it in the interface as one step.
@@ -401,7 +347,7 @@ fn publish_transcript<R: Runtime>(
     Ok(emitted.transpose()?.is_some())
 }
 
-/// Run the transcription workers and report failures or missing chunks.
+/// Run the transcription worker and report failures or missing chunks.
 pub fn start_transcription_task<R: Runtime>(
     app: AppHandle<R>,
     meeting_id: String,
@@ -412,7 +358,7 @@ pub fn start_transcription_task<R: Runtime>(
     let task = tokio::spawn(async move {
         info!("Starting transcription worker task");
 
-        let transcription_engine = match super::engine::get_or_init_transcription_engine(&app).await {
+        let engine = match super::engine::get_or_init_transcription_engine(&app).await {
             Ok(engine) => engine,
             Err(e) => {
                 error!("Failed to initialize transcription engine");
@@ -426,191 +372,163 @@ pub fn start_transcription_task<R: Runtime>(
         // not finish, for example because this task panicked.
         let _ = init_sender.send(Ok(()));
 
-        const NUM_WORKERS: usize = 1;
         let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<AudioChunk>();
+        // This task keeps the receiver alive, so chunks sent after a worker
+        // panic still drain here and are counted.
         let work_receiver = Arc::new(tokio::sync::Mutex::new(work_receiver));
         let chunks_queued = Arc::new(AtomicU64::new(0));
         let chunks_completed = Arc::new(AtomicU64::new(0));
-        let mut worker_handles = Vec::new();
 
-        for worker_id in 0..NUM_WORKERS {
-            let engine_clone = match &transcription_engine {
-                TranscriptionEngine::Whisper(e) => TranscriptionEngine::Whisper(e.clone()),
-                TranscriptionEngine::Parakeet(e) => TranscriptionEngine::Parakeet(e.clone()),
-                TranscriptionEngine::Provider(p) => TranscriptionEngine::Provider(p.clone()),
-            };
-            let app_clone = app.clone();
-            let meeting_id = meeting_id.clone();
-            let recording_transcript = transcript.clone();
-            let work_receiver_clone = work_receiver.clone();
-            let chunks_completed_clone = chunks_completed.clone();
-            let chunks_queued_clone = chunks_queued.clone();
+        let worker_receiver = work_receiver.clone();
+        let chunks_completed_clone = chunks_completed.clone();
+        let chunks_queued_clone = chunks_queued.clone();
+        let recording_transcript = transcript;
+        let worker = tokio::spawn(async move {
+            let mut stats = WorkerLogStats::default();
+            let mut last_summary = Instant::now();
+            let mut diarization_session = initialize_live_diarization(&app).await;
+            let mut live_labels_enabled = live_labels_enabled_for_app(&app).await;
 
-            worker_handles.push(tokio::spawn(async move {
-                let mut stats = WorkerLogStats::default();
-                let mut last_summary = Instant::now();
-                let mut diarization_session = initialize_live_diarization(&app_clone).await;
-                let mut live_labels_enabled = live_labels_enabled_for_app(&app_clone).await;
+            let mut work_receiver = worker_receiver.lock().await;
+            while let Some(chunk) = work_receiver.recv().await {
+                stats.queued += 1;
+                let queued = chunks_queued_clone.load(Ordering::SeqCst);
+                let completed_before = chunks_completed_clone.load(Ordering::SeqCst);
+                stats.max_queue_depth = stats
+                    .max_queue_depth
+                    .max(queued.saturating_sub(completed_before));
+                let processing_started = Instant::now();
 
-                while let Some(chunk) = {
-                    let mut receiver = work_receiver_clone.lock().await;
-                    receiver.recv().await
-                } {
-                    stats.queued += 1;
-                    let queued = chunks_queued_clone.load(Ordering::SeqCst);
-                    let completed_before = chunks_completed_clone.load(Ordering::SeqCst);
-                    stats.max_queue_depth = stats
-                        .max_queue_depth
-                        .max(queued.saturating_sub(completed_before));
-                    let processing_started = Instant::now();
-
-                    if !engine_clone.is_model_loaded().await {
-                        stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
-                    } else {
-                        let (audio_start_time, audio_end_time, chunk_duration) =
-                            resolve_transcript_timing(&chunk);
-                        let current_live_labels_enabled =
-                            live_labels_enabled_for_app(&app_clone).await;
-                        if current_live_labels_enabled != live_labels_enabled {
-                            diarization_session = if current_live_labels_enabled {
-                                initialize_live_diarization(&app_clone).await
-                            } else {
-                                None
-                            };
-                            live_labels_enabled = current_live_labels_enabled;
-                        }
-                        let live_speaker = if live_labels_enabled {
-                            assign_live_speaker(
-                                chunk.source_activity.as_ref(),
-                                &chunk.data,
-                                &mut diarization_session,
-                            )
+                if !engine.is_model_loaded().await {
+                    stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
+                } else {
+                    let (audio_start_time, audio_end_time, chunk_duration) =
+                        resolve_transcript_timing(&chunk);
+                    let current_live_labels_enabled =
+                        live_labels_enabled_for_app(&app).await;
+                    if current_live_labels_enabled != live_labels_enabled {
+                        diarization_session = if current_live_labels_enabled {
+                            initialize_live_diarization(&app).await
                         } else {
-                            LiveSpeakerAssignment::default()
+                            None
                         };
+                        live_labels_enabled = current_live_labels_enabled;
+                    }
+                    let live_speaker = if live_labels_enabled {
+                        assign_live_speaker(
+                            chunk.source_activity.as_ref(),
+                            &chunk.data,
+                            &mut diarization_session,
+                        )
+                    } else {
+                        LiveSpeakerAssignment::default()
+                    };
 
-                        match transcribe_chunk_with_provider(&engine_clone, chunk, &app_clone).await {
-                            Ok((transcript, confidence_opt, is_partial)) => {
-                                if let Some(confidence) = confidence_opt {
-                                    stats.confidence_total += confidence as f64;
-                                    stats.confidence_count += 1;
-                                }
+                    match transcribe_chunk_with_provider(&engine, chunk, &app).await {
+                        Ok((transcript, confidence_opt, is_partial)) => {
+                            if let Some(confidence) = confidence_opt {
+                                stats.confidence_total += confidence as f64;
+                                stats.confidence_count += 1;
+                            }
 
-                                if should_emit_transcript(&transcript) {
-                                    if SPEECH_DETECTED_EMITTED
-                                        .compare_exchange(
-                                            false,
-                                            true,
-                                            Ordering::SeqCst,
-                                            Ordering::SeqCst,
+                            if should_emit_transcript(&transcript) {
+                                if SPEECH_DETECTED_EMITTED
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    )
+                                    .is_ok()
+                                    && app
+                                        .emit(
+                                            "speech-detected",
+                                            serde_json::json!({
+                                                "message": "Speech activity detected"
+                                            }),
                                         )
-                                        .is_ok()
-                                        && app_clone
-                                            .emit(
-                                                "speech-detected",
-                                                serde_json::json!({
-                                                    "message": "Speech activity detected"
-                                                }),
-                                            )
-                                            .is_err()
-                                    {
-                                        stats.record_failure(WorkerFailureCategory::SpeechDetectedEmit);
-                                    }
-
-                                    let sequence_id =
-                                        SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
-                                    let update = TranscriptUpdate {
-                                        meeting_id: meeting_id.clone(),
-                                        text: transcript,
-                                        timestamp: format_current_timestamp(), // Wall-clock for reference
-                                        source: "Audio".to_string(),
-                                        sequence_id,
-                                        chunk_start_time: audio_start_time, // Legacy compatibility
-                                        is_partial,
-                                        confidence: confidence_opt.unwrap_or(0.85), // Default for providers without confidence
-                                        // Recording-relative timestamps for sync
-                                        audio_start_time,
-                                        audio_end_time,
-                                        duration: chunk_duration,
-                                        speaker_id: live_speaker.speaker_id,
-                                        speaker_label: live_speaker.speaker_label,
-                                        speaker_profile_id: live_speaker.speaker_profile_id,
-                                        speaker_source: live_speaker.speaker_source,
-                                        speaker_color: live_speaker.speaker_color,
-                                        is_overlap: live_speaker.is_overlap,
-                                        candidate_speaker_ids: live_speaker.candidate_speaker_ids,
-                                        diarization_status: live_speaker.diarization_status,
-                                        diarization_method: live_speaker.diarization_method,
-                                        diarization_confidence: live_speaker.confidence,
-                                    };
-
-                                    match publish_transcript(&app_clone, &recording_transcript, &update) {
-                                        Ok(true) => {
-                                            stats.emitted += 1;
-                                            #[cfg(debug_assertions)]
-                                            if should_log_transcript_snippet(stats.emitted) {
-                                                debug!(
-                                                    "accepted transcript result #{}: {}",
-                                                    stats.emitted,
-                                                    crate::utils::log_snippet(&update.text, 200)
-                                                );
-                                            }
-                                        }
-                                        // The stop ended before this segment was ready.
-                                        Ok(false) => {}
-                                        Err(_) => {
-                                            stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit)
-                                        }
-                                    }
-                                } else {
-                                    stats.empty += 1;
+                                        .is_err()
+                                {
+                                    stats.record_failure(WorkerFailureCategory::SpeechDetectedEmit);
                                 }
-                            }
-                            Err(TranscriptionError::AudioTooShort { .. }) => {
-                                stats.too_short += 1;
-                            }
-                            Err(TranscriptionError::ModelNotLoaded) => {
-                                stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
-                            }
-                            Err(error @ TranscriptionError::EngineFailed(_)) => {
-                                stats.record_failure(WorkerFailureCategory::EngineFailed);
-                                warn!("Transcription engine failed: {}", error);
-                                let _ =
-                                    app_clone.emit("transcription-warning", error.to_string());
-                            }
-                            Err(error @ TranscriptionError::UnsupportedLanguage(_)) => {
-                                stats.record_failure(WorkerFailureCategory::UnsupportedLanguage);
-                                let _ =
-                                    app_clone.emit("transcription-warning", error.to_string());
+
+                                let sequence_id =
+                                    SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
+                                let update = TranscriptUpdate {
+                                    meeting_id: meeting_id.clone(),
+                                    text: transcript,
+                                    timestamp: format_current_timestamp(), // Wall-clock for reference
+                                    source: "Audio".to_string(),
+                                    sequence_id,
+                                    chunk_start_time: audio_start_time, // Legacy compatibility
+                                    is_partial,
+                                    confidence: confidence_opt.unwrap_or(0.85), // Default for providers without confidence
+                                    // Recording-relative timestamps for sync
+                                    audio_start_time,
+                                    audio_end_time,
+                                    duration: chunk_duration,
+                                    speaker_id: live_speaker.speaker_id,
+                                    speaker_label: live_speaker.speaker_label,
+                                    speaker_profile_id: live_speaker.speaker_profile_id,
+                                    speaker_source: live_speaker.speaker_source,
+                                    speaker_color: live_speaker.speaker_color,
+                                    is_overlap: live_speaker.is_overlap,
+                                    candidate_speaker_ids: live_speaker.candidate_speaker_ids,
+                                    diarization_status: live_speaker.diarization_status,
+                                    diarization_method: live_speaker.diarization_method,
+                                    diarization_confidence: live_speaker.confidence,
+                                };
+
+                                match publish_transcript(&app, &recording_transcript, &update) {
+                                    Ok(true) => {
+                                        stats.emitted += 1;
+                                        #[cfg(debug_assertions)]
+                                        if should_log_transcript_snippet(stats.emitted) {
+                                            debug!(
+                                                "accepted transcript result #{}: {}",
+                                                stats.emitted,
+                                                crate::utils::log_snippet(&update.text, 200)
+                                            );
+                                        }
+                                    }
+                                    // The stop ended before this segment was ready.
+                                    Ok(false) => {}
+                                    Err(_) => {
+                                        stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit)
+                                    }
+                                }
+                            } else {
+                                stats.empty += 1;
                             }
                         }
-                    }
-
-                    stats.total_processing_duration += processing_started.elapsed();
-                    stats.completed += 1;
-                    let completed = chunks_completed_clone.fetch_add(1, Ordering::SeqCst) + 1;
-                    let progress_percentage = if queued > 0 {
-                        (completed as f64 / queued as f64 * 100.0) as u32
-                    } else {
-                        100
-                    };
-                    let _ = app_clone.emit("transcription-progress", serde_json::json!({
-                        "worker_id": worker_id,
-                        "chunks_completed": completed,
-                        "chunks_queued": queued,
-                        "progress_percentage": progress_percentage,
-                        "message": format!("Worker {} processing... ({}/{})", worker_id, completed, queued)
-                    }));
-
-                    if last_summary.elapsed() >= Duration::from_secs(60) {
-                        emit_worker_log_snapshot(stats.snapshot_and_reset(), false);
-                        last_summary = Instant::now();
+                        Err(TranscriptionError::AudioTooShort { .. }) => {
+                            stats.too_short += 1;
+                        }
+                        Err(TranscriptionError::ModelNotLoaded) => {
+                            stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
+                        }
+                        Err(error @ TranscriptionError::EngineFailed(_)) => {
+                            stats.record_failure(WorkerFailureCategory::EngineFailed);
+                            warn!("Transcription engine failed: {}", error);
+                        }
+                        Err(TranscriptionError::UnsupportedLanguage(_)) => {
+                            stats.record_failure(WorkerFailureCategory::UnsupportedLanguage);
+                        }
                     }
                 }
 
-                emit_worker_log_snapshot(stats.snapshot_and_reset(), true);
-            }));
-        }
+                stats.total_processing_duration += processing_started.elapsed();
+                stats.completed += 1;
+                chunks_completed_clone.fetch_add(1, Ordering::SeqCst);
+
+                if last_summary.elapsed() >= Duration::from_secs(60) {
+                    emit_worker_log_snapshot(stats.snapshot_and_reset(), false);
+                    last_summary = Instant::now();
+                }
+            }
+
+            emit_worker_log_snapshot(stats.snapshot_and_reset(), true);
+        });
 
         let mut receiver = transcription_receiver;
         while let Some(chunk) = receiver.recv().await {
@@ -622,22 +540,8 @@ pub fn start_transcription_task<R: Runtime>(
         }
         drop(work_sender);
 
-        let total_chunks_queued = chunks_queued.load(Ordering::SeqCst);
-        let _ = app.emit("transcription-queue-complete", serde_json::json!({
-            "total_chunks": total_chunks_queued,
-            "message": format!("{} chunks queued for processing - waiting for completion", total_chunks_queued)
-        }));
-
-        // Keep the result while the final count check and its event still run.
-        let worker_result = wait_for_transcription_workers(worker_handles).await;
-
-        const MAX_VERIFICATION_ATTEMPTS: u32 = 10;
-        for _ in 0..MAX_VERIFICATION_ATTEMPTS {
-            if chunks_queued.load(Ordering::SeqCst) == chunks_completed.load(Ordering::SeqCst) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        // Keep the result while the final count check still runs.
+        let worker_result = wait_for_transcription_worker(worker).await;
 
         let final_queued = chunks_queued.load(Ordering::SeqCst);
         let final_completed = chunks_completed.load(Ordering::SeqCst);
@@ -645,15 +549,6 @@ pub fn start_transcription_task<R: Runtime>(
             error!(
                 "Transcription chunk loss detected queued={} completed={}",
                 final_queued, final_completed
-            );
-            let _ = app.emit(
-                "transcript-chunk-loss-detected",
-                serde_json::json!({
-                    "chunks_queued": final_queued,
-                    "chunks_completed": final_completed,
-                    "chunks_lost": final_queued - final_completed,
-                    "message": "Some transcript chunks may have been lost during shutdown"
-                }),
             );
         }
 
@@ -773,15 +668,6 @@ fn format_current_timestamp() -> String {
     format!("{:02}:{:02}:{:02}", hours, minutes, seconds)
 }
 
-/// Format recording-relative time as [MM:SS]
-#[allow(dead_code)]
-fn format_recording_time(seconds: f64) -> String {
-    let total_seconds = seconds.floor() as u64;
-    let minutes = total_seconds / 60;
-    let secs = total_seconds % 60;
-
-    format!("[{:02}:{:02}]", minutes, secs)
-    }
 
     #[cfg(test)]
     mod tests {
@@ -814,24 +700,17 @@ fn format_recording_time(seconds: f64) -> String {
         use crate::audio::recording_state::{AudioChunk, DeviceType, SourceActivity};
 
         #[tokio::test]
-        async fn inner_worker_panic_reaches_the_outer_task_after_all_workers_finish() {
-            let (finished_sender, finished_receiver) = tokio::sync::oneshot::channel();
+        async fn inner_worker_panic_reaches_the_outer_task() {
             let failed = tokio::spawn(async { panic!("Injected inner worker panic") });
-            let remaining = tokio::spawn(async move {
-                tokio::task::yield_now().await;
-                finished_sender.send(()).unwrap();
-            });
-            let supervisor = tokio::spawn(async move {
-                wait_for_transcription_workers(vec![failed, remaining]).await
-            });
+            let supervisor =
+                tokio::spawn(async move { wait_for_transcription_worker(failed).await });
             let error = supervisor.await.unwrap().unwrap_err();
             assert!(error.contains("Injected inner worker panic"));
-            assert!(finished_receiver.await.is_ok());
         }
 
         #[tokio::test]
-        async fn completed_workers_return_success() {
-            assert!(wait_for_transcription_workers(vec![tokio::spawn(async {})]).await.is_ok());
+        async fn completed_worker_returns_success() {
+            assert!(wait_for_transcription_worker(tokio::spawn(async {})).await.is_ok());
         }
 
         #[test]
