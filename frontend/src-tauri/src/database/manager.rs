@@ -320,6 +320,7 @@ mod tests {
     async fn rows_saved_without_an_id_by_the_python_backend_get_one() {
         let dir = tempfile::tempdir().unwrap();
         let (tauri, backend) = (dir.path().join("app.sqlite"), dir.path().join("backend.db"));
+        Sqlite::create_database(backend.to_str().unwrap()).await.unwrap();
         let mut legacy = connect(&backend).await;
         for statement in [
             "CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
