@@ -1,0 +1,108 @@
+import React from 'react';
+import { afterAll, afterEach, beforeEach, expect, mock, test } from 'bun:test';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+
+const core = { ...await import('@tauri-apps/api/core') };
+const events = { ...await import('@tauri-apps/api/event') };
+const notices = { ...await import('sonner') };
+const navigation = { ...await import('next/navigation') };
+const handlers = new Map<string, Set<(event: any) => void>>();
+// While true, a new listener is still on its way to the backend and misses every event.
+let registrationPending = false;
+let review: any = null;
+const invoke = mock(async (command: string): Promise<any> => command === 'get_enhancement_review' ? review : undefined);
+const success = mock((_title: string, _options?: any) => 'toast');
+const error = mock((_title: string, _options?: any) => 'toast');
+mock.module('@tauri-apps/api/core', () => ({ ...core, invoke }));
+mock.module('@tauri-apps/api/event', () => ({ ...events, listen: async (name: string, handler: any) => {
+  if (registrationPending) return new Promise(() => {});
+  if (!handlers.has(name)) handlers.set(name, new Set());
+  handlers.get(name)!.add(handler);
+  return () => handlers.get(name)!.delete(handler);
+} }));
+mock.module('sonner', () => ({ ...notices, toast: { success, error, warning: success, info: success } }));
+mock.module('next/navigation', () => ({ ...navigation, useRouter: () => ({ push() {} }) }));
+
+const plain = (tag: string) => ({ children }: any) => React.createElement(tag, null, children);
+mock.module('../../src/components/ui/dialog', () => ({
+  Dialog: ({ open, children }: any) => open ? children : null,
+  DialogContent: plain('div'), DialogDescription: plain('p'), DialogFooter: plain('div'),
+  DialogHeader: plain('div'), DialogTitle: plain('h2'),
+}));
+mock.module('../../src/components/ui/button', () => ({ Button: plain('button') }));
+mock.module('../../src/components/ui/switch', () => ({ Switch: () => null }));
+mock.module('../../src/components/TranscriptionOptionsFields', () => ({
+  BatchProgressBar: () => null, TranscriptionOptionsFields: () => null,
+  findSelectedModelOption: () => undefined, useSupportedLanguage: () => {},
+}));
+mock.module('../../src/contexts/ConfigContext', () => ({ useConfig: () => ({ selectedLanguage: 'en',
+  transcriptModelConfig: {}, diarizationSettings: { enabled: false }, isLoadingDiarizationSettings: false }) }));
+mock.module('../../src/hooks/useSpeakerRefinementAvailability', () => ({
+  useSpeakerRefinementAvailability: () => ({ supported: false, checking: false }) }));
+mock.module('../../src/hooks/useTranscriptionModels', () => ({ useTranscriptionModels: () => ({
+  availableModels: [], selectedModelKey: '', loadingModels: false,
+  setSelectedModelKey() {}, fetchModels() {}, resetSelection() {} }) }));
+
+const { EnhancementRunProvider, useEnhancementRun } = await import('../../src/contexts/EnhancementRunContext');
+const { EnhancementDialog } = await import('../../src/components/MeetingDetails/RetranscribeDialog');
+
+let renderer: ReactTestRenderer;
+let ctx: ReturnType<typeof useEnhancementRun>;
+function Probe() { ctx = useEnhancementRun(); return null; }
+const send = async (event: string, payload: any) => {
+  await act(async () => { handlers.get(event)?.forEach(handler => handler({ payload })); });
+};
+const text = () => JSON.stringify(renderer.toJSON());
+// A run that was minimized, then shown again just as it ends.
+const reopenAsItEnds = async () => {
+  await act(async () => { ctx.openEnhancement('meeting', '/audio'); ctx.markStarted('meeting'); });
+  await act(async () => ctx.setDialogOpen(false));
+  registrationPending = true;
+  await act(async () => ctx.openEnhancement('meeting'));
+};
+
+beforeEach(async () => {
+  handlers.clear(); success.mockClear(); error.mockClear(); review = null; registrationPending = false;
+  (globalThis as any).window = { location: { pathname: '/settings', search: '' }, localStorage: { getItem: () => null } };
+  await act(async () => { renderer = create(<EnhancementRunProvider><Probe /><EnhancementDialog /></EnhancementRunProvider>); });
+});
+afterEach(async () => { await act(async () => renderer.unmount()); });
+afterAll(() => {
+  delete (globalThis as any).window;
+  mock.module('@tauri-apps/api/core', () => core);
+  mock.module('@tauri-apps/api/event', () => events);
+  mock.module('sonner', () => notices);
+  mock.module('next/navigation', () => navigation);
+});
+
+test('a popup shown as the run fails still shows the error', async () => {
+  await reopenAsItEnds();
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed' });
+  expect(text()).toContain('Model crashed');
+  expect(ctx.run).toBeNull();
+  expect(error).not.toHaveBeenCalled();
+});
+
+test('a popup shown as the run finishes still shows the result', async () => {
+  await reopenAsItEnds();
+  review = { id: 'review', applied: true, warnings: [],
+    original: [{ transcript: 'old words' }], proposed: [{ text: 'new words' }] };
+  await send('retranscription-complete', { meeting_id: 'meeting', warning: null });
+  expect(text()).toContain('Enhancement applied');
+  expect(ctx.run).toBeNull();
+  expect(success).toHaveBeenCalledTimes(1);
+});
+
+test('a failure shows a pending result and not an earlier applied one', async () => {
+  review = { id: 'earlier', applied: true, warnings: [], original: [], proposed: [] };
+  await act(async () => { ctx.openEnhancement('meeting', '/audio'); ctx.markStarted('meeting'); });
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed' });
+  expect(text()).not.toContain('Enhancement applied');
+  expect(text()).toContain('Model crashed');
+
+  review = { id: 'pending', applied: false, warnings: [], original: [], proposed: [] };
+  await act(async () => ctx.markStarted('meeting'));
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'Publish failed' });
+  expect(text()).toContain('Enhancement result');
+  expect(text()).toContain('Publish failed');
+});

@@ -11,7 +11,6 @@ import {
 import { Button } from '../ui/button';
 import { Switch } from '../ui/switch';
 import { invoke } from '@tauri-apps/api/core';
-import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useSpeakerRefinementAvailability } from '@/hooks/useSpeakerRefinementAvailability';
@@ -33,14 +32,6 @@ interface RetranscribeDialogProps {
   meetingFolderPath: string | null;
 }
 
-interface RetranscriptionResult {
-  meeting_id: string;
-  segments_count: number;
-  duration_seconds: number;
-  language: string | null;
-  warning?: string | null;
-}
-
 interface EnhancementReview {
   id: string;
   original: { transcript: string }[];
@@ -48,11 +39,6 @@ interface EnhancementReview {
   warnings: string[];
   model?: string;
   applied?: boolean;
-}
-
-interface RetranscriptionError {
-  meeting_id: string;
-  error: string;
 }
 
 export function RetranscribeDialog({
@@ -64,12 +50,12 @@ export function RetranscribeDialog({
   const { selectedLanguage, transcriptModelConfig, diarizationSettings, isLoadingDiarizationSettings } = useConfig();
   const { supported: refinementSupported, checking: checkingRefinement, unavailableReason } = useSpeakerRefinementAvailability();
   const speakerLabelsEnabled = !isLoadingDiarizationSettings && diarizationSettings.enabled;
-  const { run, markStarted, markStartFailed, dismissFailure, cancelEnhancement } = useEnhancementRun();
+  const { run, markStarted, markStartFailed, dismissResult, cancelEnhancement } = useEnhancementRun();
   // The run continues in the background when the popup is minimized.
   const isProcessing = run?.meetingId === meetingId && run.status === 'running';
   const progress = isProcessing ? run.progress : null;
   const otherMeetingRunning = run?.status === 'running' && run.meetingId !== meetingId;
-  const failedRunError = run?.meetingId === meetingId && run.status === 'failed' ? run.error : null;
+  const endedRun = run?.meetingId === meetingId && run.status !== 'running' ? run : null;
   const [review, setReview] = useState<EnhancementReview | null>(null);
   const [isApplying, setIsApplying] = useState(false);
   const [loadingReview, setLoadingReview] = useState(false);
@@ -93,7 +79,9 @@ export function RetranscribeDialog({
   } = useTranscriptionModels(enhancementPreferences.model
     ? enhancementPreferences : transcriptModelConfig);
 
-  // Stable refs for callbacks to avoid listener re-registration
+  // Only the newest review load may change the popup.
+  const reviewRequest = useRef(0);
+
   const onOpenChangeRef = useRef(onOpenChange);
   useEffect(() => { onOpenChangeRef.current = onOpenChange; }, [onOpenChange]);
 
@@ -118,9 +106,7 @@ export function RetranscribeDialog({
 
     if (open && !wasOpen) {
       resetSelection();
-      // Show why a run that failed while minimized stopped.
-      setError(failedRunError);
-      if (failedRunError) dismissFailure(meetingId);
+      setError(null);
       setSelectedLang(selectedLanguage || 'auto');
 
       // Fetch available models using centralized hook
@@ -134,20 +120,41 @@ export function RetranscribeDialog({
     if (open) setAssignSpeakers(canAssignSpeakers);
   }, [open, canAssignSpeakers]);
 
+  const loadReview = (pick: (saved: EnhancementReview | null) => void) => {
+    const request = ++reviewRequest.current;
+    setLoadingReview(true);
+    invoke<EnhancementReview | null>('get_enhancement_review', { meetingId })
+      .then(value => { if (request === reviewRequest.current) pick(value); })
+      .catch(error => { if (request === reviewRequest.current) setError(String(error)); })
+      .finally(() => { if (request === reviewRequest.current) setLoadingReview(false); });
+  };
+
   useEffect(() => {
     if (!open) return;
     // Reopened mid-run: the saved review is from an earlier run. Completion loads the new one.
-    if (isProcessing) { setReview(null); return; }
-    let active = true;
-    setLoadingReview(true);
+    if (isProcessing) { reviewRequest.current++; setReview(null); return; }
     setReview(null);
-    invoke<EnhancementReview | null>('get_enhancement_review', { meetingId })
-      // After a failed run, an applied result belongs to an earlier run. Show only a pending one.
-      .then(value => { if (active) setReview(failedRunError && value?.applied ? null : value); })
-      .catch(error => { if (active) setError(String(error)); })
-      .finally(() => { if (active) setLoadingReview(false); });
-    return () => { active = false; };
+    loadReview(setReview);
   }, [open, meetingId]);
+
+  // Take how the run ended, whether it ended while the popup was open or minimized.
+  // This runs after the load above, so its newer request wins.
+  useEffect(() => {
+    if (!open || !endedRun) return;
+    dismissResult(meetingId);
+    if (endedRun.status === 'failed') {
+      setError(endedRun.error);
+      // After a failed run, an applied result belongs to an earlier run. Show only a pending one.
+      loadReview(saved => setReview(saved?.applied ? null : saved));
+      return;
+    }
+    if (endedRun.warning) toast.warning(endedRun.warning);
+    else toast.success('Enhancement applied. Undo is available.');
+    loadReview(saved => {
+      setReview(saved);
+      if (!saved) setError('The proposed transcript could not be loaded. The saved transcript was kept.');
+    });
+  }, [open, endedRun]);
 
   const handleApplyReview = async () => {
     if (!review || isApplying) return;
@@ -175,71 +182,6 @@ export function RetranscribeDialog({
     } catch (error) { setError(String(error)); }
     finally { setIsApplying(false); }
   };
-
-  // Listen for retranscription events
-  useEffect(() => {
-    if (!open) return;
-
-    const unlisteners: UnlistenFn[] = [];
-    const cleanedUpRef = { current: false };
-
-    // Progress is tracked by EnhancementRunProvider so it survives minimizing.
-    const setupListeners = async () => {
-      // Completion event
-      const unlistenComplete = await listen<RetranscriptionResult>(
-        'retranscription-complete',
-        async (event) => {
-          if (event.payload.meeting_id === meetingId) {
-            try {
-              const proposed = await invoke<EnhancementReview | null>('get_enhancement_review', { meetingId });
-              if (event.payload.warning) toast.warning(event.payload.warning);
-              else toast.success('Enhancement applied. Undo is available.');
-              setReview(proposed);
-              if (!proposed) setError('The proposed transcript could not be loaded. The saved transcript was kept.');
-            } catch (error) { setError(String(error)); }
-          }
-        }
-      );
-      if (cleanedUpRef.current) {
-        unlistenComplete();
-        unlisteners.forEach(u => u());
-        return;
-      }
-      unlisteners.push(unlistenComplete);
-
-      // Error event
-      const unlistenError = await listen<RetranscriptionError>(
-        'retranscription-error',
-        async (event) => {
-          if (event.payload.meeting_id === meetingId) {
-            setError(event.payload.error);
-            setLoadingReview(true);
-            try {
-              const pending = await invoke<EnhancementReview | null>('get_enhancement_review', { meetingId });
-              if (!cleanedUpRef.current) setReview(pending?.applied ? null : pending);
-            } catch (error) {
-              console.warn('Failed to load the pending enhancement:', error);
-            } finally {
-              if (!cleanedUpRef.current) setLoadingReview(false);
-            }
-          }
-        }
-      );
-      if (cleanedUpRef.current) {
-        unlistenError();
-        unlisteners.forEach(u => u());
-        return;
-      }
-      unlisteners.push(unlistenError);
-    };
-
-    setupListeners();
-
-    return () => {
-      cleanedUpRef.current = true;
-      unlisteners.forEach((unlisten) => unlisten());
-    };
-  }, [open, meetingId]);
 
   const handleStartRetranscription = async () => {
     if (!meetingFolderPath) {

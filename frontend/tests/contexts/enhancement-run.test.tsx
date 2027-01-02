@@ -54,14 +54,17 @@ test('a minimized run keeps its progress and offers to reopen the result', async
   expect(ctx.dialog).toEqual({ meetingId: 'meeting', meetingFolderPath: '/audio', open: true });
 });
 
-test('an open popup reports the result itself', async () => {
+test('an open popup gets the result instead of a notice', async () => {
   await act(async () => { ctx.openEnhancement('meeting', '/audio'); ctx.markStarted('meeting'); });
   await send('retranscription-complete', { meeting_id: 'meeting', warning: null });
   expect(success).not.toHaveBeenCalled();
+  expect(ctx.run).toMatchObject({ meetingId: 'meeting', status: 'completed' });
 
   await act(async () => ctx.markStarted('meeting'));
   await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed' });
   expect(error).not.toHaveBeenCalled();
+  expect(ctx.run).toMatchObject({ status: 'failed', error: 'Model crashed' });
+  await act(async () => ctx.dismissResult('meeting'));
   expect(ctx.run).toBeNull();
 });
 
@@ -73,7 +76,7 @@ test('a failure while minimized is kept for the popup', async () => {
   await act(async () => error.mock.calls[0][1].action.onClick());
   expect(push).not.toHaveBeenCalled();
   expect(ctx.dialog?.open).toBe(true);
-  await act(async () => ctx.dismissFailure('meeting'));
+  await act(async () => ctx.dismissResult('meeting'));
   expect(ctx.run).toBeNull();
 });
 
