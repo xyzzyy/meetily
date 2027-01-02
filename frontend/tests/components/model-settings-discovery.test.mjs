@@ -51,6 +51,7 @@ async function mount({ provider, keys, staleKey = keys[provider], model = '', st
         cn: (...values) => values.filter(Boolean).join(' '), isOllamaNotInstalledError: () => false,
       };
       if (name === 'sonner') return { toast: { error() {} } };
+      if (name === '@tauri-apps/plugin-dialog') return { confirm: async () => true };
       if (name === 'lucide-react') return new Proxy({}, { get: () => () => null });
       if (name === '@/components/ui/button') return { Button: props => React.createElement('button', props) };
       if (name === '@/components/ui/input') return { Input: props => React.createElement('input', props) };
@@ -65,6 +66,7 @@ async function mount({ provider, keys, staleKey = keys[provider], model = '', st
     change = next => setModelConfig(previous => ({ ...previous, provider: next }));
     setKey = (name, value) => setKeys(previous => ({ ...previous, [name]: value }));
     context = { modelConfig, setModelConfig, providerApiKeys, isModelSettingsBusy: false,
+      updateProviderApiKey: (name, value) => setKeys(previous => ({ ...previous, [name]: value })),
       getProviderApiKeyChange: () => ({ version: 0, value: null }),
       runModelSettingsOperation: async operation => { await operation(); return true; } };
     return React.createElement(module.exports.ModelSettingsModal, {
@@ -78,6 +80,7 @@ async function mount({ provider, keys, staleKey = keys[provider], model = '', st
     requests,
     saved,
     saveButton: () => renderer.root.findAll(node => node.props.children === 'Save' && node.props.onClick)[0],
+    removeButton: () => renderer.root.findAll(node => node.props.children === 'Remove saved API key' && node.props.onClick)[0],
     selected: () => renderer.root.findByProps({ role: 'combobox' }).findByType('span').props.children,
     choose: id => act(async () => renderer.root
       .find(node => typeof node.props.onSelect === 'function' && node.props.value === id).props.onSelect(id)),
@@ -323,6 +326,19 @@ for (const provider of Object.keys(commands)) {
       [keys[provider], savedModel],
       ['offline-second-key', savedModel],
     ]);
+  });
+
+  test(`${provider}: removing the saved key clears the previous account's selected model`, async t => {
+    const app = await mount({ provider, keys, model: 'account-a-model' });
+    t.after(app.unmount);
+    await app.requests[0].reply(['account-a-model']);
+    assert.equal(app.selected(), 'account-a-model');
+    assert.equal(app.saveButton().props.disabled, false);
+
+    await act(async () => app.removeButton().props.onClick());
+    assert.equal(app.selected(), 'Select model...');
+    assert.ok(!app.models().includes('account-a-model'));
+    assert.equal(app.saveButton().props.disabled, true);
   });
 
   test(`${provider}: rapid key changes ignore stale replies and stay pending until the latest key finishes`, async t => {

@@ -672,7 +672,7 @@ export function ModelSettingsModal({
               <Popover open={modelComboboxOpen} onOpenChange={setModelComboboxOpen} modal={true}>
                 <PopoverTrigger asChild>
                   <Button variant="outline" role="combobox" aria-expanded={modelComboboxOpen} className="flex-1 max-w-[200px] justify-between font-normal">
-                    <span className="truncate">{(!isAccountDiscoveryPending && !isModelUnlisted && modelConfig.model) || 'Select model...'}</span>
+                    <span className="truncate">{(!isAccountDiscoveryPending && !isModelUnlisted && !(requiresApiKey && !apiKey?.trim()) && modelConfig.model) || 'Select model...'}</span>
                     <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
                   </Button>
                 </PopoverTrigger>
