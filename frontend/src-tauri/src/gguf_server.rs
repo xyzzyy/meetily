@@ -11,6 +11,9 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::process::{Child, Command};
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
 /// A word with times in seconds from the start of the request audio.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Word {
@@ -48,7 +51,9 @@ pub(crate) fn file_ready(path: &Path, artifact: &Artifact) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) async fn run(command: &mut Command) -> Result<(), String> {
+async fn run(command: &mut Command) -> Result<(), String> {
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
     let status = command
         .kill_on_drop(true)
         .status()
@@ -73,14 +78,9 @@ pub(crate) async fn unpack_runtime(
     let _ = tokio::fs::remove_dir_all(&staging).await;
     tokio::fs::create_dir_all(&staging).await.map_err(|e| e.to_string())?;
 
-    let (tar_bin, flag) = if cfg!(target_os = "macos") {
-        ("/usr/bin/tar", "-xzf")
-    } else if cfg!(windows) {
-        ("tar", "-xf")
-    } else {
-        ("tar", "-xzf")
-    };
-    run(Command::new(tar_bin).arg(flag).arg(archive).arg("-C").arg(&staging)).await?;
+    // `-xf` finds the compression itself. The Windows archive is a zip.
+    let tar = if cfg!(target_os = "macos") { "/usr/bin/tar" } else { "tar" };
+    run(Command::new(tar).arg("-xf").arg(archive).arg("-C").arg(&staging)).await?;
 
     let unpacked = staging.join(runtime_dir);
     if !unpacked.join(binary_rel).is_file() {
@@ -170,7 +170,7 @@ impl GgufServer {
             .stderr(log)
             .kill_on_drop(true);
         #[cfg(windows)]
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        command.creation_flags(CREATE_NO_WINDOW);
         let child = command.spawn().map_err(|e| e.to_string())?;
         let mut server = Self {
             child,
