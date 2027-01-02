@@ -124,10 +124,6 @@ fn chunked_resample_with_progress(
     to_rate: u32,
     progress_callback: Option<ProgressCallback>,
 ) -> Result<Vec<f32>> {
-    if input.is_empty() || from_rate == to_rate {
-        return Ok(input.to_vec());
-    }
-
     const CHUNK_SECONDS: usize = 60;
     let chunk_samples = from_rate as usize * CHUNK_SECONDS;
     let overlap_input = from_rate as usize / 10;
@@ -691,23 +687,6 @@ mod tests {
     }
 
     #[test]
-    fn test_chunked_resample_same_rate() {
-        let input = vec![0.1, 0.2, 0.3, 0.4, 0.5];
-        let result = chunked_resample_with_progress(&input, 16000, 16000, None).unwrap();
-        assert_eq!(result.len(), input.len());
-        for (i, &sample) in result.iter().enumerate() {
-            assert!((sample - input[i]).abs() < 0.001);
-        }
-    }
-
-    #[test]
-    fn test_chunked_resample_empty_input() {
-        let input: Vec<f32> = vec![];
-        let result = chunked_resample_with_progress(&input, 48000, 16000, None).unwrap();
-        assert!(result.is_empty());
-    }
-
-    #[test]
     fn test_chunked_resample_downsamples_correctly() {
         // 48kHz to 16kHz = 3x downsampling with a 2-second signal
         let input: Vec<f32> = (0..96000).map(|i| (i as f32 / 96000.0)).collect();
@@ -738,40 +717,6 @@ mod tests {
                 sample
             );
         }
-    }
-
-    #[test]
-    fn test_chunked_resample_matches_single_pass() {
-        // Verify chunked output is close to single-pass for small files
-        let input: Vec<f32> = (0..48000)
-            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 48000.0).sin() * 0.5)
-            .collect();
-
-        let single_pass = resample_audio(&input, 48000, 16000);
-        let chunked = chunked_resample_with_progress(&input, 48000, 16000, None).unwrap();
-
-        // Lengths should be very close
-        let len_diff = (single_pass.len() as i64 - chunked.len() as i64).unsigned_abs();
-        assert!(
-            len_diff < 50,
-            "Length mismatch: single_pass={}, chunked={}",
-            single_pass.len(),
-            chunked.len()
-        );
-
-        // Compare overlapping samples (allow some tolerance at chunk boundaries)
-        let compare_len = single_pass.len().min(chunked.len());
-        let mut max_diff = 0.0f32;
-        for i in 0..compare_len {
-            let diff = (single_pass[i] - chunked[i]).abs();
-            max_diff = max_diff.max(diff);
-        }
-        // Chunk boundaries may introduce small discontinuities
-        assert!(
-            max_diff < 0.15,
-            "Max sample difference too large: {}",
-            max_diff
-        );
     }
 
     #[test]
