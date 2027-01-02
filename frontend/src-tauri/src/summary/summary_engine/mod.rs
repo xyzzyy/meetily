@@ -7,8 +7,5 @@ pub mod model_manager;
 pub mod models;
 pub mod sidecar;
 
-// Re-export commonly used types
-pub use client::{force_shutdown_sidecar, generate_with_builtin, shutdown_sidecar_gracefully};
-pub use commands::*;
-pub use model_manager::{ModelInfo, ModelStatus};
-pub use models::{get_available_models, get_model_by_name, ModelDef};
+pub use client::{force_shutdown_sidecar, generate_with_builtin};
+pub use commands::ModelManagerState;
