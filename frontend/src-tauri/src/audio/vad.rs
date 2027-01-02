@@ -451,52 +451,6 @@ impl ContinuousVadProcessor {
     }
 }
 
-/// Legacy function for backward compatibility - now uses the optimized approach
-pub fn extract_speech_16k(samples_mono_16k: &[f32]) -> Result<Vec<f32>> {
-    let mut processor = ContinuousVadProcessor::new(16000, 400)?;
-
-    // Process all audio
-    let mut all_segments = processor.process_audio(samples_mono_16k)?;
-    let final_segments = processor.flush()?;
-    all_segments.extend(final_segments);
-
-    // Concatenate all speech segments
-    let mut result = Vec::new();
-    let num_segments = all_segments.len();
-    for segment in &all_segments {
-        result.extend_from_slice(&segment.samples);
-    }
-
-    // Apply balanced energy filtering for very short segments
-    if result.len() < 1600 { // Less than 100ms at 16kHz
-        let input_energy: f32 = samples_mono_16k.iter().map(|&x| x * x).sum::<f32>() / samples_mono_16k.len() as f32;
-        let rms = input_energy.sqrt();
-        let peak = samples_mono_16k.iter().map(|&x| x.abs()).fold(0.0f32, f32::max);
-
-        // BALANCED FIX: Lowered thresholds to preserve quiet speech while still filtering silence
-        // Previous aggressive values (0.08/0.15) were discarding valid quiet speech
-        // New values (0.03/0.08) are more balanced - catch quiet speech, reject pure silence
-        if rms < 0.2 || peak < 0.20 {
-            info!("-----VAD detected silence/noise (RMS: {:.6}, Peak: {:.6}), skipping to prevent hallucinations-----", rms, peak);
-            return Ok(Vec::new());
-        } else {
-            info!("VAD detected speech with sufficient energy (RMS: {:.6}, Peak: {:.6})", rms, peak);
-            return Ok(samples_mono_16k.to_vec());
-        }
-    }
-
-    debug!("VAD: Processed {} samples, extracted {} speech samples from {} segments",
-           samples_mono_16k.len(), result.len(), num_segments);
-
-    Ok(result)
-}
-
-/// Simple convenience function to get speech chunks from audio
-/// Uses the optimized ContinuousVadProcessor with configurable redemption time
-pub fn get_speech_chunks(samples_mono_16k: &[f32], redemption_time_ms: u32) -> Result<Vec<SpeechSegment>> {
-    get_speech_chunks_with_progress(samples_mono_16k, redemption_time_ms, |_, _| true)
-}
-
 /// Get speech chunks with progress callback and cancellation support
 /// The callback receives (progress_percent, segments_found) and returns false to cancel
 pub fn get_speech_chunks_with_progress<F>(
@@ -620,7 +574,7 @@ mod tests {
         println!("Generated {} samples ({:.1}s)", audio.len(), audio.len() as f32 / 16000.0);
 
         // Process all at once (like small files)
-        let segments_single = get_speech_chunks(&audio, 2000).expect("Single processing failed");
+        let segments_single = get_speech_chunks_with_progress(&audio, 2000, |_, _| true).expect("Single processing failed");
         println!("Single processing found {} segments", segments_single.len());
 
         // Process in chunks (like large files)
@@ -733,8 +687,8 @@ mod tests {
         // Natural pauses within speech (sentence gaps) are 500ms-1.5s
         let audio = generate_test_audio_with_speech(60.0, 16000);
 
-        let segments_400 = get_speech_chunks(&audio, 400).expect("400ms processing failed");
-        let segments_2000 = get_speech_chunks(&audio, 2000).expect("2000ms processing failed");
+        let segments_400 = get_speech_chunks_with_progress(&audio, 400, |_, _| true).expect("400ms processing failed");
+        let segments_2000 = get_speech_chunks_with_progress(&audio, 2000, |_, _| true).expect("2000ms processing failed");
 
         println!(
             "400ms redemption: {} segments, 2000ms redemption: {} segments",
