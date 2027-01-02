@@ -1442,7 +1442,10 @@ async fn recognize_final_profiles<R: Runtime>(
         return Ok(HashMap::new());
     };
 
-    let ffmpeg = find_ffmpeg_path().context("FFmpeg is needed to read voice samples")?;
+    let Some(ffmpeg) = find_ffmpeg_path() else {
+        log::warn!("FFmpeg is missing, so remembered voices were not matched");
+        return Ok(HashMap::new());
+    };
 
     let speaker_ids: BTreeSet<String> = windows
         .iter()
@@ -1453,8 +1456,11 @@ async fn recognize_final_profiles<R: Runtime>(
     let mut names = HashMap::new();
     let mut matches_by_speaker = HashMap::new();
     for speaker_id in speaker_ids {
-        let samples =
-            load_profile_samples(&ffmpeg, sources, windows, &speaker_id, cancelled).await?;
+        let Some(samples) =
+            profile_samples_for_match(&ffmpeg, sources, windows, &speaker_id, cancelled).await?
+        else {
+            continue;
+        };
         if samples.len() < 16_000 {
             continue;
         }
@@ -1493,6 +1499,25 @@ async fn recognize_final_profiles<R: Runtime>(
         }
     }
     Ok(names)
+}
+
+/// Load one speaker's samples for voice matching. Matching names is optional,
+/// so a decoder error skips that speaker; only cancellation ends the run.
+async fn profile_samples_for_match(
+    ffmpeg: &Path,
+    sources: &[SidecarSource],
+    windows: &[FinalWindow],
+    speaker_id: &str,
+    cancelled: &AtomicBool,
+) -> Result<Option<Vec<f32>>> {
+    match load_profile_samples(ffmpeg, sources, windows, speaker_id, cancelled).await {
+        Ok(samples) => Ok(Some(samples)),
+        Err(error) => {
+            check_cancelled_flag(cancelled)?;
+            log::warn!("Could not match a speaker to the remembered voices: {error}");
+            Ok(None)
+        }
+    }
 }
 
 const PROFILE_SAMPLE_RATE: usize = 16_000;
@@ -2347,6 +2372,39 @@ mod tests {
         )
         .await;
         assert!(result.unwrap_err().to_string().contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn profile_sample_errors_skip_one_speaker_but_cancellation_stops_the_run() {
+        let windows = vec![speaker_window("alice", 0.0, 1.0)];
+        let sources = vec![SidecarSource {
+            kind: "mixed".into(),
+            path: "/missing/recording.wav".into(),
+            forced_speaker_id: None,
+        }];
+        let cancelled = AtomicBool::new(false);
+        let samples = profile_samples_for_match(
+            Path::new("/missing/ffmpeg"),
+            &sources,
+            &windows,
+            "alice",
+            &cancelled,
+        )
+        .await
+        .unwrap();
+        assert!(samples.is_none());
+        cancelled.store(true, Ordering::SeqCst);
+        assert!(profile_samples_for_match(
+            Path::new("/missing/ffmpeg"),
+            &sources,
+            &windows,
+            "alice",
+            &cancelled,
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("cancelled"));
     }
 
     #[cfg(unix)]
