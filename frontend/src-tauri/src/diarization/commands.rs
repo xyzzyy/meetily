@@ -810,18 +810,14 @@ pub async fn attribute_speaker<R: Runtime>(
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| "That remembered voice no longer exists".to_string())?,
         ),
-        (None, Some(name)) => {
-            let name = normalize_speaker_label(name)?;
-            SpeakerProfilesRepository::find_by_name(pool, &name)
-                .await
-                .map_err(|error| error.to_string())?
-        }
+        (None, Some(name)) => SpeakerProfilesRepository::find_by_name(pool, name)
+            .await
+            .map_err(|error| error.to_string())?,
         (None, None) => return Err("Choose a remembered voice or type a name".to_string()),
     };
-    let name = match (&existing, &request.name) {
-        (Some(profile), _) => profile.name.clone(),
-        (None, Some(name)) => normalize_speaker_label(name)?,
-        (None, None) => unreachable!("handled above"),
+    let name = match &existing {
+        Some(profile) => profile.name.clone(),
+        None => normalize_speaker_label(request.name.as_deref().unwrap_or_default())?,
     };
 
     // Naming must always work, so any reason the voice can't be learned only
@@ -860,7 +856,7 @@ async fn apply_attribution(
     if !exists {
         return Err("Speaker not found for meeting".into());
     }
-    let source = || SampleSource {
+    let source = SampleSource {
         meeting_id: &request.meeting_id,
         speaker_id: &request.speaker_id,
     };
@@ -874,7 +870,7 @@ async fn apply_attribution(
                 model_version,
                 samples,
                 seconds,
-                source(),
+                source,
             )
             .await
             {
@@ -896,7 +892,7 @@ async fn apply_attribution(
                 model_version,
                 samples,
                 seconds,
-                source(),
+                source,
             )
             .await
             {
@@ -948,7 +944,7 @@ async fn apply_attribution(
     // A correction must also take this speech out of the person it was wrongly
     // attributed to, or later meetings confuse the two voices.
     if let Err(error) =
-        SpeakerProfilesRepository::remove_other_samples(pool, profile_id.as_deref(), source()).await
+        SpeakerProfilesRepository::remove_other_samples(pool, profile_id.as_deref(), source).await
     {
         log::warn!("Could not remove a corrected voice sample: {error}");
         voice_note.get_or_insert_with(|| {
