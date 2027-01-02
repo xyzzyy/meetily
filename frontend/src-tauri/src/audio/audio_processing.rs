@@ -21,7 +21,76 @@ pub fn sanitize_filename(name: &str) -> String {
         .to_string()
 }
 
-/// Create a meeting folder with timestamp and return the path
+/// `create_dir` fails if the path exists, so only one caller can claim each name.
+fn create_unique_dir(base_path: &std::path::Path, name: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(base_path)?;
+    let mut path = base_path.join(name);
+    let mut suffix = 1u32;
+    loop {
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+                path = base_path.join(format!("{name}_{suffix}"));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod meeting_folder_tests {
+    use super::*;
+
+    #[test]
+    fn taken_folder_names_get_a_suffix_and_keep_their_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("recordings");
+
+        let first = create_unique_dir(&base, "Standup").unwrap();
+        std::fs::write(first.join("audio.mp4"), b"first").unwrap();
+        let second = create_unique_dir(&base, "Standup").unwrap();
+        // A file with the candidate name also counts as taken.
+        std::fs::write(base.join("Standup_3"), b"file").unwrap();
+        let fourth = create_unique_dir(&base, "Standup").unwrap();
+
+        assert_eq!(first, base.join("Standup"));
+        assert_eq!(second, base.join("Standup_2"));
+        assert_eq!(fourth, base.join("Standup_4"));
+        assert_eq!(std::fs::read(first.join("audio.mp4")).unwrap(), b"first");
+        assert_eq!(std::fs::read_dir(&second).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn concurrent_meetings_with_one_title_never_share_a_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("recordings");
+        let count = 16;
+        let barrier = std::sync::Barrier::new(count);
+
+        let folders: std::collections::HashSet<PathBuf> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..count)
+                .map(|i| {
+                    let (base, barrier) = (&base, &barrier);
+                    // Even workers are recordings with checkpoints, odd ones are imports.
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let folder =
+                            create_meeting_folder(base, "Team: sync", i % 2 == 0).unwrap();
+                        assert_eq!(folder.join(".checkpoints").exists(), i % 2 == 0);
+                        folder
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+
+        assert_eq!(folders.len(), count);
+    }
+}
+
+/// Create a new meeting folder with timestamp and return the path
+/// If that name is taken, adds `_2`, `_3`, ... so that no two meetings share a folder.
 /// Creates structure: base_path/MeetingName_YYYY-MM-DD_HH-MM/
 ///                    ├── .checkpoints/  (for incremental saves, optional)
 ///
@@ -37,10 +106,7 @@ pub fn create_meeting_folder(
     let timestamp = Utc::now().format("%Y-%m-%d_%H-%M").to_string();
     let sanitized_name = sanitize_filename(meeting_name);
     let folder_name = format!("{}_{}", sanitized_name, timestamp);
-    let meeting_folder = base_path.join(folder_name);
-
-    // Create main meeting folder
-    std::fs::create_dir_all(&meeting_folder)?;
+    let meeting_folder = create_unique_dir(base_path, &folder_name)?;
 
     // Only create .checkpoints subdirectory if requested (when auto_save is true)
     if create_checkpoints_dir {
