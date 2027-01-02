@@ -116,19 +116,38 @@ test('a failed first status check retries while generation stays pending', async
 
 test('a failed status check after an active state retries until the analysis finishes', async () => {
   reset(); status = 'processing';
-  const result = waitForRecordingSpeakerAnalysis('reloaded-flaky', new AbortController().signal);
+  await show();
+  expect(statusRequests).toBe(1);
+  expect(current.waiting).toBe(true);
+  expect(generated).toEqual([]);
   statusError = true;
-  await new Promise(resolve => setTimeout(resolve, 1100));
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)); });
+  expect(statusRequests).toBe(2);
+  expect(current.waiting).toBe(true);
+  expect(generated).toEqual([]);
   status = 'completed';
   statusError = false;
-  expect(await result).toBe('ready');
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)); });
+  expect(statusRequests).toBe(3);
+  expect(generated).toEqual(['meeting-a:provisional']);
+  expect(current.waiting).toBe(false);
 });
 
 test('repeated status failures after an active state stop waiting', async () => {
   reset(); status = 'processing';
-  const result = waitForRecordingSpeakerAnalysis('reloaded-unavailable', new AbortController().signal);
+  await show();
+  expect(statusRequests).toBe(1);
+  expect(current.waiting).toBe(true);
+  expect(generated).toEqual([]);
   statusError = true;
-  expect(await result).toBe('ready');
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)); });
+  expect(statusRequests).toBe(2);
+  expect(current.waiting).toBe(true);
+  expect(generated).toEqual([]);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 3100)); });
+  expect(statusRequests).toBe(5);
+  expect(generated).toEqual(['meeting-a:provisional']);
+  expect(current.waiting).toBe(false);
 });
 
 test('waiting for an unfinished analysis can be cancelled without completing it', async () => {
