@@ -982,24 +982,20 @@ fn discover_sources(folder: &Path) -> Result<(Vec<SidecarSource>, Vec<String>)> 
             Vec::new(),
         ));
     }
-    if mic.exists() {
-        return Ok((
-            vec![SidecarSource {
-                kind: "microphone".to_string(),
-                path: mic.to_string_lossy().into_owned(),
-                forced_speaker_id: None,
-            }],
-            vec!["single_source".to_string()],
-        ));
-    }
-    let mixed = find_meeting_audio(folder)?;
+    // The mixed recording holds both sides of the call. The microphone stem alone
+    // can be left over from an encoding that never reached the system stem.
+    let (kind, path, flag) = match find_meeting_audio(folder) {
+        Ok(mixed) => ("mixed", mixed, "mixed_audio"),
+        Err(_) if mic.exists() => ("microphone", mic, "single_source"),
+        Err(error) => return Err(error),
+    };
     Ok((
         vec![SidecarSource {
-            kind: "mixed".to_string(),
-            path: mixed.to_string_lossy().into_owned(),
+            kind: kind.to_string(),
+            path: path.to_string_lossy().into_owned(),
             forced_speaker_id: None,
         }],
-        vec!["mixed_audio".to_string()],
+        vec![flag.to_string()],
     ))
 }
 
@@ -2421,6 +2417,22 @@ mod tests {
         assert!(sources
             .iter()
             .all(|source| source.forced_speaker_id.is_none()));
+    }
+
+    #[test]
+    fn a_leftover_microphone_stem_does_not_hide_the_mixed_recording() {
+        let directory = tempfile::tempdir().unwrap();
+        let stems = directory.path().join(".diarization");
+        std::fs::create_dir(&stems).unwrap();
+        std::fs::write(stems.join("microphone.flac"), []).unwrap();
+        let source = || {
+            let (sources, flags) = discover_sources(directory.path()).unwrap();
+            assert_eq!(sources.len(), 1);
+            (sources[0].kind.clone(), flags)
+        };
+        assert_eq!(source(), ("microphone".into(), vec!["single_source".into()]));
+        std::fs::write(directory.path().join("audio.mp4"), []).unwrap();
+        assert_eq!(source(), ("mixed".into(), vec!["mixed_audio".into()]));
     }
 
     #[test]
