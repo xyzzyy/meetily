@@ -54,6 +54,7 @@ interface EnhancementReview {
 interface RetranscriptionError {
   meeting_id: string;
   error: string;
+  trim?: boolean;
 }
 
 export function RetranscribeDialog({
@@ -220,6 +221,11 @@ export function RetranscribeDialog({
         'retranscription-error',
         async (event) => {
           if (event.payload.meeting_id === meetingId) {
+            // A failed trim is not a failed enhancement; its own notice reports it.
+            if (event.payload.trim) {
+              onOpenChangeRef.current(false);
+              return;
+            }
             setError(event.payload.error);
             setLoadingReview(true);
             try {

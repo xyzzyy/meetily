@@ -73,6 +73,8 @@ pub struct RetranscriptionError {
     pub meeting_id: String,
     pub error: String,
     pub cancelled: bool,
+    /// The run was a trim.
+    pub trim: bool,
     /// The run was a trim that had started to replace the recording.
     pub trimmed: bool,
 }
@@ -1022,6 +1024,7 @@ async fn start_job<R: Runtime>(
 
     // Clone values for the spawned task
     let meeting_id_clone = meeting_id.clone();
+    let trim = trim_range.is_some();
 
     // Spawn the retranscription in a background task
     tauri::async_runtime::spawn(async move {
@@ -1066,6 +1069,7 @@ async fn start_job<R: Runtime>(
                     meeting_id: meeting_id_clone,
                     error: e.to_string(),
                     cancelled,
+                    trim,
                     trimmed,
                 });
                 error!("Retranscription failed: {}", e);

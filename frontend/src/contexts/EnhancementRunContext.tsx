@@ -152,10 +152,21 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
             action: { label: 'View', onClick: () => viewMeetingRef.current(meetingId) },
           });
         }),
-        listen<{ meeting_id: string; error: string; cancelled?: boolean }>('retranscription-error', event => {
-          const { meeting_id: meetingId, error, cancelled } = event.payload;
+        listen<{ meeting_id: string; error: string; cancelled?: boolean; trim?: boolean; trimmed?: boolean }>('retranscription-error', event => {
+          const { meeting_id: meetingId, error, cancelled, trim, trimmed } = event.payload;
           if (finishCancelled(meetingId) || cancelled === true) {
             setRun(current => current?.meetingId === meetingId ? null : current);
+            return;
+          }
+          // A trim has no result or retry in the Enhance popup, so nothing is kept for it.
+          if (trim) {
+            setRun(current => current?.meetingId === meetingId ? null : current);
+            toast.error(trimmed ? 'Trim is not finished' : 'Trim failed', {
+              ...reachableNotice,
+              duration: 30_000,
+              description: error,
+              action: { label: 'Show meeting', onClick: () => router.push(`/meeting-details?id=${meetingId}`) },
+            });
             return;
           }
           // An open popup shows the error itself, so only a minimized run keeps it.

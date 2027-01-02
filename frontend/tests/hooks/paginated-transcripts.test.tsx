@@ -77,6 +77,20 @@ describe('paginated transcript request ownership', () => {
     expect(renders.find(render => render.meetingId === 'B')?.error).toBeNull();
   });
 
+  test('an unfinished trim drops loaded rows and keeps the backend message', async () => {
+    await load('A');
+    await act(async () => { void state.refetch(); });
+    const locked = 'A saved trim is not finished. Make sure that the recording folder is available.';
+    await act(async () => {
+      request('metadata', 'A', 1).reject(locked);
+      request('transcripts', 'A', 1).reject(locked);
+    });
+    expect(state.error).toBe(locked);
+    expect(state.metadata).toBeNull();
+    expect(state.transcripts).toEqual([]);
+    expect(state.isLoading).toBe(false);
+  });
+
   test('refresh keeps the loaded range visible and requests that whole range', async () => {
     await load('A', true);
     await act(async () => { void state.loadMore(); });

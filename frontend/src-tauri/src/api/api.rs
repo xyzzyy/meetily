@@ -258,9 +258,20 @@ pub async fn api_search_transcripts<R: Runtime>(
     query: String,
     _auth_token: Option<String>,
 ) -> Result<Vec<TranscriptSearchResult>, String> {
-    TranscriptsRepository::search_transcripts(state.db_manager.pool(), &query)
+    search_ready_transcripts(state.db_manager.pool(), &query)
         .await
         .map_err(|e| format!("Failed to search transcripts: {}", e))
+}
+
+/// Search leaves out a meeting with an unfinished trim: its saved text can
+/// still hold the removed audio.
+pub(crate) async fn search_ready_transcripts(
+    pool: &sqlx::SqlitePool,
+    query: &str,
+) -> Result<Vec<TranscriptSearchResult>, sqlx::Error> {
+    let mut results = TranscriptsRepository::search_transcripts(pool, query).await?;
+    results.retain(|result| crate::audio::trim::check_ready(&result.id).is_ok());
+    Ok(results)
 }
 
 #[tauri::command]
@@ -523,6 +534,7 @@ pub async fn api_save_meeting_title<R: Runtime>(
     title: String,
     _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let _recording = crate::audio::trim::try_summary(&meeting_id)?;
     let updated = MeetingsRepository::update_meeting_title(state.db_manager.pool(), &meeting_id, &title)
         .await
         .map_err(|e| format!("Failed to update meeting: {}", e))?;

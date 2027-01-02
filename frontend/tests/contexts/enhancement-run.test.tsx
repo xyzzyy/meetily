@@ -145,6 +145,17 @@ test('a rejected cancel during a replacement keeps the trim running until it fin
   expect(success.mock.calls[0][0]).toBe('Trim finished');
 });
 
+test('a failed trim is labelled as a trim and shows the meeting, not Enhance', async () => {
+  await act(async () => { ctx.openEnhancement('meeting', '/audio'); ctx.markStarted('meeting'); });
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'The trim did not finish', trim: true });
+  expect(ctx.run).toBeNull();
+  expect(error.mock.calls[0][0]).toBe('Trim failed');
+  await act(async () => ctx.setDialogOpen(false));
+  await act(async () => error.mock.calls[0][1].action.onClick());
+  expect(push).toHaveBeenCalledWith('/meeting-details?id=meeting');
+  expect(ctx.dialog?.open).toBe(false);
+});
+
 test('a completed trim reports success even if a cancel was requested', async () => {
   await act(async () => ctx.markStarted('meeting'));
   await act(async () => { expect(await ctx.cancelEnhancement()).toBe(true); });

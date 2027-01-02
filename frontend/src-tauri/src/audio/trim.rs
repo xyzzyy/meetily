@@ -14,6 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, LazyLock, Mutex, Weak,
     },
+    time::Duration,
 };
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
@@ -57,7 +58,9 @@ pub(crate) fn request_cancel(meeting_id: &str, cancelled: &AtomicBool) -> Result
         .lock()
         .map_err(|_| "Could not check the trim".to_string())?;
     if replacing.contains(meeting_id) {
-        return Err("The trim has started to replace the recording and cannot be cancelled.".into());
+        return Err(
+            "The trim has started to replace the recording and cannot be cancelled.".into(),
+        );
     }
     cancelled.store(true, Ordering::SeqCst);
     Ok(())
@@ -81,9 +84,9 @@ fn summary_lock(meeting_id: &str) -> Result<Arc<RwLock<()>>, String> {
 
 /// Summary work can run together, but it must finish before audio is removed.
 pub(crate) fn try_summary(meeting_id: &str) -> Result<OwnedRwLockReadGuard<()>, String> {
-    summary_lock(meeting_id)?
-        .try_read_owned()
-        .map_err(|_| "Wait for the trim to finish before creating or saving a summary.".into())
+    summary_lock(meeting_id)?.try_read_owned().map_err(|_| {
+        "Wait for the trim to finish before you change this meeting or its summary.".into()
+    })
 }
 
 pub(crate) fn try_trim(meeting_id: &str) -> Result<OwnedRwLockWriteGuard<()>, String> {
@@ -522,14 +525,80 @@ pub(crate) async fn recover(core: &SqlitePool, feature: &SqlitePool) -> Result<(
 /// Tell the user about a trim that startup recovery could not finish.
 pub(crate) fn report_unfinished<R: Runtime>(app: &AppHandle<R>) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-    if PENDING.lock().map_or(true, |pending| pending.is_empty()) {
-        return;
+    let pending: Vec<String> = match PENDING.lock() {
+        Ok(pending) if !pending.is_empty() => pending.iter().cloned().collect(),
+        _ => return,
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<crate::state::AppState>();
+        let message = unfinished_message(state.db_manager.pool(), &pending).await;
+        app.dialog()
+            .message(message)
+            .title("A trim is not finished")
+            .kind(MessageDialogKind::Warning)
+            .show(|_| {});
+    });
+}
+
+async fn unfinished_message(core: &SqlitePool, meeting_ids: &[String]) -> String {
+    let mut names = Vec::new();
+    for id in meeting_ids {
+        let title: Option<String> = sqlx::query_scalar("SELECT title FROM meetings WHERE id = ?")
+            .bind(id)
+            .fetch_optional(core)
+            .await
+            .ok()
+            .flatten();
+        names.push(format!("\u{2022} {}", title.as_deref().unwrap_or(id)));
     }
-    app.dialog()
-        .message("Meetily Branch could not finish a saved trim. The saved trim was kept. Make sure that the recording folder is available, then restart Meetily Branch. Until then, you cannot open or change that meeting.\n\nIf the folder is permanently lost, you can delete the meeting. Deletion removes its saved text and cannot be undone. If the folder is only disconnected, do not delete the meeting.")
-        .title("A trim is not finished")
-        .kind(MessageDialogKind::Warning)
-        .show(|_| {});
+    names.sort();
+    format!(
+        "Meetily Branch could not finish a saved trim for:\n\n{}\n\nThe saved trim was kept. Make sure that the recording folder is available, then restart Meetily Branch. Until then, you cannot open or change these meetings.\n\nIf the folder is permanently lost, you can delete the meeting. Deletion removes its saved text and cannot be undone. If the folder is only disconnected, do not delete the meeting.",
+        names.join("\n")
+    )
+}
+
+/// Run FFmpeg without a console window, and stop it when the user cancels.
+fn run_cancellable(mut command: Command, cancelled: &AtomicBool) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("Could not read from FFmpeg."))?;
+    // Read while FFmpeg runs, so a full pipe cannot stop it.
+    let errors = std::thread::spawn(move || {
+        let mut errors = Vec::new();
+        let _ = stderr.read_to_end(&mut errors);
+        errors
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            child.wait()?;
+            bail!("Trim cancelled. The saved recording was kept.");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if !status.success() {
+        bail!(
+            "Could not trim the recording: {}",
+            String::from_utf8_lossy(&errors.join().unwrap_or_default())
+        );
+    }
+    Ok(())
 }
 
 /// Trim the saved recording. The caller owns the meeting edit and
@@ -579,8 +648,8 @@ where
             fs::create_dir(&staging)?;
             let guard = Staging(Some(staging.clone()));
             let staged = staging.join("audio.mp4");
-            let output = Command::new(ffmpeg)
-                .stdin(Stdio::null())
+            let mut command = Command::new(ffmpeg);
+            command
                 .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
                 .arg("-i")
                 .arg(&source)
@@ -599,17 +668,18 @@ where
                     "-movflags",
                     "+faststart",
                 ])
-                .arg(&staged)
-                .output()?;
-            if !output.status.success() {
-                bail!(
-                    "Could not trim the recording: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
+                .arg(&staged);
+            run_cancellable(command, cancelled)?;
             let actual = super::import::validate_audio_file(&staged)?.duration_seconds;
             let expected = range.end_seconds - range.start_seconds;
-            if !actual.is_finite() || actual <= 0.0 || (actual - expected).abs() > 0.1 {
+            // The measured AAC length can include 1024 priming samples, which
+            // last longest at 7350 Hz, the lowest AAC rate.
+            let surplus = actual - expected;
+            if !actual.is_finite()
+                || actual <= 0.0
+                || surplus < -0.1
+                || surplus > 0.1 + 1024.0 / 7350.0
+            {
                 bail!("The trimmed audio has an invalid duration. The saved recording was kept.");
             }
             if cancelled.load(Ordering::SeqCst) {
@@ -796,12 +866,28 @@ mod tests {
         }
 
         fn audio(&self) {
+            self.audio_at(16000);
+        }
+
+        fn audio_at(&self, rate: u32) {
             // Three distinct tones. Only the middle tone must remain.
             let ffmpeg = super::super::ffmpeg::find_ffmpeg_path()
                 .expect("FFmpeg must be available for trim tests");
-            let output = Command::new(ffmpeg).args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-                "aevalsrc=0.3*sin(2*PI*if(lt(t\\,1)\\,440\\,if(lt(t\\,2)\\,880\\,1320))*t):s=16000:d=3", "-y"])
-                .arg(self.folder.join("original.wav")).output().unwrap();
+            let tones = format!("aevalsrc=0.3*sin(2*PI*if(lt(t\\,1)\\,440\\,if(lt(t\\,2)\\,880\\,1320))*t):s={rate}:d=3");
+            let output = Command::new(ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &tones,
+                    "-y",
+                ])
+                .arg(self.folder.join("original.wav"))
+                .output()
+                .unwrap();
             assert!(
                 output.status.success(),
                 "{}",
@@ -849,6 +935,12 @@ mod tests {
         /// The trim stays saved, the meeting stays locked, and no text is lost.
         async fn assert_unfinished(&self) {
             assert!(check_ready(&self.id).is_err());
+            let found = crate::api::api::search_ready_transcripts(&self.core, "Unwanted")
+                .await
+                .unwrap();
+            assert!(found.is_empty(), "search returned a locked meeting");
+            let warning = unfinished_message(&self.core, &[self.id.clone()]).await;
+            assert!(warning.contains("Keep this title"));
             let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recording_trims")
                 .fetch_one(&self.feature)
                 .await
@@ -975,6 +1067,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn trims_low_rate_audio_with_a_long_aac_priming_delay() {
+        let fixture = Fixture::new().await;
+        fixture.audio_at(8000);
+        trim(&fixture, MIDDLE, &NOT_CANCELLED).await.unwrap();
+        fixture.assert_cleared().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_stops_a_running_ffmpeg_process() {
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let started = std::time::Instant::now();
+        let error = run_cancellable(command, &CANCELLED).unwrap_err();
+        assert!(error.to_string().contains("Trim cancelled"));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

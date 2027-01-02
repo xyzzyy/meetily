@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { Transcript, MeetingMetadata, PaginatedTranscriptsResponse, TranscriptSegmentData } from "@/types";
 
 const DEFAULT_PAGE_SIZE = 100;
+// The start of the backend message for a meeting with an unfinished trim.
+const UNFINISHED_TRIM = 'A saved trim is not finished.';
 
 export const toSegment = (t: Transcript): TranscriptSegmentData => ({
   id: t.id,
@@ -59,6 +61,22 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
     setError(null);
   }, []);
 
+  const reportLoadError = useCallback((err: unknown, fallback: string) => {
+    const detail = String(err);
+    if (!detail.startsWith(UNFINISHED_TRIM)) {
+      setError(fallback);
+      return;
+    }
+    // A locked meeting can hold removed text, so drop everything loaded.
+    offsetRef.current = 0;
+    failedLoadMoreOffsetRef.current = null;
+    setMetadata(null);
+    setTranscripts([]);
+    setTotalCount(0);
+    setHasMore(false);
+    setError(detail);
+  }, []);
+
   const loadMetadata = useCallback(async (requestId: number): Promise<MeetingMetadata | null> => {
     if (!meetingId || !isCurrentRequest(requestId)) return null;
     try {
@@ -69,11 +87,11 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
     } catch (err) {
       if (isCurrentRequest(requestId)) {
         console.error('Failed to load meeting metadata:', err);
-        setError('Failed to load meeting details');
+        reportLoadError(err, 'Failed to load meeting details');
       }
       return null;
     }
-  }, [meetingId, isCurrentRequest]);
+  }, [meetingId, isCurrentRequest, reportLoadError]);
 
   const loadTranscriptsAtOffset = useCallback(async (requestId: number, offset: number, append = true, limit = DEFAULT_PAGE_SIZE): Promise<Transcript[]> => {
     if (!meetingId || !isCurrentRequest(requestId)) return [];
@@ -102,11 +120,11 @@ export function usePaginatedTranscripts({ meetingId }: { meetingId: string | nul
       if (isCurrentRequest(requestId)) {
         console.error('Failed to load transcripts:', err);
         failedLoadMoreOffsetRef.current = append ? offset : null;
-        setError('Failed to load transcripts');
+        reportLoadError(err, 'Failed to load transcripts');
       }
       return [];
     }
-  }, [meetingId, isCurrentRequest]);
+  }, [meetingId, isCurrentRequest, reportLoadError]);
 
   const loadMoreAtOffset = useCallback(async (offset: number, bypassDebounce: boolean) => {
     const requestId = requestIdRef.current;

@@ -144,6 +144,7 @@ pub async fn api_save_meeting_summary_language<R: Runtime>(
     meeting_id: String,
     summary_language: Option<String>,
 ) -> Result<MeetingSummaryLanguagePreference, String> {
+    let _recording = crate::audio::trim::try_summary(&meeting_id)?;
     with_meeting_folder(state.db_manager.pool(), &meeting_id, |f| {
         write_summary_language_to_metadata(f, summary_language.as_deref())?;
         read_summary_language_from_metadata(f)
@@ -167,6 +168,7 @@ pub async fn api_save_meeting_detected_summary_language<R: Runtime>(
     meeting_id: String,
     detected_summary_language: Option<String>,
 ) -> Result<MeetingSummaryLanguagePreference, String> {
+    let _recording = crate::audio::trim::try_summary(&meeting_id)?;
     with_meeting_folder(state.db_manager.pool(), &meeting_id, |f| {
         write_detected_summary_language_to_metadata(f, detected_summary_language.as_deref())?;
         read_detected_summary_language_from_metadata(f)
