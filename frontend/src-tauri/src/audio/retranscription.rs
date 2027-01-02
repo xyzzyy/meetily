@@ -968,15 +968,6 @@ pub async fn cancel_retranscription_command() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn is_retranscription_in_progress_command(meeting_id: Option<String>) -> bool {
-    let active = RETRANSCRIPTION_MEETING.lock().unwrap_or_else(|error| error.into_inner());
-    match meeting_id {
-        Some(id) => active.as_ref() == Some(&id),
-        None => active.is_some(),
-    }
-}
-
-#[tauri::command]
 pub async fn get_retranscription_outcome(meeting_id: String) -> &'static str {
     let active = RETRANSCRIPTION_MEETING.lock().unwrap_or_else(|error| error.into_inner());
     if active.as_ref() == Some(&meeting_id) {
@@ -1040,15 +1031,13 @@ mod tests {
         let error: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(error["meeting_id"], meeting_id);
         assert!(error["error"].as_str().unwrap().contains("in progress"));
-        assert!(!is_retranscription_in_progress_command(Some(meeting_id.into())).await);
         assert_eq!(get_retranscription_outcome(meeting_id.into()).await, "failed");
         assert_eq!(get_retranscription_outcome("missing-meeting".into()).await, "unknown");
 
         let batch_guard = super::super::common::try_batch_processing().unwrap();
         let guard = RetranscriptionGuard::acquire("enhancement-blocks-recording-test").unwrap();
-        assert!(is_retranscription_in_progress_command(Some("enhancement-blocks-recording-test".into())).await);
         assert_eq!(get_retranscription_outcome("enhancement-blocks-recording-test".into()).await, "running");
-        assert!(!is_retranscription_in_progress_command(Some("other-meeting".into())).await);
+        assert_ne!(get_retranscription_outcome("other-meeting".into()).await, "running");
         let error = super::super::recording_commands::start_recording_with_meeting_name(
             app.handle().clone(), None,
         ).await.unwrap_err();
