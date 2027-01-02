@@ -1,4 +1,8 @@
 use crate::parakeet_engine::model::ParakeetModel;
+use crate::whisper_engine::download::{
+    is_download_cancelled, ActiveDownload, ActiveDownloads, CancelDownloadOutcome,
+    DownloadCancelled, CANCEL_DOWNLOAD_CLEANUP_TIMEOUT,
+};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -7,30 +11,20 @@ use std::sync::Arc;
 use tokio::fs;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use std::time::{Duration, Instant};
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock};
 use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
 
-/// Quantization type for Parakeet models
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub enum QuantizationType {
     FP32,   // Full precision
     Int8,   // 8-bit integer quantization (faster)
 }
 
-impl Default for QuantizationType {
-    fn default() -> Self {
-        QuantizationType::Int8 // Default to int8 for best performance
-    }
-}
-
-/// Model status for Parakeet models
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ModelStatus {
     Available,
     Missing,
     Downloading { progress: u8 },
-    Error(String),
     Corrupted { file_size: u64, expected_min_size: u64 },
 }
 
@@ -69,7 +63,6 @@ impl DownloadProgress {
     }
 }
 
-/// Information about a Parakeet model
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub name: String,
@@ -163,33 +156,11 @@ fn find_model_spec(model_name: &str) -> Option<&'static ModelSpec> {
         .find(|spec| spec.name == model_name)
 }
 
-struct ActiveDownload {
-    cancellation: CancellationToken,
-    completion: watch::Sender<bool>,
-}
-
 #[derive(Default)]
 struct ActiveDownloadState {
-    downloads: HashMap<String, Arc<ActiveDownload>>,
+    downloads: ActiveDownloads,
     revision: u64,
 }
-
-#[derive(Debug, thiserror::Error)]
-#[error("Download cancelled by user")]
-pub(crate) struct DownloadCancelled;
-
-pub(crate) fn is_download_cancelled(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<DownloadCancelled>().is_some()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CancelDownloadOutcome {
-    Cancelled,
-    Pending,
-}
-
-const CANCEL_DOWNLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 struct DownloadStateTestHook {
@@ -248,37 +219,6 @@ fn parse_content_range(value: &reqwest::header::HeaderValue) -> Result<ContentRa
     Ok(ContentRange::Range { start, end, total })
 }
 
-#[derive(Debug)]
-pub enum ParakeetEngineError {
-    ModelNotLoaded,
-    ModelNotFound(String),
-    TranscriptionFailed(String),
-    DownloadFailed(String),
-    IoError(std::io::Error),
-    Other(String),
-}
-
-impl std::fmt::Display for ParakeetEngineError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ParakeetEngineError::ModelNotLoaded => write!(f, "No Parakeet model loaded"),
-            ParakeetEngineError::ModelNotFound(name) => write!(f, "Model '{}' not found", name),
-            ParakeetEngineError::TranscriptionFailed(err) => write!(f, "Transcription failed: {}", err),
-            ParakeetEngineError::DownloadFailed(err) => write!(f, "Download failed: {}", err),
-            ParakeetEngineError::IoError(err) => write!(f, "IO error: {}", err),
-            ParakeetEngineError::Other(err) => write!(f, "Error: {}", err),
-        }
-    }
-}
-
-impl std::error::Error for ParakeetEngineError {}
-
-impl From<std::io::Error> for ParakeetEngineError {
-    fn from(err: std::io::Error) -> Self {
-        ParakeetEngineError::IoError(err)
-    }
-}
-
 pub struct ParakeetEngine {
     models_dir: PathBuf,
     shared_models_dir: Option<PathBuf>,
@@ -294,35 +234,15 @@ pub struct ParakeetEngine {
 }
 
 impl ParakeetEngine {
-    /// Create a new Parakeet engine with optional custom models directory
+    /// Parakeet keeps its models in a `parakeet` folder below `models_dir`.
     pub fn new_with_models_dir(models_dir: Option<PathBuf>) -> Result<Self> {
-        let models_dir = if let Some(dir) = models_dir {
-            dir.join("parakeet") // Parakeet models in subdirectory
-        } else {
-            // Fallback to default location
-            let current_dir = std::env::current_dir()
-                .map_err(|e| anyhow!("Failed to get current directory: {}", e))?;
-
-            if cfg!(debug_assertions) {
-                // Development mode
-                current_dir.join("models").join("parakeet")
-            } else {
-                // Production mode
-                dirs::data_dir()
-                    .or_else(|| dirs::home_dir())
-                    .ok_or_else(|| anyhow!("Could not find system data directory"))?
-                    .join("Meetily")
-                    .join("models")
-                    .join("parakeet")
-            }
-        };
+        let models_dir = models_dir
+            .ok_or_else(|| anyhow!("Parakeet model directory is not configured"))?
+            .join("parakeet");
 
         log::debug!("ParakeetEngine using models directory: {}", models_dir.display());
 
-        // Create directory if it doesn't exist
-        if !models_dir.exists() {
-            std::fs::create_dir_all(&models_dir)?;
-        }
+        std::fs::create_dir_all(&models_dir)?;
 
         Ok(Self {
             models_dir,
@@ -355,7 +275,6 @@ impl ParakeetEngine {
         self.model_lifecycle_test_hook.lock().await.clone()
     }
 
-    /// Discover available Parakeet models.
     pub async fn discover_models(&self) -> Result<Vec<ModelInfo>> {
         self.discover_models_from_specs(PARAKEET_MODEL_SPECS).await
     }
@@ -467,7 +386,6 @@ impl ParakeetEngine {
         Ok(())
     }
 
-    /// Load a Parakeet model
     pub async fn load_model(&self, model_name: &str) -> Result<()> {
         let model_info = {
             let models = self.available_models.read().await;
@@ -540,16 +458,12 @@ impl ParakeetEngine {
             ModelStatus::Downloading { .. } => {
                 Err(anyhow!("Parakeet model {} is currently downloading", model_name))
             }
-            ModelStatus::Error(err) => {
-                Err(anyhow!("Parakeet model {} has error: {}", model_name, err))
-            }
             ModelStatus::Corrupted { .. } => {
                 Err(anyhow!("Parakeet model {} is corrupted and cannot be loaded", model_name))
             }
         }
     }
 
-    /// Unload the current model
     pub async fn unload_model(&self) -> bool {
         #[cfg(test)]
         if let Some(hook) = self.load_test_hook().await {
@@ -568,17 +482,14 @@ impl ParakeetEngine {
         unloaded
     }
 
-    /// Get the currently loaded model name
     pub async fn get_current_model(&self) -> Option<String> {
         self.current_model_name.read().await.clone()
     }
 
-    /// Check if a model is loaded
     pub async fn is_model_loaded(&self) -> bool {
         self.current_model.read().await.is_some()
     }
 
-    /// Transcribe audio samples using the loaded Parakeet model
     pub async fn transcribe_audio(&self, audio_data: Vec<f32>) -> Result<String> {
         Ok(self.transcribe_audio_timed(audio_data).await?.text)
     }
@@ -610,16 +521,13 @@ impl ParakeetEngine {
         .map_err(|e| anyhow!("Parakeet transcription task failed: {}", e))?
     }
 
-    /// Get the models directory path
     pub async fn get_models_directory(&self) -> PathBuf {
         self.models_dir.clone()
     }
 
-    /// Delete a corrupted model
     pub async fn delete_model(&self, model_name: &str) -> Result<String> {
         log::info!("Attempting to delete Parakeet model: {}", model_name);
 
-        // Get model info to find the directory path
         let model_info = {
             let models = self.available_models.read().await;
             models.get(model_name).cloned()
@@ -636,7 +544,6 @@ impl ParakeetEngine {
         // Allow deletion of corrupted or available models
         match &model_info.status {
             ModelStatus::Corrupted { .. } | ModelStatus::Available => {
-                // Delete the entire model directory
                 if model_info.path.exists() {
                     fs::remove_dir_all(&model_info.path).await
                         .map_err(|e| anyhow!("Failed to delete directory '{}': {}", model_info.path.display(), e))?;
@@ -645,7 +552,6 @@ impl ParakeetEngine {
                     log::warn!("Directory '{}' does not exist, nothing to delete", model_info.path.display());
                 }
 
-                // Update model status to Missing
                 {
                     let mut models = self.available_models.write().await;
                     if let Some(model) = models.get_mut(model_name) {
@@ -663,19 +569,6 @@ impl ParakeetEngine {
                 ))
             }
         }
-    }
-
-    /// Download a Parakeet model from HuggingFace (backward-compatible wrapper).
-    pub async fn download_model(
-        &self,
-        model_name: &str,
-        progress_callback: Option<Box<dyn Fn(u8) + Send>>,
-    ) -> Result<()> {
-        let detailed_callback = progress_callback.map(|callback| {
-            Box::new(move |progress: DownloadProgress| callback(progress.percent))
-                as Box<dyn Fn(DownloadProgress) + Send>
-        });
-        self.download_model_detailed(model_name, detailed_callback).await
     }
 
     /// Download a catalogued Parakeet model with detailed progress.
@@ -702,18 +595,7 @@ impl ParakeetEngine {
 
     async fn reserve_active_download(&self, model_name: &str) -> Result<Arc<ActiveDownload>> {
         let mut active_downloads = self.active_downloads.lock().await;
-        if active_downloads.downloads.contains_key(model_name) {
-            return Err(anyhow!("Download already in progress for model: {}", model_name));
-        }
-
-        let (completion, _) = watch::channel(false);
-        let active_download = Arc::new(ActiveDownload {
-            cancellation: CancellationToken::new(),
-            completion,
-        });
-        active_downloads
-            .downloads
-            .insert(model_name.to_string(), Arc::clone(&active_download));
+        let active_download = ActiveDownload::reserve(&mut active_downloads.downloads, model_name)?;
         active_downloads.revision = active_downloads.revision.wrapping_add(1);
         Ok(active_download)
     }
@@ -1200,7 +1082,7 @@ impl ParakeetEngine {
         );
         if !owner_matches {
             drop(active_downloads);
-            active_download.completion.send_replace(true);
+            active_download.complete();
             return result.map(|_| ());
         }
 
@@ -1222,7 +1104,7 @@ impl ParakeetEngine {
         active_downloads.revision = active_downloads.revision.wrapping_add(1);
         drop(models);
         drop(active_downloads);
-        active_download.completion.send_replace(true);
+        active_download.complete();
 
         if cancellation_won {
             return Err(DownloadCancelled.into());
@@ -1246,29 +1128,14 @@ impl ParakeetEngine {
         model_name: &str,
         cleanup_timeout: Duration,
     ) -> Result<CancelDownloadOutcome> {
-        let active_download = {
-            let active_downloads = self.active_downloads.lock().await;
-            let Some(active_download) = active_downloads.downloads.get(model_name).cloned() else {
-                return Ok(CancelDownloadOutcome::Cancelled);
-            };
-            active_download.cancellation.cancel();
-            active_download
-        };
-
-        let mut completion = active_download.completion.subscribe();
-        if !*completion.borrow() {
-            match timeout(cleanup_timeout, completion.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    return Err(anyhow!(
-                        "Download worker ended before completing cancellation cleanup"
-                    ));
-                }
-                Err(_) => return Ok(CancelDownloadOutcome::Pending),
-            }
+        let active_download = ActiveDownload::cancel(
+            &self.active_downloads.lock().await.downloads,
+            model_name,
+        );
+        match active_download {
+            Some(download) => download.wait_for_cleanup(cleanup_timeout).await,
+            None => Ok(CancelDownloadOutcome::Cancelled),
         }
-
-        Ok(CancelDownloadOutcome::Cancelled)
     }
 }
 
