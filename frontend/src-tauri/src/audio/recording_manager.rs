@@ -324,10 +324,7 @@ impl RecordingManager {
     }
 
     /// Save recording after transcription is complete
-    pub async fn save_recording_only<R: tauri::Runtime>(
-        &mut self,
-        app: &tauri::AppHandle<R>,
-    ) -> Result<()> {
+    pub async fn save_recording_only(&mut self) -> Result<()> {
         debug!("Saving recording with transcript chunks");
 
         // Get actual recording duration from state
@@ -337,7 +334,7 @@ impl RecordingManager {
         // Save the recording and finalize diarization stems concurrently
         let mut stems = self.stem_saver.take();
         let (save_result, stem_result) = tokio::join!(
-            self.recording_saver.stop_and_save(app, recording_duration),
+            self.recording_saver.stop_and_save(recording_duration),
             async {
                 if let Some(mut saver) = stems.take() {
                     if let Err(error) = saver.finalize().await {
