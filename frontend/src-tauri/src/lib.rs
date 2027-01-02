@@ -812,8 +812,6 @@ pub fn run() {
             notifications::commands::test_notification_with_auto_consent,
             notifications::commands::get_notification_stats,
             // Screen Recording permission commands
-            audio::permissions::check_screen_recording_permission_command,
-            audio::permissions::request_screen_recording_permission_command,
             audio::permissions::trigger_system_audio_permission_command,
             // Database import commands
             database::commands::check_first_launch,
