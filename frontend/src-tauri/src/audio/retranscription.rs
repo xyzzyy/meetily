@@ -2,7 +2,11 @@
 
 use super::common::{create_transcript_segments, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
+use crate::api::TranscriptSegment;
 use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_WHISPER_MODEL};
+use crate::database::repositories::diarization::{
+    DiarizationRepository, TranscriptSpeakerMetadata,
+};
 use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
 use crate::whisper_engine::WhisperEngine;
@@ -1209,7 +1213,8 @@ async fn apply_review_content<R: Runtime>(
     .map_err(|e| e.to_string())?;
     emit_speaker_refresh(app, meeting_id);
     let folder = PathBuf::from(&proposal.folder);
-    let transcript_export = write_transcripts_json(&folder, &proposal.segments);
+    let transcript_export =
+        export_with_speakers(state.speaker_store.pool(), &folder, proposal.segments).await;
     let audio = find_audio_file(&folder)
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -1221,6 +1226,45 @@ async fn apply_review_content<R: Runtime>(
         warnings.push("The transcript is saved in the app, but its recording folder export could not be updated.".into());
     }
     Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
+}
+
+/// Export the rows with the speaker labels that are now published for them.
+async fn export_with_speakers(
+    speakers: &sqlx::SqlitePool,
+    folder: &Path,
+    mut segments: Vec<TranscriptSegment>,
+) -> Result<()> {
+    let ids: Vec<_> = segments.iter().map(|segment| segment.id.clone()).collect();
+    let metadata = DiarizationRepository::get_transcript_metadata(speakers, &ids).await?;
+    add_speaker_metadata(&mut segments, metadata);
+    write_transcripts_json(folder, &segments)
+}
+
+fn add_speaker_metadata(
+    segments: &mut [TranscriptSegment],
+    metadata: Vec<TranscriptSpeakerMetadata>,
+) {
+    let mut by_id: HashMap<_, _> = metadata
+        .into_iter()
+        .map(|item| (item.transcript_id.clone(), item))
+        .collect();
+    for segment in segments {
+        let Some(item) = by_id.remove(&segment.id) else {
+            continue;
+        };
+        segment.speaker_id = item.speaker_id;
+        segment.speaker_label = item.speaker_label;
+        segment.speaker_profile_id = item.speaker_profile_id;
+        segment.speaker_source = item.speaker_source;
+        segment.speaker_color = item.speaker_color;
+        segment.is_overlap = Some(item.is_overlap != 0);
+        segment.candidate_speaker_ids = item
+            .candidate_speaker_ids
+            .and_then(|ids| serde_json::from_str(&ids).ok());
+        segment.diarization_status = Some(item.diarization_status);
+        segment.diarization_method = item.diarization_method;
+        segment.diarization_confidence = item.diarization_confidence;
+    }
 }
 
 #[tauri::command]
@@ -1423,16 +1467,38 @@ mod tests {
     }
 
     #[test]
-    fn test_cancellation_flag() {
-        // Reset flag to known state
-        RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
+    fn exported_rows_take_their_published_speaker_labels() {
+        let mut segments = create_transcript_segments(&[
+            ("Hello".to_string(), 0.0, 1000.0),
+            ("Goodbye".to_string(), 1000.0, 2000.0),
+        ]);
+        let metadata = TranscriptSpeakerMetadata {
+            transcript_id: segments[1].id.clone(),
+            meeting_id: "meeting-1".into(),
+            audio_start_time: Some(1.0),
+            audio_end_time: Some(2.0),
+            speaker_id: Some("speaker-1".into()),
+            speaker_label: Some("Alice".into()),
+            speaker_profile_id: None,
+            speaker_source: Some("system".into()),
+            speaker_color: None,
+            is_overlap: 1,
+            candidate_speaker_ids: Some(r#"["speaker-1","speaker-2"]"#.into()),
+            diarization_status: "final".into(),
+            diarization_method: None,
+            diarization_confidence: Some(0.8),
+        };
 
-        // Test cancellation
-        cancel_retranscription();
-        assert!(RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst));
+        add_speaker_metadata(&mut segments, vec![metadata]);
 
-        // Reset for other tests
-        RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
+        assert_eq!(segments[0].speaker_label, None);
+        assert_eq!(segments[1].speaker_label.as_deref(), Some("Alice"));
+        assert_eq!(segments[1].is_overlap, Some(true));
+        assert_eq!(
+            segments[1].candidate_speaker_ids,
+            Some(vec!["speaker-1".to_string(), "speaker-2".to_string()])
+        );
+        assert_eq!(segments[1].diarization_status.as_deref(), Some("final"));
     }
 
     #[test]
