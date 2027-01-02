@@ -241,10 +241,10 @@ pub(crate) async fn generate_summary(
         LLMProvider::OpenAI => "https://api.openai.com/v1/chat/completions".into(),
         LLMProvider::Groq => "https://api.groq.com/openai/v1/chat/completions".into(),
         LLMProvider::OpenRouter => "https://openrouter.ai/api/v1/chat/completions".into(),
-        LLMProvider::Ollama => {
-            let host = ollama_endpoint.unwrap_or("http://localhost:11434");
-            format!("{host}/v1/chat/completions")
-        }
+        LLMProvider::Ollama => format!(
+            "{}/v1/chat/completions",
+            crate::ollama::base_url(ollama_endpoint)
+        ),
         LLMProvider::CustomOpenAI => {
             let endpoint = custom_openai_endpoint.ok_or("Custom OpenAI endpoint not configured")?;
             format!("{}/chat/completions", endpoint.trim_end_matches('/'))
@@ -456,6 +456,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ollama_endpoint_with_trailing_slash_does_not_double_the_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let body = br#"{"choices":[{"message":{"content":" Meeting summary. "}}],"message":{"role":"assistant","content":" Meeting summary. "}}"#;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            stream.flush().await.unwrap();
+            request
+        });
+
+        let endpoint = format!("http://{address}/");
+        let completion = generate_summary(
+            &Client::new(),
+            &LLMProvider::Ollama,
+            "model",
+            "",
+            "system",
+            "user",
+            Some(&endpoint),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(completion.content, "Meeting summary.");
+
+        let request = String::from_utf8(server.await.unwrap()).unwrap();
+        let head = request.lines().next().unwrap();
+        assert!(head.starts_with("POST /"), "{head}");
+        assert!(!head.contains("//"), "{head}");
     }
 
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
