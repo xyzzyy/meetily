@@ -206,6 +206,11 @@ const Sidebar: React.FC = () => {
                     {visibleMeetings.map(item => {
                       const isActive = currentMeeting?.id === item.id;
                       const isMeetingItem = item.id.includes('-') && !item.id.startsWith('intro-call');
+                      const isCurrentRoute = item.id.startsWith('intro-call')
+                        ? pathname === '/'
+                        : isMeetingItem
+                          ? Boolean(pathname?.includes('/meeting-details'))
+                          : pathname === `/notes/${encodeURIComponent(item.id)}`;
                       const matchingResult = isMeetingItem && searchQuery.trim() ? searchResultsById.get(item.id) : undefined;
                       const highlight = isActive
                         ? 'bg-blue-100 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300'
@@ -221,7 +226,7 @@ const Sidebar: React.FC = () => {
                               <button
                                 type="button"
                                 className="flex flex-1 min-w-0 items-center text-left rounded after:absolute after:inset-0 after:rounded-md after:content-[''] focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500"
-                                aria-current={isActive ? 'page' : undefined}
+                                aria-current={isActive && isCurrentRoute ? 'page' : undefined}
                                 onClick={() => {
                                   setCurrentMeeting({ id: item.id, title: item.title });
                                   router.push(item.id.startsWith('intro-call') ? '/' : item.id.includes('-')

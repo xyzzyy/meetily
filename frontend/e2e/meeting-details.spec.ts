@@ -547,6 +547,31 @@ for (const slowDelete of [false, true]) {
   });
 }
 
+test('mouse-opened delete confirmation keeps focus off body and Settings clears meeting aria-current', async ({ page, browserName }) => {
+  const errors = await openMeeting(page, { slowDelete: false });
+  const toggle = page.getByRole('button', { name: 'Expand sidebar', exact: true });
+  await toggle.click();
+  const other = page.getByRole('button', { name: 'Other planning meeting', exact: true });
+  await other.click();
+  await expect(page).toHaveURL(/id=other-meeting/);
+  await expect(other).toHaveAttribute('aria-current', 'page');
+
+  await other.hover();
+  const remove = page.getByRole('button', { name: 'Delete meeting', exact: true }).last();
+  await remove.click();
+  const confirmation = page.getByRole('dialog', { name: 'Confirm Delete' });
+  await expect(confirmation.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(confirmation).toHaveCount(0);
+  expect(await page.evaluate(() => document.activeElement !== document.body && document.activeElement !== document.documentElement)).toBe(true);
+  await expect(browserName === 'webkit' ? page.getByRole('button', { name: 'Collapse sidebar', exact: true }) : remove).toBeFocused();
+
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await expect(page).toHaveURL(/\/settings/);
+  await expect(other).not.toHaveAttribute('aria-current', 'page');
+  expect(errors).toEqual([]);
+});
+
 for (const format of ['markdown', 'blocknote'] as const) {
   test(`Alt+Enter follows the reference under the caret without changing ${format} text`, async ({ page }) => {
     const errors = await openMeeting(page, { format });
@@ -561,9 +586,15 @@ for (const format of ['markdown', 'blocknote'] as const) {
     await expect(page.locator('#segment-transcript-1')).toHaveAttribute('data-highlighted', 'true');
     await expect(page.getByRole('region', { name: 'Transcript text', exact: true })).toBeFocused();
     expect(await editor.innerText()).toBe(before);
-    await editor.focus(); await page.keyboard.press('ControlOrMeta+End'); await page.keyboard.press('Space');
+    await editor.focus(); await page.keyboard.press('ControlOrMeta+End');
+    const beforeSpace = await editor.textContent();
+    await page.keyboard.press('Space');
     expect(await editor.evaluate(element => element.contains(document.activeElement))).toBe(true);
-    await page.keyboard.press('Enter'); expect(await editor.innerText()).not.toBe(before);
+    await expect.poll(() => editor.textContent()).not.toBe(beforeSpace);
+    const beforeEnter = await editor.innerText();
+    await page.keyboard.press('Enter');
+    expect(await editor.evaluate(element => element.contains(document.activeElement))).toBe(true);
+    await expect.poll(() => editor.innerText()).not.toBe(beforeEnter);
     expect(errors).toEqual([]);
   });
 }

@@ -17,7 +17,10 @@ export function ConfirmationModal({ onConfirm, onCancel, text, isOpen, returnFoc
     <Dialog open={isOpen} onOpenChange={open => { if (!open) onCancel(); }}>
       <DialogContent onOpenAutoFocus={event => {
         event.preventDefault();
-        opener.current = document.activeElement as HTMLElement;
+        const active = document.activeElement;
+        opener.current = active instanceof HTMLElement && active !== document.body && active !== document.documentElement
+          ? active
+          : null;
         confirmed.current = false;
         cancelRef.current?.focus();
       }} onCloseAutoFocus={event => {
