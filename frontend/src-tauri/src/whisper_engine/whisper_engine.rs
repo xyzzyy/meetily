@@ -1604,7 +1604,6 @@ mod tests {
             samples: Vec::new(),
             start_timestamp_ms: start_ms,
             end_timestamp_ms: end_ms,
-            confidence: 0.9,
         };
 
         // Single segment trimming >= 25% non-speech trims the tail.

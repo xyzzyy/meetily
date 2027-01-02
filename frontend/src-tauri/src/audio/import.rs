@@ -1130,7 +1130,6 @@ mod tests {
             samples: vec![0.1; 16000], // 1 second
             start_timestamp_ms: 0.0,
             end_timestamp_ms: 1000.0,
-            confidence: 0.9,
         };
         let result = split_segment_at_silence(&segment, 25 * 16000);
         assert_eq!(result.len(), 1);
@@ -1149,7 +1148,6 @@ mod tests {
             samples,
             start_timestamp_ms: 0.0,
             end_timestamp_ms: 60_000.0,
-            confidence: 0.9,
         };
 
         let result = split_segment_at_silence(&segment, 25 * 16000);
@@ -1179,7 +1177,6 @@ mod tests {
             samples: vec![0.5f32; 60 * 16000], // 60 seconds of "speech"
             start_timestamp_ms: 0.0,
             end_timestamp_ms: 60_000.0,
-            confidence: 0.9,
         };
 
         let result = split_segment_at_silence(&segment, 25 * 16000);

@@ -14,7 +14,6 @@ pub struct SpeechSegment {
     pub samples: Vec<f32>,
     pub start_timestamp_ms: f64,
     pub end_timestamp_ms: f64,
-    pub confidence: f32,
 }
 
 /// Thresholds, padding, and minimum speech length shared by the live
@@ -98,7 +97,6 @@ fn analyze_speech_with_progress(
             samples: samples_16k[start..end].to_vec(),
             start_timestamp_ms: start as f64 / per_ms as f64,
             end_timestamp_ms: end as f64 / per_ms as f64,
-            confidence: 0.9,
         }
     };
     let count = samples_16k.len().div_ceil(FRAME).max(1);
@@ -360,7 +358,6 @@ impl ContinuousVadProcessor {
                 samples,
                 start_timestamp_ms: start_ms,
                 end_timestamp_ms: end_ms,
-                confidence: 0.8, // Estimated confidence for forced end
             };
 
             self.speech_segments.push_back(segment);
@@ -428,7 +425,6 @@ impl ContinuousVadProcessor {
                             samples: speech_samples,
                             start_timestamp_ms: start_timestamp_ms as f64,
                             end_timestamp_ms: end_timestamp_ms as f64,
-                            confidence: 0.9, // VAD confidence
                         };
 
                         self.speech_segments.push_back(segment);

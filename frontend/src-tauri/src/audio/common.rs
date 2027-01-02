@@ -265,7 +265,6 @@ pub(crate) fn split_segment_at_silence(
                 samples: chunk_samples,
                 start_timestamp_ms: chunk_start_ms,
                 end_timestamp_ms: chunk_end_ms,
-                confidence: segment.confidence,
             });
             break;
         }
@@ -323,7 +322,6 @@ pub(crate) fn split_segment_at_silence(
             samples: chunk_samples,
             start_timestamp_ms: chunk_start_ms,
             end_timestamp_ms: chunk_end_ms,
-            confidence: segment.confidence,
         });
 
         // Advance position to where the current chunk actually ends

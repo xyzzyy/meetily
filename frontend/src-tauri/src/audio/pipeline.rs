@@ -1568,7 +1568,6 @@ mod policy_tests {
             samples: vec![0.1; samples],
             start_timestamp_ms: 0.0,
             end_timestamp_ms: samples as f64 / 16.0,
-            confidence: 1.0,
         }
     }
 

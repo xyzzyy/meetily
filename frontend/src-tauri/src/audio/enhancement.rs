@@ -498,7 +498,6 @@ pub(crate) fn recognition_inputs(
                 samples: samples.to_vec(),
                 start_timestamp_ms: from as f64 / 16.0,
                 end_timestamp_ms: to as f64 / 16.0,
-                confidence: 0.0,
             });
         }
     }
@@ -626,7 +625,6 @@ fn outside_inputs(
                 samples: audio[from..to].to_vec(),
                 start_timestamp_ms: start,
                 end_timestamp_ms: end,
-                confidence: segment.confidence,
             })
         })
         .collect()
@@ -700,7 +698,6 @@ fn detected_speech(
                 samples: samples.to_vec(),
                 start_timestamp_ms: from as f64 / 16.0,
                 end_timestamp_ms: to as f64 / 16.0,
-                confidence: 0.0,
             });
         }
     }
@@ -776,7 +773,6 @@ fn speech_context_with_target(
                 if let Some(samples) = audio.get(start..end) {
                     previous.samples = samples.to_vec();
                     previous.end_timestamp_ms = end_ms;
-                    previous.confidence = previous.confidence.min(segment.confidence);
                     continue;
                 }
             }
@@ -825,7 +821,6 @@ pub(crate) fn input_chunks(
                 samples: samples.to_vec(),
                 start_timestamp_ms: start,
                 end_timestamp_ms: start + samples.len() as f64 * ms_per_sample,
-                confidence: chunk.confidence,
             });
         }
     }
@@ -1285,7 +1280,6 @@ mod tests {
             samples: vec![0.0; samples],
             start_timestamp_ms: start_ms,
             end_timestamp_ms: end_ms,
-            confidence: 0.75,
         }
     }
 
@@ -1839,7 +1833,6 @@ mod tests {
             samples: audio[16_000..10 * 16_000].to_vec(),
             start_timestamp_ms: 1000.0,
             end_timestamp_ms: 10_000.0,
-            confidence: 0.0,
         };
         let pieces = outside_inputs(&joined, &[(4000.0, 8000.0), (12_000.0, 14_000.0)], &audio);
         let spans: Vec<_> = pieces
@@ -1979,7 +1972,6 @@ mod tests {
             samples: audio[a * 16_000..b * 16_000].to_vec(),
             start_timestamp_ms: (a * 1000) as f64,
             end_timestamp_ms: (b * 1000) as f64,
-            confidence: 0.0,
         };
         // A contained span must not cut the tail off the group.
         let grouped = speech_context(&[span(9, 21), span(11, 14)], &audio);
@@ -2111,7 +2103,6 @@ mod tests {
                     samples: audio[start..end].to_vec(),
                     start_timestamp_ms: start as f64 / 16.0,
                     end_timestamp_ms: end as f64 / 16.0,
-                    confidence: 0.9,
                 }
             })
             .collect();
