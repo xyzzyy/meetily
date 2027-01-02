@@ -14,7 +14,7 @@ use crate::config::WHISPER_MODEL_CATALOG;
 use super::acceleration::{whisper_context_acceleration_for, WhisperCompiledBackend};
 use super::download::{
     ActiveDownload, ActiveDownloads, CancelDownloadOutcome, DownloadCancelled,
-    CANCEL_DOWNLOAD_CLEANUP_TIMEOUT,
+    CANCEL_DOWNLOAD_CLEANUP_TIMEOUT, DOWNLOAD_STALL_TIMEOUT,
 };
 
 #[cfg(test)]
@@ -837,15 +837,9 @@ impl WhisperEngine {
         active_download: &ActiveDownload,
         progress_callback: Option<Box<dyn Fn(u8) + Send>>,
     ) -> Result<()> {
-        if active_download.cancellation.is_cancelled() {
-            return Err(DownloadCancelled.into());
-        }
-
-        if !self.models_dir.exists() {
-            fs::create_dir_all(&self.models_dir)
-                .await
-                .map_err(|e| anyhow!("Failed to create models directory: {}", e))?;
-        }
+        fs::create_dir_all(&self.models_dir)
+            .await
+            .map_err(|e| anyhow!("Failed to create models directory: {}", e))?;
 
         {
             let mut models = self.available_models.write().await;
@@ -858,7 +852,7 @@ impl WhisperEngine {
         let response = tokio::select! {
             biased;
             _ = active_download.cancellation.cancelled() => return Err(DownloadCancelled.into()),
-            response = tokio::time::timeout(Duration::from_secs(30), client.get(model_url).send()) => response
+            response = tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, client.get(model_url).send()) => response
                 .map_err(|_| anyhow!("Download timed out waiting for response headers"))?
                 .map_err(|e| anyhow!("Failed to start download: {}", e))?,
         };
@@ -890,16 +884,13 @@ impl WhisperEngine {
             let chunk_result = tokio::select! {
                 biased;
                 _ = active_download.cancellation.cancelled() => return Err(DownloadCancelled.into()),
-                chunk_result = stream.next() => chunk_result,
+                chunk_result = tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, stream.next()) => chunk_result
+                    .map_err(|_| anyhow!("Download stalled: no data received for 30 seconds"))?,
             };
 
             let Some(chunk_result) = chunk_result else {
                 break;
             };
-
-            if active_download.cancellation.is_cancelled() {
-                return Err(DownloadCancelled.into());
-            }
 
             let chunk = chunk_result.map_err(|e| anyhow!("Failed to read chunk: {}", e))?;
             file.write_all(&chunk)
@@ -942,14 +933,7 @@ impl WhisperEngine {
 
         file.flush()
             .await
-            .map_err(|e| anyhow!("Failed to flush file: {}", e))?;
-
-        if active_download.cancellation.is_cancelled() {
-            return Err(DownloadCancelled.into());
-        }
-
-
-        Ok(())
+            .map_err(|e| anyhow!("Failed to flush file: {}", e))
     }
 
     pub async fn cancel_download(&self, model_name: &str) -> Result<CancelDownloadOutcome> {

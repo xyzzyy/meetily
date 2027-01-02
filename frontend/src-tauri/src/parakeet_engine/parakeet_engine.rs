@@ -1,7 +1,7 @@
 use crate::parakeet_engine::model::ParakeetModel;
 use crate::whisper_engine::download::{
     is_download_cancelled, ActiveDownload, ActiveDownloads, CancelDownloadOutcome,
-    DownloadCancelled, CANCEL_DOWNLOAD_CLEANUP_TIMEOUT,
+    DownloadCancelled, CANCEL_DOWNLOAD_CLEANUP_TIMEOUT, DOWNLOAD_STALL_TIMEOUT,
 };
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -972,7 +972,7 @@ impl ParakeetEngine {
                         })?;
                         return Err(DownloadCancelled.into());
                     }
-                    chunk = timeout(Duration::from_secs(30), stream.next()) => chunk,
+                    chunk = timeout(DOWNLOAD_STALL_TIMEOUT, stream.next()) => chunk,
                 };
                 let chunk = match next_chunk {
                     Err(_) => {
