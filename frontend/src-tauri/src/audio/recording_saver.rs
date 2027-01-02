@@ -6,7 +6,7 @@ use tauri::{AppHandle, Runtime, Emitter};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use serde::{Serialize, Deserialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::recording_state::AudioChunk;
 use super::audio_processing::create_meeting_folder;
@@ -304,6 +304,20 @@ impl RecordingSaver {
         result
     }
 
+    /// Remove the folder of a recording that failed to start. It has nothing the
+    /// user wants to keep, because no meeting refers to it.
+    pub async fn discard(&mut self) {
+        if let Err(error) = self.stop_accumulation().await {
+            warn!("Recording saver failed while discarding a failed start: {error:#}");
+        }
+        self.incremental_saver = None;
+        self.metadata = None;
+        // No worker holds this transcript yet, so a new one releases the folder.
+        if let Some(folder) = std::mem::take(&mut self.transcript).folder.get() {
+            remove_unused_folder(folder);
+        }
+    }
+
     /// Initialize meeting folder structure and metadata
     ///
     /// # Arguments
@@ -325,23 +339,34 @@ impl RecordingSaver {
         create_checkpoints: bool,
     ) -> Result<()> {
         let meeting_folder = create_meeting_folder(base_folder, meeting_name, create_checkpoints)?;
+        let result = self.initialize_storage(meeting_folder.clone(), meeting_name, create_checkpoints);
+        if result.is_err() {
+            remove_unused_folder(&meeting_folder);
+        }
+        result
+    }
 
+    fn initialize_storage(
+        &mut self,
+        meeting_folder: PathBuf,
+        meeting_name: &str,
+        create_checkpoints: bool,
+    ) -> Result<()> {
         let incremental_saver = if create_checkpoints {
             Some(Arc::new(AsyncMutex::new(IncrementalAudioSaver::new(meeting_folder.clone(), 48000)?)))
         } else {
             None
         };
 
-        // Create initial metadata
         let metadata = MeetingMetadata {
             version: "1.0".to_string(),
-            meeting_id: None,  // Will be set by backend
+            meeting_id: None,
             meeting_name: Some(meeting_name.to_string()),
             created_at: chrono::Utc::now().to_rfc3339(),
             completed_at: None,
             duration_seconds: None,
             devices: DeviceInfo {
-                microphone: None,  // Could be enhanced to store actual device names
+                microphone: None,
                 system_audio: None,
             },
             audio_file: if create_checkpoints { "audio.mp4".to_string() } else { "".to_string() },
@@ -509,6 +534,12 @@ impl RecordingSaver {
     }
 }
 
+fn remove_unused_folder(folder: &Path) {
+    if let Err(error) = std::fs::remove_dir_all(folder) {
+        warn!("Failed to remove the folder of a recording that did not start: {error}");
+    }
+}
+
 impl Drop for RecordingSaver {
     fn drop(&mut self) {
         if let Some(task) = &self.accumulation_task {
@@ -576,9 +607,7 @@ mod tests {
         let base = directory.path().to_path_buf();
         let folder = create_meeting_folder(&base, "Meeting", true).unwrap();
         std::fs::create_dir(folder.join(".metadata.json.tmp")).unwrap();
-        assert!(saver
-            .initialize_meeting_folder_at(&base, "Meeting", true)
-            .is_err());
+        assert!(saver.initialize_storage(folder, "Meeting", true).is_err());
         assert!(saver.get_meeting_folder().is_none());
         assert!(saver.incremental_saver.is_none());
     }
@@ -754,6 +783,21 @@ mod tests {
             let restored: Vec<TranscriptSegment> = serde_json::from_value(disk["segments"].clone()).unwrap();
             assert_eq!(serde_json::to_value(restored).unwrap(), history);
         }
+    }
+
+    #[tokio::test]
+    async fn discard_removes_only_the_folder_of_the_failed_start() {
+        let (directory, mut saver) = prepared_saver(true);
+        let other = directory.path().join("Earlier meeting");
+        std::fs::create_dir(&other).unwrap();
+        let folder = saver.get_meeting_folder().cloned().unwrap();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        saver.start_accumulation(true, receiver).unwrap();
+        sender.send(chunk(1, 128)).unwrap();
+        saver.discard().await;
+        assert!(!folder.exists());
+        assert!(other.exists());
+        assert!(saver.get_meeting_folder().is_none());
     }
 
     #[test]
