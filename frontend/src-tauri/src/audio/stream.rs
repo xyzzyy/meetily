@@ -62,9 +62,6 @@ pub struct AudioStream {
     delivery: Option<Arc<AtomicBool>>,
 }
 
-// SAFETY: AudioStream contains StreamBackend which we've marked as Send
-unsafe impl Send for AudioStream {}
-
 impl AudioStream {
     /// Create a new audio stream for the given device
     pub async fn create(
@@ -619,11 +616,6 @@ impl AudioStream {
         }
     }
 
-    /// Get device info
-    pub fn device(&self) -> &AudioDevice {
-        &self.device
-    }
-
     /// Signal the capture thread to stop, without waiting for it to exit.
     ///
     /// Used by Drop and aborted startup, which must not preserve queued capture. Every
@@ -709,9 +701,6 @@ pub struct AudioStreamManager {
     system_stream: Option<AudioStream>,
     state: Arc<RecordingState>,
 }
-
-// SAFETY: AudioStreamManager contains AudioStream which we've marked as Send
-unsafe impl Send for AudioStreamManager {}
 
 impl AudioStreamManager {
     pub fn new(state: Arc<RecordingState>) -> Self {
@@ -910,11 +899,6 @@ impl AudioStreamManager {
         }
         count
     }
-
-    /// Check if any streams are active
-    pub fn has_active_streams(&self) -> bool {
-        self.microphone_stream.is_some() || self.system_stream.is_some()
-    }
 }
 
 impl Drop for AudioStreamManager {
@@ -984,6 +968,7 @@ mod linux_startup_tests {
         ).await.unwrap();
         assert_eq!(manager.active_stream_count(), 2);
         assert_eq!(state.get_microphone_device().unwrap().name, "mic");
+        assert_eq!(state.get_system_device().unwrap().name, "system");
         manager.stop_streams().await.unwrap();
     }
 
@@ -1018,21 +1003,6 @@ mod linux_startup_tests {
         assert_eq!(manager.active_stream_count(), 1);
         assert_eq!(state.get_microphone_device().unwrap().name, "mic");
         assert!(state.get_system_device().is_none());
-        manager.stop_streams().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn both_successful_roles_are_installed() {
-        let state = RecordingState::new();
-        let mut manager = AudioStreamManager::new(state.clone());
-        manager.start_streams_with(
-            Some(device("mic", super::super::devices::DeviceType::Input)),
-            Some(device("system", super::super::devices::DeviceType::Output)),
-            |device, _, _| std::future::ready(Ok(stream(device))),
-        ).await.unwrap();
-        assert_eq!(manager.active_stream_count(), 2);
-        assert_eq!(state.get_microphone_device().unwrap().name, "mic");
-        assert_eq!(state.get_system_device().unwrap().name, "system");
         manager.stop_streams().await.unwrap();
     }
 
