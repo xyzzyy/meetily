@@ -5,7 +5,8 @@ use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
 
 use anyhow::Result;
-use super::capture::backend_config::{validate_backend, BACKEND_ID};
+#[cfg(target_os = "macos")]
+use log::error;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecordingPreferences {
@@ -23,9 +24,6 @@ pub struct RecordingPreferences {
     pub preferred_mic_device: Option<String>,
     #[serde(default)]
     pub preferred_system_device: Option<String>,
-    #[cfg(target_os = "macos")]
-    #[serde(default)]
-    pub system_audio_backend: Option<String>,
 }
 
 impl Default for RecordingPreferences {
@@ -39,8 +37,6 @@ impl Default for RecordingPreferences {
             migrated_from: [None, None],
             preferred_mic_device: None,
             preferred_system_device: None,
-            #[cfg(target_os = "macos")]
-            system_audio_backend: Some(BACKEND_ID.to_string()),
         }
     }
 }
@@ -297,11 +293,6 @@ pub async fn load_recording_preferences<R: Runtime>(
             Ok(mut p) => {
                 info!("Loaded recording preferences from store");
                 migrate_legacy_save_folder(&mut p);
-                // Update macOS backend to current value if needed
-                #[cfg(target_os = "macos")]
-                {
-                    p.system_audio_backend = Some(BACKEND_ID.to_string());
-                }
                 p
             }
             Err(e) => {
@@ -377,7 +368,12 @@ pub async fn save_recording_preferences<R: Runtime>(
         return Err(anyhow::anyhow!("Failed to save store to disk: {}", e));
     }
 
-    ensure_recordings_directory(&preferences.save_folder)
+    info!("Successfully persisted recording preferences to disk");
+
+    // Ensure the directory exists
+    ensure_recordings_directory(&preferences.save_folder)?;
+
+    Ok(())
 }
 
 /// Tauri commands for recording preferences
@@ -461,6 +457,18 @@ mod tests {
             Some(DEFAULT_RECORDINGS_FOLDER_NAME)
         );
         assert_ne!(DEFAULT_RECORDINGS_FOLDER_NAME, "meetily-recordings");
+    }
+
+    #[test]
+    fn stored_audio_backend_field_is_ignored_and_not_saved() {
+        let mut value = serde_json::to_value(RecordingPreferences::default()).unwrap();
+        assert!(value.get("system_audio_backend").is_none());
+        value["system_audio_backend"] = serde_json::json!("coreaudio");
+        let loaded: RecordingPreferences = serde_json::from_value(value).unwrap();
+        assert!(serde_json::to_value(loaded)
+            .unwrap()
+            .get("system_audio_backend")
+            .is_none());
     }
 
     #[test]
