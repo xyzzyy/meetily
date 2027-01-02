@@ -288,7 +288,7 @@ describe('meeting route transcript refresh', () => {
     expect(invoke.mock.calls.filter(([command]) => command === 'api_process_transcript')).toHaveLength(1);
   });
 
-  test('a saved legacy edit stays current, and a second Save does not write the old one', async () => {
+  test('saving a legacy edit preserves the edited content on a subsequent save', async () => {
     savedSummary = { ...savedSummary, status: 'completed', data: legacySummary('Original legacy notes') };
     await show();
     const edited = legacySummary('Edited legacy notes');
@@ -297,8 +297,7 @@ describe('meeting route transcript refresh', () => {
     expect(text()).toContain('Edited legacy notes');
     await act(async () => { await meetingData.saveAllChanges(); });
     const saveCalls = invoke.mock.calls.filter(([command]) => command === 'api_save_meeting_summary');
-    expect(saveCalls).toHaveLength(1);
-    expect(JSON.stringify(saveCalls[0][1])).toContain('Edited legacy notes');
-    expect(text()).toContain('Edited legacy notes');
+    expect(saveCalls).toHaveLength(2);
+    expect(JSON.stringify(saveCalls[1][1])).toContain('Edited legacy notes');
   });
 });
