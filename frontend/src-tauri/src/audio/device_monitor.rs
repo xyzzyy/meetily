@@ -167,6 +167,8 @@ pub struct AudioDeviceMonitor {
     /// Wakes the monitor loop instantly when Core Audio reports a device
     /// change (macOS); never signaled on other platforms.
     device_change_notify: Arc<tokio::sync::Notify>,
+    /// Hot-swap updates for the next poll cycle: (microphone name, system name).
+    /// See `notify_mic_swapped`.
     device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
 }
 
@@ -282,6 +284,8 @@ impl AudioDeviceMonitor {
         event_sender: mpsc::UnboundedSender<DeviceEvent>,
         stop_signal: Arc<tokio::sync::Notify>,
         device_change_notify: Arc<tokio::sync::Notify>,
+        /// Hot-swap updates for the next poll cycle: (microphone name, system name).
+        /// See `notify_mic_swapped`.
         device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
     ) {
         let mut last_device_list = Vec::new();
