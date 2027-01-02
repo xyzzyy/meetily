@@ -10,21 +10,38 @@ If you're new to building on Linux, start here. These simple commands work for m
 
 ### 1. Install Basic Dependencies
 
+Install [Node.js](https://nodejs.org/) 18 or later, then Rust and pnpm:
+
 ```bash
-# Ubuntu/Debian
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+npm install -g pnpm@9.15.9
+```
+
+Install the compilers and the WebKitGTK, audio and X11 development libraries:
+
+```bash
+# Ubuntu 22.04+/Debian 12+
 sudo apt update
-sudo apt install build-essential cmake git
+sudo apt install build-essential cmake git curl pkg-config clang libclang-dev \
+  libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+  libasound2-dev libpulse-dev libx11-dev libxtst-dev libxrandr-dev
 
 # Fedora/RHEL
-sudo dnf install gcc-c++ cmake git
+sudo dnf install gcc-c++ cmake git curl pkgconf-pkg-config clang clang-devel \
+  openssl-devel webkit2gtk4.1-devel libappindicator-gtk3-devel librsvg2-devel patchelf \
+  alsa-lib-devel pulseaudio-libs-devel libX11-devel libXtst-devel libXrandr-devel
 
 # Arch Linux
-sudo pacman -S base-devel cmake git
+sudo pacman -S base-devel cmake git curl clang openssl webkit2gtk-4.1 \
+  libappindicator-gtk3 librsvg patchelf alsa-lib libpulse libx11 libxtst libxrandr
 ```
 
 ### 2. Build and Run
 
 ```bash
+cd frontend
+pnpm install --frozen-lockfile
+
 # Development mode (with hot reload)
 ./dev-gpu.sh
 
@@ -119,6 +136,8 @@ CMAKE_POSITION_INDEPENDENT_CODE=ON \
 - `CMAKE_CUDA_STANDARD=17`: Ensures C++17 compatibility
 - `CMAKE_POSITION_INDEPENDENT_CODE=ON`: Fixes linking issues on modern systems
 
+The values shown are the defaults for CUDA builds, so you only need to set the ones that differ.
+
 ---
 
 ### 🔵 Vulkan Setup (Cross-Platform Fallback)
@@ -211,10 +230,10 @@ TAURI_GPU_FEATURE=openblas ./build-gpu.sh
 
 ### Build Output Location
 
-After successful build:
+After a successful build, the bundles are at the repository root, not under `frontend/`:
 
 ```
-src-tauri/target/release/bundle/appimage/Meetily_<version>_amd64.AppImage
+target/release/bundle/appimage/Meetily Branch_<version>_amd64.AppImage
 ```
 
 ---
@@ -336,58 +355,6 @@ Both `dev-gpu.sh` and `build-gpu.sh` work the same way:
 | `CMAKE_CUDA_STANDARD`             | C++ standard for CUDA               | `17`                            |
 | `CMAKE_POSITION_INDEPENDENT_CODE` | Enable PIC for linking              | `ON`                            |
 | `NO_STRIP`                        | Prevent symbol stripping (AppImage) | `true`                          |
-
----
-
-## ✅ Complete Example Builds
-
-### NVIDIA GPU (CUDA)
-
-```bash
-# Install
-sudo apt install nvidia-driver-550 nvidia-cuda-toolkit
-
-# Verify
-nvidia-smi --query-gpu=compute_cap --format=csv
-
-# Build (adjust architecture for your GPU)
-CMAKE_CUDA_ARCHITECTURES=86 \ # (86 may change in your case)
-CMAKE_CUDA_STANDARD=17 \
-CMAKE_POSITION_INDEPENDENT_CODE=ON \
-./build-gpu.sh
-```
-
-### AMD GPU (ROCm)
-
-```bash
-# Install ROCm (see AMD docs for your distro)
-sudo apt install rocm-smi hipcc
-export ROCM_PATH=/opt/rocm
-
-# Build
-./build-gpu.sh
-```
-
-### Any GPU (Vulkan)
-
-```bash
-# Install
-sudo apt install vulkan-sdk libopenblas-dev
-
-# Configure
-export VULKAN_SDK=/usr
-export BLAS_INCLUDE_DIRS=/usr/include/x86_64-linux-gnu
-
-# Build
-./build-gpu.sh
-```
-
-### No GPU (CPU-only)
-
-```bash
-# Just build - works out of the box
-./build-gpu.sh
-```
 
 ---
 
