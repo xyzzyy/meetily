@@ -14,8 +14,8 @@ export interface EnhancementProgress {
 }
 
 /**
- * The backend runs one enhancement at a time. A run that ends stays until its popup takes the result,
- * so the popup never has to be listening at the moment the backend reports it.
+ * The backend runs one enhancement at a time. A run that ends stays until its meeting's popup takes the
+ * result, so the popup never has to be listening at the moment the backend reports it.
  */
 export interface EnhancementRun {
   meetingId: string;
@@ -32,7 +32,10 @@ export interface EnhancementDialogState {
 }
 
 interface EnhancementRunContextType {
+  /** The run in progress. */
   run: EnhancementRun | null;
+  /** Results no popup has taken yet, by meeting ID. */
+  endedRuns: Partial<Record<string, EnhancementRun>>;
   dialog: EnhancementDialogState | null;
   openEnhancement: (meetingId: string, meetingFolderPath?: string | null) => void;
   setDialogOpen: (open: boolean) => void;
@@ -58,6 +61,7 @@ export const useEnhancementRun = () => {
 export function EnhancementRunProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
   const [run, setRun] = useState<EnhancementRun | null>(null);
+  const [endedRuns, setEndedRuns] = useState<Partial<Record<string, EnhancementRun>>>({});
   const [dialog, setDialog] = useState<EnhancementDialogState | null>(null);
   // Event handlers read the popup state between renders, so it changes here with the state.
   const dialogRef = useRef(dialog);
@@ -88,17 +92,24 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
   const viewMeetingRef = useRef(viewMeeting);
   useEffect(() => { viewMeetingRef.current = viewMeeting; }, [viewMeeting]);
 
-  const markStarted = useCallback((meetingId: string) => {
-    setRun({ meetingId, status: 'running', progress: null, error: null });
+  const dismissResult = useCallback((meetingId: string) => {
+    setEndedRuns(current => {
+      if (!current[meetingId]) return current;
+      const rest = { ...current };
+      delete rest[meetingId];
+      return rest;
+    });
   }, []);
 
-  const markStartFailed = useCallback((meetingId: string) => {
+  const clearRun = useCallback((meetingId: string) => {
     setRun(current => current?.meetingId === meetingId ? null : current);
   }, []);
 
-  const dismissResult = useCallback((meetingId: string) => {
-    setRun(current => current?.meetingId === meetingId && current.status !== 'running' ? null : current);
-  }, []);
+  // A new run replaces only its own meeting's earlier result.
+  const markStarted = useCallback((meetingId: string) => {
+    dismissResult(meetingId);
+    setRun({ meetingId, status: 'running', progress: null, error: null });
+  }, [dismissResult]);
 
   const cancelEnhancement = useCallback(async () => {
     const meetingId = run?.status === 'running' ? run.meetingId : null;
@@ -126,22 +137,28 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
       return true;
     };
 
+    const keepResult = (result: EnhancementRun) => {
+      clearRun(result.meetingId);
+      setEndedRuns(current => ({ ...current, [result.meetingId]: result }));
+    };
+
     const setup = async () => {
       const handlers = [
         listen<EnhancementProgress>('retranscription-progress', event => {
           const progress = event.payload;
           if (cancelledMeetingRef.current === progress.meeting_id) return;
           // Also picks up a run the app did not start, such as after a window reload.
+          dismissResult(progress.meeting_id);
           setRun({ meetingId: progress.meeting_id, status: 'running', progress, error: null });
         }),
         listen<{ meeting_id: string; warning?: string | null }>('retranscription-complete', event => {
           const { meeting_id: meetingId, warning } = event.payload;
           const cancelled = finishCancelled(meetingId);
           if (!cancelled && popupShows(meetingId)) {
-            setRun({ meetingId, status: 'completed', progress: null, error: null, warning });
+            keepResult({ meetingId, status: 'completed', progress: null, error: null, warning });
             return;
           }
-          setRun(current => current?.meetingId === meetingId ? null : current);
+          clearRun(meetingId);
           if (cancelled) return;
           toast.success('Enhancement finished', {
             ...reachableNotice,
@@ -152,10 +169,10 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
         listen<{ meeting_id: string; error: string; cancelled?: boolean }>('retranscription-error', event => {
           const { meeting_id: meetingId, error, cancelled } = event.payload;
           if (finishCancelled(meetingId) || cancelled === true) {
-            setRun(current => current?.meetingId === meetingId ? null : current);
+            clearRun(meetingId);
             return;
           }
-          setRun({ meetingId, status: 'failed', progress: null, error });
+          keepResult({ meetingId, status: 'failed', progress: null, error });
           // An open popup shows the error itself.
           if (popupShows(meetingId)) return;
           toast.error('Enhancement failed', {
@@ -179,8 +196,8 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo(() => ({
-    run, dialog, openEnhancement, setDialogOpen, markStarted, markStartFailed, dismissResult, cancelEnhancement,
-  }), [run, dialog, openEnhancement, setDialogOpen, markStarted, markStartFailed, dismissResult, cancelEnhancement]);
+    run, endedRuns, dialog, openEnhancement, setDialogOpen, markStarted, markStartFailed: clearRun, dismissResult, cancelEnhancement,
+  }), [run, endedRuns, dialog, openEnhancement, setDialogOpen, markStarted, clearRun, dismissResult, cancelEnhancement]);
 
   return (
     <EnhancementRunContext.Provider value={value}>

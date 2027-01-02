@@ -60,7 +60,8 @@ function dialog(provider, loading = false, selected = true, supported = true, ch
       return helper.exports;
     }
     if (name === '@/constants/languages') return { LANGUAGES: [] };
-    if (name === '@/contexts/EnhancementRunContext') return { useEnhancementRun: () => ({ run: options.run ?? null,
+    if (name === '@/contexts/EnhancementRunContext') return { useEnhancementRun: () => ({ run: options.run?.status === 'running' ? options.run : null,
+      endedRuns: options.run && options.run.status !== 'running' ? { [options.run.meetingId]: options.run } : {},
       markStarted: id => runCalls.push(['markStarted', id]), markStartFailed: id => runCalls.push(['markStartFailed', id]),
       dismissResult: id => runCalls.push(['dismissResult', id]), cancelEnhancement: async () => { runCalls.push(['cancel']); return true; } }) };
     if (name === '@tauri-apps/api/core') return { invoke: async (command, args) => {

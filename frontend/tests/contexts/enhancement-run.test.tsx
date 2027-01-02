@@ -58,26 +58,27 @@ test('an open popup gets the result instead of a notice', async () => {
   await act(async () => { ctx.openEnhancement('meeting', '/audio'); ctx.markStarted('meeting'); });
   await send('retranscription-complete', { meeting_id: 'meeting', warning: null });
   expect(success).not.toHaveBeenCalled();
-  expect(ctx.run).toMatchObject({ meetingId: 'meeting', status: 'completed' });
+  expect(ctx.endedRuns.meeting).toMatchObject({ status: 'completed' });
 
   await act(async () => ctx.markStarted('meeting'));
   await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed' });
   expect(error).not.toHaveBeenCalled();
-  expect(ctx.run).toMatchObject({ status: 'failed', error: 'Model crashed' });
+  expect(ctx.endedRuns.meeting).toMatchObject({ status: 'failed', error: 'Model crashed' });
   await act(async () => ctx.dismissResult('meeting'));
-  expect(ctx.run).toBeNull();
+  expect(ctx.endedRuns).toEqual({});
 });
 
 test('a failure while minimized is kept for the popup', async () => {
   (globalThis as any).window.location = { pathname: '/meeting-details', search: '?id=meeting' };
   await send('retranscription-progress', progress(10));
   await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed' });
-  expect(ctx.run).toEqual({ meetingId: 'meeting', status: 'failed', progress: null, error: 'Model crashed' });
+  expect(ctx.run).toBeNull();
+  expect(ctx.endedRuns.meeting).toEqual({ meetingId: 'meeting', status: 'failed', progress: null, error: 'Model crashed' });
   await act(async () => error.mock.calls[0][1].action.onClick());
   expect(push).not.toHaveBeenCalled();
   expect(ctx.dialog?.open).toBe(true);
   await act(async () => ctx.dismissResult('meeting'));
-  expect(ctx.run).toBeNull();
+  expect(ctx.endedRuns).toEqual({});
 });
 
 test('a cancelled run keeps the meeting busy until the backend stops it', async () => {

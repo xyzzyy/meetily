@@ -79,7 +79,7 @@ test('a popup shown as the run fails still shows the error', async () => {
   await reopenAsItEnds();
   await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed' });
   expect(text()).toContain('Model crashed');
-  expect(ctx.run).toBeNull();
+  expect(ctx.endedRuns).toEqual({});
   expect(error).not.toHaveBeenCalled();
 });
 
@@ -89,7 +89,7 @@ test('a popup shown as the run finishes still shows the result', async () => {
     original: [{ transcript: 'old words' }], proposed: [{ text: 'new words' }] };
   await send('retranscription-complete', { meeting_id: 'meeting', warning: null });
   expect(text()).toContain('Enhancement applied');
-  expect(ctx.run).toBeNull();
+  expect(ctx.endedRuns).toEqual({});
   expect(success).toHaveBeenCalledTimes(1);
 });
 
@@ -105,4 +105,15 @@ test('a failure shows a pending result and not an earlier applied one', async ()
   await send('retranscription-error', { meeting_id: 'meeting', error: 'Publish failed' });
   expect(text()).toContain('Enhancement result');
   expect(text()).toContain('Publish failed');
+});
+
+test('an unviewed failure survives a run on another meeting', async () => {
+  await act(async () => ctx.markStarted('meeting'));
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed' });
+  await act(async () => ctx.markStarted('other'));
+  await send('retranscription-progress', { meeting_id: 'other', stage: 'transcribing', progress_percentage: 10, message: 'Transcribing audio...' });
+  await send('retranscription-complete', { meeting_id: 'other', warning: null });
+
+  await act(async () => ctx.openEnhancement('meeting', '/audio'));
+  expect(text()).toContain('Model crashed');
 });

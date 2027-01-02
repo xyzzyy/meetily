@@ -50,12 +50,12 @@ export function RetranscribeDialog({
   const { selectedLanguage, transcriptModelConfig, diarizationSettings, isLoadingDiarizationSettings } = useConfig();
   const { supported: refinementSupported, checking: checkingRefinement, unavailableReason } = useSpeakerRefinementAvailability();
   const speakerLabelsEnabled = !isLoadingDiarizationSettings && diarizationSettings.enabled;
-  const { run, markStarted, markStartFailed, dismissResult, cancelEnhancement } = useEnhancementRun();
+  const { run, endedRuns, markStarted, markStartFailed, dismissResult, cancelEnhancement } = useEnhancementRun();
   // The run continues in the background when the popup is minimized.
   const isProcessing = run?.meetingId === meetingId && run.status === 'running';
   const progress = isProcessing ? run.progress : null;
   const otherMeetingRunning = run?.status === 'running' && run.meetingId !== meetingId;
-  const endedRun = run?.meetingId === meetingId && run.status !== 'running' ? run : null;
+  const endedRun = endedRuns[meetingId] ?? null;
   const [review, setReview] = useState<EnhancementReview | null>(null);
   const [isApplying, setIsApplying] = useState(false);
   const [loadingReview, setLoadingReview] = useState(false);
