@@ -20,6 +20,8 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 /// Holds the selected audio until its new transcript is ready.
 const STAGING: &str = ".trim-staged";
+/// Hash of the original audio, kept with the staged audio for recovery.
+const ORIGINAL_HASH: &str = "original.sha256";
 static PENDING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static SUMMARY_LOCKS: LazyLock<Mutex<HashMap<String, Weak<RwLock<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -209,6 +211,42 @@ fn hash_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+fn same_file(first: &Path, second: &Path) -> Result<bool> {
+    let first_metadata = fs::metadata(first)?;
+    let second_metadata = fs::metadata(second)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(first_metadata.dev() == second_metadata.dev()
+            && first_metadata.ino() == second_metadata.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok(
+            match (
+                first_metadata.volume_serial_number(),
+                first_metadata.file_index(),
+                second_metadata.volume_serial_number(),
+                second_metadata.file_index(),
+            ) {
+                (
+                    Some(first_volume),
+                    Some(first_index),
+                    Some(second_volume),
+                    Some(second_index),
+                ) => first_volume == second_volume && first_index == second_index,
+                _ => false,
+            },
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (first_metadata, second_metadata);
+        Ok(fs::canonicalize(first)? == fs::canonicalize(second)?)
+    }
+}
+
 fn sync_folder(folder: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(folder)?.sync_all()?;
@@ -282,15 +320,43 @@ fn finish_files(intent: &TrimIntent) -> Result<()> {
     let segments: Vec<TranscriptSegment> = serde_json::from_str(&intent.transcripts)?;
     let staged = folder.join(STAGING).join("audio.mp4");
     let target = folder.join("audio.mp4");
+    let original = folder.join(&intent.original_filename);
     if staged.try_exists()? {
         if hash_file(&staged)? != intent.audio_hash {
             bail!("The staged trim changed. The saved audio was kept.");
+        }
+        let original_present = match fs::symlink_metadata(&original) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if original_present {
+            let expected = fs::read_to_string(folder.join(STAGING).join(ORIGINAL_HASH))
+                .context("The original audio cannot be verified. Trim recovery stopped.")?;
+            if hash_file(&original)? != expected.trim() {
+                bail!("The original audio changed. Trim recovery stopped.");
+            }
+        }
+        let target_present = match fs::symlink_metadata(&target) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if target_present {
+            let same_original = original_present
+                && fs::symlink_metadata(&target)?.file_type().is_file()
+                && same_file(&original, &target)?;
+            if !same_original {
+                bail!("The recording folder already has audio.mp4. Trim recovery stopped.");
+            }
         }
         // The staged audio and its recovery record are durable. Remove the
         // original before publication: audio.MP4 can name the same file as
         // audio.mp4 on a case-insensitive filesystem. After publication, never
         // remove an original filename that could now point at the new audio.
-        remove_saved_path(&folder.join(&intent.original_filename))?;
+        if original_present {
+            remove_saved_path(&original)?;
+        }
         fs::rename(&staged, &target)?;
         sync_folder(folder)?;
     } else if hash_file(&target)? != intent.audio_hash {
@@ -454,6 +520,7 @@ where
             let source = source_audio(&prepare_folder)?;
             let info = super::import::validate_audio_file(&source)?;
             range.validate(info.duration_seconds)?;
+            let original_hash = hash_file(&source)?;
             // Check metadata before the transcription, which can take a long time.
             let metadata = prepare_folder.join("metadata.json");
             if metadata.exists() {
@@ -513,6 +580,12 @@ where
             }
             // Windows requires a writable handle to flush file buffers.
             File::options().write(true).open(&staged)?.sync_all()?;
+            let mut identity = File::options()
+                .write(true)
+                .create_new(true)
+                .open(staging.join(ORIGINAL_HASH))?;
+            identity.write_all(original_hash.as_bytes())?;
+            identity.sync_all()?;
             sync_folder(&staging)?;
             sync_folder(&prepare_folder)?;
             Ok((
@@ -714,6 +787,11 @@ mod tests {
                 speaker_labels: None,
             };
             fs::create_dir(self.folder.join(STAGING)).unwrap();
+            fs::write(
+                self.folder.join(STAGING).join(ORIGINAL_HASH),
+                hash_file(&self.folder.join("original.wav")).unwrap(),
+            )
+            .unwrap();
             fs::rename(
                 self.folder.join("staged.mp4"),
                 self.folder.join(STAGING).join("audio.mp4"),
@@ -1049,6 +1127,49 @@ mod tests {
         fixture.assert_cleared().await;
         assert_eq!(
             fs::read(fixture.folder.join("audio.mp4")).unwrap(),
+            b"trimmed audio"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_keeps_a_replacement_recording_at_the_original_path() {
+        let fixture = Fixture::new().await;
+        fixture.intent().await;
+        fs::write(
+            fixture.folder.join("original.wav"),
+            b"replacement recording",
+        )
+        .unwrap();
+        recover(&fixture.core, &fixture.feature).await.unwrap();
+        fixture.assert_unfinished().await;
+        assert_eq!(
+            fs::read(fixture.folder.join("original.wav")).unwrap(),
+            b"replacement recording"
+        );
+        assert!(!fixture.folder.join("audio.mp4").exists());
+        assert_eq!(
+            fs::read(fixture.folder.join(STAGING).join("audio.mp4")).unwrap(),
+            b"trimmed audio"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_keeps_an_unexpected_audio_mp4_at_the_destination() {
+        let fixture = Fixture::new().await;
+        fixture.intent().await;
+        fs::write(fixture.folder.join("audio.mp4"), b"another recording").unwrap();
+        recover(&fixture.core, &fixture.feature).await.unwrap();
+        fixture.assert_unfinished().await;
+        assert_eq!(
+            fs::read(fixture.folder.join("audio.mp4")).unwrap(),
+            b"another recording"
+        );
+        assert_eq!(
+            fs::read(fixture.folder.join("original.wav")).unwrap(),
+            b"original audio"
+        );
+        assert_eq!(
+            fs::read(fixture.folder.join(STAGING).join("audio.mp4")).unwrap(),
             b"trimmed audio"
         );
     }
