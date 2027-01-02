@@ -5,7 +5,7 @@
 use anyhow::{anyhow, Result};
 use log::{debug, error, info, warn};
 use rayon::prelude::*;
-use std::borrow::Cow;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -389,6 +389,107 @@ fn convert_to_wav_with_ffmpeg(
     Ok(temp_path)
 }
 
+/// Read the 32-bit float WAV that [`convert_to_wav_with_ffmpeg`] wrote.
+///
+/// WAV stores its sizes in 32 bits, so they are wrong once the file passes 4 GiB (about
+/// 3 hours of 48 kHz stereo). A reader that trusts them drops the rest without an error.
+/// FFmpeg writes the samples last, so a larger file has samples up to its end.
+fn read_float_wav(path: &Path) -> Result<DecodedAudio> {
+    let file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let (samples, sample_rate, channels) = read_float_wav_from(BufReader::new(file), file_len)?;
+    if samples.is_empty() {
+        return Err(anyhow!("No audio samples decoded from file"));
+    }
+
+    let duration_seconds = (samples.len() / channels as usize) as f64 / sample_rate as f64;
+    info!(
+        "Decoded {} samples ({:.2}s) at {}Hz, {} channels",
+        samples.len(),
+        duration_seconds,
+        sample_rate,
+        channels
+    );
+    Ok(DecodedAudio {
+        samples,
+        sample_rate,
+        channels,
+        duration_seconds,
+    })
+}
+
+/// Returns the samples, the sample rate, and the channel count.
+fn read_float_wav_from(
+    mut reader: impl Read + Seek,
+    file_len: u64,
+) -> Result<(Vec<f32>, u32, u16)> {
+    let mut riff_header = [0u8; 12];
+    reader.read_exact(&mut riff_header)?;
+    if &riff_header[..4] != b"RIFF" || &riff_header[8..] != b"WAVE" {
+        return Err(anyhow!("FFmpeg output is not a WAV file"));
+    }
+
+    let mut format: Option<(u32, u16)> = None;
+    loop {
+        let mut chunk_header = [0u8; 8];
+        reader
+            .read_exact(&mut chunk_header)
+            .map_err(|e| anyhow!("WAV file has no audio data: {}", e))?;
+        let [i0, i1, i2, i3, s0, s1, s2, s3] = chunk_header;
+        let chunk_id = [i0, i1, i2, i3];
+        let chunk_len = u32::from_le_bytes([s0, s1, s2, s3]) as u64;
+
+        if &chunk_id == b"data" {
+            let (sample_rate, channels) =
+                format.ok_or_else(|| anyhow!("WAV file has no audio format"))?;
+            let remaining = file_len.saturating_sub(reader.stream_position()?);
+            let data_len = if file_len > u32::MAX as u64 {
+                remaining
+            } else {
+                chunk_len.min(remaining)
+            };
+
+            let frame_bytes = channels as u64 * 4;
+            let mut samples = Vec::with_capacity((data_len / 4) as usize);
+            let mut data = reader.take(data_len - data_len % frame_bytes);
+            let mut block = vec![0u8; 1 << 20];
+            loop {
+                let wanted = data.limit().min(block.len() as u64) as usize;
+                if wanted == 0 {
+                    return Ok((samples, sample_rate, channels));
+                }
+                data.read_exact(&mut block[..wanted])?;
+                samples.extend(
+                    block[..wanted]
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                );
+            }
+        }
+
+        // Chunks start on even offsets.
+        let mut unread = chunk_len + chunk_len % 2;
+        if &chunk_id == b"fmt " {
+            let mut fields = [0u8; 16];
+            reader.read_exact(&mut fields)?;
+            unread = unread.saturating_sub(fields.len() as u64);
+            let channels = u16::from_le_bytes([fields[2], fields[3]]);
+            let sample_rate = u32::from_le_bytes([fields[4], fields[5], fields[6], fields[7]]);
+            let bits_per_sample = u16::from_le_bytes([fields[14], fields[15]]);
+            if channels == 0 || sample_rate == 0 || bits_per_sample != 32 {
+                return Err(anyhow!(
+                    "Unexpected WAV format from FFmpeg: {}Hz, {} channels, {} bits",
+                    sample_rate,
+                    channels,
+                    bits_per_sample
+                ));
+            }
+            format = Some((sample_rate, channels));
+        }
+        reader.seek(SeekFrom::Current(unread as i64))?;
+    }
+}
+
 /// Decode an audio file (MP4, M4A, WAV, etc.) to raw samples
 pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio> {
     decode_audio_file_with_progress(path, None)
@@ -402,33 +503,31 @@ pub fn decode_audio_file_with_progress(
     info!("Decoding audio file: {}", path.display());
 
     // FFmpeg preserves AAC features and packet timing that the native path
-    // cannot reproduce. Decode its temporary float WAV with Symphonia.
-    // The _temp_wav_guard keeps the temp file alive until decoding completes,
-    // then auto-deletes it when dropped (even on error/panic).
-    let (_temp_wav_guard, decode_path): (Option<tempfile::TempPath>, Cow<'_, Path>) =
-        if needs_ffmpeg_conversion(path) {
-            info!(
-                "Format requires ffmpeg pre-conversion: .{}",
-                path.extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("unknown")
-            );
-            let temp_path = convert_to_wav_with_ffmpeg(path, progress_callback.as_ref())?;
-            let wav_path = temp_path.to_path_buf();
-            (Some(temp_path), Cow::Owned(wav_path))
-        } else {
-            (None, Cow::Borrowed(path))
-        };
+    // cannot reproduce.
+    if needs_ffmpeg_conversion(path) {
+        info!(
+            "Format requires ffmpeg pre-conversion: .{}",
+            path.extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("unknown")
+        );
+        // Dropping the path deletes the temporary WAV, also after an error.
+        let wav = convert_to_wav_with_ffmpeg(path, progress_callback.as_ref())?;
+        let decoded = read_float_wav(&wav)?;
+        if let Some(callback) = &progress_callback {
+            callback(100, "Decoding complete");
+        }
+        return Ok(decoded);
+    }
 
-    // Open the file (use decode_path which may be the temp WAV)
-    let file = std::fs::File::open(decode_path.as_ref())
-        .map_err(|e| anyhow!("Failed to open audio file '{}': {}", decode_path.display(), e))?;
+    let file = std::fs::File::open(path)
+        .map_err(|e| anyhow!("Failed to open audio file '{}': {}", path.display(), e))?;
 
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
     // Set up format hint based on file extension
     let mut hint = Hint::new();
-    if let Some(ext) = decode_path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
 
@@ -897,6 +996,61 @@ mod tests {
         assert!((result[0] - 0.5).abs() < 0.001); // preserved
         assert_eq!(result[1], 0.0); // infinity → 0
         assert!((result[2] - (-0.3)).abs() < 0.001); // preserved
+    }
+
+    fn float_wav(data_len_field: u32, samples: &[f32]) -> Vec<u8> {
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF\xff\xff\xff\xffWAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(3u16.to_le_bytes()); // IEEE float
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(48000u32.to_le_bytes());
+        wav.extend((48000u32 * 8).to_le_bytes());
+        wav.extend(8u16.to_le_bytes());
+        wav.extend(32u16.to_le_bytes());
+        wav.extend(b"LIST");
+        wav.extend(3u32.to_le_bytes());
+        wav.extend([0u8; 4]); // 3 bytes and the padding byte
+        wav.extend(b"data");
+        wav.extend(data_len_field.to_le_bytes());
+        wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        wav
+    }
+
+    #[test]
+    fn float_wav_is_read_to_its_end_when_the_length_field_overflowed() {
+        let samples = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6];
+        // Past 4 GiB the field holds the length modulo 2^32, here one frame.
+        let wav = float_wav(8, &samples);
+
+        let small = std::io::Cursor::new(wav.clone());
+        let (read, _, _) = read_float_wav_from(small, wav.len() as u64).unwrap();
+        assert_eq!(read, samples[..2], "a valid length is respected");
+
+        // Put the same file at the end of a reader that is over 4 GiB long.
+        let offset = 1u64 << 32;
+        let large = OffsetReader { inner: std::io::Cursor::new(wav.clone()), offset };
+        let (read, rate, channels) = read_float_wav_from(large, offset + wav.len() as u64).unwrap();
+        assert_eq!((rate, channels), (48000, 2));
+        assert_eq!(read, samples);
+    }
+
+    /// Reports positions as if `offset` bytes came before the inner reader.
+    struct OffsetReader {
+        inner: std::io::Cursor<Vec<u8>>,
+        offset: u64,
+    }
+
+    impl Read for OffsetReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buffer)
+        }
+    }
+
+    impl Seek for OffsetReader {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            Ok(self.offset + self.inner.seek(position)?)
+        }
     }
 
     #[test]
