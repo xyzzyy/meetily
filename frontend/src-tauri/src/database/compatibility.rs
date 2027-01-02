@@ -16,6 +16,21 @@ struct MigrationMarker {
     phase: String,
 }
 
+/// The Python backend saved transcript rows without an ID. The UI drops rows
+/// that share an ID, and speaker data is stored by it, so give each row one.
+pub(super) async fn assign_missing_transcript_ids(pool: &SqlitePool) -> sqlx::Result<()> {
+    let updated = sqlx::query(
+        "UPDATE transcripts SET id = 'transcript-' || lower(hex(randomblob(16))) WHERE id IS NULL",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if updated > 0 {
+        log::info!("Assigned IDs to {updated} imported transcript rows");
+    }
+    Ok(())
+}
+
 pub async fn prepare_upstream_compatible_core(core_path: &Path) -> Result<(), String> {
     let parent = core_path.parent().ok_or_else(|| "Core database has no parent".to_string())?;
     let marker_path = parent.join(MARKER_FILE);

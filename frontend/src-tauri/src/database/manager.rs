@@ -55,6 +55,11 @@ impl DatabaseManager {
             return Err(error);
         }
 
+        // Rows without an ID are still readable, so this must not block startup.
+        if let Err(error) = super::compatibility::assign_missing_transcript_ids(&pool).await {
+            log::warn!("Could not assign IDs to imported transcript rows: {error}");
+        }
+
         // Summary jobs live only in the process that started them, so a row that
         // is still in progress has no job left to finish or cancel it.
         if let Err(error) = SummaryProcessesRepository::cancel_interrupted(&pool).await {
@@ -309,6 +314,34 @@ mod tests {
         assert!(!error.to_string().contains("damaged"), "{error}");
         assert_eq!(fs::read(&database).unwrap(), main);
         assert_eq!(file_names(dir.path()), before);
+    }
+
+    #[tokio::test]
+    async fn rows_saved_without_an_id_by_the_python_backend_get_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tauri, backend) = (dir.path().join("app.sqlite"), dir.path().join("backend.db"));
+        Sqlite::create_database(backend.to_str().unwrap()).await.unwrap();
+        let mut legacy = connect(&backend).await;
+        for statement in [
+            "CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+            "CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, transcript TEXT NOT NULL, timestamp TEXT NOT NULL, summary TEXT, action_items TEXT, key_points TEXT)",
+            "INSERT INTO meetings VALUES ('m', 'Old meeting', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')",
+            "INSERT INTO transcripts (meeting_id, transcript, timestamp) VALUES ('m', 'first', '00:00:01'), ('m', 'second', '00:00:02')",
+        ] {
+            run(&mut legacy, statement).await;
+        }
+        legacy.close().await.unwrap();
+
+        let manager = DatabaseManager::new(tauri.to_str().unwrap(), backend.to_str().unwrap())
+            .await
+            .unwrap();
+
+        let ids: Vec<Option<String>> = sqlx::query_scalar("SELECT id FROM transcripts")
+            .fetch_all(manager.pool())
+            .await
+            .unwrap();
+        assert!(ids.iter().all(Option::is_some), "{ids:?}");
+        assert_ne!(ids[0], ids[1]);
     }
 }
 
