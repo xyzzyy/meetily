@@ -18,7 +18,6 @@ function dialog(provider, loading = false, selected = true, supported = true, ch
   const states = new Map();
   const calls = [];
   const effects = [];
-  const listeners = new Map();
   const runCalls = [];
   const openChanges = [];
   const model = { provider, name: `${provider}-selected`, displayName: provider, size_mb: 100 };
@@ -61,14 +60,12 @@ function dialog(provider, loading = false, selected = true, supported = true, ch
       return helper.exports;
     }
     if (name === '@/constants/languages') return { LANGUAGES: [] };
-    if (name === '@/contexts/EnhancementRunContext') return { useEnhancementRun: () => ({ run: options.run ?? null,
+    if (name === '@/contexts/EnhancementRunContext') return { useEnhancementRun: () => ({ run: options.run?.status === 'running' ? options.run : null,
+      endedRuns: options.run && options.run.status !== 'running' ? { [options.run.meetingId]: options.run } : {},
       markStarted: id => runCalls.push(['markStarted', id]), markStartFailed: id => runCalls.push(['markStartFailed', id]),
-      dismissFailure: id => runCalls.push(['dismissFailure', id]), cancelEnhancement: async () => { runCalls.push(['cancel']); return true; } }) };
+      dismissResult: id => runCalls.push(['dismissResult', id]), cancelEnhancement: async () => { runCalls.push(['cancel']); return true; } }) };
     if (name === '@tauri-apps/api/core') return { invoke: async (command, args) => {
       calls.push({ command, args }); return options.invoke?.(command, args);
-    } };
-    if (name === '@tauri-apps/api/event') return { listen: async (name, handler) => {
-      listeners.set(name, handler); return () => listeners.delete(name);
     } };
     if (name === 'sonner') return { toast: { success() {}, warning() {}, info() {} } };
     return new Proxy({}, { get: (_, key) => String(key) });
@@ -83,7 +80,7 @@ function dialog(provider, loading = false, selected = true, supported = true, ch
       onOpenChange: open => openChanges.push(open) });
   };
   const tree = render();
-  return { tree, states, calls, runCalls, openChanges, render, listeners, async mount() {
+  return { tree, states, calls, runCalls, openChanges, render, async mount() {
     for (const effect of effects.splice(0)) effect();
     await new Promise(resolve => setImmediate(resolve));
   } };
@@ -164,19 +161,19 @@ for (const action of ['Keep saved transcript', 'Apply proposed transcript']) {
 // A failed automatic apply exposes the pending result without a close/reopen.
 {
   let pending = null;
-  const instance = dialog('whisper', false, true, true, false, null, {
-    invoke: command => command === 'get_enhancement_review' ? pending : undefined,
-  });
+  const options = { invoke: command => command === 'get_enhancement_review' ? pending : undefined };
+  const instance = dialog('whisper', false, true, true, false, null, options);
   await instance.mount();
   pending = { id: 'retry-1', applied: false, original: [{ transcript: 'Before' }],
     proposed: [{ text: 'After' }], warnings: [] };
-  await instance.listeners.get('retranscription-error')({ payload: {
-    meeting_id: 'another-meeting', error: 'unrelated',
-  } });
+  options.run = { meetingId: 'another-meeting', status: 'failed', error: 'unrelated', progress: null };
+  instance.render();
+  await instance.mount();
   assert.equal(instance.states.get('error'), null);
-  await instance.listeners.get('retranscription-error')({ payload: {
-    meeting_id: 'meeting', error: 'Apply failed; the saved transcript was kept.',
-  } });
+  options.run = { meetingId: 'meeting', status: 'failed', error: 'Apply failed; the saved transcript was kept.', progress: null };
+  instance.render();
+  await instance.mount();
+  assert.deepEqual(instance.runCalls, [['dismissResult', 'meeting']]);
   const tree = instance.render();
   assert.equal(instance.states.get('review').id, 'retry-1');
   assert.equal(instance.states.get('loadingReview'), false);
@@ -260,7 +257,7 @@ for (const action of ['Keep saved transcript', 'Apply proposed transcript']) {
   const instance = dialog('whisper', false, true, true, false, null, { run: { meetingId: 'meeting', status: 'failed', progress: null, error: 'Model crashed' } });
   await instance.mount();
   assert.equal(instance.states.get('error'), 'Model crashed');
-  assert.deepEqual(instance.runCalls, [['dismissFailure', 'meeting']]);
+  assert.deepEqual(instance.runCalls, [['dismissResult', 'meeting']]);
 }
 // Reopened after that failure, an earlier run's applied result stays hidden.
 {

@@ -649,10 +649,10 @@ async fn nemotron_with_speakers<R: Runtime>(
     let meeting = provider
         .transcribe_meeting(audio_samples, &RETRANSCRIPTION_CANCELLED, language)
         .await;
+    let meeting = meeting.map_err(|e| anyhow!("Nemotron transcription failed: {e}"))?;
     if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
         return Err(anyhow!("Retranscription cancelled"));
     }
-    let meeting = meeting.map_err(|e| anyhow!("Nemotron transcription failed: {e}"))?;
     drop(provider);
     emit_progress(app, meeting_id, "speakers", 75, "Matching speakers...");
     let analysis = crate::diarization::finalize::prepare_enhancement_from_turns(
@@ -821,6 +821,20 @@ pub struct RetranscriptionStarted {
     pub message: String,
 }
 
+fn is_cancellation_error(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    matches!(
+        message.as_str(),
+        "Retranscription cancelled"
+            | "Enhancement cancelled. The saved transcript was kept."
+            | "Final speaker refinement was cancelled"
+    ) || message.ends_with(": Transcription engine failed: Cancelled.")
+}
+
+fn classify_cancelled<T>(result: &Result<T>) -> bool {
+    result.as_ref().is_err_and(is_cancellation_error)
+}
+
 // Start retranscription (Beta gated using configContext.betaFeatures)
 #[tauri::command]
 pub async fn start_retranscription_command<R: Runtime>(
@@ -860,7 +874,7 @@ pub async fn start_retranscription_command<R: Runtime>(
         )
         .await;
 
-        let cancelled = result.is_err() && RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst);
+        let cancelled = classify_cancelled(&result);
         let outcome = if result.is_ok() { "completed" } else if cancelled { "cancelled" } else { "failed" };
         RETRANSCRIPTION_OUTCOMES.lock().unwrap_or_else(|error| error.into_inner())
             .insert(meeting_id_clone.clone(), outcome);
@@ -1189,6 +1203,28 @@ mod tests {
 
         // Reset for other tests
         RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn test_classify_cancelled_uses_error_not_only_flag() {
+        RETRANSCRIPTION_CANCELLED.store(true, Ordering::SeqCst);
+        let model_error: Result<()> = Err(anyhow!("Model crashed"));
+        let cancelled = classify_cancelled(&model_error);
+        let cancelled_errors = [
+            "Retranscription cancelled",
+            "Enhancement cancelled. The saved transcript was kept.",
+            "Final speaker refinement was cancelled",
+            "Cohere Transcribe 2 failed on segment 0: Transcription engine failed: Cancelled.",
+            "Nemotron transcription failed: Transcription engine failed: Cancelled.",
+        ];
+        let results: Vec<bool> = cancelled_errors
+            .iter()
+            .map(|msg| classify_cancelled::<()>(&Err(anyhow!("{msg}"))))
+            .collect();
+        RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
+
+        assert!(!cancelled, "a model error must not be marked cancelled");
+        assert!(results.into_iter().all(|flag| flag));
     }
 
     #[test]
