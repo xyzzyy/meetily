@@ -1392,13 +1392,20 @@ mod policy_tests {
             AudioPipeline::new(audio_receiver, transcription_sender, 16000, false).unwrap();
         pipeline.recording_sender_for_mixed = Some(recording_sender);
         pipeline.vad_processor.fail_session_for_test();
-        // 20 whole frames, so the final VAD flush has nothing left and succeeds.
+        // The source gate holds 700 ms, so the first 600 ms window releases nothing.
+        pipeline.process_window(vec![0.05; 9600], vec![0.0; 9600], 0.0);
+        assert!(pipeline.vad_error.is_none());
+        // The second window releases 500 ms (8000 samples) and fails during recording.
+        pipeline.process_window(vec![0.05; 9600], vec![0.0; 9600], 0.6);
+        assert!(pipeline.vad_error.is_some());
+        // Restore a healthy detector so later recording windows and final flush succeed.
+        pipeline.vad_processor = ContinuousVadProcessor::new(16000, VAD_REDEMPTION_TIME_MS).unwrap();
         audio_sender
             .send(AudioChunk {
                 data: vec![0.05; 9600],
-                chunk_id: 0,
+                chunk_id: 2,
                 sample_rate: 16000,
-                timestamp: 0.0,
+                timestamp: 1.2,
                 end_timestamp: None,
                 device_type: DeviceType::Microphone,
                 source_activity: None,
@@ -1410,7 +1417,9 @@ mod policy_tests {
         let error = manager.stop().await.unwrap_err();
         assert!(matches!(error, PipelineStopError::FinalTranscript(_)));
         assert!(error.to_string().contains("some audio was not transcribed"));
-        assert_eq!(recording_receiver.recv().await.unwrap().data.len(), 9600);
+        for _ in 0..3 {
+            assert_eq!(recording_receiver.recv().await.unwrap().data.len(), 9600);
+        }
     }
 
     #[tokio::test]
