@@ -323,10 +323,26 @@ fn finish_files(intent: &TrimIntent) -> Result<()> {
         bail!("The saved trim has an invalid audio filename.");
     }
     let segments: Vec<TranscriptSegment> = serde_json::from_str(&intent.transcripts)?;
-    let staged = folder.join(STAGING).join("audio.mp4");
+    let staging_dir = folder.join(STAGING);
+    let staged = staging_dir.join("audio.mp4");
     let target = folder.join("audio.mp4");
     let original = folder.join(&intent.original_filename);
-    if staged.try_exists()? {
+    let staging_present = match fs::symlink_metadata(&staging_dir) {
+        Ok(metadata) if metadata.file_type().is_dir() => true,
+        Ok(_) => bail!("The staged trim folder must be a real directory. Trim recovery stopped."),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    let staged_present = if staging_present {
+        match fs::symlink_metadata(&staged) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        false
+    };
+    if staged_present {
         if hash_file(&staged)? != intent.audio_hash {
             bail!("The staged trim changed. The saved audio was kept.");
         }
@@ -336,7 +352,15 @@ fn finish_files(intent: &TrimIntent) -> Result<()> {
             Err(error) => return Err(error.into()),
         };
         if original_present {
-            let expected = fs::read_to_string(folder.join(STAGING).join(ORIGINAL_HASH))
+            let original_hash = staging_dir.join(ORIGINAL_HASH);
+            if !fs::symlink_metadata(&original_hash)
+                .context("The original audio cannot be verified. Trim recovery stopped.")?
+                .file_type()
+                .is_file()
+            {
+                bail!("The original audio hash must be a regular file. Trim recovery stopped.");
+            }
+            let expected = fs::read_to_string(&original_hash)
                 .context("The original audio cannot be verified. Trim recovery stopped.")?;
             if hash_file(&original)? != expected.trim() {
                 bail!("The original audio changed. Trim recovery stopped.");
@@ -613,20 +637,45 @@ where
             fs::create_dir(&staging)?;
             let guard = Staging(Some(staging.clone()));
             let staged = staging.join("audio.mp4");
+            // Cut on the transcript timeline and track. For FFmpeg-decoded
+            // formats, keep the source timestamps and fill a delayed start with
+            // silence, letting FFmpeg choose its default audio stream. For
+            // Symphonia-decoded formats, decode with the same Symphonia path
+            // first so gapless handling and padding match transcription.
             let mut command = Command::new(ffmpeg);
             command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
-            // Cut on the transcript timeline. For these formats the decoder keeps
-            // the source timestamps and fills a delayed start with silence.
-            let timeline = if super::decoder::needs_ffmpeg_conversion(&source) {
-                command.arg("-copyts");
-                "aresample=async=1000:first_pts=0,"
+            let (_decoded_pcm, timeline) = if super::decoder::needs_ffmpeg_conversion(&source) {
+                command.arg("-copyts").arg("-i").arg(&source);
+                (None, "aresample=async=1000:first_pts=0,")
             } else {
-                ""
+                let decoded = super::decoder::decode_audio_file(&source)?;
+                let mut temp = tempfile::Builder::new()
+                    .prefix(".meetily_trim_")
+                    .suffix(".f32le")
+                    .tempfile()?;
+                {
+                    let mut writer = std::io::BufWriter::new(temp.as_file_mut());
+                    for sample in &decoded.samples {
+                        writer.write_all(&sample.to_le_bytes())?;
+                    }
+                    writer.flush()?;
+                }
+                let temp_path = temp.into_temp_path();
+                command
+                    .args([
+                        "-f",
+                        "f32le",
+                        "-ar",
+                        &decoded.sample_rate.to_string(),
+                        "-ac",
+                        &decoded.channels.to_string(),
+                        "-i",
+                    ])
+                    .arg(&temp_path);
+                (Some(temp_path), "")
             };
             command
-                .arg("-i")
-                .arg(&source)
-                .args(["-map", "0:a:0", "-vn", "-af"])
+                .args(["-vn", "-af"])
                 .arg(format!(
                     "{timeline}atrim=start={}:end={},asetpts=PTS-STARTPTS",
                     range.start_seconds, range.end_seconds
@@ -1085,6 +1134,157 @@ mod tests {
         assert!(level > 0.1, "the selected tone is missing: {level}");
     }
 
+    fn zero_crossing_frequency(samples: &[f32], rate: usize, start_s: f64, len_s: f64) -> f64 {
+        let start = (start_s * rate as f64) as usize;
+        let len = (len_s * rate as f64) as usize;
+        let slice = &samples[start..start + len];
+        let crossings = slice
+            .windows(2)
+            .filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0)
+            .count();
+        crossings as f64 / len_s
+    }
+
+    #[tokio::test]
+    async fn trim_keeps_the_default_audio_track_that_the_decoder_reads() {
+        let fixture = Fixture::new().await;
+        let ffmpeg = super::super::ffmpeg::find_ffmpeg_path().unwrap();
+        let source = fixture.folder.join("original.mkv");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.3*sin(2*PI*440*t):s=16000:d=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.3*sin(2*PI*880*t):s=16000:d=3",
+                "-map",
+                "0:a:0",
+                "-map",
+                "1:a:0",
+                "-c:a",
+                "pcm_s16le",
+                "-disposition:a:0",
+                "0",
+                "-disposition:a:1",
+                "default",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let original = super::super::decoder::decode_audio_to_16k_mono(&source, None).unwrap();
+        let original_freq = zero_crossing_frequency(&original.samples, 16000, 1.25, 0.25);
+        assert!(
+            (original_freq - 880.0).abs() < 25.0,
+            "expected decoder to choose the default 880 Hz track, got {original_freq}"
+        );
+
+        trim(&fixture, MIDDLE, &NOT_CANCELLED).await.unwrap();
+        fixture.assert_cleared().await;
+        let decoded =
+            super::super::decoder::decode_audio_file(&fixture.folder.join("audio.mp4")).unwrap();
+        let trimmed_freq =
+            zero_crossing_frequency(&decoded.samples, decoded.sample_rate as usize, 0.25, 0.25);
+        assert!(
+            (trimmed_freq - 880.0).abs() < 25.0,
+            "expected trim to keep the default 880 Hz track, got {trimmed_freq}"
+        );
+    }
+
+    #[tokio::test]
+    async fn trim_matches_symphonia_timeline_and_default_end_for_all_formats() {
+        let ffmpeg = super::super::ffmpeg::find_ffmpeg_path().unwrap();
+        for (ext, rate, args) in [
+            ("wav", 16000u32, vec!["-c:a", "pcm_s16le"]),
+            ("flac", 16000, vec!["-c:a", "flac"]),
+            ("ogg", 16000, vec!["-ac", "2", "-c:a", "vorbis", "-strict", "-2"]),
+            ("mp3", 8000, vec!["-c:a", "libmp3lame", "-b:a", "32k"]),
+            ("mp3", 16000, vec!["-c:a", "libmp3lame", "-b:a", "64k"]),
+        ] {
+            let fixture = Fixture::new().await;
+            let source = fixture.folder.join(format!("original.{ext}"));
+            let tones = format!("aevalsrc=0.3*sin(2*PI*if(lt(t\\,0.5)\\,440\\,880)*t):s={rate}:d=2");
+            let status = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", &tones])
+                .args(&args)
+                .arg(&source)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{ext} {rate}");
+
+            let info = super::super::import::validate_audio_file(&source).unwrap();
+            let before = super::super::decoder::decode_audio_to_16k_mono(&source, None).unwrap();
+            let start = 0.5;
+            let range = TrimRange {
+                start_seconds: start,
+                end_seconds: info.duration_seconds,
+            };
+            trim(&fixture, range, &NOT_CANCELLED)
+                .await
+                .unwrap_or_else(|e| panic!("{ext} {rate} failed: {e:#}"));
+
+            let after =
+                super::super::decoder::decode_audio_to_16k_mono(&fixture.folder.join("audio.mp4"), None)
+                    .unwrap();
+            let expected_len = info.duration_seconds - start;
+            assert!(
+                (after.duration_seconds - expected_len).abs() < 0.12,
+                "{ext} {rate}: expected ~{expected_len:.3}s, got {:.3}s",
+                after.duration_seconds
+            );
+            // Compare the start of the cut directly to the transcript decoder's
+            // timeline starting at 0.5 s. For 8 kHz MP3 with gapless off, the
+            // decoder still has ~0.138 s of 440 Hz/padding after 0.5 s.
+            let win = (0.08 * 16000.0) as usize;
+            let src_start = (start * 16000.0) as usize;
+            let rms = |s: &[f32]| (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt();
+            let src_first_rms = rms(&before.samples[src_start..src_start + win]);
+            let dst_first_rms = rms(&after.samples[..win]);
+            let src_tail_rms = rms(&before.samples[before.samples.len() - win..]);
+            let dst_tail_rms = rms(&after.samples[after.samples.len() - win..]);
+            // Find where a steady 880 Hz tone starts on both timelines.
+            let find_880_start = |samples: &[f32]| -> Option<f64> {
+                let step = 160; // 10 ms
+                let window = 800; // 50 ms
+                let is_880 = |pos: usize| {
+                    pos + window <= samples.len()
+                        && rms(&samples[pos..pos + window]) > 0.05
+                        && (zero_crossing_frequency(
+                            samples,
+                            16000,
+                            pos as f64 / 16000.0,
+                            window as f64 / 16000.0,
+                        ) - 880.0)
+                            .abs()
+                            < 80.0
+                };
+                let mut pos = 0;
+                while pos + window <= samples.len() {
+                    if is_880(pos) && is_880(pos + step * 2) && is_880(pos + step * 4) {
+                        return Some(pos as f64 / 16000.0);
+                    }
+                    pos += step;
+                }
+                None
+            };
+            let before_880 = find_880_start(&before.samples).expect("880 Hz in source");
+            let after_880 = find_880_start(&after.samples).expect("880 Hz in trimmed");
+            let expected_after_880 = (before_880 - start).max(0.0);
+            assert!(
+                (after_880 - expected_after_880).abs() < 0.05,
+                "{ext} {rate}: 880 Hz transition shifted (source={before_880:.3}s, expected trimmed={expected_after_880:.3}s, got={after_880:.3}s, rms start {src_first_rms:.3} vs {dst_first_rms:.3}, tail {src_tail_rms:.3} vs {dst_tail_rms:.3})"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn trims_low_rate_audio_with_a_long_aac_priming_delay() {
         let fixture = Fixture::new().await;
@@ -1402,6 +1602,28 @@ mod tests {
             b"external audio"
         );
         assert!(!fixture.folder.join(".diarization").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recovery_refuses_a_symlinked_staging_directory() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new().await;
+        fixture.intent().await;
+        let outside = fixture._directory.path().join("outside");
+        fs::rename(fixture.folder.join(STAGING), &outside).unwrap();
+        symlink(&outside, fixture.folder.join(STAGING)).unwrap();
+        recover(&fixture.core, &fixture.feature).await.unwrap();
+        fixture.assert_unfinished().await;
+        assert_eq!(
+            fs::read(fixture.folder.join("original.wav")).unwrap(),
+            b"original audio"
+        );
+        assert!(!fixture.folder.join("audio.mp4").exists());
+        assert_eq!(
+            fs::read(outside.join("audio.mp4")).unwrap(),
+            b"trimmed audio"
+        );
     }
 
     #[tokio::test]
