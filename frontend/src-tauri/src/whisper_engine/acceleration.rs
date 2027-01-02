@@ -44,20 +44,6 @@ pub struct WhisperContextAcceleration {
     pub gpu_device: i32,
 }
 
-impl WhisperContextAcceleration {
-    pub fn status_label(self) -> &'static str {
-        match (self.compiled_backend, self.flash_attn) {
-            (WhisperCompiledBackend::Metal, true) => "Metal GPU with Flash Attention (Ultra-Fast)",
-            (WhisperCompiledBackend::Metal, false) => "Metal GPU acceleration",
-            (WhisperCompiledBackend::Cuda, true) => "CUDA GPU with Flash Attention (Ultra-Fast)",
-            (WhisperCompiledBackend::Cuda, false) => "CUDA GPU acceleration",
-            (WhisperCompiledBackend::Vulkan, _) => "Vulkan GPU acceleration",
-            (WhisperCompiledBackend::HipBlas, _) => "HIP BLAS GPU acceleration",
-            (WhisperCompiledBackend::Cpu, _) => "CPU processing only",
-        }
-    }
-}
-
 pub fn whisper_context_acceleration_for(
     compiled_backend: WhisperCompiledBackend,
     runtime_detected_gpu: GpuType,
