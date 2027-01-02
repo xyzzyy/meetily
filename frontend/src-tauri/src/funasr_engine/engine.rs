@@ -663,13 +663,12 @@ impl FunAsrEngine {
             if !partial_only && !decoder_needs_encoder && encoder.is_file() {
                 fs::remove_file(&encoder).await?;
             }
-            // A ready model never reads a partial artifact. Partial-only
-            // cleanup removes Branch-owned partial files, including the
-            // shared encoder partial, and keeps complete files and the
-            // current helper even if a download finished after the dialog
-            // was opened.
-            let partial_is_unused = !decoder_needs_encoder || partial_only;
-            if partial_is_unused && encoder_partial.is_file() {
+            // A ready model never reads a partial artifact. No download uses
+            // the Branch encoder partial once the registry is empty, even
+            // when a complete or shared decoder keeps the complete encoder.
+            // Keep complete files and the current helper even if a download
+            // finished after the dialog was opened.
+            if encoder_partial.is_file() {
                 fs::remove_file(&encoder_partial).await?;
             }
         }
@@ -964,7 +963,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partial_cleanup_keeps_files_needed_by_other_variants_and_never_changes_official_files()
+    async fn partial_cleanup_keeps_complete_encoder_and_other_variants_and_never_changes_official_files()
     {
         let owned = tempfile::tempdir().unwrap();
         let official = tempfile::tempdir().unwrap();
@@ -973,23 +972,54 @@ mod tests {
             Some(official.path().to_path_buf()),
         )
         .unwrap();
-        let encoder = partial_path(&owned.path().join(encoder_relative_path()));
+        let encoder = owned.path().join(encoder_relative_path());
+        let encoder_partial = partial_path(&encoder);
         let first = partial_path(&owned.path().join(decoder_relative_path(&MODELS[0])));
         let second = partial_path(&owned.path().join(decoder_relative_path(&MODELS[1])));
         let official_decoder = official.path().join(decoder_relative_path(&MODELS[0]));
-        write_file(&encoder, b"encoder part");
+        write_file(&encoder, b"encoder");
+        write_file(&encoder_partial, b"encoder part");
         write_file(&first, b"first part");
         write_file(&second, b"second part");
         write_file(&official_decoder, b"official");
         engine.delete_model(MODELS[0].id).await.unwrap();
         assert!(!first.exists());
         assert!(second.is_file());
+        assert!(!encoder_partial.exists());
         assert!(encoder.is_file());
         engine.delete_model(MODELS[1].id).await.unwrap();
         assert!(!second.exists());
-        // The official decoder still needs an encoder from Branch.
-        assert!(encoder.exists());
+        // The official decoder still needs the complete encoder from Branch.
+        assert!(encoder.is_file());
         assert_eq!(std::fs::read(&official_decoder).unwrap(), b"official");
+    }
+
+    #[tokio::test]
+    async fn missing_unshared_variant_removes_unused_branch_encoder_partial_and_keeps_shared_decoder()
+    {
+        let owned = tempfile::tempdir().unwrap();
+        let official = tempfile::tempdir().unwrap();
+        let shared_decoder = official.path().join(decoder_relative_path(&MODELS[0]));
+        write_file(&shared_decoder, b"official");
+        let encoder_partial = partial_path(&owned.path().join(encoder_relative_path()));
+        write_file(&encoder_partial, b"encoder part");
+        let engine = FunAsrEngine::new(
+            owned.path().to_path_buf(),
+            Some(official.path().to_path_buf()),
+        )
+        .unwrap();
+
+        let models = engine.discover_models().await;
+        assert!(models[0].decoder_is_shared);
+        assert!(!models[1].decoder_is_shared);
+        assert!(matches!(models[1].status, ModelStatus::Missing));
+        assert!(models[1].has_partial_download);
+
+        engine.delete_model(MODELS[1].id).await.unwrap();
+
+        assert!(!encoder_partial.exists());
+        assert!(!engine.discover_models().await[1].has_partial_download);
+        assert_eq!(std::fs::read(&shared_decoder).unwrap(), b"official");
     }
 
     #[tokio::test]

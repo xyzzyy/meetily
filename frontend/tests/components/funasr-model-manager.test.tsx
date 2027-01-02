@@ -110,12 +110,12 @@ test('shows a command error and clears the optimistic download state without an 
   expect(renderer!.root.findAllByType('progress')).toHaveLength(0);
   expect(renderer!.root.findAllByType('button').some(button => button.props.title === 'Cancel download')).toBe(false);
 });
-test('provides deletion for a partial download', async () => {
-  available = [{ ...model, status: 'Missing', has_partial_download: true }];
+test('provides partial cleanup for a missing unshared variant with a shared encoder partial', async () => {
+  available = [{ ...model, status: 'Missing', decoder_is_shared: false, has_partial_download: true }];
   await show();
   await click('Delete partial download');
-  expect(confirm).toHaveBeenCalled();
-  expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: 'nano-q4' });
+  expect(confirm.mock.calls[0]?.[0]).toContain('partial');
+  expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: 'nano-q4', partialOnly: true });
 });
 test('finishing a download does not change the saved model without a selection', async () => {
   await show();

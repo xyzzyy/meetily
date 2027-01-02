@@ -235,7 +235,10 @@ export function FunAsrModelManager({
   const deletionPendingRef = useRef(false);
 
   const deleteModel = async (model: FunAsrModelInfo) => {
-    const partialOnly = Boolean(model.decoder_is_shared && model.has_partial_download);
+    const partialOnly = Boolean(
+      model.has_partial_download &&
+      (model.decoder_is_shared || model.status !== 'Available')
+    );
     // A ready selected model must be replaced before it is removed. Damaged or
     // partial files of the selected model can still be deleted: that selection
     // was already unusable, and SelectedModelNote says so.
