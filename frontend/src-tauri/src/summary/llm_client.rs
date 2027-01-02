@@ -65,6 +65,8 @@ pub struct ChatResponse {
 #[derive(Deserialize, Debug)]
 pub struct Choice {
     pub message: MessageContent,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -81,6 +83,8 @@ pub struct MessageContent {
 #[derive(Deserialize, Debug)]
 pub struct ClaudeChatResponse {
     pub content: Vec<ClaudeChatContent>,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -91,21 +95,21 @@ pub struct ClaudeChatContent {
 }
 
 impl ClaudeChatResponse {
-    fn completion(&self) -> Option<LlmCompletion> {
+    fn completion(&self) -> Result<LlmCompletion, String> {
         let content = self
             .content
             .iter()
             .find(|block| block.block_type == "text")
-            .and_then(|block| block.text.as_deref())?
-            .trim()
-            .to_string();
-        Some(LlmCompletion {
+            .and_then(|block| block.text.as_deref());
+        let completion = LlmCompletion::new(
             content,
-            reasoning_stripped: self
-                .content
+            self.content
                 .iter()
                 .any(|block| matches!(block.block_type.as_str(), "thinking" | "redacted_thinking")),
-        })
+            self.stop_reason.as_deref(),
+        )?;
+        content.ok_or_else(|| "No text content in LLM response".to_string())?;
+        Ok(completion)
     }
 }
 
@@ -115,28 +119,41 @@ pub(crate) struct LlmCompletion {
     pub reasoning_stripped: bool,
 }
 
+impl LlmCompletion {
+    /// Rejects an answer that a token limit cut off, because its last sections are missing.
+    fn new(
+        content: Option<&str>,
+        reasoning_stripped: bool,
+        stop_reason: Option<&str>,
+    ) -> Result<Self, String> {
+        if matches!(
+            stop_reason,
+            Some("length" | "max_tokens" | "model_context_window_exceeded")
+        ) {
+            return Err("The model reached its output limit before the text was complete. Increase the token limit or choose a model with a larger one, then try again.".to_string());
+        }
+        Ok(Self {
+            content: content.unwrap_or_default().trim().to_string(),
+            reasoning_stripped,
+        })
+    }
+}
+
 impl ChatResponse {
     fn completion(&self) -> Result<LlmCompletion, String> {
-        let message = &self
-            .choices
-            .first()
-            .ok_or("No content in LLM response")?
-            .message;
-        Ok(LlmCompletion {
-            content: message
-                .content
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
-            reasoning_stripped: [
+        let choice = self.choices.first().ok_or("No content in LLM response")?;
+        let message = &choice.message;
+        LlmCompletion::new(
+            message.content.as_deref(),
+            [
                 message.reasoning.as_deref(),
                 message.reasoning_content.as_deref(),
             ]
             .into_iter()
             .flatten()
             .any(|reasoning| !reasoning.trim().is_empty()),
-        })
+            choice.finish_reason.as_deref(),
+        )
     }
 }
 
@@ -350,9 +367,7 @@ pub(crate) async fn generate_summary(
         let parsed = await_or_cancel(response.json::<ClaudeChatResponse>(), cancellation_token)
             .await?
             .map_err(|e| format!("Failed to parse LLM response: {}", request_error(&e)))?;
-        parsed
-            .completion()
-            .ok_or_else(|| "No text content in LLM response".to_string())
+        parsed.completion()
     } else {
         let parsed = await_or_cancel(response.json::<ChatResponse>(), cancellation_token)
             .await?
@@ -539,6 +554,24 @@ mod tests {
                     reasoning_stripped: true,
                 }
             );
+        }
+    }
+
+    #[test]
+    fn answers_cut_off_by_a_token_limit_are_errors() {
+        let compatible: ChatResponse = serde_json::from_value(json!({
+            "choices": [{"message": {"content": "# Half a report"}, "finish_reason": "length"}]
+        }))
+        .unwrap();
+        let expected = "The model reached its output limit before the text was complete. Increase the token limit or choose a model with a larger one, then try again.";
+        assert_eq!(compatible.completion(), Err(expected.to_string()));
+        for stop_reason in ["max_tokens", "model_context_window_exceeded"] {
+            let claude: ClaudeChatResponse = serde_json::from_value(json!({
+                "content": [{"type": "text", "text": "# Half a report"}],
+                "stop_reason": stop_reason
+            }))
+            .unwrap();
+            assert_eq!(claude.completion(), Err(expected.to_string()));
         }
     }
 
@@ -890,7 +923,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             response.completion(),
-            Some(LlmCompletion {
+            Ok(LlmCompletion {
                 content: "Meeting summary.".to_string(),
                 reasoning_stripped: true,
             })
