@@ -60,15 +60,14 @@ When signing is enabled:
 - Verifies signatures with PowerShell
 
 ### Linux
-- Uses **Tauri updater signing** (Ed25519)
-- Signs update manifests for auto-updater
+- Packages are not signed
 
 ## Build Artifacts
 
 Artifacts are automatically uploaded and retained for **14 days**:
 
-- **macOS**: `*.dmg`, `*.app`, `*.app.tar.gz`, `*.app.tar.gz.sig`
-- **Windows**: `*.msi`, `*.msi.sig`, `*.exe`, `*.exe.sig`
+- **macOS**: `*.dmg`, `*.app`
+- **Windows**: `*.msi`, `*.exe`
 - **Linux**: `*.deb`, `*.AppImage`, `*.rpm`
 
 ### Downloading Artifacts
