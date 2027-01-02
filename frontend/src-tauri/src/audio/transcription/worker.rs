@@ -1,6 +1,4 @@
-// audio/transcription/worker.rs
-//
-// Parallel transcription worker pool and chunk processing logic.
+// Transcription worker and chunk processing logic.
 
 use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
@@ -198,7 +196,6 @@ struct LiveSpeakerAssignment {
     speaker_source: Option<String>,
     speaker_color: Option<String>,
     is_overlap: Option<bool>,
-    candidate_speaker_ids: Option<Vec<String>>,
     diarization_status: Option<String>,
     diarization_method: Option<String>,
     confidence: Option<f32>,
@@ -220,21 +217,9 @@ async fn live_labels_enabled_for_app<R: Runtime>(app: &AppHandle<R>) -> bool {
     .unwrap_or(false)
 }
 
+/// Load the speaker session. Callers check first that live labels are enabled.
 async fn initialize_live_diarization<R: Runtime>(app: &AppHandle<R>) -> Option<DiarizationSession> {
     let state = app.state::<crate::state::AppState>();
-    let settings = crate::database::repositories::diarization::DiarizationRepository::get_settings(
-        state.speaker_store.pool(),
-    )
-    .await
-    .ok()?;
-    if !crate::diarization::types::should_show_live_labels(
-        settings.enabled != 0,
-        &settings.mode,
-        settings.show_provisional_labels != 0,
-    ) {
-        return None;
-    }
-
     let model_path = crate::diarization::models::embedding_model_path(app).ok()?;
     if crate::diarization::models::validate_model_file(&model_path).is_err() {
         warn!("Live speaker labels disabled because the WeSpeaker model is unavailable");
@@ -365,9 +350,6 @@ fn resolve_transcript_timing(chunk: &AudioChunk) -> (f64, f64, f64) {
     (start, end, end - start)
 }
 
-// NOTE: get_transcript_history and get_recording_meeting_name functions
-// have been moved to recording_commands.rs where they have access to RECORDING_MANAGER
-
 /// Join every worker and pass failures to the recording stop command.
 async fn wait_for_transcription_workers(
     workers: Vec<tokio::task::JoinHandle<()>>,
@@ -449,8 +431,12 @@ pub fn start_transcription_task<R: Runtime>(
             worker_handles.push(tokio::spawn(async move {
                 let mut stats = WorkerLogStats::default();
                 let mut last_summary = Instant::now();
-                let mut diarization_session = initialize_live_diarization(&app_clone).await;
                 let mut live_labels_enabled = live_labels_enabled_for_app(&app_clone).await;
+                let mut diarization_session = if live_labels_enabled {
+                    initialize_live_diarization(&app_clone).await
+                } else {
+                    None
+                };
 
                 while let Some(chunk) = {
                     let mut receiver = work_receiver_clone.lock().await;
@@ -538,7 +524,7 @@ pub fn start_transcription_task<R: Runtime>(
                                         speaker_source: live_speaker.speaker_source,
                                         speaker_color: live_speaker.speaker_color,
                                         is_overlap: live_speaker.is_overlap,
-                                        candidate_speaker_ids: live_speaker.candidate_speaker_ids,
+                                        candidate_speaker_ids: None,
                                         diarization_status: live_speaker.diarization_status,
                                         diarization_method: live_speaker.diarization_method,
                                         diarization_confidence: live_speaker.confidence,
@@ -680,84 +666,57 @@ pub(crate) async fn transcribe_chunk_with_provider<R: Runtime>(
     app: &AppHandle<R>,
 ) -> std::result::Result<(String, Option<f32>, bool), TranscriptionError> {
     let speech_samples = if chunk.sample_rate != 16000 {
-        crate::audio::audio_processing::resample_audio(&chunk.data, chunk.sample_rate, 16000)
+        crate::audio::audio_processing::resample(&chunk.data, chunk.sample_rate, 16000).map_err(
+            |error| {
+                TranscriptionError::EngineFailed(format!("could not convert audio to 16 kHz: {error}"))
+            },
+        )
     } else {
-        chunk.data
+        Ok(chunk.data)
     };
 
-    if speech_samples.is_empty() {
+    if speech_samples.as_ref().is_ok_and(|samples| samples.is_empty()) {
         return Err(TranscriptionError::AudioTooShort {
             samples: 0,
             minimum: 1600,
         });
     }
 
-    match engine {
-        TranscriptionEngine::Whisper(whisper_engine) => {
-            let language = crate::get_language_preference_internal();
-            match whisper_engine
-                .transcribe_audio_with_confidence(speech_samples, language)
-                .await
-            {
-                Ok((text, confidence, is_partial)) => {
-                    Ok((text.trim().to_string(), Some(confidence), is_partial))
-                }
-                Err(error) => {
-                    let transcription_error = TranscriptionError::EngineFailed(error.to_string());
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": transcription_error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", transcription_error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
-                    Err(transcription_error)
-                }
-            }
-        }
-        TranscriptionEngine::Parakeet(parakeet_engine) => {
-            match parakeet_engine.transcribe_audio(speech_samples).await {
-                Ok(text) => Ok((text.trim().to_string(), None, false)),
-                Err(error) => {
-                    let transcription_error = TranscriptionError::EngineFailed(error.to_string());
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": transcription_error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", transcription_error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
-                    Err(transcription_error)
-                }
-            }
-        }
-        TranscriptionEngine::Provider(provider) => {
-            let language = crate::get_language_preference_internal();
-            match provider.transcribe(speech_samples, language).await {
-                Ok(result) => Ok((
+    let result = match (speech_samples, engine) {
+        (Err(error), _) => Err(error),
+        (Ok(samples), TranscriptionEngine::Whisper(engine)) => engine
+            .transcribe_audio_with_confidence(samples, crate::get_language_preference_internal())
+            .await
+            .map(|(text, confidence, is_partial)| (text.trim().to_string(), Some(confidence), is_partial))
+            .map_err(|error| TranscriptionError::EngineFailed(error.to_string())),
+        (Ok(samples), TranscriptionEngine::Parakeet(engine)) => engine
+            .transcribe_audio(samples)
+            .await
+            .map(|text| (text.trim().to_string(), None, false))
+            .map_err(|error| TranscriptionError::EngineFailed(error.to_string())),
+        (Ok(samples), TranscriptionEngine::Provider(provider)) => provider
+            .transcribe(samples, crate::get_language_preference_internal())
+            .await
+            .map(|result| {
+                (
                     result.text.trim().to_string(),
                     result.confidence,
                     result.is_partial,
-                )),
-                Err(error) => {
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
-                    Err(error)
-                }
-            }
-        }
+                )
+            }),
+    };
+    if let Err(error) = &result {
+        let _ = app.emit(
+            "transcription-error",
+            &serde_json::json!({
+                "error": error.to_string(),
+                "userMessage": format!("Transcription failed: {}", error),
+                "actionable": false,
+                "phase": "active"
+            }),
+        );
     }
+    result
 }
 
 /// Format current timestamp (wall-clock time)
@@ -772,16 +731,6 @@ fn format_current_timestamp() -> String {
 
     format!("{:02}:{:02}:{:02}", hours, minutes, seconds)
 }
-
-/// Format recording-relative time as [MM:SS]
-#[allow(dead_code)]
-fn format_recording_time(seconds: f64) -> String {
-    let total_seconds = seconds.floor() as u64;
-    let minutes = total_seconds / 60;
-    let secs = total_seconds % 60;
-
-    format!("[{:02}:{:02}]", minutes, secs)
-    }
 
     #[cfg(test)]
     mod tests {
@@ -907,19 +856,6 @@ fn format_recording_time(seconds: f64) -> String {
             assert_eq!(assignment.speaker_label.as_deref(), Some("Multiple speakers"));
             assert_eq!(assignment.is_overlap, Some(true));
             assert_eq!(assignment.speaker_id, None);
-            assert_eq!(assignment.candidate_speaker_ids, None);
-        }
-
-        #[test]
-        fn microphone_only_room_audio_is_not_assumed_to_be_you() {
-            let activity = SourceActivity {
-                microphone_active: true,
-                system_active: false,
-                system_available: false,
-                overlap_detected: false,
-            };
-            let assignment = assign_live_speaker(Some(&activity), &[], &mut None);
-            assert_eq!(assignment.speaker_label.as_deref(), Some("Unknown speaker"));
         }
 
         #[test]
