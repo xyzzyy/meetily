@@ -10,7 +10,12 @@ const handlers = new Map<string, Set<(event: any) => void>>();
 // While true, a new listener is still on its way to the backend and misses every event.
 let registrationPending = false;
 let review: any = null;
-const invoke = mock(async (command: string): Promise<any> => command === 'get_enhancement_review' ? review : undefined);
+let reviewError: string | null = null;
+const invoke = mock(async (command: string): Promise<any> => {
+  if (command !== 'get_enhancement_review') return undefined;
+  if (reviewError) throw new Error(reviewError);
+  return review;
+});
 const success = mock((_title: string, _options?: any) => 'toast');
 const error = mock((_title: string, _options?: any) => 'toast');
 mock.module('@tauri-apps/api/core', () => ({ ...core, invoke }));
@@ -62,7 +67,7 @@ const reopenAsItEnds = async () => {
 };
 
 beforeEach(async () => {
-  handlers.clear(); success.mockClear(); error.mockClear(); review = null; registrationPending = false;
+  handlers.clear(); success.mockClear(); error.mockClear(); review = null; reviewError = null; registrationPending = false;
   (globalThis as any).window = { location: { pathname: '/settings', search: '' }, localStorage: { getItem: () => null } };
   await act(async () => { renderer = create(<EnhancementRunProvider><Probe /><EnhancementDialog /></EnhancementRunProvider>); });
 });
@@ -105,6 +110,15 @@ test('a failure shows a pending result and not an earlier applied one', async ()
   await send('retranscription-error', { meeting_id: 'meeting', error: 'Publish failed' });
   expect(text()).toContain('Enhancement result');
   expect(text()).toContain('Publish failed');
+});
+
+test('a review load failure keeps the enhancement error visible', async () => {
+  await act(async () => { ctx.openEnhancement('meeting', '/audio'); ctx.markStarted('meeting'); });
+  reviewError = 'Review store unavailable';
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed' });
+  expect(text()).toContain('Model crashed');
+  expect(text()).not.toContain('Review store unavailable');
+  expect(ctx.endedRuns).toEqual({});
 });
 
 test('an unviewed failure survives a run on another meeting', async () => {

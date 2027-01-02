@@ -120,12 +120,16 @@ export function RetranscribeDialog({
     if (open) setAssignSpeakers(canAssignSpeakers);
   }, [open, canAssignSpeakers]);
 
-  const loadReview = (pick: (saved: EnhancementReview | null) => void) => {
+  const loadReview = (pick: (saved: EnhancementReview | null) => void, keepError = false) => {
     const request = ++reviewRequest.current;
     setLoadingReview(true);
     invoke<EnhancementReview | null>('get_enhancement_review', { meetingId })
       .then(value => { if (request === reviewRequest.current) pick(value); })
-      .catch(error => { if (request === reviewRequest.current) setError(String(error)); })
+      .catch(error => {
+        if (request !== reviewRequest.current) return;
+        if (keepError) console.warn('Failed to load the pending enhancement:', error);
+        else setError(String(error));
+      })
       .finally(() => { if (request === reviewRequest.current) setLoadingReview(false); });
   };
 
@@ -145,7 +149,8 @@ export function RetranscribeDialog({
     if (endedRun.status === 'failed') {
       setError(endedRun.error);
       // After a failed run, an applied result belongs to an earlier run. Show only a pending one.
-      loadReview(saved => setReview(saved?.applied ? null : saved));
+      // Keep the failure error if the pending result cannot load.
+      loadReview(saved => setReview(saved?.applied ? null : saved), true);
       return;
     }
     if (endedRun.warning) toast.warning(endedRun.warning);
