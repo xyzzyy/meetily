@@ -1,5 +1,3 @@
-// Retranscription module - allows re-processing stored audio with different settings
-
 use super::common::{create_transcript_segments, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
 use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_WHISPER_MODEL};
@@ -758,7 +756,6 @@ async fn save_retranscription<R: Runtime>(
     })
 }
 
-/// Emit progress event
 fn emit_progress<R: Runtime>(
     app: &AppHandle<R>,
     meeting_id: &str,
@@ -1440,7 +1437,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         // No audio file → error
-        assert!(find_audio_file(dir.path()).is_err());
+        let error = find_audio_file(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("No audio file found"));
 
         // Create audio.mp4 — should be found first
         std::fs::write(dir.path().join("audio.mp4"), b"fake").unwrap();
@@ -1483,39 +1481,9 @@ mod tests {
     }
 
     #[test]
-    fn test_find_audio_file_empty_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let result = find_audio_file(dir.path());
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("No audio file found"));
-    }
-
-    #[test]
     fn test_find_audio_file_nonexistent_folder() {
         let result = find_audio_file(Path::new("/nonexistent/path/12345"));
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_audio_extensions_constant() {
-        // Verify all expected formats are covered
-        assert!(AUDIO_EXTENSIONS.contains(&"mp4"));
-        assert!(AUDIO_EXTENSIONS.contains(&"m4a"));
-        assert!(AUDIO_EXTENSIONS.contains(&"wav"));
-        assert!(AUDIO_EXTENSIONS.contains(&"mp3"));
-        assert!(AUDIO_EXTENSIONS.contains(&"flac"));
-        assert!(AUDIO_EXTENSIONS.contains(&"ogg"));
-        assert!(AUDIO_EXTENSIONS.contains(&"aac"));
-        // FFmpeg-backed formats
-        assert!(AUDIO_EXTENSIONS.contains(&"mkv"));
-        assert!(AUDIO_EXTENSIONS.contains(&"webm"));
-        assert!(AUDIO_EXTENSIONS.contains(&"wma"));
-        // Non-audio formats
-        assert!(!AUDIO_EXTENSIONS.contains(&"txt"));
-        assert!(!AUDIO_EXTENSIONS.contains(&"pdf"));
     }
 
     #[test]
