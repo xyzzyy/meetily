@@ -682,17 +682,10 @@ pub fn run() {
             // FUN-ASR engine commands
             funasr_engine::commands::funasr_init,
             funasr_engine::commands::funasr_get_available_models,
-            funasr_engine::commands::funasr_get_current_model,
-            funasr_engine::commands::funasr_is_model_loaded,
             funasr_engine::commands::funasr_has_available_models,
-            funasr_engine::commands::funasr_load_model,
-            funasr_engine::commands::funasr_unload_model,
-            funasr_engine::commands::funasr_validate_model_ready,
-            funasr_engine::commands::funasr_get_models_directory,
             funasr_engine::commands::funasr_download_model,
             funasr_engine::commands::funasr_cancel_download,
             funasr_engine::commands::funasr_delete_model,
-            funasr_engine::commands::funasr_transcribe_audio,
             get_audio_devices,
             trigger_microphone_permission,
             start_recording_with_devices,
@@ -895,14 +888,19 @@ pub fn run() {
                         // transcription in progress can hold the engine for up to its
                         // 120 s request timeout, so don't let that delay exit. If this
                         // times out, the helper exits by itself once its stdin closes.
-                        if tokio::time::timeout(
+                        match tokio::time::timeout(
                             std::time::Duration::from_secs(5),
-                            funasr_engine::commands::shutdown(),
+                            funasr_engine::commands::funasr_unload_model(),
                         )
                         .await
-                        .is_err()
                         {
-                            log::warn!("FUN-ASR helper shutdown timed out; it will exit when the app closes");
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => {
+                                log::warn!("FUN-ASR helper unload skipped on exit: {e}");
+                            }
+                            Err(_) => {
+                                log::warn!("FUN-ASR helper shutdown timed out; it will exit when the app closes");
+                            }
                         }
 
                         // Clean up sidecar
