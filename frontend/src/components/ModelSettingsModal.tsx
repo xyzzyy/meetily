@@ -148,7 +148,7 @@ export function ModelSettingsModal({
   const [openRouterModels, setOpenRouterModels] = useState<string[]>([]);
   const [isLoadingOpenRouter, setIsLoadingOpenRouter] = useState(false);
   const [builtinAiModels, setBuiltinAiModels] = useState<string[]>([]);
-  // Fetched OpenAI, Claude, and Groq lists, each with the key that returned it
+  // Completed OpenAI, Claude, and Groq lookups, each with its key (empty ids when unavailable)
   const [accountModels, setAccountModels] = useState<Record<string, { apiKey: string; ids: string[] }>>({});
   const [loadingProvider, setLoadingProvider] = useState<string | null>(null);
   const [modelComboboxOpen, setModelComboboxOpen] = useState(false);
@@ -249,15 +249,21 @@ export function ModelSettingsModal({
   const isSettingsBusy = configContext.isModelSettingsBusy;
   const selectedModel = (modelConfig.provider === 'custom-openai' ? custom.model : modelConfig.model ?? '').trim();
 
-  // An unsaved key can be for another account. After an account list was shown,
-  // accept only a model that the options for the new key contain.
-  const isModelUnlisted = !!accountModels[modelConfig.provider]?.ids.length && !!providerApiKeys
-    && (apiKey?.trim() || '') !== (storedApiKey?.trim() || '')
-    && !modelOptions[modelConfig.provider].includes(selectedModel);
+  // Wait for account discovery to finish before saving. When it returns a list,
+  // accept only models in that list; when it finishes without one, allow saving.
+  const currentAccountList = modelCommands.has(modelConfig.provider) ? accountModels[modelConfig.provider] : undefined;
+  const hasCurrentAccountList = !!currentAccountList && currentAccountList.apiKey === apiKey;
+  const isAccountDiscoveryPending = modelCommands.has(modelConfig.provider)
+    && !!apiKey?.trim()
+    && (loadingProvider === modelConfig.provider || !hasCurrentAccountList);
+  const isModelUnlisted = hasCurrentAccountList
+    && currentAccountList.ids.length > 0
+    && !currentAccountList.ids.includes(selectedModel);
 
   const isDoneDisabled =
     isSettingsBusy ||
     !selectedModel ||
+    isAccountDiscoveryPending ||
     isModelUnlisted ||
     (requiresApiKey && (!apiKey || (typeof apiKey === 'string' && !apiKey.trim()))) ||
     (modelConfig.provider === 'ollama' && ollamaEndpointChanged) ||
@@ -415,7 +421,10 @@ export function ModelSettingsModal({
         if (active) setAccountModels(prev => ({ ...prev, [provider]: { apiKey, ids } }));
       })
       // modelOptions uses the fallback list.
-      .catch(err => console.error(`Error loading ${provider} models:`, err))
+      .catch(err => {
+        console.error(`Error loading ${provider} models:`, err);
+        if (active) setAccountModels(prev => ({ ...prev, [provider]: { apiKey, ids: [] } }));
+      })
       .finally(() => { if (active) setLoadingProvider(null); });
     return () => { active = false; };
   }, [modelConfig.provider, apiKey]);
@@ -647,7 +656,7 @@ export function ModelSettingsModal({
               <Popover open={modelComboboxOpen} onOpenChange={setModelComboboxOpen} modal={true}>
                 <PopoverTrigger asChild>
                   <Button variant="outline" role="combobox" aria-expanded={modelComboboxOpen} className="flex-1 max-w-[200px] justify-between font-normal">
-                    <span className="truncate">{(!isModelUnlisted && modelConfig.model) || 'Select model...'}</span>
+                    <span className="truncate">{(!isAccountDiscoveryPending && !isModelUnlisted && modelConfig.model) || 'Select model...'}</span>
                     <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
                   </Button>
                 </PopoverTrigger>
@@ -655,7 +664,7 @@ export function ModelSettingsModal({
                   <Command>
                     <CommandInput placeholder="Search models..." />
                     <CommandList className="max-h-[300px]">
-                      {(modelConfig.provider === 'openrouter' && isLoadingOpenRouter) || loadingProvider === modelConfig.provider ? (
+                      {(modelConfig.provider === 'openrouter' && isLoadingOpenRouter) || isAccountDiscoveryPending ? (
                         <div className="py-6 text-center text-sm text-muted-foreground">
                           <RefreshCw className="mx-auto h-4 w-4 animate-spin mb-2" />
                           Loading models...

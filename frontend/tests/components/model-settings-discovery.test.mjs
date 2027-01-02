@@ -29,8 +29,11 @@ async function mount({ provider, keys, staleKey = keys[provider], model = '' }) 
       if (name === 'react') return React;
       if (name === '@tauri-apps/api/core') return { invoke: (command, args) => {
         if (!Object.values(commands).includes(command)) return Promise.resolve(undefined);
-        return new Promise(resolve => requests.push({
-          command, apiKey: args.apiKey, reply: ids => act(async () => resolve(ids.map(id => ({ id })))),
+        return new Promise((resolve, reject) => requests.push({
+          command,
+          apiKey: args.apiKey,
+          reply: ids => act(async () => resolve(ids.map(id => ({ id })))),
+          fail: error => act(async () => reject(error)),
         }));
       } };
       if (name === './Sidebar/SidebarProvider') return { useSidebar: () => ({ serverAddress: '' }) };
@@ -82,6 +85,11 @@ async function mount({ provider, keys, staleKey = keys[provider], model = '' }) 
 }
 
 const keys = { openai: 'openai-test-key', claude: 'claude-test-key', groq: 'groq-test-key' };
+const fallbackModels = {
+  openai: 'gpt-4o',
+  claude: 'claude-sonnet-4-5-20250929',
+  groq: 'llama-3.3-70b-versatile',
+};
 
 test('a provider change never sends the previous key to the new provider', async t => {
   const app = await mount({ provider: 'openai', keys });
@@ -172,5 +180,93 @@ for (const provider of Object.keys(commands)) {
     assert.equal(app.saveButton().props.disabled, false);
     await act(async () => app.saveButton().props.onClick());
     assert.deepEqual(app.saved.map(config => [config.apiKey, config.model]), [['second-test-key', 'new-account-model']]);
+  });
+
+  test(`${provider}: restoring the saved key validates the selection against its returned list`, async t => {
+    const app = await mount({ provider, keys, model: 'account-a-model' });
+    t.after(app.unmount);
+    await app.requests[0].reply(['account-a-model']);
+    assert.equal(app.saveButton().props.disabled, false);
+
+    await app.type('second-test-key');
+    await app.requests.at(-1).reply(['account-b-model']);
+    await app.choose('account-b-model');
+    assert.equal(app.selected(), 'account-b-model');
+    assert.equal(app.saveButton().props.disabled, false);
+
+    await app.type(keys[provider]);
+    const assertRefused = async () => {
+      assert.equal(app.selected(), 'Select model...');
+      assert.equal(app.saveButton().props.disabled, true);
+      await act(async () => app.saveButton().props.onClick());
+      assert.deepEqual(app.saved, []);
+    };
+    await assertRefused(); // Discovery for the restored key is still pending.
+    await app.requests.at(-1).reply(['account-a-model']);
+    await assertRefused();
+
+    await app.choose('account-a-model');
+    assert.equal(app.selected(), 'account-a-model');
+    assert.equal(app.saveButton().props.disabled, false);
+    await act(async () => app.saveButton().props.onClick());
+    assert.deepEqual(app.saved.map(config => [config.apiKey, config.model]), [[keys[provider], 'account-a-model']]);
+  });
+
+  test(`${provider}: Save blocks a fallback model while discovery for a new key is pending`, async t => {
+    const fallbackModel = fallbackModels[provider];
+    const app = await mount({ provider, keys, model: fallbackModel });
+    t.after(app.unmount);
+    assert.equal(app.saveButton().props.disabled, true);
+    await act(async () => app.saveButton().props.onClick());
+    assert.deepEqual(app.saved, []);
+
+    await app.requests[0].reply([fallbackModel]);
+    assert.equal(app.saveButton().props.disabled, false);
+
+    await app.type('second-test-key');
+    assert.equal(app.selected(), 'Select model...');
+    assert.equal(app.saveButton().props.disabled, true);
+    await act(async () => app.saveButton().props.onClick());
+    assert.deepEqual(app.saved, []);
+
+    await app.requests.at(-1).reply(['new-account-model']);
+    assert.equal(app.selected(), 'Select model...');
+    assert.equal(app.saveButton().props.disabled, true);
+    await act(async () => app.saveButton().props.onClick());
+    assert.deepEqual(app.saved, []);
+
+    await app.type('third-test-key');
+    assert.equal(app.saveButton().props.disabled, true);
+    await app.requests.at(-1).reply([fallbackModel]);
+    assert.equal(app.selected(), fallbackModel);
+    assert.equal(app.saveButton().props.disabled, false);
+    await act(async () => app.saveButton().props.onClick());
+    assert.deepEqual(app.saved.map(config => [config.apiKey, config.model]), [['third-test-key', fallbackModel]]);
+  });
+
+  test(`${provider}: Save allows a model after discovery finishes without a list`, async t => {
+    const fallbackModel = fallbackModels[provider];
+    const app = await mount({ provider, keys, model: fallbackModel });
+    t.after(app.unmount);
+    await app.requests[0].reply([fallbackModel]);
+
+    await app.type('offline-test-key');
+    assert.equal(app.saveButton().props.disabled, true);
+    await app.requests.at(-1).fail(new Error('offline'));
+    assert.equal(app.selected(), fallbackModel);
+    assert.equal(app.saveButton().props.disabled, false);
+    await act(async () => app.saveButton().props.onClick());
+
+    await app.type('empty-list-test-key');
+    assert.equal(app.saveButton().props.disabled, true);
+    await app.requests.at(-1).reply([]);
+    assert.equal(app.selected(), fallbackModel);
+    assert.equal(app.saveButton().props.disabled, false);
+    await act(async () => app.saveButton().props.onClick());
+
+    assert.deepEqual(app.saved.map(config => [config.apiKey, config.model]), [
+      ['offline-test-key', fallbackModel],
+      ['empty-list-test-key', fallbackModel],
+    ]);
   });
 }
