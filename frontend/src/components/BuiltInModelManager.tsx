@@ -22,6 +22,8 @@ interface ModelInfo {
   context_size: number;
   description: string;
   gguf_file: string;
+  /** Deletion would remove only an unfinished download, not a model file. */
+  has_partial_download: boolean;
 }
 
 interface DownloadProgressInfo {
@@ -131,18 +133,21 @@ export function BuiltInModelManager({
     }
   };
 
-  const deleteModel = async (modelName: string) => {
+  const deleteModel = async ({ name: modelName, has_partial_download: isPartial }: ModelInfo) => {
     if (deletionPendingRef.current) return;
     deletionPendingRef.current = true;
     try {
       const confirmed = await confirm(
-        `Delete downloaded model ${modelName}? This will remove it from disk.`,
-        { title: 'Delete model?', kind: 'warning', okLabel: 'Delete', cancelLabel: 'Cancel' }
+        isPartial
+          ? `Delete the partial download of ${modelName}? The next download will start from the beginning.`
+          : `Delete downloaded model ${modelName}? This will remove it from disk.`,
+        { title: isPartial ? 'Delete partial download?' : 'Delete model?', kind: 'warning', okLabel: 'Delete', cancelLabel: 'Cancel' }
       );
       if (!confirmed) return;
       await invoke('builtin_ai_delete_model', { modelName });
       toast.success(`Model ${modelName} deleted`);
-      if (selectedModel === modelName) onModelSelect('');
+      // Deleting a partial download does not change whether the model is usable.
+      if (!isPartial && selectedModel === modelName) onModelSelect('');
       fetchModels();
     } catch (error) {
       console.error('Failed to delete model:', error);
@@ -237,7 +242,7 @@ export function BuiltInModelManager({
                       </Button>
                     ) : isNotDownloaded ? (
                       <Button variant="outline" size="sm" className="min-w-[100px]" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
-                        <Download className="mr-2 h-4 w-4" />Download
+                        <Download className="mr-2 h-4 w-4" />{model.has_partial_download ? 'Resume' : 'Download'}
                       </Button>
                     ) : isError ? (
                       <Button variant="outline" size="sm" className="min-w-[100px]" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
@@ -248,18 +253,28 @@ export function BuiltInModelManager({
                         <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
                           <RefreshCw className="mr-2 h-4 w-4" />Retry
                         </Button>
-                        <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); deleteModel(model.name); }}>
+                        <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); deleteModel(model); }}>
                           <Trash2 className="mr-2 h-4 w-4" />Delete
                         </Button>
                       </>
                     ) : isAvailable && (
                       <button
                         className="p-2 rounded hover:bg-gray-100 dark:hover:bg-ink-800 transition-colors text-gray-500 dark:text-ink-400 hover:text-red-600 dark:hover:text-red-400"
-                        onClick={e => { e.stopPropagation(); deleteModel(model.name); }}
-                        title={`Delete ${model.display_name || model.name}`}
+                        onClick={e => { e.stopPropagation(); deleteModel(model); }}
+                        title={`Delete ${model.has_partial_download ? 'partial download of ' : ''}${model.display_name || model.name}`}
                       >
                         <Trash2 className="h-4 w-4" />
                       </button>
+                    )}
+                    {model.has_partial_download && (isNotDownloaded || isError) && !modelIsDownloading && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        title={`Delete partial download of ${model.display_name || model.name}`}
+                        onClick={e => { e.stopPropagation(); deleteModel(model); }}
+                      >
+                        <Trash2 className="mr-2 h-4 w-4" />Delete
+                      </Button>
                     )}
                   </div>
                 </div>
