@@ -1,27 +1,10 @@
 # PR checks and normal usage
 
-The PR workflow is `.github/workflows/pr-build.yml`. Each matrix entry has its
-own result. A failed test does not cancel an independent test.
-
-The short Node, Python, C++, and Swift checks start at once on `ubuntu-24.04`,
-alongside `scope` (which classifies PR diffs fail-open as `docs`, `frontend`, or
-`all`). On non-docs PRs, frontend unit tests, the production frontend build
-(with `.next/cache`), and—when native/Rust inputs change—stub-decoupled Rust
-unit tests start right away. The macOS app job needs only the frontend
-artifact: it restores cached helper binaries (building any missed helper and
-running `llama-helper` tests on a Llama cache miss), bundles and uploads the
-`.app`, and runs the native launch check. A `[chromium, webkit]` browser matrix
-runs all Playwright release specs (including `normal-usage.spec.ts`) in parallel
-against the production frontend artifact. These are artifact dependencies; unit
-test results do not block unrelated checks.
-
-Native Rust tests (`pr-macos-rust-tests`) and the app build (`pr-macos-release`)
-use separate release caches keyed on the active Xcode release, Xcode build, and
-macOS SDK build, excluding workspace crates. The app uses
+The PR workflow is `.github/workflows/pr-build.yml`. See `docs/ci.md` for jobs,
+caches, runners, and when the macOS app job runs (it is skipped on pull
+requests and pushes to `staging`). The macOS app job uses
 `ditto -c -k --keepParent` and `ditto -x -k` to keep permissions, symlinks, and
-the ad-hoc signature. The two macOS jobs run on `macos-15` and verify arm64; the
-app job runs `cargo tauri build --bundles app` and skips the DMG. See
-`docs/ci.md` for full workflow and cache details.
+the ad-hoc signature, runs `cargo tauri build --bundles app`, and skips the DMG.
 
 `normal-usage.spec.ts` is one session, run in Chromium and WebKit. It starts on
 Home with setup complete. It starts a recording, receives a live transcript,
