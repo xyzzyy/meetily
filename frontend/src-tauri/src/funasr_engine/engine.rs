@@ -572,6 +572,38 @@ impl FunAsrEngine {
         self.delete_model_files(model_id, true).await
     }
 
+    pub async fn delete_unused_encoder(&self) -> Result<()> {
+        let encoder = self.owned_models_root.join(encoder_relative_path());
+        let encoder_partial = partial_path(&encoder);
+        let _encoder_guard = self.encoder_download_lock.try_lock().map_err(|_| {
+            anyhow!("The shared encoder is in use. Try cleanup after the download stops.")
+        })?;
+        let downloads = self.cancellation_tokens.lock().await;
+        let _lifecycle_guard = self.model_lifecycle_lock.try_lock().map_err(|_| {
+            anyhow!("The shared encoder is in use. Try cleanup after the model stops.")
+        })?;
+        if !downloads.is_empty() || self.current_model.read().await.is_some() {
+            return Err(anyhow!(
+                "The shared encoder is in use. Try cleanup after the model or download stops."
+            ));
+        }
+        if !encoder.is_file() {
+            return Err(anyhow!(
+                "The shared encoder is not installed in this app's model folder."
+            ));
+        }
+        if self.has_decoder_files() {
+            return Err(anyhow!(
+                "The shared encoder is in use by a decoder and cannot be deleted."
+            ));
+        }
+        fs::remove_file(&encoder).await?;
+        if encoder_partial.is_file() {
+            fs::remove_file(&encoder_partial).await?;
+        }
+        Ok(())
+    }
+
     async fn delete_model_files(&self, model_id: &str, partial_only: bool) -> Result<()> {
         let spec = model_spec(model_id).ok_or_else(|| anyhow!("Unknown FUN-ASR model: {model_id}"))?;
         if self.cancellation_tokens.lock().await.contains_key(model_id) {
@@ -604,26 +636,7 @@ impl FunAsrEngine {
             // Recheck under both locks before removing an encoder-only orphan.
             // A new download must not register until cleanup has finished.
             if self.has_orphaned_encoder_files() {
-                let _encoder_guard = self.encoder_download_lock.try_lock().map_err(|_| {
-                    anyhow!("The shared encoder is in use. Try cleanup after the download stops.")
-                })?;
-                let downloads = self.cancellation_tokens.lock().await;
-                let _lifecycle_guard = self.model_lifecycle_lock.try_lock().map_err(|_| {
-                    anyhow!("The shared encoder is in use. Try cleanup after the model stops.")
-                })?;
-                if !downloads.is_empty()
-                    || self.current_model.read().await.is_some()
-                    || !self.has_orphaned_encoder_files()
-                {
-                    return Err(anyhow!(
-                        "The shared encoder is in use. Try cleanup after the model or download stops."
-                    ));
-                }
-                fs::remove_file(&encoder).await?;
-                if encoder_partial.is_file() {
-                    fs::remove_file(&encoder_partial).await?;
-                }
-                return Ok(());
+                return self.delete_unused_encoder().await;
             }
 
             let official_decoder = self
@@ -641,35 +654,29 @@ impl FunAsrEngine {
                 spec.display_name
             ));
         }
-        // With no decoder files, only encoder files can go, so keeping them for a
-        // download is a failure and not a finished deletion.
-        let only_encoder = !partial_only && !decoder.is_file() && !decoder_partial.is_file();
         let encoder_in_use =
             || anyhow!("The shared encoder is in use. Try cleanup after the download stops.");
-        // Partial cleanup keeps a complete Branch decoder only when the encoder
-        // and decoder together form a usable model. An unusable decoder would
-        // otherwise stay on disk and block encoder cleanup.
-        let remove_decoder = decoder.is_file()
-            && (!partial_only
-                || validate_artifact(&self.encoder_path(), ENCODER, false)
-                    .await
-                    .is_err()
-                || validate_artifact(&self.decoder_path(model_id)?, spec.decoder, false)
-                    .await
-                    .is_err());
+        // Partial cleanup never deletes a complete Branch decoder; the picker
+        // offers full deletion for an owned decoder.
+        let remove_decoder = !partial_only && decoder.is_file();
         if remove_decoder
             && self.current_model.read().await.as_deref() == Some(model_id)
         {
             self.unload_model().await;
         }
+        let mut removed_decoder_file = false;
         for file in [&decoder, &decoder_partial] {
             if file == &decoder && !remove_decoder {
                 continue;
             }
             if file.is_file() {
                 fs::remove_file(file).await?;
+                removed_decoder_file = true;
             }
         }
+        // With no decoder files removed, only encoder files can go, so keeping
+        // them for a download is a failure and not a finished deletion.
+        let only_encoder = !removed_decoder_file;
         // A different model can be downloading the shared encoder. Leave it
         // alone rather than wait for that transfer to finish.
         let Ok(_encoder_guard) = self.encoder_download_lock.try_lock() else {
@@ -1022,7 +1029,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partial_cleanup_removes_unusable_owned_decoder_and_partials() {
+    async fn partial_cleanup_keeps_owned_decoder_and_removes_partials() {
         for damaged_decoder in [false, true] {
             let owned = tempfile::tempdir().unwrap();
             let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
@@ -1048,17 +1055,17 @@ mod tests {
 
             engine.delete_partial_files(MODELS[0].id).await.unwrap();
 
-            assert!(!decoder.exists());
+            assert!(decoder.is_file());
             assert!(!decoder_partial.exists());
             assert!(!encoder_partial.exists());
             let info = engine.discover_models().await.remove(0);
-            assert!(!info.has_owned_decoder);
+            assert!(info.has_owned_decoder);
             assert!(!info.has_partial_download);
         }
     }
 
     #[tokio::test]
-    async fn partial_cleanup_removes_damaged_owned_decoder_so_orphaned_encoder_can_be_deleted() {
+    async fn partial_cleanup_keeps_damaged_owned_decoder_until_full_delete() {
         let owned = tempfile::tempdir().unwrap();
         let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
         let encoder = owned.path().join(encoder_relative_path());
@@ -1080,12 +1087,54 @@ mod tests {
 
         engine.delete_partial_files(MODELS[0].id).await.unwrap();
 
-        assert!(!decoder.exists());
+        assert!(decoder.is_file());
         assert!(!decoder_partial.exists());
         let info = engine.discover_models().await.remove(0);
-        assert!(info.has_orphaned_encoder);
+        assert!(info.has_owned_decoder);
+        assert!(!info.has_orphaned_encoder);
         engine.delete_model(MODELS[0].id).await.unwrap();
+        assert!(!decoder.exists());
         assert!(!encoder.exists());
+    }
+
+    #[tokio::test]
+    async fn partial_cleanup_reports_error_when_encoder_partial_is_in_use() {
+        let owned = tempfile::tempdir().unwrap();
+        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
+        let encoder_partial = partial_path(&owned.path().join(encoder_relative_path()));
+        write_file(&encoder_partial, b"encoder part");
+
+        let encoder_guard = engine.encoder_download_lock.lock().await;
+        let err = engine.delete_partial_files(MODELS[0].id).await.unwrap_err();
+        assert!(err.to_string().contains("in use"));
+        drop(encoder_guard);
+        assert!(encoder_partial.is_file());
+
+        engine.cancellation_tokens.lock().await.insert(
+            MODELS[1].id.to_string(),
+            ActiveDownload {
+                token: CancellationToken::new(),
+                progress: Arc::new(AtomicU8::new(0)),
+            },
+        );
+        let err = engine.delete_partial_files(MODELS[0].id).await.unwrap_err();
+        assert!(err.to_string().contains("in use"));
+        assert!(encoder_partial.is_file());
+    }
+
+    #[tokio::test]
+    async fn unused_encoder_cleanup_rejects_when_decoder_was_installed() {
+        let owned = tempfile::tempdir().unwrap();
+        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
+        let encoder = owned.path().join(encoder_relative_path());
+        let decoder = owned.path().join(decoder_relative_path(&MODELS[0]));
+        write_file(&encoder, b"encoder");
+        write_file(&decoder, b"decoder");
+
+        let err = engine.delete_unused_encoder().await.unwrap_err();
+        assert!(err.to_string().contains("decoder"));
+        assert!(encoder.is_file());
+        assert!(decoder.is_file());
     }
 
     #[tokio::test]

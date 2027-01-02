@@ -79,8 +79,12 @@ export class FunAsrAPI {
     return invoke('funasr_cancel_download', { modelName });
   }
 
-  static deleteModel(modelName: string, partialOnly = false): Promise<string> {
-    return invoke('funasr_delete_model', { modelName, ...(partialOnly ? { partialOnly: true } : {}) });
+  static deleteModel(modelName: string, partialOnly = false, encoderOnly = false): Promise<string> {
+    return invoke('funasr_delete_model', {
+      modelName,
+      ...(partialOnly ? { partialOnly: true } : {}),
+      ...(encoderOnly ? { encoderOnly: true } : {}),
+    });
   }
 
   static loadModel(modelName: string): Promise<void> {

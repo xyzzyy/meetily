@@ -268,7 +268,7 @@ export function FunAsrModelManager({
         }
       );
       if (!accepted) return;
-      await FunAsrAPI.deleteModel(model.name, partialOnly);
+      await FunAsrAPI.deleteModel(model.name, partialOnly, unusedEncoder);
       toast.success(unusedEncoder
         ? 'Unused FUN-ASR encoder deleted'
         : partialOnly ? `Partial downloads for ${model.display_name} deleted`

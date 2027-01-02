@@ -224,9 +224,15 @@ pub async fn funasr_cancel_download(model_name: String) -> Result<bool, String> 
 }
 
 #[tauri::command]
-pub async fn funasr_delete_model(model_name: String, partial_only: Option<bool>) -> Result<String, String> {
+pub async fn funasr_delete_model(
+    model_name: String,
+    partial_only: Option<bool>,
+    encoder_only: Option<bool>,
+) -> Result<String, String> {
     let engine = engine()?;
-    let result = if partial_only.unwrap_or(false) {
+    let result = if encoder_only.unwrap_or(false) {
+        engine.delete_unused_encoder().await
+    } else if partial_only.unwrap_or(false) {
         engine.delete_partial_files(&model_name).await
     } else {
         engine.delete_model(&model_name).await

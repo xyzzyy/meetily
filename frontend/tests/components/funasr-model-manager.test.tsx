@@ -151,7 +151,7 @@ test('offers cleanup for a completed encoder with no decoder or partial file', a
   await show();
   expect(renderer!.root.findAllByProps({ title: 'Delete partial download' })).toHaveLength(0);
   await click('Delete unused encoder');
-  expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: 'nano-q4' });
+  expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: 'nano-q4', encoderOnly: true });
   expect(confirm.mock.calls[0]?.[0]).toContain('unused shared FUN-ASR encoder');
   expect(renderer!.root.findAllByProps({ title: 'Delete unused encoder' })).toHaveLength(0);
 });
@@ -344,5 +344,5 @@ test('an unused encoder with a partial download keeps the two delete actions sep
   confirm.mockClear(); invoke.mockClear();
   await click('Delete unused encoder');
   expect(confirm.mock.calls[0]?.[1]).toMatchObject({ title: 'Delete unused encoder?' });
-  expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: model.name });
+  expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: model.name, encoderOnly: true });
 });
