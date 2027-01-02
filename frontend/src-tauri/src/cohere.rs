@@ -9,9 +9,9 @@
 
 use crate::audio::transcription::{TranscriptResult, TranscriptionError, TranscriptionProvider};
 use crate::gguf_server::{
-    emit_progress, file_ready, gguf, number, remove_model_files, resolve_configured_model,
-    unpack_runtime, wait_for, wav, words_on_timeline as map_words_on_timeline, DownloadGuard,
-    GgufServer, Word,
+    align_words, emit_progress, file_ready, gguf, number, remove_model_files,
+    resolve_configured_model, unless_cancelled, unpack_runtime, validate_audio, wav,
+    words_on_timeline as map_words_on_timeline, DownloadGuard, GgufServer, Word,
 };
 use crate::http::partial;
 use async_trait::async_trait;
@@ -38,7 +38,6 @@ static INSTALL_LOCK: Mutex<()> = Mutex::const_new(());
 /// timestamps. Bound each HTTP request to 5 minutes so cancellation and
 /// progress updates stay responsive on long recordings.
 const MAX_REQUEST_SAMPLES: usize = 300 * 16_000;
-const MIN_SAMPLES: usize = 1600;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// The 14 ISO 639-1 languages supported by Cohere Transcribe 2 / Nano.
@@ -67,10 +66,7 @@ fn binary(path: &Path, runtime: &RuntimeSpec) -> PathBuf {
 }
 
 fn runtime_ready(path: &Path, runtime: &RuntimeSpec) -> bool {
-    std::fs::read_to_string(path.join("runtime/.version"))
-        .map(|version| version == runtime.version)
-        .unwrap_or(false)
-        && binary(path, runtime).is_file()
+    crate::gguf_server::runtime_ready(path, &binary(path, runtime), runtime.version)
 }
 
 fn ready(path: &Path, model: &ModelSpec) -> bool {
@@ -300,9 +296,6 @@ fn parse_word_reply(body: &Value, duration_s: f64) -> Result<Reply, String> {
                     let Some(end) = number(word, "end") else {
                         continue;
                     };
-                    if !start.is_finite() || !end.is_finite() {
-                        continue;
-                    }
                     let start = start.max(0.0);
                     let end = end.max(start);
                     raw_words.push(Word {
@@ -323,47 +316,19 @@ fn parse_word_reply(body: &Value, duration_s: f64) -> Result<Reply, String> {
 /// reproduces `text` exactly (including spaces for Latin scripts and no spaces
 /// for CJK). Falls back to one segment-wide span when CrispASR omits or fails
 /// word alignment for non-empty speech.
-fn attach_transcript_spacing(text: &str, mut words: Vec<Word>, duration_s: f64) -> Vec<Word> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    static FORMATTING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let formatting = FORMATTING.get_or_init(|| regex::Regex::new(r"[\s\p{P}]").unwrap());
-
-    let stripped_text = formatting.replace_all(text, "");
-    let stripped_words: String = words
-        .iter()
-        .map(|w| formatting.replace_all(&w.text, ""))
-        .collect();
-
-    if !words.is_empty() && !stripped_text.is_empty() && stripped_text == stripped_words {
-        let positions: Vec<usize> = text
-            .char_indices()
-            .filter(|(_, c)| {
-                let mut buf = [0u8; 4];
-                !formatting.is_match(c.encode_utf8(&mut buf))
-            })
-            .map(|(position, _)| position)
-            .collect();
-        words.retain(|w| !formatting.replace_all(&w.text, "").is_empty());
-        let (mut character, mut byte) = (0, 0);
-        for word in &mut words {
-            character += formatting.replace_all(&word.text, "").chars().count();
-            let end = positions.get(character).copied().unwrap_or(text.len());
-            word.text = text[byte..end].to_string();
-            byte = end;
-        }
-        return words;
-    }
-
-    // Fall back to a single span covering the audio or valid word bounds so
-    // non-empty speech is never dropped.
+fn attach_transcript_spacing(text: &str, words: Vec<Word>, duration_s: f64) -> Vec<Word> {
     let start = words.first().map(|w| w.start).unwrap_or(0.0);
     let end = words
         .last()
         .map(|w| w.end)
         .unwrap_or(duration_s)
         .max(start);
+    if let Some(aligned) = align_words(text, words).filter(|aligned| !aligned.is_empty()) {
+        return aligned;
+    }
+
+    // Fall back to a single span covering the audio or valid word bounds so
+    // non-empty speech is never dropped.
     vec![Word {
         text: text.to_string(),
         start,
@@ -528,17 +493,7 @@ impl CohereProvider {
         language: Option<&str>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<(Reply, f64)>, TranscriptionError> {
-        if audio.len() < MIN_SAMPLES {
-            return Err(TranscriptionError::AudioTooShort {
-                samples: audio.len(),
-                minimum: MIN_SAMPLES,
-            });
-        }
-        if audio.iter().any(|s| !s.is_finite()) {
-            return Err(TranscriptionError::EngineFailed(
-                "Audio contains invalid samples.".into(),
-            ));
-        }
+        validate_audio(audio)?;
         let mut guard = self.server.lock().await;
         let mut parts = Vec::new();
         let ranges = crate::audio::transcription::funasr_provider::request_ranges(
@@ -561,13 +516,7 @@ impl CohereProvider {
                 }
             };
             let piece = &audio[range];
-            let result = match cancel {
-                Some(flag) => tokio::select! {
-                    result = server.request(piece, job, language) => result,
-                    _ = wait_for(flag) => return Err(TranscriptionError::EngineFailed("Cancelled.".into())),
-                },
-                None => server.request(piece, job, language).await,
-            };
+            let result = unless_cancelled(cancel, server.request(piece, job, language)).await?;
             match result {
                 Ok(reply) => {
                     *guard = Some(server);
@@ -765,14 +714,6 @@ mod tests {
         assert_eq!(words[2], ("Second.".into(), 10_200.0, 10_900.0));
     }
 
-    #[test]
-    fn wav_header_matches_16khz_mono_pcm() {
-        let bytes = wav(&[0.0, 0.5, -0.5, 1.0]);
-        assert_eq!(&bytes[0..4], b"RIFF");
-        assert_eq!(&bytes[8..12], b"WAVE");
-        assert_eq!(bytes.len(), 44 + 8);
-    }
-
     #[tokio::test]
     async fn delete_keeps_runtime_while_another_model_exists_and_removes_folder_after_last() {
         let dir = tempfile::tempdir().unwrap();
@@ -848,7 +789,7 @@ mod tests {
             }
             pos += 8 + len + (len % 2);
         }
-        assert!(pcm.len() > MIN_SAMPLES, "expected PCM audio");
+        assert!(validate_audio(&pcm).is_ok(), "expected PCM audio");
 
         let server = Server::spawn(&root, spec, runtime).await.unwrap();
         let provider = CohereProvider::new(root, spec, runtime, Some(server));
