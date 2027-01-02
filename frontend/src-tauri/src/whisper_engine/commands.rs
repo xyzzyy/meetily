@@ -1,34 +1,33 @@
-use crate::config::WHISPER_MODEL_CATALOG;
-use crate::whisper_engine::{
-    is_download_cancelled, CancelDownloadOutcome, ModelInfo, ModelStatus, WhisperEngine,
-};
+use crate::whisper_engine::download::{is_download_cancelled, CancelDownloadOutcome};
+use crate::whisper_engine::{ModelInfo, ModelStatus, WhisperEngine};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{command, AppHandle, Emitter, Manager, Runtime};
 
+// Global whisper engine
 pub static WHISPER_ENGINE: Mutex<Option<Arc<WhisperEngine>>> = Mutex::new(None);
+
+// Global models directory path (set during app initialization)
 static MODELS_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SHARED_MODELS_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// Initialize the models directory path using app_data_dir
+/// This should be called during app setup before whisper_init
 pub fn set_models_directory<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     let models_dir = crate::model_storage::owned_models_root(app)?;
-    *SHARED_MODELS_DIR.lock().unwrap() = crate::model_storage::official_models_root(app)?;
+    let shared_models_dir = crate::model_storage::official_models_root(app)?;
+    *SHARED_MODELS_DIR.lock().unwrap() = shared_models_dir;
+
     log::info!("Models directory set to: {}", models_dir.display());
-    *MODELS_DIR.lock().unwrap() = Some(models_dir);
+
+    let mut guard = MODELS_DIR.lock().unwrap();
+    *guard = Some(models_dir);
     Ok(())
 }
 
+/// Get the configured models directory
 fn get_models_directory() -> Option<PathBuf> {
     MODELS_DIR.lock().unwrap().clone()
-}
-
-fn engine() -> Result<Arc<WhisperEngine>, String> {
-    WHISPER_ENGINE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| "Whisper engine not initialized".to_string())
 }
 
 #[command]
@@ -37,82 +36,31 @@ pub async fn whisper_init() -> Result<(), String> {
     if guard.is_some() {
         return Ok(());
     }
-    let engine = WhisperEngine::new_with_models_dir(get_models_directory())
+
+    let models_dir = get_models_directory();
+    let engine = WhisperEngine::new_with_models_dir(models_dir)
         .map_err(|e| format!("Failed to initialize whisper engine: {}", e))?
         .with_shared_models_dir(SHARED_MODELS_DIR.lock().unwrap().clone());
     *guard = Some(Arc::new(engine));
     Ok(())
 }
 
+fn engine() -> Result<Arc<WhisperEngine>, String> {
+    WHISPER_ENGINE
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "Whisper engine not initialized".to_string())
+}
+
 #[command]
 pub async fn whisper_get_available_models() -> Result<Vec<ModelInfo>, String> {
-    if let Ok(engine) = engine() {
-        engine
-            .discover_models()
-            .await
-            .map_err(|e| format!("Failed to discover models: {}", e))
-    } else {
-        discover_models_standalone()
-    }
-}
-
-fn discover_models_standalone() -> Result<Vec<ModelInfo>, String> {
-    let whisper_dir =
-        get_models_directory().ok_or_else(|| "Models directory not initialized".to_string())?;
-    let shared = SHARED_MODELS_DIR.lock().unwrap().clone();
-    let mut models = Vec::with_capacity(WHISPER_MODEL_CATALOG.len());
-
-    for &(name, filename, size_mb, accuracy, speed, description) in WHISPER_MODEL_CATALOG {
-        let model_path =
-            crate::model_storage::resolve_model_for_read(&whisper_dir, shared.as_deref(), filename)?;
-        let status = std::fs::metadata(&model_path)
-            .ok()
-            .filter(|m| m.len() / (1024 * 1024) >= 1)
-            .map_or(ModelStatus::Missing, |_| ModelStatus::Available);
-
-        models.push(ModelInfo {
-            name: name.to_string(),
-            path: model_path,
-            size_mb,
-            status,
-            accuracy: accuracy.to_string(),
-            speed: speed.to_string(),
-            description: description.to_string(),
-        });
-    }
-    Ok(models)
-}
-
-#[command]
-pub async fn whisper_load_model(
-    app_handle: tauri::AppHandle,
-    model_name: String,
-) -> Result<(), String> {
-    let engine = engine()?;
-    let _ = app_handle.emit("model-loading-started", serde_json::json!({ "modelName": model_name }));
-    let result = engine
-        .load_model(&model_name)
+    // Settings can ask before the startup task has created the engine.
+    whisper_init().await?;
+    engine()?
+        .discover_models()
         .await
-        .map_err(|e| format!("Failed to load model: {}", e));
-    match &result {
-        Ok(()) => {
-            let _ = app_handle.emit("model-loading-completed", serde_json::json!({ "modelName": model_name }));
-        }
-        Err(error) => {
-            let _ = app_handle.emit("model-loading-failed", serde_json::json!({ "modelName": model_name, "error": error }));
-        }
-    }
-    result
-}
-
-#[command]
-pub async fn whisper_get_current_model() -> Result<Option<String>, String> {
-    Ok(engine()?.get_current_model().await)
-}
-
-#[command]
-pub async fn whisper_is_model_loaded() -> Result<bool, String> {
-    Ok(engine()?.is_model_loaded().await)
+        .map_err(|e| format!("Failed to discover models: {}", e))
 }
 
 #[command]
@@ -124,69 +72,31 @@ pub async fn whisper_has_available_models() -> Result<bool, String> {
         .discover_models()
         .await
         .map_err(|e| format!("Failed to discover models: {}", e))?;
-    Ok(models.iter().any(|m| matches!(m.status, ModelStatus::Available)))
-}
-
-async fn ensure_whisper_model_ready(preferred_model: Option<String>) -> Result<String, String> {
-    let engine = engine()?;
-    if engine.is_model_loaded().await {
-        if let Some(current) = engine.get_current_model().await {
-            return Ok(current);
-        }
-    }
-    let models = engine
-        .discover_models()
-        .await
-        .map_err(|e| format!("Failed to discover models: {}", e))?;
-    let available: Vec<_> = models
+    Ok(models
         .iter()
-        .filter(|m| matches!(m.status, ModelStatus::Available))
-        .collect();
-    if available.is_empty() {
-        return Err(
-            "No Whisper models are available. Please download a model to enable transcription."
-                .to_string(),
-        );
-    }
-    let model_name = preferred_model
-        .filter(|pref| available.iter().any(|m| m.name == *pref))
-        .unwrap_or_else(|| available[0].name.clone());
-    engine
-        .load_model(&model_name)
-        .await
-        .map_err(|e| format!("Failed to load model {}: {}", model_name, e))?;
-    Ok(model_name)
+        .any(|model| matches!(model.status, ModelStatus::Available)))
 }
 
-#[command]
-pub async fn whisper_validate_model_ready() -> Result<String, String> {
-    ensure_whisper_model_ready(None).await
-}
-
-pub async fn whisper_validate_model_ready_with_config<R: Runtime>(
-    app: &AppHandle<R>,
+/// Load the model selected in Settings before a recording starts.
+pub async fn whisper_validate_model_ready_with_config<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
 ) -> Result<String, String> {
-    let preferred = crate::api::api::api_get_transcript_config(app.clone(), app.state(), None)
+    let engine = engine()?;
+    let configured = crate::api::api::api_get_transcript_config(app.state())
         .await
-        .ok()
-        .flatten()
-        .filter(|c| c.provider == "localWhisper" && !c.model.is_empty())
-        .map(|c| c.model);
-    ensure_whisper_model_ready(preferred).await
-}
-
-#[command]
-pub async fn whisper_transcribe_audio(audio_data: Vec<f32>) -> Result<String, String> {
-    let language = crate::get_language_preference_internal();
-    engine()?
-        .transcribe_audio(audio_data, language)
+        .map_err(|e| format!("Could not load transcription settings: {e}. Select a transcription model in Settings and try again."))?
+        .filter(|config| config.provider == "localWhisper" && !config.model.is_empty())
+        .map(|config| config.model);
+    engine
+        .load_configured_model(configured.as_deref())
         .await
-        .map_err(|e| format!("Transcription failed: {}", e))
+        .map_err(|e| e.to_string())
 }
 
 #[command]
 pub async fn whisper_get_models_directory() -> Result<String, String> {
-    Ok(engine()?.get_models_directory().await.to_string_lossy().to_string())
+    let path = engine()?.get_models_directory().await;
+    Ok(path.to_string_lossy().to_string())
 }
 
 #[command]
@@ -195,26 +105,58 @@ pub async fn whisper_download_model(
     model_name: String,
 ) -> Result<(), String> {
     let engine = engine()?;
-    let cb_app = app_handle.clone();
-    let cb_name = model_name.clone();
+    let app_handle_clone = app_handle.clone();
+    let model_name_clone = model_name.clone();
+
     let progress_callback = Box::new(move |progress: u8| {
-        let _ = cb_app.emit(
+        log::info!("Download progress for {}: {}%", model_name_clone, progress);
+
+        if let Err(e) = app_handle_clone.emit(
             "model-download-progress",
-            serde_json::json!({ "modelName": cb_name, "progress": progress }),
-        );
+            serde_json::json!({
+                "modelName": model_name_clone,
+                "progress": progress
+            }),
+        ) {
+            log::error!("Failed to emit download progress event: {}", e);
+        }
     });
 
-    match engine.download_model(&model_name, Some(progress_callback)).await {
+    let result = engine
+        .download_model(&model_name, Some(progress_callback))
+        .await;
+
+    match result {
         Ok(()) => {
-            let _ = app_handle.emit("model-download-complete", serde_json::json!({ "modelName": model_name }));
+            if let Err(e) = app_handle.emit(
+                "model-download-complete",
+                serde_json::json!({
+                    "modelName": model_name
+                }),
+            ) {
+                log::error!("Failed to emit download complete event: {}", e);
+            }
             Ok(())
         }
         Err(e) if is_download_cancelled(&e) => {
-            let _ = app_handle.emit("model-download-cancelled", serde_json::json!({ "modelName": model_name }));
+            // The worker confirms cancellation after file cleanup has finished.
+            let _ = app_handle.emit(
+                "model-download-cancelled",
+                serde_json::json!({"modelName": model_name}),
+            );
+            log::info!("Download cancelled for {}", model_name);
             Ok(())
         }
         Err(e) => {
-            let _ = app_handle.emit("model-download-error", serde_json::json!({ "modelName": model_name, "error": e.to_string() }));
+            if let Err(emit_e) = app_handle.emit(
+                "model-download-error",
+                serde_json::json!({
+                    "modelName": model_name,
+                    "error": e.to_string()
+                }),
+            ) {
+                log::error!("Failed to emit download error event: {}", emit_e);
+            }
             Err(format!("Failed to download model: {}", e))
         }
     }
@@ -236,10 +178,12 @@ pub async fn whisper_delete_corrupted_model(model_name: String) -> Result<String
         .map_err(|e| format!("Failed to delete model: {}", e))
 }
 
+/// Open the models folder in the system file explorer
 #[command]
 pub async fn open_models_folder() -> Result<(), String> {
-    let models_dir =
-        get_models_directory().ok_or_else(|| "Models directory not initialized".to_string())?;
-    crate::utils::open_folder_in_file_manager(&models_dir, true)?;
-    Ok(())
+    let models_dir = get_models_directory()
+        .ok_or_else(|| "Models directory not initialized".to_string())?;
+    std::fs::create_dir_all(&models_dir)
+        .map_err(|e| format!("Failed to create directory: {}", e))?;
+    open::that_detached(&models_dir).map_err(|e| format!("Failed to open folder: {}", e))
 }
