@@ -499,11 +499,17 @@ pub(crate) async fn prepare_enhancement<R: Runtime>(
     meeting_id: &str,
     folder: &Path,
     mixed_capture: bool,
+    // False for a trim: the saved rows use a different timeline.
+    match_saved_rows: bool,
     cancelled: &AtomicBool,
 ) -> Result<EnhancementSpeakerAnalysis> {
     check_cancelled_flag(cancelled)?;
     let state = app.state::<AppState>();
-    let old_rows = load_transcripts(state.db_manager.pool(), meeting_id).await?;
+    let old_rows = if match_saved_rows {
+        load_transcripts(state.db_manager.pool(), meeting_id).await?
+    } else {
+        Vec::new()
+    };
     let ids = old_rows
         .iter()
         .map(|row| row.id.clone())
@@ -558,6 +564,8 @@ pub(crate) async fn prepare_enhancement_from_turns<R: Runtime>(
     meeting_id: &str,
     folder: &Path,
     turns: &[(String, f64, f64)],
+    // False for a trim: the saved rows use a different timeline.
+    match_saved_rows: bool,
     cancelled: &AtomicBool,
 ) -> Result<EnhancementSpeakerAnalysis> {
     check_cancelled_flag(cancelled)?;
@@ -565,7 +573,11 @@ pub(crate) async fn prepare_enhancement_from_turns<R: Runtime>(
         return Err(anyhow!("Speaker analysis failed: no speech found"));
     }
     let state = app.state::<AppState>();
-    let old_rows = load_transcripts(state.db_manager.pool(), meeting_id).await?;
+    let old_rows = if match_saved_rows {
+        load_transcripts(state.db_manager.pool(), meeting_id).await?
+    } else {
+        Vec::new()
+    };
     let ids = old_rows
         .iter()
         .map(|row| row.id.clone())
@@ -1010,7 +1022,6 @@ pub(super) fn find_meeting_audio(folder: &Path) -> Result<PathBuf> {
     }
     for entry in std::fs::read_dir(folder)? {
         let path = entry?.path();
-        if path.file_name().and_then(|name| name.to_str()) == Some(".trim-audio.mp4") { continue; }
         let supported = path
             .extension()
             .and_then(|extension| extension.to_str())

@@ -154,7 +154,7 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
           const { meeting_id: meetingId, error, cancelled, trimmed } = event.payload;
           if (finishCancelled(meetingId) || cancelled === true) {
             setRun(current => current?.meetingId === meetingId ? null : current);
-            // Cancelling cannot restore the removed audio, so say what happened.
+            // A cancel during the replacement can leave a saved trim, so say what happened.
             if (trimmed) toast.info('Transcription cancelled', { ...reachableNotice, description: error });
             return;
           }

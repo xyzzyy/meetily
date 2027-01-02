@@ -1,3 +1,4 @@
+use crate::{api::api::TranscriptSegment, diarization::finalize::EnhancementSpeakerLabels};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -5,6 +6,7 @@ use sqlx::{Connection, SqliteConnection, SqlitePool};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
+    future::Future,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -16,7 +18,8 @@ use std::{
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
-pub(super) const STAGED_AUDIO: &str = ".trim-audio.mp4";
+/// Holds the selected audio until its new transcript is ready.
+const STAGING: &str = ".trim-staged";
 static PENDING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static SUMMARY_LOCKS: LazyLock<Mutex<HashMap<String, Weak<RwLock<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -82,18 +85,37 @@ pub(crate) fn check_ready(meeting_id: &str) -> Result<(), String> {
         .map_err(|_| "Could not check the saved trim")?
         .contains(meeting_id)
     {
-        return Err("Restart Meetily Branch to finish the saved trim before you open or change this meeting.".into());
+        return Err("A saved trim is not finished. Make sure that the recording folder is available, then restart Meetily Branch. Until then, you cannot open or change this meeting.".into());
     }
     Ok(())
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 struct TrimIntent {
     meeting_id: String,
     folder_path: String,
     original_filename: String,
     audio_hash: String,
     duration_seconds: f64,
+    transcripts: String,
+    speaker_labels: Option<String>,
+}
+
+/// The transcription of the selected audio.
+pub(crate) struct NewText {
+    pub segments: Vec<TranscriptSegment>,
+    pub labels: Option<EnhancementSpeakerLabels>,
+}
+
+/// Removes the staged audio unless a saved trim now depends on it.
+struct Staging(Option<PathBuf>);
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = remove_saved_path(path);
+        }
+    }
 }
 
 async fn durable_connection(pool: &SqlitePool) -> Result<SqliteConnection> {
@@ -139,9 +161,6 @@ fn source_audio(folder: &Path) -> Result<PathBuf> {
     let mut files = Vec::new();
     for entry in fs::read_dir(folder)? {
         let path = entry?.path();
-        if path.file_name().and_then(|name| name.to_str()) == Some(STAGED_AUDIO) {
-            continue;
-        }
         let supported = path
             .extension()
             .and_then(|extension| extension.to_str())
@@ -200,15 +219,6 @@ fn remove_saved_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Enhancement reviews keep transcript text for comparison and Undo.
-pub(super) async fn forget_reviews(feature: &SqlitePool, meeting_id: &str) -> Result<()> {
-    sqlx::query("DELETE FROM enhancement_reviews WHERE meeting_id = ?")
-        .bind(meeting_id)
-        .execute(feature)
-        .await?;
-    Ok(())
-}
-
 fn write_metadata(folder: &Path, intent: &TrimIntent) -> Result<()> {
     // A summary language save must not restore the values removed here.
     let _lock = crate::summary::metadata::lock_metadata_writes();
@@ -233,10 +243,16 @@ fn write_metadata(folder: &Path, intent: &TrimIntent) -> Result<()> {
         "trimmed_at".into(),
         serde_json::json!(chrono::Utc::now().to_rfc3339()),
     );
-    object.insert("status".into(), serde_json::json!("needs_transcription"));
+    object.insert("status".into(), serde_json::json!("completed"));
+    object.insert(
+        "retranscribed_at".into(),
+        serde_json::json!(chrono::Utc::now().to_rfc3339()),
+    );
+    object.insert(
+        "transcript_file".into(),
+        serde_json::json!("transcripts.json"),
+    );
     object.remove("detected_summary_language");
-    object.remove("retranscribed_at");
-    object.remove("transcript_file");
     let temporary = folder.join(".trim-metadata.json.tmp");
     remove_saved_path(&temporary)?;
     let mut file = File::options()
@@ -255,7 +271,8 @@ fn finish_files(intent: &TrimIntent) -> Result<()> {
     if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
         bail!("The saved trim has an invalid audio filename.");
     }
-    let staged = folder.join(STAGED_AUDIO);
+    let segments: Vec<TranscriptSegment> = serde_json::from_str(&intent.transcripts)?;
+    let staged = folder.join(STAGING).join("audio.mp4");
     let target = folder.join("audio.mp4");
     if staged.try_exists()? {
         if hash_file(&staged)? != intent.audio_hash {
@@ -274,6 +291,7 @@ fn finish_files(intent: &TrimIntent) -> Result<()> {
     // These files can contain audio or text from outside the selected range.
     // New speaker work must use the trimmed mixed recording.
     for name in [
+        STAGING,
         ".diarization",
         ".checkpoints",
         "transcripts.json",
@@ -281,6 +299,7 @@ fn finish_files(intent: &TrimIntent) -> Result<()> {
     ] {
         remove_saved_path(&folder.join(name))?;
     }
+    super::common::write_transcripts_json(folder, &segments)?;
     write_metadata(folder, intent)?;
     sync_folder(folder)
 }
@@ -290,19 +309,32 @@ async fn finish_intent(core: &SqlitePool, feature: &SqlitePool, intent: &TrimInt
     if folder != Path::new(&intent.folder_path) {
         bail!("The meeting folder changed. Trim recovery stopped.");
     }
-    let files = TrimIntent {
-        meeting_id: intent.meeting_id.clone(),
-        folder_path: intent.folder_path.clone(),
-        original_filename: intent.original_filename.clone(),
-        audio_hash: intent.audio_hash.clone(),
-        duration_seconds: intent.duration_seconds,
-    };
+    let files = intent.clone();
     tokio::task::spawn_blocking(move || finish_files(&files)).await??;
+    let segments: Vec<TranscriptSegment> = serde_json::from_str(&intent.transcripts)?;
+    let labels = intent
+        .speaker_labels
+        .as_deref()
+        .map(serde_json::from_str::<EnhancementSpeakerLabels>)
+        .transpose()?;
     let mut connection = durable_connection(core).await?;
     let mut transaction = connection.begin().await?;
     for table in ["transcript_chunks", "summary_processes", "transcripts"] {
         sqlx::query(&format!("DELETE FROM {table} WHERE meeting_id = ?"))
             .bind(&intent.meeting_id)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    // One commit replaces the old text with the new text.
+    for segment in &segments {
+        sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration) VALUES (?, ?, ?, ?, ?, ?, ?)")
+            .bind(&segment.id)
+            .bind(&intent.meeting_id)
+            .bind(&segment.text)
+            .bind(&segment.timestamp)
+            .bind(segment.audio_start_time)
+            .bind(segment.audio_end_time)
+            .bind(segment.duration)
             .execute(&mut *transaction)
             .await?;
     }
@@ -324,13 +356,19 @@ async fn finish_intent(core: &SqlitePool, feature: &SqlitePool, intent: &TrimInt
         "transcript_speakers",
         "speaker_segments",
         "meeting_diarization_status",
-        "recording_trims",
     ] {
         sqlx::query(&format!("DELETE FROM {table} WHERE meeting_id = ?"))
             .bind(&intent.meeting_id)
             .execute(&mut *transaction)
             .await?;
     }
+    if let Some(labels) = &labels {
+        labels.write(&mut transaction, &intent.meeting_id).await?;
+    }
+    sqlx::query("DELETE FROM recording_trims WHERE meeting_id = ?")
+        .bind(&intent.meeting_id)
+        .execute(&mut *transaction)
+        .await?;
     transaction.commit().await?;
     PENDING
         .lock()
@@ -339,52 +377,86 @@ async fn finish_intent(core: &SqlitePool, feature: &SqlitePool, intent: &TrimInt
     Ok(())
 }
 
+/// Finish each saved trim. A trim that cannot finish stays saved, and its
+/// meeting stays locked, so startup continues and the next start tries again.
 pub(crate) async fn recover(core: &SqlitePool, feature: &SqlitePool) -> Result<()> {
     let intents: Vec<TrimIntent> = sqlx::query_as("SELECT * FROM recording_trims")
         .fetch_all(feature)
         .await?;
+    PENDING
+        .lock()
+        .map_err(|_| anyhow!("Could not mark the saved trims"))?
+        .extend(intents.iter().map(|intent| intent.meeting_id.clone()));
     for intent in intents {
-        finish_intent(core, feature, &intent).await?;
+        if let Err(error) = finish_intent(core, feature, &intent).await {
+            log::error!(
+                "Could not finish the saved trim for {}: {error:#}",
+                intent.meeting_id
+            );
+        }
     }
     Ok(())
 }
 
-/// The caller owns the meeting edit and retranscription guards. Before the
-/// durable intent, failure/cancellation keeps the original. After it, recovery
-/// always finishes the trim; transcription failure cannot restore removed text.
-pub(crate) async fn trim_recording(
+/// Tell the user about a trim that startup recovery could not finish.
+pub(crate) fn report_unfinished<R: Runtime>(app: &AppHandle<R>) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    if PENDING.lock().map_or(true, |pending| pending.is_empty()) {
+        return;
+    }
+    app.dialog()
+        .message("Meetily Branch could not finish a saved trim. The saved trim was kept. Make sure that the recording folder is available, then restart Meetily Branch. Until then, you cannot open or change that meeting.")
+        .title("A trim is not finished")
+        .kind(MessageDialogKind::Warning)
+        .show(|_| {});
+}
+
+/// Trim the saved recording. The caller owns the meeting edit and
+/// retranscription guards. `transcribe` receives a folder that holds only the
+/// selected audio. Nothing saved changes until it returns new text, so a failure
+/// or cancellation keeps the recording. After that, the durable intent holds
+/// both replacements and recovery always finishes them.
+pub(crate) async fn trim_recording<F, Fut>(
     core: &SqlitePool,
     feature: &SqlitePool,
     meeting_id: &str,
     range: TrimRange,
     cancelled: &'static AtomicBool,
-) -> Result<PathBuf> {
+    transcribe: F,
+) -> Result<()>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: Future<Output = Result<NewText>>,
+{
     check_ready(meeting_id).map_err(|error| anyhow!(error))?;
     let folder = meeting_folder(core, meeting_id).await?;
     let prepare_folder = folder.clone();
-    let (filename, audio_hash, duration) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let source = source_audio(&prepare_folder)?;
-        let info = super::import::validate_audio_file(&source)?;
-        range.validate(info.duration_seconds)?;
-        // Check metadata before the destructive part of the operation.
-        let metadata = prepare_folder.join("metadata.json");
-        if metadata.exists() {
-            if !fs::symlink_metadata(&metadata)?.file_type().is_file() {
-                bail!("The recording metadata must be a regular file.");
+    let (mut staging, filename, audio_hash, duration) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let source = source_audio(&prepare_folder)?;
+            let info = super::import::validate_audio_file(&source)?;
+            range.validate(info.duration_seconds)?;
+            // Check metadata before the transcription, which can take a long time.
+            let metadata = prepare_folder.join("metadata.json");
+            if metadata.exists() {
+                if !fs::symlink_metadata(&metadata)?.file_type().is_file() {
+                    bail!("The recording metadata must be a regular file.");
+                }
+                let value: serde_json::Value = serde_json::from_slice(&fs::read(metadata)?)?;
+                if !value.is_object() {
+                    bail!("The recording metadata is not an object.");
+                }
             }
-            let value: serde_json::Value = serde_json::from_slice(&fs::read(metadata)?)?;
-            if !value.is_object() {
-                bail!("The recording metadata is not an object.");
+            if cancelled.load(Ordering::SeqCst) {
+                bail!("Trim cancelled. The saved recording was kept.");
             }
-        }
-        if cancelled.load(Ordering::SeqCst) {
-            bail!("Trim cancelled. The saved recording was kept.");
-        }
-        let staged = prepare_folder.join(STAGED_AUDIO);
-        remove_saved_path(&staged)?;
-        let ffmpeg =
-            super::ffmpeg::find_ffmpeg_path().ok_or_else(|| anyhow!("FFmpeg is not available."))?;
-        let result = (|| -> Result<_> {
+            let staging = prepare_folder.join(STAGING);
+            remove_saved_path(&staging)?;
+            let ffmpeg = super::ffmpeg::find_ffmpeg_path()
+                .ok_or_else(|| anyhow!("FFmpeg is not available."))?;
+            fs::create_dir(&staging)?;
+            let guard = Staging(Some(staging.clone()));
+            let staged = staging.join("audio.mp4");
             let output = Command::new(ffmpeg)
                 .stdin(Stdio::null())
                 .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
@@ -423,30 +495,42 @@ pub(crate) async fn trim_recording(
             }
             // Windows requires a writable handle to flush file buffers.
             File::options().write(true).open(&staged)?.sync_all()?;
+            sync_folder(&staging)?;
             sync_folder(&prepare_folder)?;
             Ok((
+                guard,
                 source.file_name().unwrap().to_string_lossy().into_owned(),
                 hash_file(&staged)?,
                 actual,
             ))
-        })();
-        if result.is_err() {
-            let _ = remove_saved_path(&staged);
-        }
-        result
-    })
-    .await??;
+        })
+        .await??;
+    let text = transcribe(folder.join(STAGING)).await?;
+    if text.segments.is_empty() {
+        bail!("No transcript text was found.");
+    }
+    if cancelled.load(Ordering::SeqCst) {
+        bail!("Trim cancelled. The saved recording was kept.");
+    }
     let intent = TrimIntent {
         meeting_id: meeting_id.into(),
         folder_path: folder.to_string_lossy().into_owned(),
         original_filename: filename,
         audio_hash,
         duration_seconds: duration,
+        transcripts: serde_json::to_string(&text.segments)?,
+        speaker_labels: text
+            .labels
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?,
     };
     let mut connection = durable_connection(feature).await?;
-    sqlx::query("INSERT INTO recording_trims (meeting_id, folder_path, original_filename, audio_hash, duration_seconds) VALUES (?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO recording_trims (meeting_id, folder_path, original_filename, audio_hash, duration_seconds, transcripts, speaker_labels) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(meeting_id).bind(&intent.folder_path).bind(&intent.original_filename).bind(&intent.audio_hash).bind(duration)
+        .bind(&intent.transcripts).bind(&intent.speaker_labels)
         .execute(&mut connection).await?;
+    staging.0 = None;
     PENDING
         .lock()
         .map_err(|_| anyhow!("Could not mark the saved trim"))?
@@ -454,7 +538,7 @@ pub(crate) async fn trim_recording(
     finish_intent(core, feature, &intent)
         .await
         .context("The trim is saved but could not finish. Restart Meetily Branch to finish it")?;
-    Ok(folder)
+    Ok(())
 }
 
 #[tauri::command]
@@ -481,6 +565,39 @@ mod tests {
     use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
     static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
     static CANCELLED: AtomicBool = AtomicBool::new(true);
+
+    fn new_text() -> NewText {
+        NewText {
+            segments: crate::audio::common::create_transcript_segments(&[(
+                "Selected meeting talk".into(),
+                0.0,
+                1000.0,
+            )]),
+            labels: None,
+        }
+    }
+
+    const MIDDLE: TrimRange = TrimRange {
+        start_seconds: 1.0,
+        end_seconds: 2.0,
+    };
+
+    /// Trim with a transcription that succeeds without a model.
+    async fn trim(
+        fixture: &Fixture,
+        range: TrimRange,
+        cancelled: &'static AtomicBool,
+    ) -> Result<()> {
+        trim_recording(
+            &fixture.core,
+            &fixture.feature,
+            &fixture.id,
+            range,
+            cancelled,
+            |_| async { Ok(new_text()) },
+        )
+        .await
+    }
 
     struct Fixture {
         _directory: tempfile::TempDir,
@@ -568,28 +685,63 @@ mod tests {
 
         async fn intent(&self) -> TrimIntent {
             fs::write(self.folder.join("original.wav"), b"original audio").unwrap();
-            fs::write(self.folder.join(STAGED_AUDIO), b"trimmed audio").unwrap();
+            fs::write(self.folder.join("staged.mp4"), b"trimmed audio").unwrap();
             let intent = TrimIntent {
                 meeting_id: self.id.clone(),
                 folder_path: self.folder.to_str().unwrap().into(),
                 original_filename: "original.wav".into(),
-                audio_hash: hash_file(&self.folder.join(STAGED_AUDIO)).unwrap(),
+                audio_hash: hash_file(&self.folder.join("staged.mp4")).unwrap(),
                 duration_seconds: 1.0,
+                transcripts: serde_json::to_string(&new_text().segments).unwrap(),
+                speaker_labels: None,
             };
-            sqlx::query("INSERT INTO recording_trims VALUES (?, ?, ?, ?, ?)")
+            fs::create_dir(self.folder.join(STAGING)).unwrap();
+            fs::rename(
+                self.folder.join("staged.mp4"),
+                self.folder.join(STAGING).join("audio.mp4"),
+            )
+            .unwrap();
+            sqlx::query("INSERT INTO recording_trims VALUES (?, ?, ?, ?, ?, ?, ?)")
                 .bind(&intent.meeting_id)
                 .bind(&intent.folder_path)
                 .bind(&intent.original_filename)
                 .bind(&intent.audio_hash)
                 .bind(intent.duration_seconds)
+                .bind(&intent.transcripts)
+                .bind(&intent.speaker_labels)
                 .execute(&self.feature)
                 .await
                 .unwrap();
             intent
         }
 
+        /// The trim stays saved, the meeting stays locked, and no text is lost.
+        async fn assert_unfinished(&self) {
+            assert!(check_ready(&self.id).is_err());
+            let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recording_trims")
+                .fetch_one(&self.feature)
+                .await
+                .unwrap();
+            assert_eq!(pending, 1);
+            let text: String =
+                sqlx::query_scalar("SELECT transcript FROM transcripts WHERE meeting_id = ?")
+                    .bind(&self.id)
+                    .fetch_one(&self.core)
+                    .await
+                    .unwrap();
+            assert_eq!(text, "Unwanted office talk");
+            assert!(self.folder.join("transcripts.json").exists());
+        }
+
         async fn assert_cleared(&self) {
-            for table in ["transcripts", "summary_processes", "transcript_chunks"] {
+            let text: Vec<String> =
+                sqlx::query_scalar("SELECT transcript FROM transcripts WHERE meeting_id = ?")
+                    .bind(&self.id)
+                    .fetch_all(&self.core)
+                    .await
+                    .unwrap();
+            assert_eq!(text, ["Selected meeting talk"]);
+            for table in ["summary_processes", "transcript_chunks"] {
                 let count: i64 = sqlx::query_scalar(&format!(
                     "SELECT COUNT(*) FROM {table} WHERE meeting_id = ?"
                 ))
@@ -625,10 +777,9 @@ mod tests {
             assert_eq!(apply, 0);
             for name in [
                 "original.wav",
-                STAGED_AUDIO,
+                STAGING,
                 ".diarization",
                 ".checkpoints",
-                "transcripts.json",
                 ".transcripts.json.tmp",
             ] {
                 assert!(!self.folder.join(name).exists(), "{name} was retained");
@@ -637,10 +788,13 @@ mod tests {
                 serde_json::from_slice(&fs::read(self.folder.join("metadata.json")).unwrap())
                     .unwrap();
             assert_eq!(metadata["audio_file"], "audio.mp4");
-            assert_eq!(metadata["status"], "needs_transcription");
+            assert_eq!(metadata["status"], "completed");
+            let exported = fs::read_to_string(self.folder.join("transcripts.json")).unwrap();
+            assert!(exported.contains("Selected meeting talk"));
+            assert!(!exported.contains("Old text"));
             assert_eq!(metadata["summary_language"], "fr");
             assert!(metadata.get("detected_summary_language").is_none());
-            assert!(metadata.get("transcript_file").is_none());
+            assert_eq!(metadata["transcript_file"], "transcripts.json");
             let title: String = sqlx::query_scalar("SELECT title FROM meetings WHERE id = ?")
                 .bind(&self.id)
                 .fetch_one(&self.core)
@@ -667,18 +821,7 @@ mod tests {
                 assert!(output.status.success());
                 fs::remove_file(fixture.folder.join("original.wav")).unwrap();
             }
-            trim_recording(
-                &fixture.core,
-                &fixture.feature,
-                &fixture.id,
-                TrimRange {
-                    start_seconds: 1.0,
-                    end_seconds: 2.0,
-                },
-                &NOT_CANCELLED,
-            )
-            .await
-            .unwrap();
+            trim(&fixture, MIDDLE, &NOT_CANCELLED).await.unwrap();
             fixture.assert_cleared().await;
             let decoded =
                 super::super::decoder::decode_audio_file(&fixture.folder.join("audio.mp4"))
@@ -765,21 +908,13 @@ mod tests {
                 &CANCELLED,
             ),
         ] {
-            assert!(trim_recording(
-                &fixture.core,
-                &fixture.feature,
-                &fixture.id,
-                range,
-                cancelled
-            )
-            .await
-            .is_err());
+            assert!(trim(&fixture, range, cancelled).await.is_err());
             assert_eq!(
                 hash_file(&fixture.folder.join("original.wav")).unwrap(),
                 before
             );
             assert!(fixture.folder.join("transcripts.json").exists());
-            assert!(!fixture.folder.join(STAGED_AUDIO).exists());
+            assert!(!fixture.folder.join(STAGING).exists());
             let text: String =
                 sqlx::query_scalar("SELECT transcript FROM transcripts WHERE meeting_id = ?")
                     .bind(&fixture.id)
@@ -800,7 +935,7 @@ mod tests {
             }
             if step == 2 {
                 fs::rename(
-                    fixture.folder.join(STAGED_AUDIO),
+                    fixture.folder.join(STAGING).join("audio.mp4"),
                     fixture.folder.join("audio.mp4"),
                 )
                 .unwrap();
@@ -827,18 +962,7 @@ mod tests {
         fixture.audio();
         sqlx::raw_sql("CREATE TRIGGER fail_trim BEFORE DELETE ON recording_trims BEGIN SELECT RAISE(FAIL, 'test disk failure'); END;")
             .execute(&fixture.feature).await.unwrap();
-        let error = trim_recording(
-            &fixture.core,
-            &fixture.feature,
-            &fixture.id,
-            TrimRange {
-                start_seconds: 1.0,
-                end_seconds: 2.0,
-            },
-            &NOT_CANCELLED,
-        )
-        .await
-        .unwrap_err();
+        let error = trim(&fixture, MIDDLE, &NOT_CANCELLED).await.unwrap_err();
         assert!(error.to_string().contains("Restart Meetily Branch"));
         assert!(crate::diarization::operations::try_meeting_edit(&fixture.id).is_err());
         let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recording_trims")
@@ -863,13 +987,13 @@ mod tests {
             fixture.folder.join("audio.mp4"),
         )
         .unwrap();
-        fs::remove_file(fixture.folder.join(STAGED_AUDIO)).unwrap();
-        assert!(recover(&fixture.core, &fixture.feature).await.is_err());
+        fs::remove_dir_all(fixture.folder.join(STAGING)).unwrap();
+        recover(&fixture.core, &fixture.feature).await.unwrap();
+        fixture.assert_unfinished().await;
         assert_eq!(
             fs::read(fixture.folder.join("audio.mp4")).unwrap(),
             b"original audio"
         );
-        assert!(fixture.folder.join("transcripts.json").exists());
     }
 
     #[tokio::test]
@@ -915,13 +1039,17 @@ mod tests {
     async fn changed_staged_audio_is_rejected_before_the_original_is_removed() {
         let fixture = Fixture::new().await;
         fixture.intent().await;
-        fs::write(fixture.folder.join(STAGED_AUDIO), b"unexpected contents").unwrap();
-        assert!(recover(&fixture.core, &fixture.feature).await.is_err());
+        fs::write(
+            fixture.folder.join(STAGING).join("audio.mp4"),
+            b"unexpected contents",
+        )
+        .unwrap();
+        recover(&fixture.core, &fixture.feature).await.unwrap();
+        fixture.assert_unfinished().await;
         assert_eq!(
             fs::read(fixture.folder.join("original.wav")).unwrap(),
             b"original audio"
         );
-        assert!(fixture.folder.join("transcripts.json").exists());
     }
 
     #[tokio::test]
@@ -944,7 +1072,7 @@ mod tests {
         let mut intent = fixture.intent().await;
         intent.original_filename = "../outside.wav".into();
         assert!(finish_files(&intent).is_err());
-        assert!(fixture.folder.join(STAGED_AUDIO).exists());
+        assert!(fixture.folder.join(STAGING).join("audio.mp4").exists());
     }
 
     #[cfg(unix)]
@@ -971,5 +1099,77 @@ mod tests {
             b"external audio"
         );
         assert!(!fixture.folder.join(".diarization").exists());
+    }
+
+    #[tokio::test]
+    async fn startup_continues_when_a_trim_cannot_finish_and_a_later_start_finishes_it() {
+        let fixture = Fixture::new().await;
+        fixture.intent().await;
+        // The user moved the recording folder.
+        let moved = fixture.folder.with_extension("moved");
+        fs::rename(&fixture.folder, &moved).unwrap();
+        crate::diarization::finalize::reconcile_interrupted_runs(&fixture.core, &fixture.feature)
+            .await
+            .unwrap();
+        assert!(check_ready(&fixture.id).is_err());
+        assert_eq!(
+            fs::read(moved.join("original.wav")).unwrap(),
+            b"original audio"
+        );
+        fs::rename(&moved, &fixture.folder).unwrap();
+        fixture.assert_unfinished().await;
+
+        crate::diarization::finalize::reconcile_interrupted_runs(&fixture.core, &fixture.feature)
+            .await
+            .unwrap();
+        fixture.assert_cleared().await;
+    }
+
+    #[tokio::test]
+    async fn failed_transcription_keeps_the_original_audio_and_text() {
+        let fixture = Fixture::new().await;
+        fixture.audio();
+        let before = hash_file(&fixture.folder.join("original.wav")).unwrap();
+        for failure in [true, false] {
+            let error = trim_recording(
+                &fixture.core,
+                &fixture.feature,
+                &fixture.id,
+                MIDDLE,
+                &NOT_CANCELLED,
+                |staging| async move {
+                    assert!(staging.join("audio.mp4").is_file());
+                    if failure {
+                        bail!("test model load failure");
+                    }
+                    Ok(NewText {
+                        segments: Vec::new(),
+                        labels: None,
+                    })
+                },
+            )
+            .await;
+            assert!(error.is_err());
+            assert_eq!(
+                hash_file(&fixture.folder.join("original.wav")).unwrap(),
+                before
+            );
+            assert!(!fixture.folder.join(STAGING).exists());
+            assert!(fixture.folder.join("transcripts.json").exists());
+            assert!(fixture.folder.join(".diarization").exists());
+            assert!(check_ready(&fixture.id).is_ok());
+            for (pool, table, count) in [
+                (&fixture.core, "transcripts", 1),
+                (&fixture.core, "summary_processes", 1),
+                (&fixture.feature, "enhancement_reviews", 1),
+                (&fixture.feature, "recording_trims", 0),
+            ] {
+                let rows: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                assert_eq!(rows, count, "{table}");
+            }
+        }
     }
 }

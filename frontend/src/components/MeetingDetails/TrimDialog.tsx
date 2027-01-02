@@ -93,8 +93,8 @@ export function TrimDialog({ open, onOpenChange, meetingId }: TrimDialogProps) {
             Trim recording
           </DialogTitle>
           <DialogDescription>
-            Keep the selected range. This deletes the original recording, old speaker audio, transcript, and summary.
-            Then the app creates a new transcript. This cannot be undone.
+            Keep the selected range. The app transcribes it first. Then it deletes the original recording, old speaker
+            audio, transcript, and summary. This cannot be undone.
           </DialogDescription>
         </DialogHeader>
 

@@ -132,8 +132,8 @@ test('a finished trim offers no result to review', async () => {
   expect(ctx.dialog).toBeNull();
 });
 
-test('a cancel after the audio was replaced says that the recording was trimmed', async () => {
-  const message = 'The recording was trimmed. New transcription did not finish: Retranscription cancelled.';
+test('a cancel during the replacement still reports a saved trim', async () => {
+  const message = 'The trim is saved but could not finish. Restart Meetily Branch to finish it';
   await act(async () => ctx.markStarted('meeting'));
   await act(async () => { await ctx.cancelEnhancement(); });
   await send('retranscription-error', { meeting_id: 'meeting', error: message, cancelled: true, trimmed: true });

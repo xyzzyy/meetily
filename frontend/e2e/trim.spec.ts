@@ -27,9 +27,13 @@ async function openSavedMeeting(page: Page) {
     Object.assign(window, { __trimTest: {
       async finish(failure: boolean) {
         transcribed = !failure;
-        if (failure) await emit('retranscription-error', { trimmed: true, cancelled: false,
-          error: 'The recording was trimmed. New transcription did not finish: Test model failure. Use Enhance to try transcription again.' });
-        else await emit('retranscription-complete', { trimmed: true, warning: null });
+        if (failure) await emit('retranscription-error', { trimmed: false, cancelled: false,
+          error: 'The trim did not finish: Test model failure. The saved recording and transcript were kept.' });
+        else {
+          trimmed = true;
+          await emit('recording-trimmed', {});
+          await emit('retranscription-complete', { trimmed: true, warning: null });
+        }
         await original('plugin:event|emit', { event: 'diarization-progress', payload: { meetingId, status: 'completed', progress: 100 } });
       },
     } });
@@ -40,9 +44,7 @@ async function openSavedMeeting(page: Page) {
       if (command === 'get_recording_trim_info') return 120;
       if (command === 'trim_and_retranscribe_command') {
         meetingId = args.meetingId;
-        trimmed = true;
         Object.assign(window, { __trimArgs: args });
-        await emit('recording-trimmed', {});
         await emit('retranscription-progress', { stage: 'transcribing', progress_percentage: 25, message: 'Transcribing audio...' });
         return { meeting_id: meetingId };
       }
@@ -77,15 +79,18 @@ for (const failure of [false, true]) {
     await expect(dialog).toContainText('Keep 40.000 seconds.');
     await submit.click();
     await expect(dialog).toHaveCount(0);
-    await expect(page.getByText(transcriptText, { exact: true })).toHaveCount(0);
-    await expect(page.getByText(summaryText)).toHaveCount(0);
+    // Nothing is removed while the selected range is transcribed.
+    await expect(page.getByText(transcriptText, { exact: true })).toBeVisible();
     expect(await page.evaluate(() => (window as any).__trimArgs.range)).toEqual({ start_seconds: 10, end_seconds: 50 });
     await page.evaluate(fail => (window as any).__trimTest.finish(fail), failure);
     if (failure) {
-      await expect(page.getByText('The recording was trimmed. New transcription did not finish', { exact: false })).toBeVisible();
+      await expect(page.getByText('The saved recording and transcript were kept', { exact: false })).toBeVisible();
+      await expect(page.getByText(transcriptText, { exact: true })).toBeVisible();
     } else {
       await expect(page.getByText('Trim finished', { exact: true })).toBeVisible();
       await expect(page.getByText(newText, { exact: true })).toBeVisible();
+      await expect(page.getByText(transcriptText, { exact: true })).toHaveCount(0);
+      await expect(page.getByText(summaryText)).toHaveCount(0);
     }
   });
 }

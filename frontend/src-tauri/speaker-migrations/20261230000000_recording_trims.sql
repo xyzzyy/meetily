@@ -5,5 +5,8 @@ CREATE TABLE recording_trims (
     folder_path TEXT NOT NULL,
     original_filename TEXT NOT NULL,
     audio_hash TEXT NOT NULL,
-    duration_seconds REAL NOT NULL
+    duration_seconds REAL NOT NULL,
+    -- The new text. Recovery publishes it together with the new audio.
+    transcripts TEXT NOT NULL,
+    speaker_labels TEXT
 );

@@ -73,7 +73,7 @@ pub struct RetranscriptionError {
     pub meeting_id: String,
     pub error: String,
     pub cancelled: bool,
-    /// The run was a trim and the recording was already replaced.
+    /// The run was a trim that had started to replace the recording.
     pub trimmed: bool,
 }
 
@@ -127,42 +127,40 @@ async fn start_retranscription<R: Runtime>(
         None
     };
     let batch_engine = super::common::BatchEngine::from_provider(provider.as_deref());
-    let trimming = trim.is_some();
     let result = async {
-        let meeting_folder_path = match trim {
-            Some(trim) => trim_saved_audio(&app, &meeting_id, trim).await?,
-            None => meeting_folder_path,
-        };
-        let result = run_retranscription(
+        if let Some(trim) = trim {
+            return trim_saved_audio(
+                &app,
+                &meeting_id,
+                trim,
+                language,
+                model,
+                provider,
+                assign_speakers,
+            )
+            .await;
+        }
+        let text = run_retranscription(
             app.clone(),
+            meeting_id.clone(),
+            meeting_folder_path.clone(),
+            language.clone(),
+            model,
+            provider.clone(),
+            assign_speakers,
+            false,
+        )
+        .await?;
+        save_retranscription(
+            &app,
             meeting_id.clone(),
             meeting_folder_path,
             language,
-            model,
             provider,
-            assign_speakers,
             preserve_speakers,
+            text,
         )
-        .await;
-        if !trimming {
-            return result;
-        }
-        match result {
-            Ok(result) => {
-                // The text before this run was removed, so Undo has nothing to restore.
-                let state = app.state::<AppState>();
-                if let Err(error) =
-                    super::trim::forget_reviews(state.speaker_store.pool(), &meeting_id).await
-                {
-                    warn!("Could not remove the Undo record after a trim: {error}");
-                }
-                emit_speaker_refresh(&app, &meeting_id);
-                Ok(result)
-            }
-            Err(error) => Err(anyhow!(
-                "The recording was trimmed. New transcription did not finish: {error}. Use Enhance to try transcription again."
-            )),
-        }
+        .await
     }
     .await;
 
@@ -172,29 +170,101 @@ async fn start_retranscription<R: Runtime>(
     result
 }
 
-/// Replace the saved audio with the selected range and return the recording folder.
+/// Transcribe the selected range, then replace the saved audio and text.
 async fn trim_saved_audio<R: Runtime>(
     app: &AppHandle<R>,
     meeting_id: &str,
     trim: Trim<'_>,
-) -> Result<String> {
-    emit_progress(app, meeting_id, "trimming", 0, "Saving the selected audio range...");
+    language: Option<String>,
+    model: Option<String>,
+    provider: Option<String>,
+    assign_speakers: bool,
+) -> Result<RetranscriptionResult> {
+    emit_progress(app, meeting_id, "trimming", 0, "Preparing the selected audio range...");
     let state = app.state::<AppState>();
-    let result = super::trim::trim_recording(
+    let mut result = None;
+    let trimmed = super::trim::trim_recording(
         state.db_manager.pool(),
         state.speaker_store.pool(),
         meeting_id,
         trim.range,
         &RETRANSCRIPTION_CANCELLED,
+        |folder| {
+            let result = &mut result;
+            async move {
+                let text = run_retranscription(
+                    app.clone(),
+                    meeting_id.to_string(),
+                    folder.to_string_lossy().into_owned(),
+                    language.clone(),
+                    model,
+                    provider,
+                    assign_speakers,
+                    true,
+                )
+                .await?;
+                emit_progress(app, meeting_id, "saving", 80, "Saving the trimmed recording...");
+                let duration_seconds = text.duration_seconds;
+                let (segments, labels) = text.into_rows(meeting_id)?;
+                *result = Some(RetranscriptionResult {
+                    meeting_id: meeting_id.to_string(),
+                    segments_count: segments.len(),
+                    duration_seconds,
+                    language,
+                    review_id: String::new(), // A trim has no Undo.
+                    warning: None,
+                });
+                Ok(super::trim::NewText { segments, labels })
+            }
+        },
     )
     .await;
     // A pending trim means the replacement started and finishes after a restart.
-    if result.is_ok() || super::trim::check_ready(meeting_id).is_err() {
+    let pending = super::trim::check_ready(meeting_id).is_err();
+    if trimmed.is_ok() || pending {
         *trim.replaced = true;
         let _ = app.emit("recording-trimmed", serde_json::json!({ "meeting_id": meeting_id }));
         emit_speaker_refresh(app, meeting_id);
     }
-    Ok(result?.to_string_lossy().into_owned())
+    match trimmed {
+        Ok(()) => {
+            emit_progress(app, meeting_id, "complete", 100, "Trim finished.");
+            result.ok_or_else(|| anyhow!("The trim finished without a result"))
+        }
+        Err(error) if pending => Err(error),
+        Err(error) => Err(anyhow!(
+            "The trim did not finish: {error}. The saved recording and transcript were kept."
+        )),
+    }
+}
+
+/// The result of a transcription that is not saved yet.
+struct Transcribed {
+    original: Vec<crate::database::models::Transcript>,
+    duration_seconds: f64,
+    transcripts: Vec<(String, f64, f64)>,
+    speaker_analysis: Option<crate::diarization::finalize::EnhancementSpeakerAnalysis>,
+    transcript_sources: Vec<Option<String>>,
+    model: Option<String>,
+}
+
+impl Transcribed {
+    fn into_rows(
+        self,
+        meeting_id: &str,
+    ) -> Result<(
+        Vec<crate::api::api::TranscriptSegment>,
+        Option<crate::diarization::finalize::EnhancementSpeakerLabels>,
+    )> {
+        // Create transcript segments with proper timestamps from VAD
+        let segments = create_transcript_segments(&self.transcripts);
+        let rows = super::enhancement::transcript_rows(meeting_id, &segments);
+        let labels = self
+            .speaker_analysis
+            .map(|analysis| analysis.label_with_sources(&rows, &self.transcript_sources))
+            .transpose()?;
+        Ok((segments, labels))
+    }
 }
 
 /// Find audio file in meeting folder
@@ -224,9 +294,6 @@ fn find_audio_file(folder: &Path) -> Result<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(folder) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.file_name().and_then(|name| name.to_str()) == Some(super::trim::STAGED_AUDIO) {
-                continue;
-            }
             if let Some(ext) = path.extension() {
                 let ext = ext.to_string_lossy().to_lowercase();
                 if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
@@ -248,15 +315,20 @@ async fn run_retranscription<R: Runtime>(
     model: Option<String>,
     provider: Option<String>,
     assign_speakers: bool,
-    preserve_speakers: bool,
-) -> Result<RetranscriptionResult> {
+    trimming: bool,
+) -> Result<Transcribed> {
     let folder_path = PathBuf::from(&meeting_folder_path);
     let audio_path = find_audio_file(&folder_path)?;
-    let original = crate::diarization::finalize::load_transcripts(
-        app.state::<AppState>().db_manager.pool(),
-        &meeting_id,
-    )
-    .await?;
+    // A trim moves the timeline, so the saved rows cannot guide it.
+    let original = if trimming {
+        Vec::new()
+    } else {
+        crate::diarization::finalize::load_transcripts(
+            app.state::<AppState>().db_manager.pool(),
+            &meeting_id,
+        )
+        .await?
+    };
 
     // Determine which provider to use (default to whisper)
     let batch_engine = super::common::BatchEngine::from_provider(provider.as_deref());
@@ -313,24 +385,17 @@ async fn run_retranscription<R: Runtime>(
             audio_samples.len()
         );
         let (transcripts, analysis) =
-            nemotron_with_speakers(&app, &meeting_id, &folder_path, model.as_deref(), &audio_samples, language.as_deref())
+            nemotron_with_speakers(&app, &meeting_id, &folder_path, model.as_deref(), &audio_samples, language.as_deref(), !trimming)
                 .await?;
         let transcript_sources = vec![None; transcripts.len()];
-        return save_retranscription(
-            &app,
-            meeting_id,
-            meeting_folder_path,
+        return Ok(Transcribed {
             original,
             duration_seconds,
-            language,
             transcripts,
-            Some(analysis),
+            speaker_analysis: Some(analysis),
             transcript_sources,
-            provider,
             model,
-            preserve_speakers,
-        )
-        .await;
+        });
     }
 
     let speaker_analysis = if assign_speakers {
@@ -347,6 +412,7 @@ async fn run_retranscription<R: Runtime>(
                 &meeting_id,
                 &folder_path,
                 super::enhancement::use_mixed_capture(&decoded),
+                !trimming,
                 &RETRANSCRIPTION_CANCELLED,
             )
             .await?,
@@ -686,21 +752,14 @@ async fn run_retranscription<R: Runtime>(
     } else {
         model
     };
-    save_retranscription(
-        &app,
-        meeting_id,
-        meeting_folder_path,
+    Ok(Transcribed {
         original,
         duration_seconds,
-        language,
-        all_transcripts,
+        transcripts: all_transcripts,
         speaker_analysis,
         transcript_sources,
-        provider,
-        effective_model,
-        preserve_speakers,
-    )
-    .await
+        model: effective_model,
+    })
 }
 
 /// Transcribes the whole recording with Nemotron, using the speakers the model
@@ -712,6 +771,7 @@ async fn nemotron_with_speakers<R: Runtime>(
     model: Option<&str>,
     audio_samples: &[f32],
     language: Option<&str>,
+    match_saved_rows: bool,
 ) -> Result<(
     Vec<(String, f64, f64)>,
     crate::diarization::finalize::EnhancementSpeakerAnalysis,
@@ -742,6 +802,7 @@ async fn nemotron_with_speakers<R: Runtime>(
         meeting_id,
         folder_path,
         &meeting.turns,
+        match_saved_rows,
         &RETRANSCRIPTION_CANCELLED,
     )
     .await?;
@@ -756,15 +817,10 @@ async fn save_retranscription<R: Runtime>(
     app: &AppHandle<R>,
     meeting_id: String,
     meeting_folder_path: String,
-    original: Vec<crate::database::models::Transcript>,
-    duration_seconds: f64,
     language: Option<String>,
-    all_transcripts: Vec<(String, f64, f64)>,
-    speaker_analysis: Option<crate::diarization::finalize::EnhancementSpeakerAnalysis>,
-    transcript_sources: Vec<Option<String>>,
     provider: Option<String>,
-    model: Option<String>,
     preserve_speakers: bool,
+    mut text: Transcribed,
 ) -> Result<RetranscriptionResult> {
     let app = app.clone();
     // Check for cancellation
@@ -774,13 +830,11 @@ async fn save_retranscription<R: Runtime>(
 
     emit_progress(&app, &meeting_id, "saving", 80, "Saving transcripts...");
 
-    // Create transcript segments with proper timestamps from VAD
-    let segments = create_transcript_segments(&all_transcripts);
-
-    let rows = super::enhancement::transcript_rows(&meeting_id, &segments);
-    let labels = speaker_analysis
-        .map(|analysis| analysis.label_with_sources(&rows, &transcript_sources))
-        .transpose()?;
+    let original = std::mem::take(&mut text.original);
+    let duration_seconds = text.duration_seconds;
+    let model = text.model.take();
+    let (segments, labels) = text.into_rows(&meeting_id)?;
+    let segments_count = segments.len();
     let state = app.state::<AppState>();
     let review_id = super::enhancement_review::stage(
         state.db_manager.pool(),
@@ -815,7 +869,7 @@ async fn save_retranscription<R: Runtime>(
     );
     Ok(RetranscriptionResult {
         meeting_id,
-        segments_count: rows.len(),
+        segments_count,
         duration_seconds,
         language,
         review_id,
@@ -1232,7 +1286,9 @@ async fn start_job<R: Runtime>(
         .await;
         drop(summary_guard);
 
-        let cancelled = result.is_err() && RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst);
+        // A saved trim that did not finish is a failure, even after a cancel.
+        let cancelled =
+            result.is_err() && !trimmed && RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst);
         let outcome = if result.is_ok() { "completed" } else if cancelled { "cancelled" } else { "failed" };
         RETRANSCRIPTION_OUTCOMES.lock().unwrap_or_else(|error| error.into_inner())
             .insert(meeting_id_clone.clone(), outcome);
