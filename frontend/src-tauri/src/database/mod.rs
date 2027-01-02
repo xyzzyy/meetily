@@ -6,4 +6,5 @@ pub mod models;
 pub(crate) mod recovery;
 pub mod repositories;
 pub mod setup;
+mod snapshot;
 pub mod speaker_store;

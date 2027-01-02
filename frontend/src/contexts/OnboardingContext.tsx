@@ -1,6 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
+import { toast } from 'sonner';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { PermissionStatus, OnboardingPermissions } from '@/types/onboarding';
@@ -111,28 +112,31 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
         } else {
           if (typeof navigator !== 'undefined' && navigator.platform?.toLowerCase().includes('mac')) {
             const homebrewDbPath = '/usr/local/var/meetily/meeting_minutes.db';
-            try {
-              const check = await invoke<{ exists: boolean } | null>('check_homebrew_database', { path: homebrewDbPath });
-              if (check?.exists) {
-                await invoke('import_and_initialize_database', { legacyDbPath: homebrewDbPath });
-                setDatabaseExists(true);
-                return;
-              }
-            } catch {}
-          }
-          try {
-            const legacyPath = await invoke<string | null>('check_default_legacy_database');
-            if (legacyPath) {
-              await invoke('import_and_initialize_database', { legacyDbPath: legacyPath });
+            const check = await invoke<{ exists: boolean } | null>('check_homebrew_database', { path: homebrewDbPath });
+            if (check?.exists) {
+              await invoke('import_and_initialize_database', { legacyDbPath: homebrewDbPath });
               setDatabaseExists(true);
               return;
             }
-          } catch {}
+          }
+          const legacyPath = await invoke<string | null>('check_default_legacy_database');
+          if (legacyPath) {
+            // A failed import must not fall through to an empty database, which
+            // would end the first launch without the old meetings.
+            await invoke('import_and_initialize_database', { legacyDbPath: legacyPath });
+            setDatabaseExists(true);
+            return;
+          }
           await invoke('initialize_fresh_database');
           setDatabaseExists(true);
         }
       } catch (error) {
+        if (String(error).includes('The database is already initialized.')) {
+          setDatabaseExists(true);
+          return;
+        }
         console.error('[OnboardingContext] Database initialization failed:', error);
+        toast.error('Could not set up your meeting database', { description: String(error), duration: Infinity });
         setDatabaseExists(false);
       }
     })();
