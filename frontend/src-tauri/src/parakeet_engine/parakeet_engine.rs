@@ -134,7 +134,7 @@ const PARAKEET_MODEL_SPECS: &[ModelSpec] = &[
         quantization: QuantizationType::Int8,
         speed: "Ultra Fast (v3)",
         description: "Real time on M4 Max, latest version with int8 quantization",
-        source_base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce",
+        source_base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/807c281c25368b8024e1df34c29a03c010a0085e",
         artifacts: PARAKEET_V3_ARTIFACTS,
     },
     ModelSpec {
@@ -143,7 +143,7 @@ const PARAKEET_MODEL_SPECS: &[ModelSpec] = &[
         quantization: QuantizationType::FP32,
         speed: "Fast (v3)",
         description: "Full precision; steadier and more accurate than int8 on recorded calls, about 4x the download",
-        source_base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce",
+        source_base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/807c281c25368b8024e1df34c29a03c010a0085e",
         artifacts: PARAKEET_V3_FP32_ARTIFACTS,
     },
     ModelSpec {
@@ -152,7 +152,7 @@ const PARAKEET_MODEL_SPECS: &[ModelSpec] = &[
         quantization: QuantizationType::Int8,
         speed: "Fast (v2)",
         description: "Previous version with int8 quantization, good balance of speed and accuracy",
-        source_base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/0bbb45a3365852604aef28b538a8f066f4ccaa85",
+        source_base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/f30bb8fa4f0001aad62d645f4d5400ed44fbc376",
         artifacts: PARAKEET_V2_ARTIFACTS,
     },
 ];
@@ -1315,6 +1315,24 @@ mod tests {
         let revision = spec.source_base_url.rsplit('/').next().unwrap();
         assert!(revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(spec.size_mb as u64, spec.exact_bytes().div_ceil(1_000_000));
+    }
+
+    // Hugging Face can drop a pinned commit, which breaks every new download.
+    #[tokio::test]
+    #[ignore = "requests every model file from Hugging Face"]
+    async fn pinned_model_files_are_published() {
+        let client = reqwest::Client::new();
+        for spec in PARAKEET_MODEL_SPECS {
+            for artifact in spec.artifacts {
+                let url = format!("{}/{}", spec.source_base_url, artifact.filename);
+                let response = client.head(&url).send().await.unwrap();
+                assert!(response.status().is_success(), "{url}: {}", response.status());
+                let size = response.headers()[reqwest::header::CONTENT_LENGTH]
+                    .to_str()
+                    .unwrap();
+                assert_eq!(size, artifact.exact_bytes.to_string(), "{url}");
+            }
+        }
     }
 
     #[tokio::test]
