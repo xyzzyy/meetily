@@ -174,11 +174,9 @@ pub struct ContinuousVadProcessor {
     sample_rate: u32,
     buffer: Vec<f32>,
     speech_segments: VecDeque<SpeechSegment>,
-    current_speech: Vec<f32>,
     in_speech: bool,
     processed_samples: usize,
     speech_start_sample: usize,
-    last_logged_state: bool,
     large_speech_buffer_warned: bool,
 }
 
@@ -206,11 +204,9 @@ impl ContinuousVadProcessor {
             sample_rate: input_sample_rate, // Store input rate for resampling ratio in resample_to_16k()
             buffer: Vec::with_capacity(vad_chunk_size * 2),
             speech_segments: VecDeque::new(),
-            current_speech: Vec::new(),
             in_speech: false,
             processed_samples: 0,
             speech_start_sample: 0,
-            last_logged_state: false,
             large_speech_buffer_warned: false,
         })
     }
@@ -305,8 +301,8 @@ impl ContinuousVadProcessor {
 
     /// Flush any remaining audio and return final speech segments
     pub fn flush(&mut self) -> Result<Vec<SpeechSegment>> {
-        debug!("VAD flush: in_speech={}, current_speech_len={}, buffer_len={}, speech_segments_queued={}",
-              self.in_speech, self.current_speech.len(), self.buffer.len(), self.speech_segments.len());
+        debug!("VAD flush: in_speech={}, buffer_len={}, speech_segments_queued={}",
+              self.in_speech, self.buffer.len(), self.speech_segments.len());
 
         let mut completed_segments = Vec::new();
         // Preserve the real post-resampling endpoint before padding the final VAD frame.
@@ -327,7 +323,7 @@ impl ContinuousVadProcessor {
         }
 
         // Force end any ongoing speech
-        if self.in_speech && !self.current_speech.is_empty() {
+        if self.in_speech {
             let real_sample_count = real_end_sample
                 .checked_sub(self.speech_start_sample)
                 .filter(|count| *count > 0)
@@ -364,7 +360,6 @@ impl ContinuousVadProcessor {
             };
 
             self.speech_segments.push_back(segment);
-            self.current_speech.clear();
             self.in_speech = false;
         }
 
@@ -377,24 +372,20 @@ impl ContinuousVadProcessor {
     }
 
     fn process_chunk(&mut self, chunk: &[f32]) -> Result<()> {
-        let current_speech_size = self.current_speech.len();
-        if current_speech_size > 1_000_000 && !self.large_speech_buffer_warned {
+        // Silero keeps the samples of the open speech until it ends.
+        let open_speech_samples = self.processed_samples.saturating_sub(self.speech_start_sample);
+        if self.in_speech && open_speech_samples > 1_000_000 && !self.large_speech_buffer_warned {
             warn!("VAD speech buffer exceeded 1,000,000 samples");
             self.large_speech_buffer_warned = true;
         }
 
         let transitions = self.session.process(chunk).context("VAD processing failed")?;
 
-
         // Handle VAD transitions
         for transition in transitions {
             match transition {
                 VadTransition::SpeechStart { timestamp_ms } => {
-                    // Only log if state changed
-                    if !self.last_logged_state {
-                        debug!("VAD: Speech started at {}ms", timestamp_ms);
-                        self.last_logged_state = true;
-                    }
+                    debug!("VAD: Speech started at {}ms", timestamp_ms);
                     self.in_speech = true;
                     // `timestamp_ms` is ALREADY session-absolute: silero computes it as
                     // `processed_duration() - pre_speech_pad`, where `processed_duration()`
@@ -406,44 +397,19 @@ impl ContinuousVadProcessor {
                     // surfaced once per recording, on the final segment — which landed at
                     // ~2x the file duration and sorted to the end of the transcript.
                     self.speech_start_sample = timestamp_ms * VAD_SAMPLE_RATE as usize / 1000;
-                    self.current_speech.clear();
                 }
                 VadTransition::SpeechEnd { start_timestamp_ms, end_timestamp_ms, samples } => {
-                    // Only log if we were previously in speech state
-                    if self.last_logged_state {
-                        debug!("VAD: Speech ended at {}ms (duration: {}ms)", end_timestamp_ms, end_timestamp_ms - start_timestamp_ms);
-                        self.last_logged_state = false;
-                    }
+                    debug!("VAD: Speech ended at {}ms (duration: {}ms)", end_timestamp_ms, end_timestamp_ms - start_timestamp_ms);
                     self.in_speech = false;
-
-                    // Use samples from VAD transition if available, otherwise use accumulated samples
-                    let speech_samples = if !samples.is_empty() {
-                        samples
-                    } else {
-                        self.current_speech.clone()
-                    };
-
-                    if !speech_samples.is_empty() {
-                        let segment = SpeechSegment {
-                            samples: speech_samples,
-                            start_timestamp_ms: start_timestamp_ms as f64,
-                            end_timestamp_ms: end_timestamp_ms as f64,
-                            confidence: 0.9, // VAD confidence
-                        };
-
-                        self.speech_segments.push_back(segment);
-
-                    }
-
-                    self.current_speech.clear();
+                    self.speech_segments.push_back(SpeechSegment {
+                        samples,
+                        start_timestamp_ms: start_timestamp_ms as f64,
+                        end_timestamp_ms: end_timestamp_ms as f64,
+                        confidence: 0.9,
+                    });
                     self.large_speech_buffer_warned = false;
                 }
             }
-        }
-
-        // Accumulate speech if we're currently in a speech state
-        if self.in_speech {
-            self.current_speech.extend_from_slice(chunk);
         }
 
         self.processed_samples += chunk.len();
