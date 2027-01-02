@@ -229,15 +229,13 @@ test('an accepted cancel does not claim cancellation before the backend event', 
   expect(error).not.toHaveBeenCalled();
 });
 
-test('two overlapping cancels keep the popup open when the first rejects after a failure', async () => {
+test('two overlapping cancels send one request and keep the popup open on failure', async () => {
   let rejectFirst!: (reason: Error) => void;
-  let resolveSecond!: () => void;
   let callCount = 0;
   invoke.mockImplementation(async (command: string): Promise<any> => {
     if (command === 'cancel_retranscription_command') {
       callCount += 1;
-      if (callCount === 1) return new Promise<void>((_, reject) => { rejectFirst = reject; });
-      return new Promise<void>(resolve => { resolveSecond = resolve; });
+      return new Promise<void>((_, reject) => { rejectFirst = reject; });
     }
     return review;
   });
@@ -253,10 +251,10 @@ test('two overlapping cancels keep the popup open when the first rejects after a
     firstCancel = cancelButton!.props.onClick();
     secondCancel = cancelButton!.props.onClick();
   });
+  expect(callCount).toBe(1);
   await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed', cancelled: false });
   await act(async () => {
     rejectFirst(new Error('Cancel failed'));
-    resolveSecond();
     await Promise.all([firstCancel, secondCancel]);
   });
 

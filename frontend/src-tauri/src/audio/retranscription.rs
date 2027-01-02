@@ -1335,6 +1335,7 @@ mod tests {
     #[tokio::test]
     async fn command_reports_a_busy_meeting_before_worker_start() {
         use tauri::Listener;
+        let _cancel_lock = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let app = tauri::test::mock_app();
         let meeting_id = "enhancement-start-error-test";
         let _lock = crate::diarization::operations::try_meeting_edit(meeting_id).unwrap();

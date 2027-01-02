@@ -721,14 +721,21 @@ impl NemotronProvider {
                     &raw_turns,
                 );
             }
-            Err(error) if cancel.load(Ordering::SeqCst) => return Err(error),
-            Err(error) => log::warn!("Nemotron kept its plain word times: {error}"),
+            Err(error) => speaker_words_error(error)?,
         }
         Ok(MeetingTranscript {
             words,
             turns: bridge_turn_gaps(raw_turns, duration_ms / 1000.0),
         })
     }
+}
+
+fn speaker_words_error(error: TranscriptionError) -> Result<(), TranscriptionError> {
+    if matches!(error, TranscriptionError::Cancelled) {
+        return Err(error);
+    }
+    log::warn!("Nemotron kept its plain word times: {error}");
+    Ok(())
 }
 
 fn words_on_timeline(parts: Vec<(Reply, f64)>, duration_ms: f64) -> Vec<(String, f64, f64)> {
@@ -1070,6 +1077,18 @@ impl TranscriptionProvider for NemotronProvider {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn speaker_words_error_stays_non_fatal_when_cancelled() {
+        assert!(speaker_words_error(
+            TranscriptionError::EngineFailed("word alignment failed".into()),
+        )
+        .is_ok());
+        assert!(matches!(
+            speaker_words_error(TranscriptionError::Cancelled),
+            Err(TranscriptionError::Cancelled)
+        ));
+    }
 
     #[test]
     fn language_hint_reaches_plain_and_speaker_word_requests() {

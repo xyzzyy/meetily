@@ -224,7 +224,7 @@ export function RetranscribeDialog({
   const handleCancel = async () => {
     if (isProcessing) {
       const result = await cancelEnhancement();
-      if (result === 'ended') {
+      if (result === 'ended' || result === 'pending') {
         // Keep the popup open to show how the run ended while cancel was in flight.
         return;
       }

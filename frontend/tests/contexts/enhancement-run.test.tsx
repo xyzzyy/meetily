@@ -152,11 +152,9 @@ test('native cancellation clears a discovered run without a failure notice', asy
   expect(info).toHaveBeenCalledWith('Retranscription cancelled');
 });
 
-test('overlapping cancels all report ended when a failure arrives in flight', async () => {
+test('a second cancel click while one is pending does nothing new', async () => {
   let rejectFirst!: (reason: Error) => void;
-  let resolveSecond!: () => void;
   invoke.mockImplementationOnce(async () => new Promise<void>((_, reject) => { rejectFirst = reject; }));
-  invoke.mockImplementationOnce(async () => new Promise<void>(resolve => { resolveSecond = resolve; }));
 
   await act(async () => ctx.markStarted('meeting'));
   let first!: Promise<string>;
@@ -165,11 +163,11 @@ test('overlapping cancels all report ended when a failure arrives in flight', as
     first = ctx.cancelEnhancement();
     second = ctx.cancelEnhancement();
   });
+  expect(invoke).toHaveBeenCalledTimes(1);
   await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed', cancelled: false });
   await act(async () => {
     rejectFirst(new Error('Cancel failed'));
-    resolveSecond();
-    expect(await Promise.all([first, second])).toEqual(['ended', 'ended']);
+    expect(await Promise.all([first, second])).toEqual(['ended', 'pending']);
   });
   expect(ctx.endedRuns.meeting).toEqual({ meetingId: 'meeting', status: 'failed', progress: null, error: 'Model crashed' });
 });

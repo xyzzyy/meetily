@@ -42,8 +42,8 @@ interface EnhancementRunContextType {
   markStarted: (meetingId: string) => void;
   markStartFailed: (meetingId: string) => void;
   dismissResult: (meetingId: string) => void;
-  /** Resolves to how the cancel request ended; 'ended' means the run completed or failed first. */
-  cancelEnhancement: () => Promise<'cancelled' | 'ended' | 'rejected'>;
+  /** Resolves to how the cancel request ended; 'ended' means the run completed or failed first, 'pending' means a cancel is already pending. */
+  cancelEnhancement: () => Promise<'cancelled' | 'ended' | 'rejected' | 'pending'>;
 }
 
 // Another meeting's Enhance popup can be open when a run ends. An open popup blocks
@@ -115,11 +115,9 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
   const cancelEnhancement = useCallback(async () => {
     const meetingId = run?.status === 'running' ? run.meetingId : null;
     if (!meetingId) return 'rejected';
+    if (pendingCancelRef.current?.meetingId === meetingId) return 'pending';
     // The run keeps the meeting locked until the backend reports that it stopped.
-    // Reuse the pending attempt for this meeting so overlapping cancel clicks all see its end.
-    const attempt = pendingCancelRef.current?.meetingId === meetingId
-      ? pendingCancelRef.current
-      : { meetingId, ended: false };
+    const attempt = { meetingId, ended: false };
     pendingCancelRef.current = attempt;
     try {
       await invoke('cancel_retranscription_command');
