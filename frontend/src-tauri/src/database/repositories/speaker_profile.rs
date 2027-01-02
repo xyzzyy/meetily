@@ -63,6 +63,7 @@ pub fn blend_embeddings(
 
 /// Where a voice sample came from, so the same meeting speaker is never added
 /// to a profile twice.
+#[derive(Clone, Copy)]
 pub struct SampleSource<'a> {
     pub meeting_id: &'a str,
     pub speaker_id: &'a str,
@@ -386,6 +387,30 @@ impl SpeakerProfilesRepository {
         };
         transaction.commit().await?;
         Ok(outcome)
+    }
+
+    /// Take a meeting speaker's voice out of every remembered voice except
+    /// `keep_profile`, after the speaker was attributed to someone else.
+    /// Contributions that can't be separated from a blend stay where they are.
+    pub async fn remove_other_samples(
+        pool: &SqlitePool,
+        keep_profile: Option<&str>,
+        source: SampleSource<'_>,
+    ) -> Result<(), SqlxError> {
+        let others: Vec<String> = sqlx::query_scalar(
+            "SELECT profile_id FROM speaker_profile_samples
+             WHERE meeting_id = ? AND speaker_id = ? AND embedding IS NOT NULL
+               AND profile_id IS NOT ?",
+        )
+        .bind(source.meeting_id)
+        .bind(source.speaker_id)
+        .bind(keep_profile)
+        .fetch_all(pool)
+        .await?;
+        for profile_id in others {
+            Self::remove_sample(pool, &profile_id, source).await?;
+        }
+        Ok(())
     }
 
     /// Find a remembered voice by name, ignoring case and surrounding spaces.
@@ -786,6 +811,39 @@ mod tests {
         )
         .await
         .unwrap());
+    }
+
+    #[tokio::test]
+    async fn reattributing_a_speaker_takes_their_voice_out_of_the_wrong_person() {
+        let pool = speaker_store().await;
+        let speaker = SampleSource { meeting_id: "m1", speaker_id: "S1" };
+        let bob = SpeakerProfilesRepository::create_from_sample(
+            &pool, "Bob", &[1.0, 0.0], "v1", 2, 20.0,
+            SampleSource { meeting_id: "m2", speaker_id: "S2" },
+        )
+        .await
+        .unwrap();
+        SpeakerProfilesRepository::add_sample(&pool, &bob, &[0.0, 1.0], "v1", 3, 10.0, speaker)
+            .await
+            .unwrap();
+        let alice = SpeakerProfilesRepository::create_from_sample(
+            &pool, "Alice", &[0.0, 1.0], "v1", 3, 10.0, speaker,
+        )
+        .await
+        .unwrap();
+        link(&pool, "t1", "m1", "S1", &alice).await;
+
+        SpeakerProfilesRepository::remove_other_samples(&pool, Some(&alice), speaker).await.unwrap();
+        let restored = SpeakerProfilesRepository::get(&pool, &bob).await.unwrap().unwrap();
+        assert_eq!(restored.embedding, vec![1.0, 0.0]);
+        assert_eq!(restored.speech_seconds, 20.0);
+        assert_eq!(SpeakerProfilesRepository::list_samples(&pool, &alice).await.unwrap().len(), 1);
+        assert_eq!(linked_profile(&pool, "t1").await.as_deref(), Some(alice.as_str()));
+
+        // Attributed without a remembered voice: no voice keeps the sample.
+        SpeakerProfilesRepository::remove_other_samples(&pool, None, speaker).await.unwrap();
+        assert!(SpeakerProfilesRepository::get(&pool, &alice).await.unwrap().is_none());
+        assert!(SpeakerProfilesRepository::get(&pool, &bob).await.unwrap().is_some());
     }
 
     #[tokio::test]
