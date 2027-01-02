@@ -234,11 +234,13 @@ export function FunAsrModelManager({
 
   const deletionPendingRef = useRef(false);
 
+  const isPartialOnlyDeletion = (model: FunAsrModelInfo) => Boolean(
+    model.has_partial_download &&
+    (model.decoder_is_shared || (model.status !== 'Available' && !model.has_owned_decoder))
+  );
+
   const deleteModel = async (model: FunAsrModelInfo) => {
-    const partialOnly = Boolean(
-      model.has_partial_download &&
-      (model.decoder_is_shared || model.status !== 'Available')
-    );
+    const partialOnly = isPartialOnlyDeletion(model);
     // A ready selected model must be replaced before it is removed. Damaged or
     // partial files of the selected model can still be deleted: that selection
     // was already unusable, and SelectedModelNote says so.
@@ -320,12 +322,14 @@ export function FunAsrModelManager({
       </div>
       {models.map((model) => {
         const detail = downloadDetails[model.name];
+        const partialOnly = isPartialOnlyDeletion(model);
         return (
           <TranscriptionModelCard
             key={model.name}
             displayName={model.display_name}
             canDelete={!model.decoder_is_shared || model.has_partial_download}
-            partialCleanup={Boolean(model.decoder_is_shared && model.has_partial_download)}
+            partialCleanup={partialOnly}
+            allowDeleteWithoutPartial={Boolean(model.has_owned_decoder)}
             storageNote={funAsrStorageNote(model)}
             description={model.description}
             details={[`${model.decoder_size_mb} MB decoder`, `${model.size_mb} MB first install`]}

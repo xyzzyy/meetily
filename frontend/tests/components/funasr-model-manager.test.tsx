@@ -118,6 +118,23 @@ test('provides partial cleanup for a missing unshared variant with a shared enco
   expect(confirm.mock.calls[0]?.[1]).toMatchObject({ title: 'Delete partial downloads?' });
   expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: 'nano-q4', partialOnly: true });
 });
+for (const hasPartial of [true, false]) {
+  test(`allows full Branch deletion for a missing model with an owned decoder (partial=${hasPartial})`, async () => {
+    available = [{
+      ...model,
+      status: 'Missing',
+      encoder_available: false,
+      decoder_is_shared: false,
+      has_owned_decoder: true,
+      has_partial_download: hasPartial,
+    }];
+    await show();
+    expect(renderer!.root.findAllByProps({ title: 'Delete partial download' })).toHaveLength(0);
+    await click('Delete model');
+    expect(confirm.mock.calls[0]?.[1]).toMatchObject({ title: 'Delete transcription model?' });
+    expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: 'nano-q4' });
+  });
+}
 test('finishing a download does not change the saved model without a selection', async () => {
   await show();
   await act(async () => { await handlers.get('funasr-model-download-complete')!({ payload: { modelName: 'nano-q4' } }); });

@@ -78,6 +78,8 @@ pub struct ModelInfo {
     pub encoder_is_shared: bool,
     #[serde(default)]
     pub decoder_is_shared: bool,
+    #[serde(default)]
+    pub has_owned_decoder: bool,
     pub encoder_available: bool,
     pub has_partial_download: bool,
     pub has_orphaned_encoder: bool,

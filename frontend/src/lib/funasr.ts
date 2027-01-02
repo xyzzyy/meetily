@@ -12,6 +12,7 @@ export interface FunAsrModelInfo {
   path: string;
   encoder_is_shared?: boolean;
   decoder_is_shared?: boolean;
+  has_owned_decoder?: boolean;
   encoder_available: boolean;
   has_partial_download: boolean;
   has_orphaned_encoder: boolean;

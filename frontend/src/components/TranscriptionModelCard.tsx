@@ -47,6 +47,8 @@ interface TranscriptionModelCardProps {
   canDelete?: boolean;
   /** Delete removes only partial download files, so it stays available while selected. */
   partialCleanup?: boolean;
+  /** Show delete on missing/error cards even without a partial download (for owned files). */
+  allowDeleteWithoutPartial?: boolean;
   icon?: string;
   description?: string;
   details?: string[];
@@ -72,6 +74,7 @@ export function TranscriptionModelCard({
   storageNote,
   canDelete,
   partialCleanup = false,
+  allowDeleteWithoutPartial = false,
   icon,
   description,
   details = [],
@@ -93,6 +96,7 @@ export function TranscriptionModelCard({
     : available || status.kind === 'corrupted' ? 'Saved in Meetily Branch.' : 'Downloads are saved in Meetily Branch.');
   const isSelected = selected && available;
   const partial = (status.kind === 'missing' || status.kind === 'error') && status.partial;
+  const missingDeleteIsPartial = partialCleanup || (partial && !allowDeleteWithoutPartial);
 
   return (
     <div
@@ -160,13 +164,13 @@ export function TranscriptionModelCard({
 
           {(status.kind === 'missing' || status.kind === 'error') && (
             <>
-              {partial && deletionAllowed && (
+              {(partial || allowDeleteWithoutPartial) && deletionAllowed && (
                 <Button
                   variant="ghost"
                   size="icon"
                   className={`h-8 w-8 ${deleteIconClass}`}
-                  aria-label={`Delete partial download of ${displayName}`}
-                  title="Delete partial download"
+                  aria-label={missingDeleteIsPartial ? `Delete partial download of ${displayName}` : `Delete ${displayName}`}
+                  title={missingDeleteIsPartial ? 'Delete partial download' : 'Delete model'}
                   onClick={onDelete}
                 >
                   <Trash2 className="h-4 w-4" />
