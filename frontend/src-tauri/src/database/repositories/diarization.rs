@@ -45,20 +45,7 @@ pub struct TranscriptSpeakerMetadata {
 
 impl DiarizationRepository {
     pub async fn get_settings(pool: &SqlitePool) -> Result<DiarizationSetting, sqlx::Error> {
-        let existing = sqlx::query_as::<_, DiarizationSetting>(
-            "SELECT * FROM diarization_settings WHERE id = '1'",
-        )
-        .fetch_optional(pool)
-        .await?;
-
-        if let Some(settings) = existing {
-            return Ok(settings);
-        }
-
-        sqlx::query("INSERT INTO diarization_settings (id) VALUES ('1')")
-            .execute(pool)
-            .await?;
-
+        // The first speaker migration inserts this row and nothing deletes it.
         sqlx::query_as::<_, DiarizationSetting>("SELECT * FROM diarization_settings WHERE id = '1'")
             .fetch_one(pool)
             .await
@@ -70,33 +57,26 @@ impl DiarizationRepository {
         mode: &str,
         show_provisional_labels: bool,
         post_call_refinement_enabled: bool,
-        overlap_handling: &str,
-        speaker_review_enabled: bool,
         model: crate::database::models::SpeakerModel,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO diarization_settings (
                 id, enabled, mode, show_provisional_labels,
-                post_call_refinement_enabled, overlap_handling,
-                speaker_review_enabled, model, updated_at
+                post_call_refinement_enabled, model, updated_at
              )
-             VALUES ('1', ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             VALUES ('1', ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
              ON CONFLICT(id) DO UPDATE SET
                 enabled = excluded.enabled,
                 model = excluded.model,
                 mode = excluded.mode,
                 show_provisional_labels = excluded.show_provisional_labels,
                 post_call_refinement_enabled = excluded.post_call_refinement_enabled,
-                overlap_handling = excluded.overlap_handling,
-                speaker_review_enabled = excluded.speaker_review_enabled,
                 updated_at = CURRENT_TIMESTAMP",
         )
         .bind(enabled as i64)
         .bind(mode)
         .bind(show_provisional_labels as i64)
         .bind(post_call_refinement_enabled as i64)
-        .bind(overlap_handling)
-        .bind(speaker_review_enabled as i64)
         .bind(model)
         .execute(pool)
         .await?;
@@ -492,8 +472,7 @@ mod tests {
         sqlx::migrate!("./speaker-migrations").run(&pool).await.unwrap();
         assert_eq!(DiarizationRepository::get_settings(&pool).await.unwrap().model, SpeakerModel::Wespeaker);
         for model in [SpeakerModel::NemotronInt8, SpeakerModel::NemotronFp16, SpeakerModel::Pyannote, SpeakerModel::Wespeaker] {
-            DiarizationRepository::save_settings(&pool, true, "live_plus_post_call", true, true,
-                "multiple_speakers", true, model).await.unwrap();
+            DiarizationRepository::save_settings(&pool, true, "live_plus_post_call", true, true, model).await.unwrap();
             let saved = DiarizationRepository::get_settings(&pool).await.unwrap();
             assert_eq!(saved.model, model);
             let raw: String = sqlx::query_scalar("SELECT model FROM diarization_settings").fetch_one(&pool).await.unwrap();

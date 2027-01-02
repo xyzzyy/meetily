@@ -188,8 +188,6 @@ pub struct DiarizationSettingsDto {
     pub mode: String,
     pub show_provisional_labels: bool,
     pub post_call_refinement_enabled: bool,
-    pub overlap_handling: String,
-    pub speaker_review_enabled: bool,
 }
 
 #[tauri::command]
@@ -206,8 +204,6 @@ pub async fn get_diarization_settings(
         mode: settings.mode,
         show_provisional_labels: settings.show_provisional_labels != 0,
         post_call_refinement_enabled: settings.post_call_refinement_enabled != 0,
-        overlap_handling: settings.overlap_handling,
-        speaker_review_enabled: settings.speaker_review_enabled != 0,
     })
 }
 
@@ -230,8 +226,6 @@ pub async fn save_diarization_settings(
         &settings.mode,
         settings.show_provisional_labels,
         settings.post_call_refinement_enabled,
-        &settings.overlap_handling,
-        settings.speaker_review_enabled,
         settings.model,
     )
     .await
