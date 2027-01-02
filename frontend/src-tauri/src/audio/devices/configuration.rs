@@ -186,45 +186,9 @@ pub async fn get_device_and_config(
                     }
                 }
             }
-            DeviceType::Output => {
-                #[cfg(target_os = "macos")]
-                {
-                    // Use default host for all macOS output devices
-                    // Core Audio backend uses direct cidre API for system capture, not cpal
-                    for device in host.output_devices()? {
-                        if let Ok(name) = device.name() {
-                            if name == audio_device.name {
-                                let default_config = device
-                                    .default_output_config()
-                                    .map_err(|e| anyhow!("Failed to get output config: {}", e))?;
-                                return Ok((device, default_config));
-                            }
-                        }
-                    }
-                }
-
-                #[cfg(target_os = "linux")]
-                {
-                    // For Linux, we use PulseAudio monitor sources for system audio.
-                    // Serialize every alsa-lib call: see ALSA_GLOBAL_LOCK doc comment.
-                    let _guard = super::platform::linux::ALSA_GLOBAL_LOCK
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-
-                    if let Ok(pulse_host) = cpal::host_from_id(cpal::HostId::Alsa) {
-                        for device in pulse_host.input_devices()? {
-                            if let Ok(name) = device.name() {
-                                if name == audio_device.name {
-                                    let default_config = device
-                                        .default_input_config()
-                                        .map_err(|e| anyhow!("Failed to get default input config: {}", e))?;
-                                    return Ok((device, default_config));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            // cpal does not capture system audio here: macOS uses the Core Audio tap and
+            // Linux uses PulseAudio monitor sources.
+            DeviceType::Output => {}
         }
 
         Err(anyhow!("Device not found: {}", audio_device.name))
