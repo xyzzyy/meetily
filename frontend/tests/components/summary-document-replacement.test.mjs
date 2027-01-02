@@ -67,8 +67,7 @@ async function edit(text) {
   });
 }
 
-async function mount(t, summaryData, onSave = async () => {}) {
-  const ref = React.createRef();
+async function mount(t, summaryData, onSave = async () => {}, ref = React.createRef()) {
   const dirty = [];
   const element = data => React.createElement(BlockNoteSummaryView, {
     ref, summaryData: data, onSave, onDirtyChange: value => dirty.push(value),
@@ -127,13 +126,51 @@ test('an edit made during a save stays dirty and is saved next', async t => {
   assert.equal(summary.ref.current.isDirty, false);
 });
 
-test('the meeting stays dirty only if the editor is still dirty after a save', async t => {
-  const { useMeetingData } = load('hooks/meeting-details/useMeetingData.ts', {
+function loadMeetingData(invoke = async () => {}) {
+  return load('hooks/meeting-details/useMeetingData.ts', {
     '@/components/Sidebar/SidebarProvider': { useSidebar: () => ({ meetings: [] }) },
-    '@tauri-apps/api/core': { invoke: async () => {} },
+    '@tauri-apps/api/core': { invoke },
     sonner: { toast: { success() {}, error() {} } },
     '@/lib/summary-content': { hasVisibleSummaryContent: () => true },
+  }).useMeetingData;
+}
+
+test('a second Save keeps the saved edit and the editor', async t => {
+  const saved = [];
+  let fail = false;
+  const useMeetingData = loadMeetingData(async (_command, { summary }) => {
+    if (fail) throw new Error('disk full');
+    saved.push(summary.summary_json[0].content[0]?.text ?? summary.summary_json[0].content);
   });
+  const meeting = { id: 'm', title: 'Synthetic', transcripts: [] };
+  const summaryData = blocks('old');
+  let data;
+  function Probe() {
+    data = useMeetingData({ meeting, summaryData });
+    return null;
+  }
+  let renderer;
+  await act(async () => { renderer = create(React.createElement(Probe)); });
+  t.after(() => act(() => renderer.unmount()));
+  await mount(t, data.aiSummary, data.handleSaveSummary, data.blockNoteSummaryRef);
+  const editor = view.editor;
+
+  await edit('new');
+  fail = true;
+  await act(() => data.saveAllChanges());
+  assert.equal(data.blockNoteSummaryRef.current.isDirty, true);
+  fail = false;
+  await act(() => data.saveAllChanges());
+  await act(() => data.saveAllChanges());
+
+  assert.deepEqual(saved, ['new']);
+  assert.equal(view.editor, editor);
+  assert.equal(data.aiSummary, summaryData);
+  assert.equal(shown(), 'new');
+});
+
+test('the meeting stays dirty only if the editor is still dirty after a save', async t => {
+  const useMeetingData = loadMeetingData();
   let data;
   const meeting = { id: 'm', title: 'Synthetic', transcripts: [] };
   function Probe() {
