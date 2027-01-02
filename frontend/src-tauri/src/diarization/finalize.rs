@@ -1033,9 +1033,6 @@ async fn invoke_sidecar_with_cancellation(
     request: &SidecarRequest,
     cancelled: &AtomicBool,
 ) -> Result<SidecarResponse> {
-    if request.action == "process" {
-        check_cancelled_flag(cancelled)?;
-    }
     let binary = resolve_sidecar_binary()?;
     invoke_sidecar_process(&binary, request, cancelled).await
 }
