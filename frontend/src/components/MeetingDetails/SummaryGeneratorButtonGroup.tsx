@@ -56,21 +56,9 @@ export function SummaryGeneratorButtonGroup({
 }: SummaryGeneratorButtonGroupProps) {
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
 
-  // Expose the function to open the modal via callback registration
+  // Lets the parent open this dialog when summary generation needs a model.
   useEffect(() => {
-    if (onOpenModelSettings) {
-      // Register our open dialog function with the parent by calling the callback
-      // This allows the parent to store a reference to this function
-      const openDialog = () => {
-        console.log('📱 Opening model settings dialog via callback');
-        setSettingsDialogOpen(true);
-      };
-
-      // Call the parent's callback with our open function
-      // Note: This assumes onOpenModelSettings accepts a function parameter
-      // We'll need to adjust the signature
-      onOpenModelSettings(openDialog);
-    }
+    onOpenModelSettings?.(() => setSettingsDialogOpen(true));
   }, [onOpenModelSettings]);
 
   if (!hasTranscripts) {
@@ -81,7 +69,6 @@ export function SummaryGeneratorButtonGroup({
 
   return (
     <ButtonGroup>
-      {/* Generate Summary or Stop button */}
       {isGenerating ? (
         <Button
           variant="outline"
@@ -122,7 +109,6 @@ export function SummaryGeneratorButtonGroup({
 
       {languageSlot}
 
-      {/* Settings button */}
       <Dialog open={settingsDialogOpen} onOpenChange={setSettingsDialogOpen}>
         <DialogTrigger asChild>
           <Button
@@ -153,7 +139,6 @@ export function SummaryGeneratorButtonGroup({
         </DialogContent>
       </Dialog>
 
-      {/* Template selector dropdown */}
       {availableTemplates.length > 0 && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -180,7 +165,6 @@ export function SummaryGeneratorButtonGroup({
                 )}
               </DropdownMenuItem>
             ))}
-
           </DropdownMenuContent>
         </DropdownMenu>
       )}

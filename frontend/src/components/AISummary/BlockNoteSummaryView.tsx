@@ -18,12 +18,6 @@ interface BlockNoteSummaryViewProps {
   onSummaryChange?: (summary: Summary) => void;
   status?: 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
   error?: string | null;
-  onRegenerateSummary?: () => void;
-  meeting?: {
-    id: string;
-    title: string;
-    created_at: string;
-  };
   onDirtyChange?: (isDirty: boolean) => void;
   /** Called when a transcript reference is clicked */
   onTranscriptRefClick?: (startTime: number, endTime: number) => void;
@@ -258,9 +252,7 @@ const LegacySummaryView = forwardRef<BlockNoteSummaryViewRef, {
   status: 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
   error: string | null;
   onSummaryChange: (summary: Summary) => void;
-  onRegenerateSummary: () => void;
-  meeting?: { id: string; title: string; created_at: string };
-}>(({ summary, status, error, onSummaryChange, onRegenerateSummary, meeting }, ref) => {
+}>(({ summary, status, error, onSummaryChange }, ref) => {
   useImperativeHandle(ref, () => ({
     saveSummary: async () => {},
     getMarkdown: async () => '',
@@ -273,8 +265,6 @@ const LegacySummaryView = forwardRef<BlockNoteSummaryViewRef, {
       status={status}
       error={error}
       onSummaryChange={onSummaryChange}
-      onRegenerateSummary={onRegenerateSummary}
-      meeting={meeting}
     />
   );
 });
@@ -287,8 +277,6 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
   onSummaryChange,
   status = 'idle',
   error = null,
-  onRegenerateSummary,
-  meeting,
   onDirtyChange,
   onTranscriptRefClick
 }, ref) => {
@@ -302,8 +290,6 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
         status={status}
         error={error}
         onSummaryChange={onSummaryChange || (() => {})}
-        onRegenerateSummary={onRegenerateSummary || (() => {})}
-        meeting={meeting}
       />
     );
   }

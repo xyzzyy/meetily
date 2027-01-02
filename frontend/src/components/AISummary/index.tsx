@@ -10,8 +10,6 @@ interface Props {
   status: 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
   error: string | null;
   onSummaryChange: (summary: Summary) => void;
-  onRegenerateSummary: () => void;
-  meeting?: { id: string; title: string; created_at: string };
 }
 
 const DEFAULT_SUMMARY: Summary = {

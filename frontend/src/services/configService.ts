@@ -38,10 +38,6 @@ export class ConfigService {
   getDiarizationSettings = () => invoke<DiarizationSettings>('get_diarization_settings');
   saveDiarizationSettings = (settings: DiarizationSettings) => invoke<void>('save_diarization_settings', { settings });
   getCustomOpenAIConfig = () => invoke<CustomOpenAIConfig | null>('api_get_custom_openai_config');
-  saveCustomOpenAIConfig = (config: CustomOpenAIConfig) =>
-    invoke<{ status: string; message: string }>('api_save_custom_openai_config', { ...config });
-  testCustomOpenAIConnection = (endpoint: string, apiKey: string | null, model: string) =>
-    invoke<{ status: string; message: string; http_status?: number }>('api_test_custom_openai_connection', { endpoint, apiKey, model });
 }
 
 export const configService = new ConfigService();
