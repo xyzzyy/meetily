@@ -119,4 +119,18 @@ mod tests {
         let result = validate_and_parse_template("invalid json");
         assert!(result.is_err());
     }
+
+    #[test]
+    fn the_first_directory_with_a_template_wins() {
+        let (custom, bundled) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(bundled.path().join("a.json"), "bundled").unwrap();
+        let read = || {
+            [custom.path(), bundled.path()]
+                .into_iter()
+                .find_map(|dir| read_template(Some(dir.to_path_buf()), "a"))
+        };
+        assert_eq!(read().as_deref(), Some("bundled"));
+        std::fs::write(custom.path().join("a.json"), "custom").unwrap();
+        assert_eq!(read().as_deref(), Some("custom"));
+    }
 }
