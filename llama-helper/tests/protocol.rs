@@ -23,7 +23,12 @@ fn failed_request_after_a_quiet_period_keeps_the_helper_alive() {
     writeln!(
         stdin,
         "{}",
-        serde_json::json!({"type": "generate", "prompt": "p", "model_path": not_a_model})
+        serde_json::json!({
+            "type": "generate", "prompt": "p", "model_path": not_a_model,
+            "max_tokens": 1, "context_size": 2048, "temperature": 1.0, "top_k": 1,
+            "top_p": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0,
+            "repeat_penalty": 1.0, "penalty_last_n": 0, "stop_tokens": []
+        })
     )
     .unwrap();
     let failed = lines.next().unwrap().unwrap();
