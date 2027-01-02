@@ -107,14 +107,8 @@ fn limit_true_peak(sample: f32, true_peak_limit: f32) -> f32 {
     }
 }
 
-/// Professional loudness normalizer using EBU R128 standard
-/// This is a STATEFUL normalizer that tracks cumulative loudness over time
-///
-/// EBU R128 is the broadcast industry standard for loudness normalization:
-/// - Target: -23 LUFS (Loudness Units relative to Full Scale)
-/// - Used by: Netflix, YouTube, Spotify, all professional broadcast
-/// - Perceptually accurate (not just simple RMS)
-///
+/// EBU R128 loudness normalizer with a -23 LUFS target.
+/// It is stateful: the gain follows the cumulative loudness of all audio so far.
 pub struct LoudnessNormalizer {
     ebur128: ebur128::EbuR128,
     gain_linear: f32,
@@ -123,11 +117,6 @@ pub struct LoudnessNormalizer {
 }
 
 impl LoudnessNormalizer {
-    /// Create a new EBU R128 loudness normalizer
-    ///
-    /// # Arguments
-    /// * `channels` - Number of audio channels (1 for mono, 2 for stereo)
-    /// * `sample_rate` - Sample rate in Hz (e.g., 48000)
     pub fn new(channels: u32, sample_rate: u32) -> Result<Self> {
         const TRUE_PEAK_LIMIT: f64 = -1.0;
         const ANALYZE_CHUNK_SIZE: usize = 512;
@@ -321,21 +310,15 @@ pub struct HighPassFilter {
 }
 
 impl HighPassFilter {
-    /// Create a new high-pass filter
-    ///
-    /// # Arguments
-    /// * `sample_rate` - Audio sample rate in Hz
-    /// * `cutoff_hz` - Cutoff frequency in Hz (typical: 80-100 Hz for speech)
     pub fn new(sample_rate: u32, cutoff_hz: f32) -> Self {
-        let sample_rate_f = sample_rate as f32;
         let rc = 1.0 / (2.0 * std::f32::consts::PI * cutoff_hz);
-        let dt = 1.0 / sample_rate_f;
+        let dt = 1.0 / sample_rate as f32;
         let alpha = rc / (rc + dt);
 
         info!("Initializing high-pass filter: cutoff={}Hz @ {}Hz", cutoff_hz, sample_rate);
 
         Self {
-            sample_rate: sample_rate_f,
+            sample_rate: sample_rate as f32,
             cutoff_hz,
             alpha,
             prev_input: 0.0,
@@ -442,28 +425,21 @@ pub fn average_noise_spectrum(audio: &[f32]) -> f32 {
     total_sum / audio.len() as f32
 }
 
+/// Convert captured device audio to mono.
 pub fn audio_to_mono(audio: &[f32], channels: u16) -> Vec<f32> {
-    let mut mono_samples = Vec::with_capacity(audio.len() / channels as usize);
-
     // For microphone arrays (> 2 channels), only use first 2 channels
     // Many microphone arrays have auxiliary channels for beam-forming/noise cancellation
     // that can contain anti-phase signals. Averaging all channels can cause destructive
     // interference resulting in near-zero output.
-    let effective_channels = if channels > 2 { 2 } else { channels };
+    let effective_channels = channels.min(2);
 
-    // Iterate over the audio slice in chunks, each containing `channels` samples
-    for chunk in audio.chunks(channels as usize) {
-        // Sum only the first effective_channels (typically 1-2 for mic arrays)
-        let sum: f32 = chunk.iter().take(effective_channels as usize).sum();
-
-        // Calculate the average mono sample using effective channel count
-        let mono_sample = sum / effective_channels as f32;
-
-        // Store the computed mono sample
-        mono_samples.push(mono_sample);
-    }
-
-    mono_samples
+    audio
+        .chunks(channels as usize)
+        .map(|frame| {
+            let sum: f32 = frame.iter().take(effective_channels as usize).sum();
+            sum / effective_channels as f32
+        })
+        .collect()
 }
 
 /// High-quality audio resampling with adaptive parameters based on sample rate ratio
