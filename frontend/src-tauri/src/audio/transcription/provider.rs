@@ -1,18 +1,11 @@
-// audio/transcription/provider.rs
-//
 // Defines the unified TranscriptionProvider trait and common types for all
 // transcription engines (Whisper, Parakeet, future providers).
 
 use async_trait::async_trait;
 
-// ============================================================================
-// TRANSCRIPTION PROVIDER TRAIT & ERROR TYPES
-// ============================================================================
-
 /// Granular error types for transcription operations
 #[derive(Debug, Clone)]
 pub enum TranscriptionError {
-    ModelNotLoaded,
     AudioTooShort { samples: usize, minimum: usize },
     EngineFailed(String),
     UnsupportedLanguage(String),
@@ -21,7 +14,6 @@ pub enum TranscriptionError {
 impl std::fmt::Display for TranscriptionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ModelNotLoaded => write!(f, "No transcription model is loaded"),
             Self::AudioTooShort { samples, minimum } => write!(
                 f,
                 "Audio too short: {} samples (minimum {})",
@@ -64,9 +56,6 @@ pub trait TranscriptionProvider: Send + Sync {
 
     /// Check if a model is currently loaded
     async fn is_model_loaded(&self) -> bool;
-
-    /// Get the name of the currently loaded model
-    async fn get_current_model(&self) -> Option<String>;
 
     /// Get the provider name (for logging/debugging)
     fn provider_name(&self) -> &'static str;

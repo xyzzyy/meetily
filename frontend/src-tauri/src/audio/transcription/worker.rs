@@ -569,9 +569,6 @@ pub fn start_transcription_task<R: Runtime>(
                             Err(TranscriptionError::AudioTooShort { .. }) => {
                                 stats.too_short += 1;
                             }
-                            Err(TranscriptionError::ModelNotLoaded) => {
-                                stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
-                            }
                             Err(error @ TranscriptionError::EngineFailed(_)) => {
                                 stats.record_failure(WorkerFailureCategory::EngineFailed);
                                 warn!("Transcription engine failed: {}", error);

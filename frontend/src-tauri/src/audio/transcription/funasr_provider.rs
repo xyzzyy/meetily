@@ -85,10 +85,6 @@ impl TranscriptionProvider for FunAsrProvider {
         self.engine.is_model_loaded().await
     }
 
-    async fn get_current_model(&self) -> Option<String> {
-        self.engine.get_current_model().await
-    }
-
     fn provider_name(&self) -> &'static str {
         "FUN-ASR"
     }

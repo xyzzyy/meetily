@@ -1058,9 +1058,6 @@ impl TranscriptionProvider for NemotronProvider {
         // The install cannot change while a provider is active, and a stopped server restarts on use.
         true
     }
-    async fn get_current_model(&self) -> Option<String> {
-        Some(self.decoder.id.to_string())
-    }
     fn provider_name(&self) -> &'static str {
         "Nemotron"
     }
