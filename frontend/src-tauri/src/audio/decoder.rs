@@ -537,6 +537,9 @@ pub fn decode_audio_file_with_progress(
                         );
                         sample_rate = actual_rate;
                     }
+                    // Later conversion cannot report an error, so reject the file
+                    // as soon as the decoder reveals the real rate.
+                    check_sample_rate(sample_rate)?;
                     sample_buf = Some(SampleBuffer::<f32>::new(duration, spec));
                 }
 
@@ -570,8 +573,6 @@ pub fn decode_audio_file_with_progress(
     if all_samples.is_empty() {
         return Err(anyhow!("No audio samples decoded from file"));
     }
-    // Later conversion cannot report an error, so reject the file here.
-    check_sample_rate(sample_rate)?;
 
     let total_frames = all_samples.len() / channels as usize;
     let duration_seconds = total_frames as f64 / sample_rate as f64;
@@ -859,10 +860,18 @@ mod tests {
         let path = directory.path().join("impossible-rate.wav");
         std::fs::write(&path, wav).unwrap();
 
-        let error = decode_audio_file(&path).unwrap_err();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let progress: ProgressCallback = Box::new(move |percent, message| {
+            tx.send((percent, message.to_string())).unwrap();
+        });
+        let error = decode_audio_file_with_progress(&path, Some(progress)).unwrap_err();
         assert!(
             error.to_string().contains("Unsupported audio sample rate: 1000000001 Hz"),
             "{error}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "the rate must be rejected before decoding finishes"
         );
     }
 

@@ -343,6 +343,9 @@ pub(super) fn check_sample_rate(sample_rate: u32) -> Result<()> {
 ///
 /// Supports all common sample rates: 8kHz, 16kHz, 24kHz, 44.1kHz, 48kHz, etc.
 pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Result<Vec<f32>> {
+    check_sample_rate(from_sample_rate)?;
+    check_sample_rate(to_sample_rate)?;
+
     if input.is_empty() {
         return Ok(Vec::new());
     }
@@ -351,9 +354,6 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
     if from_sample_rate == to_sample_rate {
         return Ok(input.to_vec());
     }
-
-    check_sample_rate(from_sample_rate)?;
-    check_sample_rate(to_sample_rate)?;
 
     let ratio = to_sample_rate as f64 / from_sample_rate as f64;
 
@@ -492,14 +492,18 @@ mod terminal_drain_tests {
     #[test]
     fn resample_rejects_impossible_sample_rates() {
         for rate in [0, 999, 768_001, 1_000_000_001, u32::MAX] {
-            for (from, to) in [(rate, 16_000), (16_000, rate)] {
-                let error = resample(&[0.0; 128], from, to).unwrap_err();
-                assert!(error.to_string().contains("Unsupported audio sample rate"), "{error}");
+            for (from, to) in [(rate, 16_000), (16_000, rate), (rate, rate)] {
+                for input in [&[0.0; 128][..], &[]] {
+                    let error = resample(input, from, to).unwrap_err();
+                    assert!(error.to_string().contains("Unsupported audio sample rate"), "{error}");
+                }
             }
         }
         for rate in [1_000, 768_000] {
             assert!(resample(&[0.0; 128], rate, 16_000).is_ok());
         }
+        let input = vec![0.25, -0.5];
+        assert_eq!(resample(&input, 48_000, 48_000).unwrap(), input);
     }
 
     #[test]
