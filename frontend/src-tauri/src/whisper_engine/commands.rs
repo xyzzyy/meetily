@@ -1,7 +1,6 @@
 use crate::config::WHISPER_MODEL_CATALOG;
-use crate::whisper_engine::{
-    is_download_cancelled, CancelDownloadOutcome, ModelInfo, ModelStatus, WhisperEngine,
-};
+use crate::whisper_engine::download::{is_download_cancelled, CancelDownloadOutcome};
+use crate::whisper_engine::{ModelInfo, ModelStatus, WhisperEngine};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{command, AppHandle, Emitter, Manager, Runtime};

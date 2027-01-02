@@ -1,4 +1,8 @@
 use crate::parakeet_engine::model::ParakeetModel;
+use crate::whisper_engine::download::{
+    is_download_cancelled, ActiveDownload, ActiveDownloads, CancelDownloadOutcome,
+    DownloadCancelled, CANCEL_DOWNLOAD_CLEANUP_TIMEOUT,
+};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -7,9 +11,8 @@ use std::sync::Arc;
 use tokio::fs;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use std::time::{Duration, Instant};
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock};
 use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
 
 /// Quantization type for Parakeet models
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -163,33 +166,11 @@ fn find_model_spec(model_name: &str) -> Option<&'static ModelSpec> {
         .find(|spec| spec.name == model_name)
 }
 
-struct ActiveDownload {
-    cancellation: CancellationToken,
-    completion: watch::Sender<bool>,
-}
-
 #[derive(Default)]
 struct ActiveDownloadState {
-    downloads: HashMap<String, Arc<ActiveDownload>>,
+    downloads: ActiveDownloads,
     revision: u64,
 }
-
-#[derive(Debug, thiserror::Error)]
-#[error("Download cancelled by user")]
-pub(crate) struct DownloadCancelled;
-
-pub(crate) fn is_download_cancelled(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<DownloadCancelled>().is_some()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CancelDownloadOutcome {
-    Cancelled,
-    Pending,
-}
-
-const CANCEL_DOWNLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 struct DownloadStateTestHook {
@@ -246,37 +227,6 @@ fn parse_content_range(value: &reqwest::header::HeaderValue) -> Result<ContentRa
     }
 
     Ok(ContentRange::Range { start, end, total })
-}
-
-#[derive(Debug)]
-pub enum ParakeetEngineError {
-    ModelNotLoaded,
-    ModelNotFound(String),
-    TranscriptionFailed(String),
-    DownloadFailed(String),
-    IoError(std::io::Error),
-    Other(String),
-}
-
-impl std::fmt::Display for ParakeetEngineError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ParakeetEngineError::ModelNotLoaded => write!(f, "No Parakeet model loaded"),
-            ParakeetEngineError::ModelNotFound(name) => write!(f, "Model '{}' not found", name),
-            ParakeetEngineError::TranscriptionFailed(err) => write!(f, "Transcription failed: {}", err),
-            ParakeetEngineError::DownloadFailed(err) => write!(f, "Download failed: {}", err),
-            ParakeetEngineError::IoError(err) => write!(f, "IO error: {}", err),
-            ParakeetEngineError::Other(err) => write!(f, "Error: {}", err),
-        }
-    }
-}
-
-impl std::error::Error for ParakeetEngineError {}
-
-impl From<std::io::Error> for ParakeetEngineError {
-    fn from(err: std::io::Error) -> Self {
-        ParakeetEngineError::IoError(err)
-    }
 }
 
 pub struct ParakeetEngine {
@@ -665,19 +615,6 @@ impl ParakeetEngine {
         }
     }
 
-    /// Download a Parakeet model from HuggingFace (backward-compatible wrapper).
-    pub async fn download_model(
-        &self,
-        model_name: &str,
-        progress_callback: Option<Box<dyn Fn(u8) + Send>>,
-    ) -> Result<()> {
-        let detailed_callback = progress_callback.map(|callback| {
-            Box::new(move |progress: DownloadProgress| callback(progress.percent))
-                as Box<dyn Fn(DownloadProgress) + Send>
-        });
-        self.download_model_detailed(model_name, detailed_callback).await
-    }
-
     /// Download a catalogued Parakeet model with detailed progress.
     pub async fn download_model_detailed(
         &self,
@@ -702,18 +639,7 @@ impl ParakeetEngine {
 
     async fn reserve_active_download(&self, model_name: &str) -> Result<Arc<ActiveDownload>> {
         let mut active_downloads = self.active_downloads.lock().await;
-        if active_downloads.downloads.contains_key(model_name) {
-            return Err(anyhow!("Download already in progress for model: {}", model_name));
-        }
-
-        let (completion, _) = watch::channel(false);
-        let active_download = Arc::new(ActiveDownload {
-            cancellation: CancellationToken::new(),
-            completion,
-        });
-        active_downloads
-            .downloads
-            .insert(model_name.to_string(), Arc::clone(&active_download));
+        let active_download = ActiveDownload::reserve(&mut active_downloads.downloads, model_name)?;
         active_downloads.revision = active_downloads.revision.wrapping_add(1);
         Ok(active_download)
     }
@@ -1200,7 +1126,7 @@ impl ParakeetEngine {
         );
         if !owner_matches {
             drop(active_downloads);
-            active_download.completion.send_replace(true);
+            active_download.complete();
             return result.map(|_| ());
         }
 
@@ -1222,7 +1148,7 @@ impl ParakeetEngine {
         active_downloads.revision = active_downloads.revision.wrapping_add(1);
         drop(models);
         drop(active_downloads);
-        active_download.completion.send_replace(true);
+        active_download.complete();
 
         if cancellation_won {
             return Err(DownloadCancelled.into());
@@ -1246,29 +1172,14 @@ impl ParakeetEngine {
         model_name: &str,
         cleanup_timeout: Duration,
     ) -> Result<CancelDownloadOutcome> {
-        let active_download = {
-            let active_downloads = self.active_downloads.lock().await;
-            let Some(active_download) = active_downloads.downloads.get(model_name).cloned() else {
-                return Ok(CancelDownloadOutcome::Cancelled);
-            };
-            active_download.cancellation.cancel();
-            active_download
-        };
-
-        let mut completion = active_download.completion.subscribe();
-        if !*completion.borrow() {
-            match timeout(cleanup_timeout, completion.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    return Err(anyhow!(
-                        "Download worker ended before completing cancellation cleanup"
-                    ));
-                }
-                Err(_) => return Ok(CancelDownloadOutcome::Pending),
-            }
+        let active_download = ActiveDownload::cancel(
+            &self.active_downloads.lock().await.downloads,
+            model_name,
+        );
+        match active_download {
+            Some(download) => download.wait_for_cleanup(cleanup_timeout).await,
+            None => Ok(CancelDownloadOutcome::Cancelled),
         }
-
-        Ok(CancelDownloadOutcome::Cancelled)
     }
 }
 
