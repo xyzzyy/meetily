@@ -74,18 +74,6 @@ impl SummaryProcessesRepository {
         Ok(true)
     }
 
-    pub async fn get_summary_data_for_meeting(
-        pool: &SqlitePool,
-        meeting_id: &str,
-    ) -> Result<Option<SummaryProcess>, sqlx::Error> {
-        sqlx::query_as::<_, SummaryProcess>(
-            "SELECT p.* FROM summary_processes p JOIN transcript_chunks t ON p.meeting_id = t.meeting_id WHERE p.meeting_id = ?",
-        )
-        .bind(meeting_id)
-        .fetch_optional(pool)
-        .await
-    }
-
     pub async fn create_or_reset_process(
         pool: &SqlitePool,
         meeting_id: &str,
