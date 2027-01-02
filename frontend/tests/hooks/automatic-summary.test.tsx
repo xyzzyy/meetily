@@ -3,12 +3,16 @@ import { afterAll, afterEach, expect, mock, test } from 'bun:test';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 const originalCore = { ...await import('@tauri-apps/api/core') };
 let status: string | null = null;
-mock.module('@tauri-apps/api/core', () => ({ ...originalCore, invoke: async () => status ? { currentStatus: status } : null }));
+let statusError = false;
+mock.module('@tauri-apps/api/core', () => ({ ...originalCore, invoke: async () => {
+  if (statusError) throw new Error('status unavailable');
+  return status ? { currentStatus: status } : null;
+} }));
 const { runRecordingSpeakerAnalysis, waitForRecordingSpeakerAnalysis } = await import('../../src/lib/recording-speaker-analysis');
 const { useAutomaticSummary } = await import('../../src/hooks/meeting-details/useAutomaticSummary');
 afterAll(() => mock.module('@tauri-apps/api/core', () => originalCore));
 let renderer: ReactTestRenderer | undefined;
-afterEach(async () => { if (renderer) await act(async () => renderer!.unmount()); renderer = undefined; status = null; });
+afterEach(async () => { if (renderer) await act(async () => renderer!.unmount()); renderer = undefined; status = null; statusError = false; });
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>(yes => { resolve = yes; });
@@ -88,6 +92,23 @@ test('an analysis that survives reload is polled until it finishes', async () =>
   reset(); status = 'processing';
   const result = waitForRecordingSpeakerAnalysis('reloaded', new AbortController().signal);
   status = 'completed';
+  expect(await result).toBe('ready');
+});
+
+test('a failed status check after an active state retries until the analysis finishes', async () => {
+  reset(); status = 'processing';
+  const result = waitForRecordingSpeakerAnalysis('reloaded-flaky', new AbortController().signal);
+  statusError = true;
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  status = 'completed';
+  statusError = false;
+  expect(await result).toBe('ready');
+});
+
+test('repeated status failures after an active state stop waiting', async () => {
+  reset(); status = 'processing';
+  const result = waitForRecordingSpeakerAnalysis('reloaded-unavailable', new AbortController().signal);
+  statusError = true;
   expect(await result).toBe('ready');
 });
 
