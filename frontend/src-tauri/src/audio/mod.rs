@@ -10,16 +10,11 @@ pub mod capture;
 pub mod devices;
 pub mod permissions;
 
-// Device detection for adaptive buffering
-pub mod device_detection;
-pub mod ffmpeg_mixer; // NEW: FFmpeg-style adaptive audio mixer
-
-// New simplified audio system
 pub mod buffer_pool;
-pub mod device_monitor; // NEW: Device disconnect/reconnect monitoring
+pub mod device_monitor; // Device disconnect/reconnect monitoring
 pub mod diarization_stems;
 pub mod hardware_detector;
-pub mod incremental_saver; // NEW: Incremental audio saving with checkpoints
+pub mod incremental_saver; // Incremental audio saving with checkpoints
 pub(crate) mod lifecycle;
 mod capture_resampler;
 pub mod pipeline;
@@ -55,7 +50,6 @@ pub use devices::{
     AudioTranscriptionEngine, DeviceControl, DeviceType, LAST_AUDIO_CAPTURE,
 };
 
-// Export new simplified components
 pub use buffer_pool::{AudioBufferPool, PooledBuffer};
 pub use device_monitor::{AudioDeviceMonitor, DeviceEvent, DeviceMonitorType};
 pub use encode::encode_single_audio;
@@ -72,12 +66,6 @@ pub use recording_state::{
     AudioChunk, AudioError, DeviceType as RecordingDeviceType, ProcessedAudioChunk, RecordingState,
 };
 pub use stream::AudioStreamManager;
-
-// Export device detection
-pub use device_detection::{calculate_buffer_timeout, InputDeviceKind};
-
-// Microphone processing configuration
-pub use ffmpeg_mixer::RNNOISE_APPLY_ENABLED;
 
 pub use vad::extract_speech_16k;
 
