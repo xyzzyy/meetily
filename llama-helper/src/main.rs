@@ -3,8 +3,6 @@ use std::io::{self, BufRead, Write};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -181,7 +179,6 @@ struct ModelState {
     model: Option<LlamaModel>,
     model_path: Option<PathBuf>,
     context_size: u32,
-    last_activity: Arc<AtomicU64>,
 }
 
 impl ModelState {
@@ -192,24 +189,7 @@ impl ModelState {
             model: None,
             model_path: None,
             context_size: 2048,
-            last_activity: Arc::new(AtomicU64::new(Self::current_timestamp())),
         })
-    }
-
-    fn current_timestamp() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    }
-
-    fn update_activity(&self) {
-        self.last_activity
-            .store(Self::current_timestamp(), Ordering::SeqCst);
-    }
-
-    fn seconds_since_activity(&self) -> u64 {
-        Self::current_timestamp() - self.last_activity.load(Ordering::SeqCst)
     }
 
     fn load_model_if_needed(&mut self, model_path: PathBuf, context_size: u32) -> Result<()> {
@@ -217,7 +197,6 @@ impl ModelState {
         if let Some(ref loaded_path) = self.model_path {
             if loaded_path == &model_path && self.context_size == context_size {
                 eprintln!("✓ Model already loaded");
-                self.update_activity();
                 return Ok(());
             }
         }
@@ -247,7 +226,6 @@ impl ModelState {
         self.model = Some(model);
         self.model_path = Some(model_path);
         self.context_size = context_size;
-        self.update_activity();
 
         eprintln!("✅ Model loaded successfully");
         Ok(())
@@ -428,7 +406,6 @@ impl ModelState {
         eprintln!("   • Total time: {:.2}s", total_time.as_secs_f64());
         eprintln!("   • Speed: {:.2} tokens/sec", tokens_per_sec);
 
-        self.update_activity();
         Ok(output)
     }
 }
@@ -441,16 +418,7 @@ fn send_response(response: &Response) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    // Get idle timeout from environment variable (default 5 minutes)
-    let idle_timeout_secs = std::env::var("LLAMA_IDLE_TIMEOUT")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(300); // 5 minutes default
-
-    eprintln!(
-        "🦙 llama-helper starting (idle timeout: {}s)",
-        idle_timeout_secs
-    );
+    eprintln!("🦙 llama-helper starting");
 
     let mut state = ModelState::new()?;
 
@@ -459,13 +427,6 @@ fn main() -> Result<()> {
     let mut buffer = String::new();
 
     loop {
-        // Check idle timeout
-        if state.seconds_since_activity() > idle_timeout_secs {
-            eprintln!("💤 Idle timeout reached, shutting down");
-            send_response(&Response::Goodbye)?;
-            break;
-        }
-
         buffer.clear();
         match stdin_lock.read_line(&mut buffer) {
             Ok(0) => break,
@@ -485,10 +446,7 @@ fn main() -> Result<()> {
                     error: Some(error),
                 },
             },
-            Ok(Request::Ping) => {
-                state.update_activity();
-                Response::Pong
-            }
+            Ok(Request::Ping) => Response::Pong,
             Ok(Request::Shutdown) => {
                 send_response(&Response::Goodbye)?;
                 break;
