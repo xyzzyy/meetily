@@ -101,6 +101,7 @@ export function TranscriptPanel({
   const [newSpeakerLabel, setNewSpeakerLabel] = useState('');
   const [assignmentOverlap, setAssignmentOverlap] = useState(false);
   const [diarizationStatus, setDiarizationStatus] = useState<DiarizationStatus | null>(null);
+  const statusVersion = useRef(0);
   const { diarizationSettings, isLoadingDiarizationSettings, betaFeatures } = useConfig();
   const { supported: refinementSupported, unavailableReason } = useSpeakerRefinementAvailability();
   const canEnhance = Boolean(betaFeatures.importAndRetranscribe && meetingId && meetingFolderPath);
@@ -141,6 +142,7 @@ export function TranscriptPanel({
     setAssignmentTargetId('');
     setAssignmentOverlap(false);
     setNewSpeakerLabel('');
+    statusVersion.current += 1;
     setDiarizationStatus(null);
   }, [meetingId]);
 
@@ -168,19 +170,24 @@ export function TranscriptPanel({
 
   useEffect(() => {
     if (!meetingId) {
+      statusVersion.current += 1;
       setDiarizationStatus(null);
       return;
     }
-    void invoke<DiarizationStatus | null>('get_meeting_diarization_status', { meetingId })
-      .then(setDiarizationStatus)
-      .catch(error => console.warn('Failed to load speaker refinement status:', error));
-
     let unlisten: (() => void) | undefined;
     let disposed = false;
+    const initialVersion = ++statusVersion.current;
+    void invoke<DiarizationStatus | null>('get_meeting_diarization_status', { meetingId })
+      .then(status => {
+        if (!disposed && statusVersion.current === initialVersion) setDiarizationStatus(status);
+      })
+      .catch(error => console.warn('Failed to load speaker refinement status:', error));
+
     void listen<{ meetingId: string; status: string; progress: number; error?: string }>(
       'diarization-progress',
       event => {
         if (event.payload.meetingId !== meetingId) return;
+        statusVersion.current += 1;
         setDiarizationStatus(previous => ({
           meetingId,
           currentStatus: event.payload.status,
@@ -195,8 +202,11 @@ export function TranscriptPanel({
             void loadSpeakers();
           }
           // Apply, Undo, and rejected startup checks can restore a different status, method, and quality flags.
+          const refreshVersion = ++statusVersion.current;
           void invoke<DiarizationStatus | null>('get_meeting_diarization_status', { meetingId })
-            .then(setDiarizationStatus)
+            .then(status => {
+              if (!disposed && statusVersion.current === refreshVersion) setDiarizationStatus(status);
+            })
             .catch(error => console.warn('Failed to reload speaker refinement status:', error));
         }
       }
@@ -224,6 +234,7 @@ export function TranscriptPanel({
         await loadSpeakers();
       } catch (error) {
         if (isTimingMismatch(error)) {
+          statusVersion.current += 1;
           setDiarizationStatus({ meetingId, currentStatus: 'fallback_to_live', progress: 100, failureReason: String(error) });
           toast.error('Speaker labels could not be matched to this transcript', {
             description: 'The saved transcript and labels were kept. Enhance can rebuild the text and timing from the recording.',

@@ -32,7 +32,8 @@ function makePanel(overrides = {}, command = async () => undefined, extraProps =
   const notices = [];
   const listeners = new Map();
   const opened = [];
-  const mutationRef = { current: false };
+  const refs = [];
+  let refCursor = 0;
   const jsx = (type, props) => ({ type, props: props || {} });
   const hooks = {
     useState(initial) {
@@ -41,7 +42,11 @@ function makePanel(overrides = {}, command = async () => undefined, extraProps =
       return [states.get(key), value => states.set(key,
         typeof value === 'function' ? value(states.get(key)) : value)];
     },
-    useRef: () => mutationRef,
+    useRef: initial => {
+      const index = refCursor++;
+      if (!(index in refs)) refs[index] = { current: initial };
+      return refs[index];
+    },
     useMemo: fn => fn(),
     useCallback: fn => fn,
     useEffect: fn => { effects.push(fn); },
@@ -86,7 +91,7 @@ function makePanel(overrides = {}, command = async () => undefined, extraProps =
     customPrompt: '', onPromptChange() {}, onCopyTranscript() {}, onOpenMeetingFolder() {},
     ...extraProps,
   };
-  const render = () => { cursor = 0; effects.length = 0; return module.exports.TranscriptPanel(props); };
+  const render = () => { cursor = 0; refCursor = 0; effects.length = 0; return module.exports.TranscriptPanel(props); };
   return { states, effects, calls, notices, settings, render, listeners, opened };
 }
 function nodes(node) {
@@ -374,4 +379,32 @@ for (const currentStatus of ['none', 'completed', 'failed']) {
   assert.equal(nodes(tree).some(node => node.props.role === 'progressbar'), false);
   assert.equal(attribute(tree).props.disabled, false);
 }
+// A delayed initial status response must not overwrite a newer event and its refresh.
+{
+  let resolveInitial;
+  const initialStatus = new Promise(resolve => { resolveInitial = resolve; });
+  let statusCalls = 0;
+  const refreshedStatus = { meetingId: 'meeting', currentStatus: 'completed', progress: 100 };
+  const panel = makePanel({ speakers: [alice] }, async name => {
+    if (name === 'get_meeting_diarization_status') {
+      statusCalls += 1;
+      return statusCalls === 1 ? initialStatus : refreshedStatus;
+    }
+    return [alice];
+  });
+  panel.render();
+  for (const effect of panel.effects) effect();
+  await settle();
+  const handler = panel.listeners.get('diarization-progress');
+  handler({ payload: { meetingId: 'meeting', status: 'none', progress: 0 } });
+  await settle();
+  assert.equal(panel.states.get('diarizationStatus'), refreshedStatus);
+  assert.equal(attribute(panel.render()).props.disabled, false);
+
+  resolveInitial({ meetingId: 'meeting', currentStatus: 'processing', progress: 10 });
+  await settle();
+  assert.equal(panel.states.get('diarizationStatus'), refreshedStatus);
+  assert.equal(attribute(panel.render()).props.disabled, false);
+}
+
 console.log('Enhancement meter checks passed');

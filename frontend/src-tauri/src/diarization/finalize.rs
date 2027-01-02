@@ -429,17 +429,18 @@ async fn mark_run_failed(
     let status = if cancelled { "failed" } else { "fallback_to_live" };
     let display_status = if cancelled { "cancelled" } else { status };
     let message = error.to_string();
-    let run_result = sqlx::query(
+    let mut transaction = pool.begin().await?;
+    sqlx::query(
         "UPDATE diarization_runs SET status = ?, error = ?, completed_at = CURRENT_TIMESTAMP
          WHERE id = ?",
     )
     .bind(status)
     .bind(&message)
     .bind(run_id)
-    .execute(pool)
-    .await;
-    let status_result = set_status(
-        pool,
+    .execute(&mut *transaction)
+    .await?;
+    set_status(
+        &mut *transaction,
         meeting_id,
         run_id,
         display_status,
@@ -449,9 +450,8 @@ async fn mark_run_failed(
         None,
         None,
     )
-    .await;
-    run_result?;
-    status_result?;
+    .await?;
+    transaction.commit().await?;
     Ok(())
 }
 
@@ -3629,5 +3629,78 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(status, "completed");
+    }
+
+    #[tokio::test]
+    async fn mark_run_failed_rolls_back_run_update_when_status_write_fails() {
+        use sqlx::sqlite::SqlitePoolOptions;
+        let core = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&core).await.unwrap();
+        let feature = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./speaker-migrations")
+            .run(&feature)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO diarization_runs(id,meeting_id,status,method) VALUES ('r1','m1','prepared','test')",
+        )
+        .execute(&feature)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO meeting_diarization_status(meeting_id,run_id,current_status) VALUES ('m1','r1','processing')",
+        )
+        .execute(&feature)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_status_update BEFORE UPDATE ON meeting_diarization_status
+             BEGIN SELECT RAISE(ABORT, 'status write failed'); END",
+        )
+        .execute(&feature)
+        .await
+        .unwrap();
+
+        let err = mark_run_failed(&feature, "m1", "r1", &anyhow!("boom"), &[], false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("status write failed"), "{err}");
+
+        let (run_status, meeting_status): (String, String) = sqlx::query_as(
+            "SELECT r.status, s.current_status
+             FROM diarization_runs r
+             JOIN meeting_diarization_status s ON s.run_id = r.id
+             WHERE r.id = 'r1'",
+        )
+        .fetch_one(&feature)
+        .await
+        .unwrap();
+        assert_eq!(run_status, "prepared");
+        assert_eq!(meeting_status, "processing");
+
+        sqlx::query("DROP TRIGGER fail_status_update")
+            .execute(&feature)
+            .await
+            .unwrap();
+        reconcile_interrupted_runs(&core, &feature).await.unwrap();
+        let (run_status, meeting_status): (String, String) = sqlx::query_as(
+            "SELECT r.status, s.current_status
+             FROM diarization_runs r
+             JOIN meeting_diarization_status s ON s.run_id = r.id
+             WHERE r.id = 'r1'",
+        )
+        .fetch_one(&feature)
+        .await
+        .unwrap();
+        assert_eq!(run_status, "fallback_to_live");
+        assert_eq!(meeting_status, "fallback_to_live");
     }
 }
