@@ -12,6 +12,8 @@ const progressModule = { ...await import('../../src/components/ui/progress') };
 let reply: (command: string, args?: any) => unknown | Promise<unknown>;
 const invoke = mock((command: string, args?: any) => Promise.resolve().then(() => reply(command, args)));
 const errorToast = mock(() => {});
+const successToast = mock(() => {});
+const infoToast = mock((_message: string, _options?: unknown) => {});
 const handlers = new Map<string, (event: any) => void | Promise<void>>();
 const confirm = mock(async (_message: string, _options?: unknown) => true);
 mock.module('@tauri-apps/api/core', () => ({ ...core, invoke }));
@@ -20,7 +22,7 @@ mock.module('@tauri-apps/api/event', () => ({ ...events, listen: async (name: st
   return () => handlers.delete(name);
 } }));
 mock.module('@tauri-apps/plugin-dialog', () => ({ ...dialogs, confirm }));
-mock.module('sonner', () => ({ ...notifications, toast: { error: errorToast, success: mock(() => {}) } }));
+mock.module('sonner', () => ({ ...notifications, toast: { error: errorToast, success: successToast, info: infoToast } }));
 mock.module('../../src/components/ui/button', () => ({ ...buttonModule,
   Button: ({ children, ...props }: any) => <button {...props}>{children}</button>,
 }));
@@ -47,7 +49,7 @@ let renderer: ReactTestRenderer | undefined;
 const selected = mock((_name: string) => {});
 beforeEach(() => {
   available = [{ ...model }];
-  invoke.mockClear(); errorToast.mockClear(); selected.mockClear(); handlers.clear(); confirm.mockClear();
+  invoke.mockClear(); errorToast.mockClear(); successToast.mockClear(); infoToast.mockClear(); selected.mockClear(); handlers.clear(); confirm.mockClear();
   reply = command => command === 'funasr_get_available_models' ? available
     : command === 'funasr_cancel_download' ? true : undefined;
 });
@@ -346,3 +348,22 @@ test('an unused encoder with a partial download keeps the two delete actions sep
   expect(confirm.mock.calls[0]?.[1]).toMatchObject({ title: 'Delete unused encoder?' });
   expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: model.name, encoderOnly: true });
 });
+
+for (const path of [
+  { name: 'partial cleanup', title: 'Delete partial download', extra: { status: 'Missing' as const, has_partial_download: true } },
+  { name: 'full Branch delete', title: 'Delete model', extra: { decoder_is_shared: false } },
+  { name: 'unused encoder', title: 'Delete unused encoder', extra: { status: 'Missing' as const, has_orphaned_encoder: true } },
+]) {
+  test(`does not claim deletion when backend reports nothing to delete (${path.name})`, async () => {
+    available = [{ ...model, ...path.extra }];
+    reply = command => {
+      if (command === 'funasr_delete_model') return 'Nothing to delete for nano-q4';
+      return command === 'funasr_get_available_models' ? available : undefined;
+    };
+    await show();
+    await click(path.title);
+    expect(successToast).not.toHaveBeenCalled();
+    expect(infoToast).toHaveBeenCalledTimes(1);
+    expect(String(infoToast.mock.calls[0]?.[0])).not.toMatch(/\bdeleted$/i);
+  });
+}

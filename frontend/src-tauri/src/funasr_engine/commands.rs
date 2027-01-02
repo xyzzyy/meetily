@@ -237,8 +237,12 @@ pub async fn funasr_delete_model(
     } else {
         engine.delete_model(&model_name).await
     };
-    result.map_err(|error| error.to_string())?;
-    Ok(format!("Deleted {model_name}"))
+    let removed = result.map_err(|error| error.to_string())?;
+    Ok(if removed {
+        format!("Deleted {model_name}")
+    } else {
+        format!("Nothing to delete for {model_name}")
+    })
 }
 
 #[tauri::command]

@@ -96,7 +96,7 @@ export function BuiltInModelManager({
         if (status === 'completed') toast.success(`Model ${model} downloaded successfully`);
       } else if (status === 'error') {
         removeDownloadState(model);
-        setModels(prev => prev.map(m => (m.name === model ? { ...m, status: { type: 'error', progress: 0 } as any } : m)));
+        fetchModels();
       }
     }).then(fn => {
       if (disposed) fn();
@@ -241,9 +241,14 @@ export function BuiltInModelManager({
                         <Download className="mr-2 h-4 w-4" />Download
                       </Button>
                     ) : isError ? (
-                      <Button variant="outline" size="sm" className="min-w-[100px]" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
-                        <RefreshCw className="mr-2 h-4 w-4" />Retry
-                      </Button>
+                      <>
+                        <Button variant="outline" size="sm" className="min-w-[100px]" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>
+                          <RefreshCw className="mr-2 h-4 w-4" />Retry
+                        </Button>
+                        {!model.is_shared && <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); deleteModel(model.name); }}>
+                          <Trash2 className="mr-2 h-4 w-4" />Delete
+                        </Button>}
+                      </>
                     ) : isCorrupted ? (
                       <>
                         <Button variant="outline" size="sm" onClick={e => { e.stopPropagation(); downloadModel(model.name); }}>

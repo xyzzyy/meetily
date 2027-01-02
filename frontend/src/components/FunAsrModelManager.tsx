@@ -268,11 +268,21 @@ export function FunAsrModelManager({
         }
       );
       if (!accepted) return;
-      await FunAsrAPI.deleteModel(model.name, partialOnly, unusedEncoder);
-      toast.success(unusedEncoder
-        ? 'Unused FUN-ASR encoder deleted'
-        : partialOnly ? `Partial downloads for ${model.display_name} deleted`
-          : `Branch files for ${model.display_name} deleted`, { description: 'Files from official Meetily stay unchanged' });
+      const result = await FunAsrAPI.deleteModel(model.name, partialOnly, unusedEncoder);
+      if (typeof result === 'string' && result.startsWith('Nothing to delete')) {
+        toast.info(
+          unusedEncoder
+            ? 'No unused FUN-ASR encoder found'
+            : partialOnly ? `No partial downloads to remove for ${model.display_name}`
+              : `No Branch files to remove for ${model.display_name}`,
+          { description: 'Files from official Meetily stay unchanged' }
+        );
+      } else {
+        toast.success(unusedEncoder
+          ? 'Unused FUN-ASR encoder deleted'
+          : partialOnly ? `Partial downloads for ${model.display_name} deleted`
+            : `Branch files for ${model.display_name} deleted`, { description: 'Files from official Meetily stay unchanged' });
+      }
       await refresh().catch(error => toast.error('Could not refresh FUN-ASR models', { description: String(error) }));
     } catch (error) {
       toast.error(`Failed to delete ${model.display_name}`, { description: errorMessage(error) });
