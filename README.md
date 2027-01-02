@@ -188,7 +188,7 @@ Notification settings are the one exception: they are written to `meetily/notifi
 
 ## Contributing
 
-Issues and pull requests are welcome. Branch from `main`, using `fix/*` for bug fixes and `enhance/*` for features, then open a PR back into `main`. [CONTRIBUTING.md](CONTRIBUTING.md) covers code style and PR expectations. It was inherited from upstream, so wherever it says `devtest`, use `main` in this fork.
+Issues and pull requests are welcome. Branch from `staging` and open your PR back into `staging`. [CONTRIBUTING.md](CONTRIBUTING.md) covers the workflow, code style and PR expectations.
 
 To contribute to the official app instead, open your change against [upstream Meetily](https://github.com/Zackriya-Solutions/meetily).
 
