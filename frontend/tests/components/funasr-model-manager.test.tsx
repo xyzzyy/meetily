@@ -115,6 +115,7 @@ test('provides partial cleanup for a missing unshared variant with a shared enco
   await show();
   await click('Delete partial download');
   expect(confirm.mock.calls[0]?.[0]).toContain('partial');
+  expect(confirm.mock.calls[0]?.[1]).toMatchObject({ title: 'Delete partial downloads?' });
   expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: 'nano-q4', partialOnly: true });
 });
 test('finishing a download does not change the saved model without a selection', async () => {
@@ -276,6 +277,7 @@ for (const selectedModel of ['previous', model.name]) {
       expect(remove!.props.title).toBe('Delete partial download');
       await act(async () => { await remove!.props.onClick(); });
       expect(confirm.mock.calls[0]?.[0]).toContain('partial');
+      expect(confirm.mock.calls[0]?.[1]).toMatchObject({ title: 'Delete partial downloads?' });
       expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: model.name, partialOnly: true });
       expect(errorToast).not.toHaveBeenCalled();
       expect(selectButton().props.disabled).toBe(false);

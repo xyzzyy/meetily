@@ -256,7 +256,8 @@ export function FunAsrModelManager({
             ? `Delete partial downloads for ${model.display_name}? Installed model files stay unchanged.`
             : `Delete the Branch files for ${model.display_name}, including partial downloads? Files from official Meetily stay unchanged. The Branch encoder can also be removed if no installed decoder needs it.`,
         {
-          title: model.has_orphaned_encoder ? 'Delete unused encoder?' : 'Delete transcription model?',
+          title: model.has_orphaned_encoder ? 'Delete unused encoder?'
+            : partialOnly ? 'Delete partial downloads?' : 'Delete transcription model?',
           kind: 'warning',
           okLabel: 'Delete',
           cancelLabel: 'Cancel',
