@@ -238,15 +238,6 @@ pub async fn parakeet_cancel_download(model_name: String) -> Result<CancelDownlo
 }
 
 #[command]
-pub async fn parakeet_retry_download<R: Runtime>(
-    app_handle: AppHandle<R>,
-    model_name: String,
-) -> Result<(), String> {
-    let _ = engine()?;
-    parakeet_download_model(app_handle, model_name).await
-}
-
-#[command]
 pub async fn parakeet_delete_corrupted_model(model_name: String) -> Result<String, String> {
     engine()?
         .delete_model(&model_name)
