@@ -6,16 +6,12 @@ use super::configuration::{AudioDevice, DeviceType};
 
 /// Get the default output (speaker/system audio) device for the system
 pub fn default_output_device() -> Result<AudioDevice> {
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "linux"))]
     {
-        // Try WASAPI host first for Windows
-        if let Ok(wasapi_host) = cpal::host_from_id(cpal::HostId::Wasapi) {
-            if let Some(device) = wasapi_host.default_output_device() {
-                if let Ok(name) = device.name() {
-                    return Ok(AudioDevice::new(name, DeviceType::Output));
-                }
-            }
-        }
+        let device = cpal::default_host()
+            .default_output_device()
+            .ok_or_else(|| anyhow!("No default output device found"))?;
+        Ok(AudioDevice::new(device.name()?, DeviceType::Output))
     }
 
     #[cfg(target_os = "linux")]
@@ -39,14 +35,6 @@ pub fn default_output_device() -> Result<AudioDevice> {
                 ))
             }
         };
-        return Ok(AudioDevice::new(sink.name, DeviceType::Output).with_default(true));
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let device = cpal::default_host()
-            .default_output_device()
-            .ok_or_else(|| anyhow!("No default output device found"))?;
-        Ok(AudioDevice::new(device.name()?, DeviceType::Output))
+        Ok(AudioDevice::new(sink.name, DeviceType::Output).with_default(true))
     }
 }
