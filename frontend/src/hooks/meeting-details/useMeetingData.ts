@@ -57,7 +57,7 @@ export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
       meetingId: meeting.id,
       summary: formattedSummary,
     });
-    // Keep the saved content, or a view that mounts again shows the summary from
+    // Keep the saved content. Otherwise the next Save writes the summary from
     // before the edit. A summary or edit that arrived during the save is newer.
     if (legacyEditVersionRef.current === editVersion) setAiSummaryContent(summary);
   }, [meeting.id, meetingTitle]);
