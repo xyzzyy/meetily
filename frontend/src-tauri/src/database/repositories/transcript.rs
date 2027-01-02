@@ -1,7 +1,7 @@
 use crate::api::{TranscriptSearchResult, TranscriptSegment};
 use chrono::Utc;
-use sqlx::{Connection, Error as SqlxError, SqlitePool};
-use log::{error, info};
+use log::info;
+use sqlx::{Error as SqlxError, SqlitePool};
 use uuid::Uuid;
 
 pub struct TranscriptsRepository;
@@ -16,10 +16,8 @@ impl TranscriptsRepository {
         transcripts: &[TranscriptSegment],
         folder_path: Option<String>,
     ) -> Result<bool, SqlxError> {
-        let mut conn = pool.acquire().await?;
-        let mut transaction = conn.begin().await?;
-
         let now = Utc::now();
+        let mut transaction = pool.begin().await?;
 
         // 1. Create the new meeting
         let result = sqlx::query(
@@ -32,32 +30,23 @@ impl TranscriptsRepository {
         .bind(now)
         .bind(&folder_path)
         .execute(&mut *transaction)
-        .await;
+        .await?;
 
-        match result {
-            Err(e) => {
-                error!("Failed to create meeting with id: {}", meeting_id);
-                transaction.rollback().await?;
-                return Err(e);
-            }
-            Ok(inserted) if inserted.rows_affected() == 0 => {
-                info!("Meeting {} is already saved", meeting_id);
-                transaction.rollback().await?;
-                return Ok(false);
-            }
-            Ok(_) => {}
+        if result.rows_affected() == 0 {
+            info!("Meeting {} is already saved", meeting_id);
+            transaction.rollback().await?;
+            return Ok(false);
         }
 
         info!("Successfully created meeting with id: {}", meeting_id);
 
         // 2. Save each transcript segment with audio timing fields
         for segment in transcripts {
-            let transcript_id = format!("transcript-{}", Uuid::new_v4());
-            let result = sqlx::query(
+            sqlx::query(
                 "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
                  VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
-            .bind(&transcript_id)
+            .bind(format!("transcript-{}", Uuid::new_v4()))
             .bind(meeting_id)
             .bind(&segment.text)
             .bind(&segment.timestamp)
@@ -65,22 +54,9 @@ impl TranscriptsRepository {
             .bind(segment.audio_end_time)
             .bind(segment.duration)
             .execute(&mut *transaction)
-            .await;
-
-            if let Err(e) = result {
-                error!("Failed to save transcript segment for meeting {}", meeting_id);
-                transaction.rollback().await?;
-                return Err(e);
-            }
+            .await?;
         }
 
-        info!(
-            "Successfully saved {} transcript segments for meeting {}",
-            transcripts.len(),
-            meeting_id
-        );
-
-        // Commit the transaction
         transaction.commit().await?;
 
         Ok(true)

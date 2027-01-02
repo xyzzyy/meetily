@@ -14,7 +14,7 @@ impl DatabaseManager {
     pub async fn new(tauri_db_path: &str, backend_db_path: &str) -> Result<Self> {
         if let Some(parent_dir) = Path::new(tauri_db_path).parent() {
             if !parent_dir.exists() {
-                fs::create_dir_all(parent_dir).map_err(|e| sqlx::Error::Io(e))?;
+                fs::create_dir_all(parent_dir).map_err(sqlx::Error::Io)?;
             }
         }
 
@@ -121,11 +121,8 @@ impl DatabaseManager {
         &self.pool
     }
 
-    pub async fn cleanup(&self) -> Result<()> {
-        log::info!("Starting database cleanup...");
-
-        // Force checkpoint of WAL to main database file and remove WAL file
-        // TRUNCATE mode: checkpoints all pages AND deletes the WAL file
+    pub async fn cleanup(&self) {
+        // Copy the WAL into the main file and truncate it.
         match sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .execute(&self.pool)
             .await
@@ -133,12 +130,7 @@ impl DatabaseManager {
             Ok(_) => log::info!("WAL checkpoint completed successfully"),
             Err(e) => log::warn!("WAL checkpoint failed (non-fatal): {}", e),
         }
-
-        // Close the connection pool gracefully
         self.pool.close().await;
-        log::info!("Database connection pool closed");
-
-        Ok(())
     }
 }
 
