@@ -818,7 +818,7 @@ async fn run_stop<R: Runtime>(
     if let Some(error) = fatal_error {
         let _ = app.emit("transcription-error", serde_json::json!({
             "error": error,
-            "userMessage": format!("Speech recognition failed: {error}. Recording is stopping. Check your model settings."),
+            "userMessage": format!("Speech recognition failed: {}. Recording is stopping. Check your model settings.", error.strip_suffix('.').unwrap_or(&error)),
             "actionable": true,
             "phase": "active"
         }));
