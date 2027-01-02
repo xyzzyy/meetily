@@ -49,6 +49,11 @@ interface CustomOpenAIForm {
   topP: string;
 }
 
+interface AccountModelListResponse {
+  models: { id: string }[];
+  is_fallback: boolean;
+}
+
 // Providers in this map list the models of one account. The list depends on the API key.
 const modelCommands = new Map([
   ['openai', 'get_openai_models'],
@@ -148,8 +153,10 @@ export function ModelSettingsModal({
   const [openRouterModels, setOpenRouterModels] = useState<string[]>([]);
   const [isLoadingOpenRouter, setIsLoadingOpenRouter] = useState(false);
   const [builtinAiModels, setBuiltinAiModels] = useState<string[]>([]);
-  // Completed OpenAI, Claude, and Groq lookups, each with its key (empty ids when unavailable)
-  const [accountModels, setAccountModels] = useState<Record<string, { apiKey: string; ids: string[] }>>({});
+  // Completed OpenAI, Claude, and Groq lookups, each with its key and fallback status
+  const [accountModels, setAccountModels] = useState<
+    Record<string, { apiKey: string; ids: string[]; isFallback: boolean }>
+  >({});
   const [loadingProvider, setLoadingProvider] = useState<string | null>(null);
   const [modelComboboxOpen, setModelComboboxOpen] = useState(false);
 
@@ -249,14 +256,15 @@ export function ModelSettingsModal({
   const isSettingsBusy = configContext.isModelSettingsBusy;
   const selectedModel = (modelConfig.provider === 'custom-openai' ? custom.model : modelConfig.model ?? '').trim();
 
-  // Wait for account discovery to finish before saving. When it returns a list,
-  // accept only models in that list; when it finishes without one, allow saving.
+  // Wait for account discovery to finish before saving. When it returns a real list,
+  // accept only models in that list; when it falls back or finishes without one, allow saving.
   const currentAccountList = modelCommands.has(modelConfig.provider) ? accountModels[modelConfig.provider] : undefined;
   const hasCurrentAccountList = !!currentAccountList && currentAccountList.apiKey === apiKey;
   const isAccountDiscoveryPending = modelCommands.has(modelConfig.provider)
     && !!apiKey?.trim()
     && (loadingProvider === modelConfig.provider || !hasCurrentAccountList);
   const isModelUnlisted = hasCurrentAccountList
+    && !currentAccountList.isFallback
     && currentAccountList.ids.length > 0
     && !currentAccountList.ids.includes(selectedModel);
 
@@ -415,15 +423,20 @@ export function ModelSettingsModal({
     }
     let active = true;
     setLoadingProvider(provider);
-    invoke<{ id: string }[]>(command, { apiKey })
-      .then(list => {
-        const ids = list.map(m => m.id);
-        if (active) setAccountModels(prev => ({ ...prev, [provider]: { apiKey, ids } }));
+    invoke<AccountModelListResponse>(command, { apiKey })
+      .then(response => {
+        const ids = response.models.map(m => m.id);
+        if (active) {
+          setAccountModels(prev => ({
+            ...prev,
+            [provider]: { apiKey, ids, isFallback: response.is_fallback },
+          }));
+        }
       })
       // modelOptions uses the fallback list.
       .catch(err => {
         console.error(`Error loading ${provider} models:`, err);
-        if (active) setAccountModels(prev => ({ ...prev, [provider]: { apiKey, ids: [] } }));
+        if (active) setAccountModels(prev => ({ ...prev, [provider]: { apiKey, ids: [], isFallback: true } }));
       })
       .finally(() => { if (active) setLoadingProvider(null); });
     return () => { active = false; };
@@ -432,6 +445,9 @@ export function ModelSettingsModal({
   useEffect(() => {
     const providerModels = modelOptions[modelConfig.provider];
     if (!providerModels?.length || (modelConfig.model && providerModels.includes(modelConfig.model))) return;
+    if (modelConfig.model && modelCommands.has(modelConfig.provider) && (!hasCurrentAccountList || currentAccountList.isFallback)) {
+      return;
+    }
     const map = JSON.parse(localStorage.getItem('providerModelMap') || '{}');
     const cachedModel = map[modelConfig.provider];
     if (cachedModel && providerModels.includes(cachedModel)) {

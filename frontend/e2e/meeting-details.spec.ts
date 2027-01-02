@@ -158,7 +158,7 @@ async function openMeeting(page: Page, {
               case 'api_save_custom_openai_config': testSettings.customConfig = args as typeof testSettings.customConfig; return null;
               case 'api_save_model_config': testSettings.savedModelConfig = args; return null;
               case 'api_set_auto_generate_setting': return null;
-              case 'get_openai_models': return [{ id: 'test-model' }];
+              case 'get_openai_models': return { models: [{ id: 'test-model' }], is_fallback: false };
               case 'plugin:dialog|message': return testSettings.confirmRemoval ? 'Remove key' : 'Cancel';
               case 'api_delete_api_key':
                 testSettings.deletedProviders.push(args.provider);

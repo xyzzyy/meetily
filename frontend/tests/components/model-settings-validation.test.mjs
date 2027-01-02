@@ -31,7 +31,9 @@ async function mount(config, { runEffects = false, providerApiKeys } = {}) {
       if (name === '@tauri-apps/api/core') return { invoke: async (command, args) => {
         calls.push({ command, args });
         if (command === 'get_openrouter_models') return [{ id: 'test/model', name: 'Test model' }];
-        if (command === 'get_groq_models') return [];
+        if (command === 'get_groq_models' || command === 'get_openai_models' || command === 'get_anthropic_models') {
+          return { models: [], is_fallback: false };
+        }
         if (command === 'get_custom_openai_models') return [];
         if (command === 'api_get_auto_generate_setting') return true;
       } };

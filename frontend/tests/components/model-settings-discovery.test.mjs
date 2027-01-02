@@ -14,7 +14,7 @@ const compiled = ts.transpileModule(source, {
 const commands = { openai: 'get_openai_models', claude: 'get_anthropic_models', groq: 'get_groq_models' };
 
 // Discovery requests stay pending so each test can choose the response order.
-async function mount({ provider, keys, staleKey = keys[provider], model = '' }) {
+async function mount({ provider, keys, staleKey = keys[provider], model = '', storedModelMap = null }) {
   const requests = [];
   const passthrough = ({ children }) => children ?? null;
   const module = { exports: {} };
@@ -24,7 +24,10 @@ async function mount({ provider, keys, staleKey = keys[provider], model = '' }) 
   vm.runInNewContext(compiled, {
     module, exports: module.exports, React, URL, Map, Set, setTimeout, clearTimeout,
     console: { log() {}, error() {} },
-    localStorage: { getItem: () => null, setItem() {} },
+    localStorage: {
+      getItem: key => (key === 'providerModelMap' && storedModelMap ? JSON.stringify(storedModelMap) : null),
+      setItem() {},
+    },
     require: name => {
       if (name === 'react') return React;
       if (name === '@tauri-apps/api/core') return { invoke: (command, args) => {
@@ -32,7 +35,10 @@ async function mount({ provider, keys, staleKey = keys[provider], model = '' }) 
         return new Promise((resolve, reject) => requests.push({
           command,
           apiKey: args.apiKey,
-          reply: ids => act(async () => resolve(ids.map(id => ({ id })))),
+          reply: (ids, { isFallback = false } = {}) => act(async () => resolve({
+            models: ids.map(id => ({ id })),
+            is_fallback: isFallback,
+          })),
           fail: error => act(async () => reject(error)),
         }));
       } };
@@ -89,6 +95,17 @@ const fallbackModels = {
   openai: 'gpt-4o',
   claude: 'claude-sonnet-4-5-20250929',
   groq: 'llama-3.3-70b-versatile',
+};
+// Saved models that are valid on the provider but absent from the Rust fallback lists.
+const unlistedSavedModels = {
+  openai: 'gpt-4o-mini',
+  claude: 'claude-3-5-sonnet-latest',
+  groq: 'llama-3.1-70b-versatile',
+};
+const nativeFallbackLists = {
+  openai: ['gpt-5', 'gpt-4o', 'gpt-4o-mini-2024-07-18'],
+  claude: ['claude-sonnet-4-5-20250929', 'claude-haiku-4-5-20251001'],
+  groq: ['llama-3.3-70b-versatile'],
 };
 
 test('a provider change never sends the previous key to the new provider', async t => {
@@ -268,5 +285,68 @@ for (const provider of Object.keys(commands)) {
       ['offline-test-key', fallbackModel],
       ['empty-list-test-key', fallbackModel],
     ]);
+  });
+
+  test(`${provider}: offline native fallback response keeps a valid saved model selectable and saveable`, async t => {
+    const savedModel = unlistedSavedModels[provider];
+    const nativeFallback = nativeFallbackLists[provider];
+    assert.ok(!nativeFallback.includes(savedModel));
+    const app = await mount({
+      provider,
+      keys,
+      model: savedModel,
+      storedModelMap: { [provider]: nativeFallback[0] },
+    });
+    t.after(app.unmount);
+
+    // Discovery is still pending: block Save and hide unverified selection.
+    assert.equal(app.selected(), 'Select model...');
+    assert.equal(app.saveButton().props.disabled, true);
+
+    // Native command resolves with a non-empty fallback list after a network error.
+    await app.requests[0].reply(nativeFallback, { isFallback: true });
+    assert.equal(app.selected(), savedModel);
+    assert.deepEqual(app.models(), nativeFallback);
+    assert.equal(app.saveButton().props.disabled, false);
+    await act(async () => app.saveButton().props.onClick());
+
+    // Changing keys offline also allows Save once the fallback response arrives.
+    await app.type('offline-second-key');
+    assert.equal(app.selected(), 'Select model...');
+    assert.equal(app.saveButton().props.disabled, true);
+    await app.requests.at(-1).reply(nativeFallback, { isFallback: true });
+    assert.equal(app.selected(), savedModel);
+    assert.equal(app.saveButton().props.disabled, false);
+    await act(async () => app.saveButton().props.onClick());
+
+    assert.deepEqual(app.saved.map(config => [config.apiKey, config.model]), [
+      [keys[provider], savedModel],
+      ['offline-second-key', savedModel],
+    ]);
+  });
+
+  test(`${provider}: rapid key changes ignore stale replies and stay pending until the latest key finishes`, async t => {
+    const app = await mount({ provider, keys, model: 'account-a-model' });
+    t.after(app.unmount);
+    await app.requests[0].reply(['account-a-model']);
+    assert.equal(app.saveButton().props.disabled, false);
+
+    // Change to key B, then restore key A before key B finishes.
+    await app.type('second-test-key');
+    const requestB = app.requests.at(-1);
+    await app.type(keys[provider]);
+    const requestA2 = app.requests.at(-1);
+
+    assert.equal(app.selected(), 'Select model...');
+    assert.equal(app.saveButton().props.disabled, true);
+
+    // A late response for key B must not clear the pending state or overwrite models.
+    await requestB.reply(['account-b-model']);
+    assert.equal(app.selected(), 'Select model...');
+    assert.equal(app.saveButton().props.disabled, true);
+
+    await requestA2.reply(['account-a-model']);
+    assert.equal(app.selected(), 'account-a-model');
+    assert.equal(app.saveButton().props.disabled, false);
   });
 }

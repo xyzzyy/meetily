@@ -25,6 +25,12 @@ fn cached<T: Clone>(cache: &ModelCache<T>, key_hash: &[u8; 32]) -> Option<Vec<T>
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ModelListResponse<T> {
+    pub models: Vec<T>,
+    pub is_fallback: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct OpenAIModel {
     pub id: String,
 }
@@ -100,20 +106,29 @@ async fn fetch_cached_models<T, F>(
     cache: &ModelCache<T>,
     fallback: impl Fn() -> Vec<T>,
     map_item: F,
-) -> Result<Vec<T>, String>
+) -> Result<ModelListResponse<T>, String>
 where
     T: Clone,
     F: Fn(BasicApiModel) -> Option<T>,
 {
+    let fallback_response = || {
+        Ok(ModelListResponse {
+            models: fallback(),
+            is_fallback: true,
+        })
+    };
     let Some(key) = api_key
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty())
     else {
-        return Ok(fallback());
+        return fallback_response();
     };
     let key_hash = Sha256::digest(key.as_bytes()).into();
     if let Some(cached) = cached(cache, &key_hash) {
-        return Ok(cached);
+        return Ok(ModelListResponse {
+            models: cached,
+            is_fallback: false,
+        });
     }
 
     let req = crate::http::api_client()
@@ -127,11 +142,11 @@ where
                 "{provider} API returned status {}. Using fallback models.",
                 r.status()
             );
-            return Ok(fallback());
+            return fallback_response();
         }
         Err(e) => {
             log::warn!("Failed to fetch {provider} models: {e}. Using fallback.");
-            return Ok(fallback());
+            return fallback_response();
         }
     };
 
@@ -139,13 +154,13 @@ where
         Ok(data) => data,
         Err(e) => {
             log::warn!("Failed to parse {provider} response: {e}. Using fallback.");
-            return Ok(fallback());
+            return fallback_response();
         }
     };
 
     let models: Vec<T> = parsed.data.into_iter().filter_map(map_item).collect();
     if models.is_empty() {
-        return Ok(fallback());
+        return fallback_response();
     }
     if let Ok(mut guard) = cache.write() {
         *guard = Some(CachedList {
@@ -154,11 +169,16 @@ where
             fetched_at: Instant::now(),
         });
     }
-    Ok(models)
+    Ok(ModelListResponse {
+        models,
+        is_fallback: false,
+    })
 }
 
 #[command]
-pub async fn get_openai_models(api_key: Option<String>) -> Result<Vec<OpenAIModel>, String> {
+pub async fn get_openai_models(
+    api_key: Option<String>,
+) -> Result<ModelListResponse<OpenAIModel>, String> {
     fetch_cached_models(
         "openai",
         "https://api.openai.com/v1/models",
@@ -200,7 +220,9 @@ pub async fn get_openai_models(api_key: Option<String>) -> Result<Vec<OpenAIMode
 }
 
 #[command]
-pub async fn get_anthropic_models(api_key: Option<String>) -> Result<Vec<AnthropicModel>, String> {
+pub async fn get_anthropic_models(
+    api_key: Option<String>,
+) -> Result<ModelListResponse<AnthropicModel>, String> {
     fetch_cached_models(
         "anthropic",
         "https://api.anthropic.com/v1/models",
@@ -232,7 +254,9 @@ pub async fn get_anthropic_models(api_key: Option<String>) -> Result<Vec<Anthrop
 }
 
 #[command]
-pub async fn get_groq_models(api_key: Option<String>) -> Result<Vec<GroqModel>, String> {
+pub async fn get_groq_models(
+    api_key: Option<String>,
+) -> Result<ModelListResponse<GroqModel>, String> {
     fetch_cached_models(
         "groq",
         "https://api.groq.com/openai/v1/models",
@@ -392,20 +416,122 @@ mod tests {
 
     #[tokio::test]
     async fn missing_credentials_use_provider_fallbacks() {
+        let openai = get_openai_models(None).await.unwrap();
+        assert!(openai.is_fallback);
+        assert_eq!(openai.models[0].id, OPENAI_FALLBACK[0]);
+
+        let groq = get_groq_models(Some(" ".into())).await.unwrap();
+        assert!(groq.is_fallback);
+        assert_eq!(groq.models[0].id, GROQ_FALLBACK[0]);
+
+        let anthropic = get_anthropic_models(None).await.unwrap();
+        assert!(anthropic.is_fallback);
         assert_eq!(
-            get_openai_models(None).await.unwrap()[0].id,
-            OPENAI_FALLBACK[0]
-        );
-        assert_eq!(
-            get_groq_models(Some(" ".into())).await.unwrap()[0].id,
-            GROQ_FALLBACK[0]
-        );
-        assert_eq!(
-            get_anthropic_models(None).await.unwrap()[0]
-                .display_name
-                .as_deref(),
+            anthropic.models[0].display_name.as_deref(),
             Some(ANTHROPIC_FALLBACK[0].1)
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_marks_fallback_and_real_responses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_requests = requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                server_requests.fetch_add(1, Ordering::SeqCst);
+                let response = if req.starts_with("GET /ok ") {
+                    let body = r#"{"data":[{"id":"gpt-4o-mini"}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if req.starts_with("GET /empty ") {
+                    let body = r#"{"data":[{"id":"whisper-1"}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let cache: ModelCache<String> = RwLock::new(None);
+        let fetch = |path: &str| {
+            let url = format!("http://{addr}{path}");
+            let cache = &cache;
+            async move {
+                fetch_cached_models(
+                    "openai",
+                    &url,
+                    Some("test-key".into()),
+                    |req, key| req.bearer_auth(key),
+                    cache,
+                    || vec!["fallback-model".to_string()],
+                    |m| m.id.starts_with("gpt-").then_some(m.id),
+                )
+                .await
+            }
+        };
+
+        // HTTP error returns fallback and does not cache it.
+        let err_resp = fetch("/fail").await.unwrap();
+        assert!(err_resp.is_fallback);
+        assert_eq!(err_resp.models, vec!["fallback-model"]);
+        assert!(cache.read().unwrap().is_none());
+
+        // Empty filtered list returns fallback and does not cache it.
+        let empty_resp = fetch("/empty").await.unwrap();
+        assert!(empty_resp.is_fallback);
+        assert_eq!(empty_resp.models, vec!["fallback-model"]);
+        assert!(cache.read().unwrap().is_none());
+
+        // Successful response returns real list and caches it.
+        let ok_resp = fetch("/ok").await.unwrap();
+        assert!(!ok_resp.is_fallback);
+        assert_eq!(ok_resp.models, vec!["gpt-4o-mini"]);
+        let count_after_ok = requests.load(Ordering::SeqCst);
+
+        // Cached response is also marked as a real (non-fallback) list.
+        let cached_resp = fetch("/ok").await.unwrap();
+        assert!(!cached_resp.is_fallback);
+        assert_eq!(cached_resp.models, vec!["gpt-4o-mini"]);
+        assert_eq!(requests.load(Ordering::SeqCst), count_after_ok);
+
+        server.abort();
+
+        // Network failure returns fallback.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let offline_cache: ModelCache<String> = RwLock::new(None);
+        let offline_resp = fetch_cached_models(
+            "openai",
+            &format!("http://{closed_addr}/models"),
+            Some("test-key".into()),
+            |req, key| req.bearer_auth(key),
+            &offline_cache,
+            || vec!["fallback-model".to_string()],
+            |m| Some(m.id),
+        )
+        .await
+        .unwrap();
+        assert!(offline_resp.is_fallback);
+        assert_eq!(offline_resp.models, vec!["fallback-model"]);
     }
 
     #[test]
