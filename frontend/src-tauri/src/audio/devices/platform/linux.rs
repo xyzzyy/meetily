@@ -1,6 +1,6 @@
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait};
-use log::{info, warn};
+use log::warn;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -160,15 +160,8 @@ fn pulse_sink_devices(sinks: &[PulseSink], default_name: Option<&str>) -> Vec<Au
 pub fn configure_linux_audio(host: &cpal::Host) -> Result<Vec<AudioDevice>> {
     let mut devices = Vec::new();
 
-    // ------------------------------------------------------------------
-    // Microphones — nominal path: real PulseAudio/PipeWire input sources.
-    // ------------------------------------------------------------------
     match list_pulse_sources() {
         Ok(sources) => {
-            info!(
-                "🎙️ configure_linux_audio: PulseAudio/PipeWire gave {} input source(s)",
-                sources.len()
-            );
             let default_source = default_pulse_source_name().unwrap_or_else(|e| {
                 warn!("configure_linux_audio: default source query failed: {}", e);
                 None
@@ -205,15 +198,8 @@ pub fn configure_linux_audio(host: &cpal::Host) -> Result<Vec<AudioDevice>> {
         }
     }
 
-    // ------------------------------------------------------------------
-    // System Audio — unchanged from US-01: PulseAudio/PipeWire sinks.
-    // ------------------------------------------------------------------
     match list_pulse_sinks() {
         Ok(sinks) => {
-            info!(
-                "🎙️ configure_linux_audio: list_pulse_sinks returned {} sink(s)",
-                sinks.len()
-            );
             let default_sink = default_pulse_sink_name().unwrap_or_else(|e| {
                 warn!("configure_linux_audio: default sink query failed: {}", e);
                 None

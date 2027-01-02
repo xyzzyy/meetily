@@ -7,8 +7,6 @@ use super::platform;
 
 /// List all available audio devices on the system
 pub async fn list_audio_devices() -> Result<Vec<AudioDevice>> {
-    info!("🎙️ list_audio_devices: start");
-
     // Linux: configure_linux_audio() already provides every useful device
     // (PulseAudio/PipeWire sources and sinks, or a filtered ALSA fallback).
     // Adding the default host's devices would re-inject all raw ALSA PCM
@@ -16,10 +14,7 @@ pub async fn list_audio_devices() -> Result<Vec<AudioDevice>> {
     // entries like hdmi:, front:, sysdefault:, etc.
     #[cfg(target_os = "linux")]
     {
-        info!("🎙️ list_audio_devices: calling configure_linux_audio");
-        let result = linux_device_query(|| platform::configure_linux_audio(&cpal::default_host())).await?;
-        info!("🎙️ list_audio_devices: configure_linux_audio returned {} device(s)", result.len());
-        Ok(result)
+        linux_device_query(|| platform::configure_linux_audio(&cpal::default_host())).await
     }
 
     // CoreAudio can block indefinitely while probing input devices (for
@@ -37,7 +32,6 @@ fn enumerate_audio_devices() -> Result<Vec<AudioDevice>> {
 
     let host = cpal::default_host();
 
-    // Platform-specific device enumeration
     let mut devices = {
         #[cfg(target_os = "windows")]
         {
@@ -49,9 +43,9 @@ fn enumerate_audio_devices() -> Result<Vec<AudioDevice>> {
             platform::configure_macos_audio(&host)?
         }
     };
-    info!("🎙️ list_audio_devices: platform enumeration done, {} device(s) so far", devices.len());
 
-    // Add any additional devices from the default host.
+    // Keep devices whose format query failed. The calls above leave them out, and
+    // the device monitor would report them as disconnected.
     if let Ok(other_devices) = host.devices() {
         for device in other_devices {
             if let Ok(name) = device.name() {
@@ -68,8 +62,6 @@ fn enumerate_audio_devices() -> Result<Vec<AudioDevice>> {
 /// Trigger audio permission request on platforms that require it
 /// Returns Ok(true) if permission is granted, Ok(false) if denied, Err if something went wrong
 pub fn trigger_audio_permission() -> Result<bool> {
-    use log::info;
-
     let host = cpal::default_host();
 
     // Serialize only the alsa-lib calls that touch the global config cache
@@ -118,7 +110,6 @@ pub fn trigger_audio_permission() -> Result<bool> {
         }
     };
 
-    // Start the stream to actually trigger the permission dialog
     if let Err(e) = stream.play() {
         info!("[trigger_audio_permission] Failed to play stream: {} - permission likely denied", e);
         return Ok(false);
@@ -130,7 +121,6 @@ pub fn trigger_audio_permission() -> Result<bool> {
     // If we got here, permission was granted
     info!("[trigger_audio_permission] Stream played successfully - permission granted");
 
-    // Stop the stream
     drop(stream);
 
     Ok(true)
@@ -149,7 +139,7 @@ pub fn trigger_audio_permission() -> Result<bool> {
 /// input device and treats the first callback as "granted" (no sample-content
 /// inspection, no per-selected-device check).
 pub async fn verify_microphone_access() -> anyhow::Result<()> {
-    use log::{info, warn};
+    use log::warn;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
