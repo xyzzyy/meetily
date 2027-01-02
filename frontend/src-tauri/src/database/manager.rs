@@ -114,9 +114,7 @@ impl DatabaseManager {
         legacy_db_path: &str,
     ) -> Result<Self> {
         let dir = Self::app_directory(app_handle)?;
-        fs::create_dir_all(&dir).map_err(sqlx::Error::Io)?;
-        stage_legacy_database(Path::new(legacy_db_path), &dir.join("meeting_minutes.db")).await?;
-        Self::new_from_app_handle(app_handle).await
+        import_legacy_database_into(&dir, Path::new(legacy_db_path)).await
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -142,6 +140,17 @@ impl DatabaseManager {
 
         Ok(())
     }
+}
+
+/// Import a selected legacy database directly into the app's new database file.
+/// The legacy files in the app folder stay as they are, so another legacy
+/// database is not overwritten when one is selected.
+async fn import_legacy_database_into(dir: &Path, source: &Path) -> Result<DatabaseManager> {
+    fs::create_dir_all(dir).map_err(sqlx::Error::Io)?;
+    let database = dir.join("meeting_minutes.sqlite");
+    stage_legacy_database(source, &database).await?;
+    let legacy = dir.join("meeting_minutes.db");
+    DatabaseManager::open(&database, &legacy.to_string_lossy()).await
 }
 
 /// Put the selected database where startup imports it from. The app can select
@@ -400,6 +409,49 @@ mod tests {
 
         stage_legacy_database(&staged, &staged).await.unwrap();
         assert_eq!(contents(&staged), before);
+    }
+
+    #[tokio::test]
+    async fn importing_one_legacy_database_keeps_both_source_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app-data");
+        let homebrew = dir.path().join("homebrew").join("meeting_minutes.db");
+        let app_legacy = app_dir.join("meeting_minutes.db");
+
+        app_database(&homebrew).await;
+        let mut connection = connect(&homebrew).await;
+        run(&mut connection, "PRAGMA journal_mode=DELETE").await;
+        add_meetings(&mut connection, 0, 2).await;
+        connection.close().await.unwrap();
+
+        app_database(&app_legacy).await;
+        let mut connection = connect(&app_legacy).await;
+        run(&mut connection, "PRAGMA journal_mode=DELETE").await;
+        add_meetings(&mut connection, 100, 3).await;
+        connection.close().await.unwrap();
+
+        let homebrew_before = contents(&homebrew);
+        let app_legacy_before = contents(&app_legacy);
+
+        let manager = import_legacy_database_into(&app_dir, &homebrew).await.unwrap();
+        assert_eq!(quick_check(&manager).await, "ok");
+        assert_eq!(meeting_count(&manager).await, 2, "the selected database is imported");
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM meetings ORDER BY id")
+            .fetch_all(manager.pool())
+            .await
+            .unwrap();
+        assert_eq!(ids, ["meeting-0", "meeting-1"]);
+        manager.pool.close().await;
+
+        assert_eq!(contents(&homebrew), homebrew_before, "the Homebrew source is unchanged");
+        assert_eq!(contents(&app_legacy), app_legacy_before, "the app-folder legacy database is unchanged");
+        let mut check = connect(&app_legacy).await;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meetings")
+            .fetch_one(&mut check)
+            .await
+            .unwrap();
+        check.close().await.unwrap();
+        assert_eq!(count, 3);
     }
 
     #[tokio::test]
