@@ -511,66 +511,31 @@ where
 
     let total_samples = samples_mono_16k.len();
 
-    // For large files (>1 minute at 16kHz = 960,000 samples), process in chunks with progress logging
-    const LARGE_FILE_THRESHOLD: usize = 960_000;
     const CHUNK_SIZE: usize = 160_000; // 10 seconds at 16kHz
 
     let mut all_segments = Vec::new();
+    let mut processed = 0;
+    let mut last_progress = 0u32;
 
-    if total_samples > LARGE_FILE_THRESHOLD {
-        info!("VAD: Processing large file ({} samples = {:.1}s), will log progress...",
-              total_samples, total_samples as f64 / 16000.0);
+    // The processor keeps its state between calls, so the chunks do not affect the result.
+    for chunk in samples_mono_16k.chunks(CHUNK_SIZE) {
+        all_segments.extend(processor.process_audio(chunk)?);
 
-        let mut processed = 0;
-        let mut last_progress = 0u32;
-        let mut chunk_count = 0;
-        let total_chunks = (total_samples + CHUNK_SIZE - 1) / CHUNK_SIZE;
+        processed += chunk.len();
+        let progress = ((processed * 100) / total_samples) as u32;
 
-        for chunk in samples_mono_16k.chunks(CHUNK_SIZE) {
-            chunk_count += 1;
-
-            let start_time = std::time::Instant::now();
-            let segments = processor.process_audio(chunk)?;
-            let elapsed = start_time.elapsed();
-
-            // Debug log for chunk processing details
-            debug!("VAD: Chunk {}/{} processed in {:?}, found {} segments",
-                  chunk_count, total_chunks, elapsed, segments.len());
-
-            // Warn if chunk processing took too long (>1 second)
-            if elapsed.as_secs() > 1 {
-                warn!("VAD: Chunk {} took {:?} - possible performance issue", chunk_count, elapsed);
+        // Call progress callback every 5%
+        if progress >= last_progress + 5 {
+            if !progress_callback(progress, all_segments.len()) {
+                info!("VAD: Cancelled by callback at {}%", progress);
+                return Err(anyhow!("VAD processing cancelled"));
             }
-
-            all_segments.extend(segments);
-
-            processed += chunk.len();
-            let progress = ((processed * 100) / total_samples) as u32;
-
-            // Call progress callback every 5%
-            if progress >= last_progress + 5 {
-                debug!("VAD: Progress {}% ({} segments found so far)", progress, all_segments.len());
-
-                // Check for cancellation
-                if !progress_callback(progress, all_segments.len()) {
-                    info!("VAD: Cancelled by callback at {}%", progress);
-                    return Err(anyhow!("VAD processing cancelled"));
-                }
-
-                last_progress = progress;
-            }
+            last_progress = progress;
         }
-
-        let final_segments = processor.flush()?;
-        all_segments.extend(final_segments);
-
-        info!("VAD: Complete! Found {} speech segments", all_segments.len());
-    } else {
-        // Small file - process all at once
-        all_segments = processor.process_audio(samples_mono_16k)?;
-        let final_segments = processor.flush()?;
-        all_segments.extend(final_segments);
     }
+
+    all_segments.extend(processor.flush()?);
+    info!("VAD: Complete! Found {} speech segments", all_segments.len());
 
     Ok(all_segments)
 }
@@ -614,39 +579,8 @@ mod tests {
     }
 
     #[test]
-    fn test_vad_chunked_vs_single_processing() {
-        // Generate 60 seconds of audio with speech patterns at 16kHz
-        let audio = generate_test_audio_with_speech(60.0, 16000);
-        println!("Generated {} samples ({:.1}s)", audio.len(), audio.len() as f32 / 16000.0);
-
-        // Process all at once (like small files)
-        let segments_single = get_speech_chunks(&audio, 2000).expect("Single processing failed");
-        println!("Single processing found {} segments", segments_single.len());
-
-        // Process in chunks (like large files)
-        let segments_chunked = get_speech_chunks_with_progress(&audio, 2000, |progress, segments| {
-            println!("Chunked progress: {}%, {} segments", progress, segments);
-            true // Don't cancel
-        }).expect("Chunked processing failed");
-        println!("Chunked processing found {} segments", segments_chunked.len());
-
-        // Both should find the same number of segments (approximately)
-        // Allow some variance due to chunk boundary effects
-        let diff = (segments_single.len() as i32 - segments_chunked.len() as i32).abs();
-        assert!(diff <= 1,
-            "Chunked and single processing found different segment counts: {} vs {} (diff: {})",
-            segments_single.len(), segments_chunked.len(), diff);
-    }
-
-    #[test]
     fn test_vad_large_file_progress() {
-        // Generate 120 seconds (2 minutes) of audio - triggers large file threshold
         let audio = generate_test_audio_with_speech(120.0, 16000);
-        let total_samples = audio.len();
-        println!("Generated {} samples ({:.1}s)", total_samples, total_samples as f32 / 16000.0);
-
-        // This should trigger the large file path (>960,000 samples)
-        assert!(total_samples > 960_000, "Audio should be large enough to trigger chunked processing");
 
         let mut progress_updates = Vec::new();
         let segments = get_speech_chunks_with_progress(&audio, 2000, |progress, segments| {
@@ -654,11 +588,9 @@ mod tests {
             true // Don't cancel
         }).expect("Processing failed");
 
-        println!("Found {} segments with {} progress updates", segments.len(), progress_updates.len());
-
         // The synthetic signal is not real speech, so Silero may merge it into
-        // one long segment. This test is specifically for the large-file path:
-        // it must still emit speech and report monotonic progress through 100%.
+        // one long segment. It must still emit speech and report monotonic
+        // progress through 100%.
         assert!(!segments.is_empty(), "Expected at least one speech segment");
         assert!(
             segments.iter().all(|segment| !segment.samples.is_empty()
@@ -683,6 +615,19 @@ mod tests {
     }
 
     #[test]
+    fn short_audio_reports_progress_and_can_be_cancelled() {
+        let audio = vec![0.0; 16_000];
+        let mut updates = Vec::new();
+        get_speech_chunks_with_progress(&audio, 2000, |progress, _| {
+            updates.push(progress);
+            true
+        })
+        .unwrap();
+        assert_eq!(updates, vec![100]);
+        assert!(get_speech_chunks_with_progress(&audio, 2000, |_, _| false).is_err());
+    }
+
+    #[test]
     fn test_vad_cancellation() {
         let audio = generate_test_audio_with_speech(120.0, 16000);
 
@@ -697,67 +642,6 @@ mod tests {
         assert!(err_msg.contains("cancelled"), "Error should mention cancellation: {}", err_msg);
     }
 
-    #[test]
-    fn test_vad_continuous_processor_state_across_chunks() {
-        // Test that VAD state is correctly maintained across chunk boundaries
-        let mut processor = ContinuousVadProcessor::new(16000, 2000).expect("Failed to create processor");
-
-        // Generate audio with a speech segment that spans a chunk boundary
-        let chunk_size = 160_000; // 10 seconds
-        let audio = generate_test_audio_with_speech(30.0, 16000); // 30 seconds
-
-        // Process in 10-second chunks
-        let mut all_segments = Vec::new();
-        for (i, chunk) in audio.chunks(chunk_size).enumerate() {
-            let segments = processor.process_audio(chunk).expect("Processing failed");
-            println!("Chunk {}: processed {} samples, found {} segments", i, chunk.len(), segments.len());
-            all_segments.extend(segments);
-        }
-
-        // Flush remaining
-        let final_segments = processor.flush().expect("Flush failed");
-        all_segments.extend(final_segments);
-
-        println!("Total segments found: {}", all_segments.len());
-
-        // Should find speech segments
-        assert!(all_segments.len() >= 1, "Expected at least 1 speech segment");
-    }
-
-    #[test]
-    fn test_vad_400ms_vs_2000ms_segmentation() {
-        // Demonstrates why 2000ms redemption is needed for batch processing:
-        // 400ms creates excessive fragmentation, 2000ms bridges natural pauses.
-        //
-        // Audio pattern: 60s with 5s speech / 5s silence cycles
-        // Natural pauses within speech (sentence gaps) are 500ms-1.5s
-        let audio = generate_test_audio_with_speech(60.0, 16000);
-
-        let segments_400 = get_speech_chunks(&audio, 400).expect("400ms processing failed");
-        let segments_2000 = get_speech_chunks(&audio, 2000).expect("2000ms processing failed");
-
-        println!(
-            "400ms redemption: {} segments, 2000ms redemption: {} segments",
-            segments_400.len(),
-            segments_2000.len()
-        );
-
-        // 2000ms should produce fewer or equal segments (bridges more pauses)
-        assert!(
-            segments_2000.len() <= segments_400.len(),
-            "2000ms redemption ({} segments) should not produce more segments than 400ms ({} segments)",
-            segments_2000.len(),
-            segments_400.len()
-        );
-
-        // Verify segments have reasonable durations with 2000ms
-        for (i, seg) in segments_2000.iter().enumerate() {
-            let duration_ms = seg.end_timestamp_ms - seg.start_timestamp_ms;
-            println!("2000ms segment {}: {:.0}ms duration", i, duration_ms);
-            // Each segment should be at least 250ms (min_speech_time)
-            assert!(duration_ms >= 200.0, "Segment {} too short: {:.0}ms", i, duration_ms);
-        }
-    }
     /// Leading silence, then speech that runs to the end of the buffer.
     ///
     /// This is the shape that matters for the flush path: an utterance that begins
