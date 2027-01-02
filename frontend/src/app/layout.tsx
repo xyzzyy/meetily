@@ -28,6 +28,7 @@ import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioF
 import { ThemeProvider, useTheme } from '@/contexts/ThemeContext'
 import { themeInitScript } from '@/lib/theme'
 import { TrayNavigation } from '@/components/TrayNavigation'
+import { whenDatabaseReady } from '@/lib/database-ready'
 
 const OnboardingFlow = dynamic(() => import('@/components/onboarding').then(m => m.OnboardingFlow), { ssr: false })
 const ImportAudioDialog = dynamic(() => import('@/components/ImportAudio/ImportAudioDialog').then(m => m.ImportAudioDialog), { ssr: false })
@@ -90,7 +91,11 @@ export default function RootLayout({
   useEffect(() => {
     // Check onboarding status first
     invoke<{ completed: boolean } | null>('get_onboarding_status')
-      .then(status => setShowOnboarding(!status?.completed))
+      .then(async status => {
+        // The main app reads the database as soon as it renders.
+        if (status?.completed) await whenDatabaseReady()
+        setShowOnboarding(!status?.completed)
+      })
       .catch((error) => {
         console.error('[Layout] Failed to check onboarding status:', error)
         // Default to showing onboarding if we can't check

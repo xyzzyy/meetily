@@ -5,7 +5,7 @@ import { Mic, Sparkles, Check, Loader2, Download } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { OnboardingContainer } from '../OnboardingContainer';
 import { useIsMac } from '@/hooks/usePlatform';
-import { useOnboarding } from '@/contexts/OnboardingContext';
+import { DatabaseNotReadyError, useOnboarding } from '@/contexts/OnboardingContext';
 import { toast } from 'sonner';
 import { motion, AnimatePresence } from 'framer-motion';
 import { getSummaryModelSizeLabel, getSummaryModelSizeMb } from '@/lib/onboarding-summary-model';
@@ -195,7 +195,9 @@ export function DownloadProgressStep() {
         window.location.reload();
       } catch (error) {
         console.error('Failed to complete onboarding:', error);
-        toast.error('Failed to complete setup', { description: 'Please try again.' });
+        if (!(error instanceof DatabaseNotReadyError)) {
+          toast.error('Failed to complete setup', { description: 'Please try again.' });
+        }
         setIsCompleting(false);
       }
     }

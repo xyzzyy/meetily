@@ -9,6 +9,7 @@ import { toast } from 'sonner';
 import { BetaFeatures, BetaFeatureKey, loadBetaFeatures, saveBetaFeatures } from '@/types/betaFeatures';
 import { DEFAULT_DIARIZATION_SETTINGS, type DiarizationSettings } from '@/types/diarization';
 import { useTauriEvent } from '@/hooks/useTauriEvent';
+import { whenDatabaseReady } from '@/lib/database-ready';
 
 export interface StorageLocations {
   database: string;
@@ -126,7 +127,9 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
       );
     }
 
-    configService.getTranscriptConfig()
+    const databaseReady = whenDatabaseReady();
+
+    databaseReady.then(() => configService.getTranscriptConfig())
       .then(cfg => {
         if (cfg) setTranscriptModelConfig({ provider: cfg.provider || '', model: cfg.model || '', apiKey: cfg.apiKey || null });
       })
@@ -134,6 +137,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
 
     (async () => {
       try {
+        await databaseReady;
         const data = await configService.getModelConfig();
         if (data?.provider) {
           if (data.provider === 'custom-openai') {
@@ -170,6 +174,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     (async () => {
       const providers = ['claude', 'groq', 'openai', 'openrouter'] as const;
       const changes = { ...providerApiKeyChangesRef.current };
+      await databaseReady;
       const keys = await Promise.all(providers.map(p => invoke<string>('api_get_api_key', { provider: p }).catch(() => null)));
       setProviderApiKeys(prev => {
         const next = { ...prev };
@@ -190,7 +195,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
       .catch(err => toast.error('Could not load saved recording devices', { description: String(err) }));
 
     setIsLoadingDiarizationSettings(true);
-    configService.getDiarizationSettings()
+    databaseReady.then(() => configService.getDiarizationSettings())
       .then(settings => { savedDiarizationSettingsRef.current = settings; setDiarizationSettings(settings); })
       .catch(err => {
         console.error('[ConfigContext] Failed to load diarization settings:', err);

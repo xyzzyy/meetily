@@ -90,6 +90,7 @@ export async function installUsageDesktop(page: Page, provider = 'localWhisper')
               model_status: { parakeet: 'downloaded', summary: 'downloaded' },
             };
             case 'check_first_launch': return false;
+            case 'is_database_ready': return true;
             case 'plugin:app|version': return '0.4.1';
             case 'api_get_transcript_config': return {
               provider,

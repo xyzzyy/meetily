@@ -97,6 +97,7 @@ async function openMeeting(page: Page, {
                 model_status: { parakeet: 'downloaded', summary: 'downloaded' },
               };
               case 'check_first_launch': return false;
+              case 'is_database_ready': return true;
               case 'plugin:app|version': return '0.4.1';
               case 'api_get_meetings': return [{ id: 'saved-meeting', title: 'Saved planning meeting' }];
               case 'api_get_meeting_metadata': return {
