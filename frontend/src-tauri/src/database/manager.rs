@@ -315,11 +315,6 @@ mod tests {
         assert_eq!(fs::read(&database).unwrap(), main);
         assert_eq!(file_names(dir.path()), before);
     }
-}
-
-#[cfg(test)]
-mod interrupted_summary_tests {
-    use super::*;
 
     #[tokio::test]
     async fn rows_saved_without_an_id_by_the_python_backend_get_one() {
@@ -347,6 +342,11 @@ mod interrupted_summary_tests {
         assert!(ids.iter().all(Option::is_some), "{ids:?}");
         assert_ne!(ids[0], ids[1]);
     }
+}
+
+#[cfg(test)]
+mod interrupted_summary_tests {
+    use super::*;
 
     #[tokio::test]
     async fn opening_the_database_ends_summary_jobs_left_by_the_last_run() {
