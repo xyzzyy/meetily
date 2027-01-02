@@ -414,20 +414,22 @@ impl DiarizationRepository {
         if transcript_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut builder = sqlx::QueryBuilder::<Sqlite>::new(
-            "SELECT transcript_id, meeting_id, audio_start_time, audio_end_time, \
-             speaker_id, speaker_label, speaker_profile_id, speaker_source, \
-             speaker_color, is_overlap, candidate_speaker_ids, diarization_status, \
-             diarization_method, diarization_confidence FROM transcript_speakers \
-             WHERE published = 1 AND transcript_id IN (",
-        );
-        let mut separated = builder.separated(", ");
-        for id in transcript_ids {
-            separated.push_bind(id);
+        let mut rows: Vec<TranscriptSpeakerMetadata> = Vec::with_capacity(transcript_ids.len());
+        for chunk in transcript_ids.chunks(500) {
+            let mut builder = sqlx::QueryBuilder::<Sqlite>::new(
+                "SELECT transcript_id, meeting_id, audio_start_time, audio_end_time, \
+                 speaker_id, speaker_label, speaker_profile_id, speaker_source, \
+                 speaker_color, is_overlap, candidate_speaker_ids, diarization_status, \
+                 diarization_method, diarization_confidence FROM transcript_speakers \
+                 WHERE published = 1 AND transcript_id IN (",
+            );
+            let mut separated = builder.separated(", ");
+            for id in chunk {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(")");
+            rows.extend(builder.build_query_as::<TranscriptSpeakerMetadata>().fetch_all(pool).await?);
         }
-        separated.push_unseparated(")");
-        let mut rows: Vec<TranscriptSpeakerMetadata> =
-            builder.build_query_as().fetch_all(pool).await?;
         let meetings: std::collections::BTreeSet<_> =
             rows.iter().map(|row| row.meeting_id.clone()).collect();
         for meeting_id in meetings {
