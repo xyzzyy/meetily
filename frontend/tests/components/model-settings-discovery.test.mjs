@@ -508,3 +508,29 @@ for (const provider of Object.keys(commands)) {
     assert.equal(app.saveButton().props.disabled, false);
   });
 }
+
+test('openrouter: entering a replacement key after removal keeps the saved model saveable when the public list is unavailable', async t => {
+  const savedModel = 'test-org/openrouter-model';
+  const app = await mount({
+    provider: 'openrouter',
+    keys: { ...keys, openrouter: 'openrouter-test-key' },
+    model: savedModel,
+    openRouterModels: [],
+  });
+  t.after(app.unmount);
+
+  assert.equal(app.selected(), savedModel);
+  assert.equal(app.saveButton().props.disabled, false);
+
+  await act(async () => app.removeButton().props.onClick());
+  assert.equal(app.selected(), 'Select model...');
+  assert.equal(app.saveButton().props.disabled, true);
+
+  await app.type('replacement-test-key');
+  assert.equal(app.selected(), savedModel);
+  assert.equal(app.saveButton().props.disabled, false);
+  await act(async () => app.saveButton().props.onClick());
+  assert.deepEqual(app.saved.map(config => [config.apiKey, config.model]), [
+    ['replacement-test-key', savedModel],
+  ]);
+});

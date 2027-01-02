@@ -273,7 +273,7 @@ export function ModelSettingsModal({
   const isModelUnlisted = !!liveAccountIds && !liveAccountIds.includes(selectedModel);
   const isMissingApiKey = requiresApiKey && (!apiKey || (typeof apiKey === 'string' && !apiKey.trim()));
   const hideRemovedKeyModel = removedKeyProviders.has(modelConfig.provider)
-    && (isMissingApiKey || !liveAccountIds?.includes(selectedModel));
+    && (isMissingApiKey || (modelCommands.has(modelConfig.provider) && !liveAccountIds?.includes(selectedModel)));
   const showSelectedModel =
     !isAccountDiscoveryPending &&
     !isModelUnlisted &&
