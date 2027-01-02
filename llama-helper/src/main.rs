@@ -3,8 +3,6 @@ use std::io::{self, BufRead, Write};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -27,17 +25,12 @@ enum Request {
 #[derive(Debug, Deserialize)]
 struct GenerateRequest {
     prompt: String,
-    max_tokens: Option<i32>,
-    context_size: Option<u32>,
-    model_path: Option<String>,
-    temperature: Option<f32>,
-    top_k: Option<i32>,
-    top_p: Option<f32>,
-    presence_penalty: Option<f32>,
-    frequency_penalty: Option<f32>,
-    repeat_penalty: Option<f32>,
-    penalty_last_n: Option<i32>,
-    stop_tokens: Option<Vec<String>>,
+    max_tokens: i32,
+    context_size: u32,
+    model_path: PathBuf,
+    #[serde(flatten)]
+    sampling: SamplingConfig,
+    stop_tokens: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -49,7 +42,7 @@ enum Response {
     Error { message: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 struct SamplingConfig {
     temperature: f32,
     top_k: i32,
@@ -61,39 +54,12 @@ struct SamplingConfig {
 }
 
 impl GenerateRequest {
-    fn sampling(&self) -> SamplingConfig {
-        let nonnegative = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
-        SamplingConfig {
-            temperature: nonnegative(self.temperature.unwrap_or(1.0)),
-            top_k: self.top_k.unwrap_or(64).max(1),
-            top_p: match self.top_p.unwrap_or(0.95) {
-                p if p > 0.0 && p <= 1.0 => p,
-                _ => 1.0,
-            },
-            presence_penalty: nonnegative(self.presence_penalty.unwrap_or_default()),
-            frequency_penalty: nonnegative(self.frequency_penalty.unwrap_or_default()),
-            repeat_penalty: self
-                .repeat_penalty
-                .filter(|p| p.is_finite() && *p > 0.0)
-                .unwrap_or(1.0),
-            penalty_last_n: self.penalty_last_n.unwrap_or_default().max(0),
-        }
-    }
-
     fn run(self, state: &mut ModelState) -> Result<String, String> {
-        let sampling = self.sampling();
-        if let Some(path) = self.model_path {
-            state
-                .load_model_if_needed(path.into(), self.context_size.unwrap_or(2048))
-                .map_err(|e| format!("Failed to load model: {e}"))?;
-        }
         state
-            .generate(
-                self.prompt,
-                self.max_tokens.unwrap_or(512),
-                sampling,
-                self.stop_tokens.unwrap_or_default(),
-            )
+            .load_model_if_needed(self.model_path, self.context_size)
+            .map_err(|e| format!("Failed to load model: {e}"))?;
+        state
+            .generate(self.prompt, self.max_tokens, self.sampling, self.stop_tokens)
             .map_err(|e| format!("Generation failed: {e}"))
     }
 }
@@ -105,6 +71,17 @@ impl SamplingConfig {
                 || self.frequency_penalty > 0.0
                 || (self.repeat_penalty - 1.0).abs() > f32::EPSILON)
     }
+}
+
+/// Shortest answer worth returning when the context fills before the model finishes.
+const MIN_PARTIAL_TOKENS: i32 = 256;
+
+/// Rejects an answer that a full context cut after only a few tokens.
+fn ensure_partial_answer(generated: i32) -> Result<()> {
+    if generated < MIN_PARTIAL_TOKENS {
+        anyhow::bail!("The prompt leaves too little room in the model context for an answer");
+    }
+    Ok(())
 }
 
 /// Memory left free on each GPU for the system and other apps.
@@ -181,7 +158,6 @@ struct ModelState {
     model: Option<LlamaModel>,
     model_path: Option<PathBuf>,
     context_size: u32,
-    last_activity: Arc<AtomicU64>,
 }
 
 impl ModelState {
@@ -192,24 +168,7 @@ impl ModelState {
             model: None,
             model_path: None,
             context_size: 2048,
-            last_activity: Arc::new(AtomicU64::new(Self::current_timestamp())),
         })
-    }
-
-    fn current_timestamp() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    }
-
-    fn update_activity(&self) {
-        self.last_activity
-            .store(Self::current_timestamp(), Ordering::SeqCst);
-    }
-
-    fn seconds_since_activity(&self) -> u64 {
-        Self::current_timestamp() - self.last_activity.load(Ordering::SeqCst)
     }
 
     fn load_model_if_needed(&mut self, model_path: PathBuf, context_size: u32) -> Result<()> {
@@ -217,7 +176,6 @@ impl ModelState {
         if let Some(ref loaded_path) = self.model_path {
             if loaded_path == &model_path && self.context_size == context_size {
                 eprintln!("✓ Model already loaded");
-                self.update_activity();
                 return Ok(());
             }
         }
@@ -247,7 +205,6 @@ impl ModelState {
         self.model = Some(model);
         self.model_path = Some(model_path);
         self.context_size = context_size;
-        self.update_activity();
 
         eprintln!("✅ Model loaded successfully");
         Ok(())
@@ -269,8 +226,6 @@ impl ModelState {
         if tokens_list.is_empty() {
             anyhow::bail!("Prompt tokenized to zero tokens");
         }
-
-        eprintln!("📝 Tokenized prompt: {} tokens", tokens_list.len());
 
         // Reject before any decoding.
         ensure_prompt_fits(tokens_list.len(), self.context_size)?;
@@ -302,7 +257,6 @@ impl ModelState {
             }
             ctx.decode(&mut batch).context("llama_decode() failed")?;
         }
-        let prompt_time = start_time.elapsed();
 
         let n_prompt_tokens = total_prompt as i32;
         let mut n_cur = n_prompt_tokens;
@@ -310,50 +264,32 @@ impl ModelState {
         let mut output = String::with_capacity((max_tokens.max(0) as usize).min(4096) * 4);
         let mut token_text = String::with_capacity(64);
 
-        eprintln!("🔄 Starting generation (max_tokens: {})", max_tokens);
-
         use llama_cpp_2::sampling::LlamaSampler;
 
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u32;
-        let sampler = if sampling.temperature <= 0.0 {
-            if sampling.uses_penalties() {
-                LlamaSampler::chain_simple([
-                    LlamaSampler::penalties(
-                        sampling.penalty_last_n,
-                        sampling.repeat_penalty,
-                        sampling.frequency_penalty,
-                        sampling.presence_penalty,
-                    ),
-                    LlamaSampler::greedy(),
-                ])
-            } else {
-                LlamaSampler::chain_simple([LlamaSampler::greedy()])
-            }
-        } else if sampling.uses_penalties() {
-            LlamaSampler::chain_simple([
-                LlamaSampler::penalties(
-                    sampling.penalty_last_n,
-                    sampling.repeat_penalty,
-                    sampling.frequency_penalty,
-                    sampling.presence_penalty,
-                ),
-                LlamaSampler::top_k(sampling.top_k),
-                LlamaSampler::top_p(sampling.top_p, 1),
-                LlamaSampler::temp(sampling.temperature),
-                LlamaSampler::dist(seed),
-            ])
+        let mut samplers = Vec::new();
+        if sampling.uses_penalties() {
+            samplers.push(LlamaSampler::penalties(
+                sampling.penalty_last_n,
+                sampling.repeat_penalty,
+                sampling.frequency_penalty,
+                sampling.presence_penalty,
+            ));
+        }
+        if sampling.temperature <= 0.0 {
+            samplers.push(LlamaSampler::greedy());
         } else {
-            LlamaSampler::chain_simple([
+            samplers.extend([
                 LlamaSampler::top_k(sampling.top_k),
                 LlamaSampler::top_p(sampling.top_p, 1),
                 LlamaSampler::temp(sampling.temperature),
                 LlamaSampler::dist(seed),
-            ])
-        };
-        let mut sampler = pin!(sampler);
+            ]);
+        }
+        let mut sampler = LlamaSampler::chain_simple(samplers);
 
         loop {
             // Check if we've generated enough tokens
@@ -362,14 +298,10 @@ impl ModelState {
                 break;
             }
 
-            let token = sampler.as_mut().sample(&ctx, batch.n_tokens() - 1);
-            sampler.as_mut().accept(token);
+            // sample() also accepts the token, so the penalties already count it.
+            let token = sampler.sample(&ctx, batch.n_tokens() - 1);
 
             if model.is_eog_token(token) {
-                eprintln!(
-                    "✓ End-of-generation token reached (generated {} chars)",
-                    output.len()
-                );
                 break;
             }
 
@@ -396,6 +328,7 @@ impl ModelState {
 
             // Keep the output when the context is full. One more decode fails.
             if n_cur as u32 >= ctx.n_ctx() {
+                ensure_partial_answer(n_cur - n_prompt_tokens)?;
                 eprintln!("✓ Reached the context limit");
                 break;
             }
@@ -408,27 +341,12 @@ impl ModelState {
             ctx.decode(&mut batch).context("failed to eval")?;
         }
 
-        // Generation statistics
-        let total_time = start_time.elapsed();
-        let gen_time = total_time.saturating_sub(prompt_time);
-        let output_tokens = (n_cur - n_prompt_tokens) as u64;
-        let prompt_tokens = n_prompt_tokens as u64;
-
-        let tokens_per_sec = if gen_time.as_secs_f64() > 0.0 {
-            output_tokens as f64 / gen_time.as_secs_f64()
-        } else {
-            0.0
-        };
-
-        eprintln!("📊 Generation Statistics:");
-        eprintln!("   • Prompt tokens: {}", prompt_tokens);
-        eprintln!("   • Output tokens: {}", output_tokens);
-        eprintln!("   • Prompt processing: {:.2}s", prompt_time.as_secs_f64());
-        eprintln!("   • Generation time: {:.2}s", gen_time.as_secs_f64());
-        eprintln!("   • Total time: {:.2}s", total_time.as_secs_f64());
-        eprintln!("   • Speed: {:.2} tokens/sec", tokens_per_sec);
-
-        self.update_activity();
+        eprintln!(
+            "Generated {} tokens from a {}-token prompt in {:.2}s",
+            n_cur - n_prompt_tokens,
+            n_prompt_tokens,
+            start_time.elapsed().as_secs_f64()
+        );
         Ok(output)
     }
 }
@@ -441,16 +359,7 @@ fn send_response(response: &Response) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    // Get idle timeout from environment variable (default 5 minutes)
-    let idle_timeout_secs = std::env::var("LLAMA_IDLE_TIMEOUT")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(300); // 5 minutes default
-
-    eprintln!(
-        "🦙 llama-helper starting (idle timeout: {}s)",
-        idle_timeout_secs
-    );
+    eprintln!("🦙 llama-helper starting");
 
     let mut state = ModelState::new()?;
 
@@ -459,13 +368,6 @@ fn main() -> Result<()> {
     let mut buffer = String::new();
 
     loop {
-        // Check idle timeout
-        if state.seconds_since_activity() > idle_timeout_secs {
-            eprintln!("💤 Idle timeout reached, shutting down");
-            send_response(&Response::Goodbye)?;
-            break;
-        }
-
         buffer.clear();
         match stdin_lock.read_line(&mut buffer) {
             Ok(0) => break,
@@ -485,10 +387,7 @@ fn main() -> Result<()> {
                     error: Some(error),
                 },
             },
-            Ok(Request::Ping) => {
-                state.update_activity();
-                Response::Pong
-            }
+            Ok(Request::Ping) => Response::Pong,
             Ok(Request::Shutdown) => {
                 send_response(&Response::Goodbye)?;
                 break;
@@ -512,35 +411,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generate_request_defaults_penalties_when_omitted() {
-        let json =
-            r#"{"type":"generate","prompt":"summarize","temperature":0.5,"top_k":20,"top_p":0.8}"#;
-        let Request::Generate(request) = serde_json::from_str(json).unwrap() else {
-            panic!("expected generate request");
-        };
-        let sampling = request.sampling();
-        assert_eq!(sampling.presence_penalty, 0.0);
-        assert_eq!(sampling.frequency_penalty, 0.0);
-        assert_eq!(sampling.repeat_penalty, 1.0);
-        assert_eq!(sampling.penalty_last_n, 0);
-        assert!(!sampling.uses_penalties());
-    }
-
-    #[test]
     fn generate_request_deserializes_qwen_penalties() {
-        let json = r#"{"type":"generate","prompt":"summarize","temperature":0.5,"top_k":20,"top_p":0.8,"presence_penalty":0.3,"frequency_penalty":0.0,"repeat_penalty":1.05,"penalty_last_n":256}"#;
+        let json = r#"{"type":"generate","prompt":"summarize","max_tokens":4096,"context_size":32768,"model_path":"/models/qwen.gguf","temperature":0.5,"top_k":20,"top_p":0.8,"presence_penalty":0.3,"frequency_penalty":0.0,"repeat_penalty":1.05,"penalty_last_n":256,"stop_tokens":["<|im_end|>"]}"#;
         let Request::Generate(request) = serde_json::from_str(json).unwrap() else {
             panic!("expected generate request");
         };
-        let sampling = request.sampling();
-        assert_eq!(sampling.temperature, 0.5);
-        assert_eq!(sampling.top_k, 20);
-        assert_eq!(sampling.top_p, 0.8);
-        assert_eq!(sampling.presence_penalty, 0.3);
-        assert_eq!(sampling.frequency_penalty, 0.0);
-        assert_eq!(sampling.repeat_penalty, 1.05);
-        assert_eq!(sampling.penalty_last_n, 256);
-        assert!(sampling.uses_penalties());
+        assert_eq!(
+            request.sampling,
+            SamplingConfig {
+                temperature: 0.5,
+                top_k: 20,
+                top_p: 0.8,
+                presence_penalty: 0.3,
+                frequency_penalty: 0.0,
+                repeat_penalty: 1.05,
+                penalty_last_n: 256,
+            }
+        );
+        assert!(request.sampling.uses_penalties());
     }
 
     #[test]
@@ -557,6 +445,12 @@ mod tests {
         assert!(ensure_prompt_fits(32767, 32768).is_ok());
         let error = ensure_prompt_fits(32768, 32768).unwrap_err();
         assert!(error.to_string().starts_with("Prompt is too long"));
+    }
+
+    #[test]
+    fn full_context_keeps_only_a_useful_answer() {
+        assert!(ensure_partial_answer(255).is_err());
+        assert!(ensure_partial_answer(256).is_ok());
     }
 
     #[test]

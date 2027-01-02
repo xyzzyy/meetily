@@ -254,8 +254,7 @@ impl SidecarManager {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit()) // Log stderr to main process
-            .env("LLAMA_IDLE_TIMEOUT", self.idle_timeout_secs.to_string());
+            .stderr(Stdio::inherit()); // Log stderr to main process
 
         #[cfg(target_os = "windows")]
         {
