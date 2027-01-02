@@ -49,6 +49,7 @@ export function BuiltInModelManager({
   const [downloadingModels, setDownloadingModels] = useState<Set<string>>(new Set());
   const deletionPendingRef = useRef(false);
 
+  // The download listener keeps the first `fetchModels`, so it reads these through refs.
   const selectedModelRef = useRef(selectedModel);
   selectedModelRef.current = selectedModel;
   const onModelSelectRef = useRef(onModelSelect);
