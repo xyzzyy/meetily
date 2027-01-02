@@ -10,6 +10,13 @@ import type { ParakeetDownloadProgressEvent } from '@/lib/parakeet';
 
 const PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
 
+export class DatabaseNotReadyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DatabaseNotReadyError';
+  }
+}
+
 interface OnboardingStatus {
   version: string;
   completed: boolean;
@@ -269,7 +276,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
       if (await invoke<boolean>('is_database_ready') === false) {
         const message = 'The meeting database is not set up. Restart Meetily Branch to try again.';
         toast.error('Could not finish setup', { description: message });
-        throw new Error(message);
+        throw new DatabaseNotReadyError(message);
       }
       let modelToSave = selectedSummaryModel;
       if (!modelToSave) {
