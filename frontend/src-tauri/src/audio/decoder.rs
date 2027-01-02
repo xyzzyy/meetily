@@ -138,7 +138,7 @@ fn chunked_resample_with_progress(
     // 100ms overlap in the input domain to cross-fade between chunks
     let overlap_input = from_rate as usize / 10;
     let ratio = to_rate as f64 / from_rate as f64;
-    let overlap_output = (overlap_input as f64 * ratio) as usize;
+    let overlap_output = (overlap_input as f64 * ratio).round() as usize;
     let estimated_output = (input.len() as f64 * ratio) as usize + 1024;
 
     // Build overlapping chunk boundaries
@@ -595,6 +595,14 @@ pub fn decode_audio_file_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunked_resampling_uses_rounded_crossfade_length() {
+        // 301 s at 47999 Hz gives 4816000 samples at 16 kHz.
+        let input = vec![0.0; 301 * 47_999];
+        let output = chunked_resample_with_progress(&input, 47_999, 16_000, None);
+        assert_eq!(output.len(), 301 * 16_000);
+    }
 
     #[test]
     fn chunked_resampling_keeps_the_boundary_and_partial_tail() {
