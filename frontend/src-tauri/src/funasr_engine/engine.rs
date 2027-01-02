@@ -597,8 +597,9 @@ impl FunAsrEngine {
         let decoder_partial = partial_path(&decoder);
         let encoder = self.owned_models_root.join(encoder_relative_path());
         let encoder_partial = partial_path(&encoder);
-        let encoder_only_cleanup =
-            !decoder.is_file() && !decoder_partial.is_file() && !encoder_partial.is_file();
+        let encoder_only_cleanup = !decoder.is_file()
+            && !decoder_partial.is_file()
+            && (!encoder_partial.is_file() || self.has_orphaned_encoder_files());
         if encoder_only_cleanup && !partial_only {
             // Recheck under both locks before removing an encoder-only orphan.
             // A new download must not register until cleanup has finished.
@@ -619,6 +620,9 @@ impl FunAsrEngine {
                     ));
                 }
                 fs::remove_file(&encoder).await?;
+                if encoder_partial.is_file() {
+                    fs::remove_file(&encoder_partial).await?;
+                }
                 return Ok(());
             }
 
@@ -1070,6 +1074,32 @@ mod tests {
             .await
             .iter()
             .all(|model| !model.has_orphaned_encoder));
+    }
+
+    #[tokio::test]
+    async fn orphaned_encoder_with_a_partial_deletes_only_what_the_action_says() {
+        let owned = tempfile::tempdir().unwrap();
+        let engine = FunAsrEngine::new(owned.path().to_path_buf(), None).unwrap();
+        let encoder = owned.path().join(encoder_relative_path());
+        let encoder_partial = partial_path(&encoder);
+        write_file(&encoder, b"encoder");
+        write_file(&encoder_partial, b"partial");
+        let models = engine.discover_models().await;
+        assert!(models[0].has_orphaned_encoder && models[0].has_partial_download);
+
+        engine.delete_partial_files(MODELS[0].id).await.unwrap();
+        assert!(encoder.is_file());
+        assert!(!encoder_partial.exists());
+
+        write_file(&encoder_partial, b"partial");
+        let encoder_guard = engine.encoder_download_lock.lock().await;
+        assert!(engine.delete_model(MODELS[0].id).await.is_err());
+        assert!(encoder.is_file() && encoder_partial.is_file());
+        drop(encoder_guard);
+
+        engine.delete_model(MODELS[0].id).await.unwrap();
+        assert!(!encoder.exists());
+        assert!(!encoder_partial.exists());
     }
 
     #[tokio::test]

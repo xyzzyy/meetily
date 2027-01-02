@@ -239,8 +239,10 @@ export function FunAsrModelManager({
     (model.decoder_is_shared || (model.status !== 'Available' && !model.has_owned_decoder))
   );
 
-  const deleteModel = async (model: FunAsrModelInfo) => {
-    const partialOnly = isPartialOnlyDeletion(model);
+  // An unused encoder can have a partial download too, so the clicked action,
+  // not the file state, says whether to delete the encoder or only the partial.
+  const deleteModel = async (model: FunAsrModelInfo, unusedEncoder = false) => {
+    const partialOnly = !unusedEncoder && isPartialOnlyDeletion(model);
     // A ready selected model must be replaced before it is removed. Damaged or
     // partial files of the selected model can still be deleted: that selection
     // was already unusable, and SelectedModelNote says so.
@@ -252,13 +254,13 @@ export function FunAsrModelManager({
     deletionPendingRef.current = true;
     try {
       const accepted = await confirm(
-        model.has_orphaned_encoder
+        unusedEncoder
           ? 'Delete the unused shared FUN-ASR encoder? No model uses it. You will need to download it again to install a FUN-ASR model.'
           : partialOnly
             ? `Delete partial downloads for ${model.display_name}? Installed model files stay unchanged.`
             : `Delete the Branch files for ${model.display_name}, including partial downloads? Files from official Meetily stay unchanged. The Branch encoder can also be removed if no installed decoder needs it.`,
         {
-          title: model.has_orphaned_encoder ? 'Delete unused encoder?'
+          title: unusedEncoder ? 'Delete unused encoder?'
             : partialOnly ? 'Delete partial downloads?' : 'Delete transcription model?',
           kind: 'warning',
           okLabel: 'Delete',
@@ -267,7 +269,7 @@ export function FunAsrModelManager({
       );
       if (!accepted) return;
       await FunAsrAPI.deleteModel(model.name, partialOnly);
-      toast.success(model.has_orphaned_encoder
+      toast.success(unusedEncoder
         ? 'Unused FUN-ASR encoder deleted'
         : partialOnly ? `Partial downloads for ${model.display_name} deleted`
           : `Branch files for ${model.display_name} deleted`, { description: 'Files from official Meetily stay unchanged' });
@@ -313,7 +315,7 @@ export function FunAsrModelManager({
             <span>No model uses this encoder. You can delete it to free disk space.</span>
             <Button variant="outline" size="sm" title="Delete unused encoder"
               className="hover:text-red-600 dark:hover:text-red-400 transition-colors"
-              onClick={() => deleteModel(orphanedEncoderModel)}>
+              onClick={() => deleteModel(orphanedEncoderModel, true)}>
               <Trash2 className="h-4 w-4" />
               Delete unused encoder
             </Button>

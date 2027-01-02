@@ -332,3 +332,17 @@ for (const encoderShared of [false, true]) {
     });
   }
 }
+
+test('an unused encoder with a partial download keeps the two delete actions separate', async () => {
+  available = [{ ...model, status: 'Missing', has_partial_download: true, has_orphaned_encoder: true }];
+  await show();
+
+  await click('Delete partial download');
+  expect(confirm.mock.calls[0]?.[1]).toMatchObject({ title: 'Delete partial downloads?' });
+  expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: model.name, partialOnly: true });
+
+  confirm.mockClear(); invoke.mockClear();
+  await click('Delete unused encoder');
+  expect(confirm.mock.calls[0]?.[1]).toMatchObject({ title: 'Delete unused encoder?' });
+  expect(invoke).toHaveBeenCalledWith('funasr_delete_model', { modelName: model.name });
+});
