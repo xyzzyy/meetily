@@ -151,6 +151,19 @@ impl RecordingManager {
         system_device: Option<Arc<AudioDevice>>,
         auto_save: bool,
     ) -> std::result::Result<mpsc::UnboundedReceiver<AudioChunk>, RecordingStartError> {
+        let result = self.start_capture(microphone_device, system_device, auto_save).await;
+        if result.is_err() {
+            self.cleanup_without_save().await;
+        }
+        result
+    }
+
+    async fn start_capture(
+        &mut self,
+        microphone_device: Option<Arc<AudioDevice>>,
+        system_device: Option<Arc<AudioDevice>>,
+        auto_save: bool,
+    ) -> std::result::Result<mpsc::UnboundedReceiver<AudioChunk>, RecordingStartError> {
         info!("Starting recording manager (auto_save: {})", auto_save);
 
         // Set up transcription channel
@@ -224,7 +237,6 @@ impl RecordingManager {
             sys_name,
             sys_kind,
         ) {
-            self.state.stop_recording();
             return Err(RecordingStartError::TranscriptionRuntime(error));
         }
 
@@ -238,10 +250,7 @@ impl RecordingManager {
 
         // Start audio streams - they send RAW unmixed chunks to pipeline for mixing
         // Pipeline handles mixing and distribution to both recording and transcription
-        if let Err(e) = self.stream_manager.start_streams(microphone_device.clone(), system_device.clone(), None).await {
-            self.cleanup_without_save().await;
-            return Err(e.into());
-        }
+        self.stream_manager.start_streams(microphone_device.clone(), system_device.clone(), None).await?;
 
         // Start device monitoring to detect disconnects
         if let Some(ref mut monitor) = self.device_monitor {
@@ -578,6 +587,31 @@ mod stop_tests {
 
         manager.cleanup_without_save().await;
 
+        assert!(!folder.exists());
+        assert!(base.path().exists());
+        assert!(manager.get_meeting_folder().is_none());
+        assert!(!manager.state.is_recording());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn failed_start_from_stream_error_removes_its_meeting_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let mut manager = RecordingManager::new();
+        manager
+            .prepare_meeting_folder_at_for_test(&base.path().to_path_buf(), "Failed stream start")
+            .unwrap();
+        let folder = manager.get_meeting_folder().unwrap();
+        let missing_microphone = Arc::new(AudioDevice::new(
+            "Missing microphone for test".into(),
+            super::super::devices::DeviceType::Input,
+        ));
+
+        let result = manager
+            .start_recording(Some(missing_microphone), None, true)
+            .await;
+
+        assert!(result.is_err());
         assert!(!folder.exists());
         assert!(base.path().exists());
         assert!(manager.get_meeting_folder().is_none());
