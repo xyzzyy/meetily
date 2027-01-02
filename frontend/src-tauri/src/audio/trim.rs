@@ -578,17 +578,7 @@ fn run_cancellable(mut command: Command, cancelled: &AtomicBool) -> Result<()> {
         let _ = stderr.read_to_end(&mut errors);
         errors
     });
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if cancelled.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            child.wait()?;
-            bail!("Trim cancelled. The saved recording was kept.");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let status = super::decoder::wait_cancellable(&mut child, cancelled, || false)?;
     if !status.success() {
         bail!(
             "Could not trim the recording: {}",
@@ -622,7 +612,7 @@ fn decode_symphonia_range(
             let block_frames = (samples.len() / frame_len) as u64;
             let block_start = frame_index;
             let block_end = frame_index + block_frames;
-            let start_frame = (range.start_seconds * rate as f64).floor().max(0.0) as u64;
+            let start_frame = (range.start_seconds * rate as f64).round().max(0.0) as u64;
             let end_frame = (range.end_seconds * rate as f64).round().max(0.0) as u64;
             let write_start = block_start.max(start_frame);
             let write_end = block_end.min(end_frame);
@@ -702,7 +692,8 @@ where
             let mut command = Command::new(ffmpeg);
             command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
             let decoded_pcm = if super::decoder::needs_ffmpeg_conversion(&source) {
-                let source_duration = super::decoder::decoded_duration(&source)?;
+                let source_duration =
+                    super::decoder::decoded_duration_with_cancel(&source, Some(cancelled))?;
                 range.validate(source_duration)?;
                 command
                     .arg("-copyts")
@@ -1512,7 +1503,8 @@ mod tests {
     #[tokio::test]
     async fn uppercase_import_extension_does_not_remove_the_trimmed_output() {
         let fixture = Fixture::new().await;
-        fixture.intent().await;
+        let mut intent = fixture.intent().await;
+        intent.original_filename = "audio.MP4".into();
         fs::rename(
             fixture.folder.join("original.wav"),
             fixture.folder.join("audio.MP4"),
@@ -1540,6 +1532,22 @@ mod tests {
             .collect();
         assert_eq!(media.len(), 1);
         // Recovery after the audio rename must not remove the output either.
+        sqlx::query("INSERT INTO recording_trims VALUES (?, ?, ?, ?, ?, ?, ?)")
+            .bind(&intent.meeting_id)
+            .bind(&intent.folder_path)
+            .bind(&intent.original_filename)
+            .bind(&intent.audio_hash)
+            .bind(intent.duration_seconds)
+            .bind(&intent.transcripts)
+            .bind(&intent.speaker_labels)
+            .execute(&fixture.feature)
+            .await
+            .unwrap();
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recording_trims")
+            .fetch_one(&fixture.feature)
+            .await
+            .unwrap();
+        assert_eq!(pending, 1);
         recover(&fixture.core, &fixture.feature).await.unwrap();
         fixture.assert_cleared().await;
         assert_eq!(
@@ -1993,5 +2001,57 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("Trim cancelled"), "{error}");
         assert_eq!(calls, 1, "decode loop must stop on the next packet after cancel");
+    }
+
+    #[test]
+    fn adjacent_symphonia_cuts_at_48khz_do_not_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tone48k.wav");
+        let staging = dir.path().join(STAGING);
+        fs::create_dir(&staging).unwrap();
+        let ffmpeg = super::super::ffmpeg::find_ffmpeg_path().unwrap();
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1",
+                "-ac",
+                "1",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // 0.29 * 48000.0 == 13919.999999999998 in f64. Both cuts must round the
+        // boundary the same way so adjacent ranges neither overlap nor drop a frame.
+        let (first, _, _, _) = decode_symphonia_range(
+            &source,
+            &staging,
+            TrimRange {
+                start_seconds: 0.0,
+                end_seconds: 0.29,
+            },
+            &NOT_CANCELLED,
+        )
+        .unwrap();
+        let (second, _, _, _) = decode_symphonia_range(
+            &source,
+            &staging,
+            TrimRange {
+                start_seconds: 0.29,
+                end_seconds: 0.58,
+            },
+            &NOT_CANCELLED,
+        )
+        .unwrap();
+        let expected_bytes = 13920u64 * 4;
+        assert_eq!(fs::metadata(&first).unwrap().len(), expected_bytes);
+        assert_eq!(fs::metadata(&second).unwrap().len(), expected_bytes);
     }
 }
