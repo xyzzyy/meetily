@@ -22,6 +22,11 @@ const SQLITE_READONLY_ROLLBACK: &str = "776";
 /// already there as it was.
 pub(crate) async fn copy_database(source: &Path, destination: &Path) -> sqlx::Result<()> {
     copy_checked(source, destination).await.map_err(|error| {
+        // A protocol error's own message, without SQLx's "invalid data" prefix.
+        let error = match error {
+            sqlx::Error::Protocol(message) => message,
+            error => error.to_string(),
+        };
         sqlx::Error::Protocol(format!(
             "Could not make a safe copy of the database at {} ({error}).\n\n\
              Nothing was imported from it. Close other apps that use it, then open \
@@ -77,32 +82,28 @@ async fn copy_checked(source: &Path, destination: &Path) -> sqlx::Result<()> {
     }
     #[cfg(test)]
     if take_fail_before_rename(destination) {
-        return Err(sqlx::Error::Protocol(
-            "simulated stop before rename".into(),
-        ));
+        return Err(sqlx::Error::Protocol("simulated stop before rename".into()));
     }
     std::fs::rename(&staged, destination)?;
     Ok(())
 }
 
+// One entry per destination, so tests that run in parallel do not replace each other's.
 #[cfg(test)]
-static FAIL_BEFORE_RENAME: std::sync::Mutex<Option<std::path::PathBuf>> =
-    std::sync::Mutex::new(None);
+static FAIL_BEFORE_RENAME: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 #[cfg(test)]
 pub(crate) fn fail_before_rename(destination: &Path) {
-    *FAIL_BEFORE_RENAME.lock().unwrap() = Some(destination.to_path_buf());
+    FAIL_BEFORE_RENAME
+        .lock()
+        .unwrap()
+        .insert(destination.to_path_buf());
 }
 
 #[cfg(test)]
 fn take_fail_before_rename(destination: &Path) -> bool {
-    let mut pending = FAIL_BEFORE_RENAME.lock().unwrap();
-    if pending.as_deref() == Some(destination) {
-        *pending = None;
-        true
-    } else {
-        false
-    }
+    FAIL_BEFORE_RENAME.lock().unwrap().remove(destination)
 }
 
 async fn connect(database: &Path, read_only: bool) -> sqlx::Result<SqliteConnection> {
@@ -151,12 +152,62 @@ fn copy_with_journal(source: &Path, scratch: &Path) -> sqlx::Result<std::path::P
     std::fs::copy(source, &copy)?;
     std::fs::copy(&journal, &journal_copy)?;
     // No lock protects these files from another app while they are copied.
-    if std::fs::read(source)? != std::fs::read(&copy)?
-        || std::fs::read(&journal)? != std::fs::read(&journal_copy)?
-    {
+    if !same_contents(source, &copy)? || !same_contents(&journal, &journal_copy)? {
         return Err(sqlx::Error::Protocol(
             "it changed while it was copied".into(),
         ));
     }
     Ok(copy)
+}
+
+/// Compares two files in blocks, so a large database is not held in memory.
+fn same_contents(left: &Path, right: &Path) -> std::io::Result<bool> {
+    use std::io::{BufRead, BufReader};
+
+    let open = |path| std::fs::File::open(path).map(|file| BufReader::with_capacity(1 << 16, file));
+    let (mut left, mut right) = (open(left)?, open(right)?);
+    loop {
+        let (a, b) = (left.fill_buf()?, right.fill_buf()?);
+        let length = a.len().min(b.len());
+        if length == 0 {
+            return Ok(a.is_empty() && b.is_empty());
+        }
+        if a[..length] != b[..length] {
+            return Ok(false);
+        }
+        left.consume(length);
+        right.consume(length);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_copy_does_not_call_the_data_invalid() {
+        let error = copy_database(Path::new("source.sqlite"), Path::new("/"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("(the destination has no folder)"), "{error}");
+        assert_eq!(error.matches("invalid data").count(), 1, "{error}");
+    }
+
+    #[test]
+    fn same_contents_compares_every_block() {
+        let folder = tempfile::tempdir().unwrap();
+        let (left, right) = (folder.path().join("left"), folder.path().join("right"));
+        let mut data = vec![7u8; 200_000];
+        std::fs::write(&left, &data).unwrap();
+        std::fs::write(&right, &data).unwrap();
+        assert!(same_contents(&left, &right).unwrap());
+
+        data[199_999] = 8;
+        std::fs::write(&right, &data).unwrap();
+        assert!(!same_contents(&left, &right).unwrap());
+
+        std::fs::write(&right, &data[..199_999]).unwrap();
+        assert!(!same_contents(&left, &right).unwrap());
+    }
 }
