@@ -970,7 +970,10 @@ impl AudioCapture {
         {
             warn!("🔌 Device disconnect detected for: {}", self.device.name);
             AudioError::DeviceDisconnected
-        } else if error_str.contains("permission") || error_str.contains("access denied") {
+        } else if error_str.contains("permission")
+            || error_str.contains("access denied")
+            || error_str.contains("access is denied")
+        {
             AudioError::PermissionDenied
         } else if error_str.contains("channel closed") {
             AudioError::ChannelClosed
@@ -1719,6 +1722,20 @@ mod policy_tests {
         ));
         let capture = AudioCapture::new(device, state.clone(), rate, 1, device_type, None);
         (capture, state, receiver)
+    }
+
+    #[test]
+    fn windows_access_denied_is_a_permission_error() {
+        let (capture, state, _) = capture_for_test(48000, DeviceType::Microphone);
+        capture.handle_stream_error(cpal::StreamError::BackendSpecific {
+            err: cpal::BackendSpecificError {
+                description: "Access is denied.".to_string(),
+            },
+        });
+        assert!(matches!(
+            state.get_last_error(),
+            Some(AudioError::PermissionDenied)
+        ));
     }
 
     #[test]
