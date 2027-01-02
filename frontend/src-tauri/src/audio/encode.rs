@@ -121,7 +121,6 @@ fn run_encoder(mut command: Command, data: &[u8]) -> anyhow::Result<()> {
 
     if !status.success() {
         error!("FFmpeg process failed with status: {}", status);
-        error!("FFmpeg stderr: {}", stderr);
         return Err(anyhow::anyhow!(
             "FFmpeg process failed with status: {}: {}",
             status,
