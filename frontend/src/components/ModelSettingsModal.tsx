@@ -588,15 +588,15 @@ export function ModelSettingsModal({
   });
 
   const renderProgress = (label: string, progress: number) => (
-    <div className="bg-white dark:bg-ink-900 rounded-md border p-3">
-      <div className="flex items-center justify-between mb-2">
+    <span className="block bg-white dark:bg-ink-900 rounded-md border p-3">
+      <span className="flex items-center justify-between mb-2">
         <span className="text-sm font-medium text-blue-600 dark:text-blue-400">{label}</span>
         <span className="text-sm font-semibold text-blue-600 dark:text-blue-400">{Math.round(progress)}%</span>
-      </div>
-      <div className="w-full h-2 bg-gray-200 dark:bg-ink-800 rounded-full overflow-hidden">
-        <div className="h-full bg-gradient-to-r from-blue-500 to-blue-600 rounded-full transition-all duration-300" style={{ width: `${progress}%` }} />
-      </div>
-    </div>
+      </span>
+      <span className="block w-full h-2 bg-gray-200 dark:bg-ink-800 rounded-full overflow-hidden">
+        <span className="block h-full bg-gradient-to-r from-blue-500 to-blue-600 rounded-full transition-all duration-300" style={{ width: `${progress}%` }} />
+      </span>
+    </span>
   );
 
   return (
@@ -887,7 +887,7 @@ export function ModelSettingsModal({
                               <span className="text-muted-foreground">with a size of </span>
                               <span className="font-mono font-bold text-sm">{model.size}</span>
                             </span>
-                            {modelIsDownloading && progress !== undefined && <div className="mt-3 pt-3 border-t border-gray-200 dark:border-ink-800">{renderProgress('Downloading...', progress)}</div>}
+                            {modelIsDownloading && progress !== undefined && <span className="block mt-3 pt-3 border-t border-gray-200 dark:border-ink-800">{renderProgress('Downloading...', progress)}</span>}
                           </button>
                         );
                       })}

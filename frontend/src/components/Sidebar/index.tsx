@@ -228,9 +228,9 @@ const Sidebar: React.FC = () => {
                                     ? `/meeting-details?id=${encodeURIComponent(item.id)}` : `/notes/${encodeURIComponent(item.id)}`);
                                 }}
                               >
-                                <div className={`flex-shrink-0 flex items-center justify-center w-6 h-6 rounded-full mr-2 ${isMeetingItem ? 'bg-gray-100 dark:bg-ink-800' : 'bg-blue-100 dark:bg-blue-500/15'}`}>
+                                <span className={`flex-shrink-0 flex items-center justify-center w-6 h-6 rounded-full mr-2 ${isMeetingItem ? 'bg-gray-100 dark:bg-ink-800' : 'bg-blue-100 dark:bg-blue-500/15'}`}>
                                   {isMeetingItem ? <File className="w-3.5 h-3.5 text-gray-600 dark:text-ink-300" /> : <Plus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />}
-                                </div>
+                                </span>
                                 <span className="flex-1 break-words">{item.title}</span>
                               </button>
                               {isMeetingItem && (
