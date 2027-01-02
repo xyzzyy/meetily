@@ -111,11 +111,7 @@ pub struct RecordingManager {
     stem_saver: Option<DiarizationStemSaver>,
 }
 
-// SAFETY: RecordingManager contains types that we've marked as Send
-unsafe impl Send for RecordingManager {}
-
 impl RecordingManager {
-    /// Create a new recording manager
     pub fn new() -> Self {
         let state = RecordingState::new();
         let stream_manager = AudioStreamManager::new(state.clone());
@@ -328,8 +324,6 @@ impl RecordingManager {
         &mut self,
         app: &tauri::AppHandle<R>,
     ) -> Result<()> {
-        debug!("Saving recording with transcript chunks");
-
         // Get actual recording duration from state
         let recording_duration = self.state.get_active_recording_duration();
         info!("Recording duration from state: {:?}s", recording_duration);
@@ -360,22 +354,52 @@ impl RecordingManager {
             }
         }
 
-        debug!("Recording save operation completed");
         Ok(())
     }
 
-    pub fn is_recording(&self) -> bool { self.state.is_recording() }
-    pub fn pause_recording(&self) -> Result<()> { self.state.pause_recording() }
-    pub fn resume_recording(&self) -> Result<()> { self.state.resume_recording() }
-    pub fn is_paused(&self) -> bool { self.state.is_paused() }
-    pub fn is_active(&self) -> bool { self.state.is_active() }
+    pub fn is_recording(&self) -> bool {
+        self.state.is_recording()
+    }
+
+    pub fn pause_recording(&self) -> Result<()> {
+        info!("Pausing recording");
+        self.state.pause_recording()
+    }
+
+    pub fn resume_recording(&self) -> Result<()> {
+        info!("Resuming recording");
+        self.state.resume_recording()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.state.is_paused()
+    }
+
+    /// Check if recording is active (recording and not paused)
+    pub fn is_active(&self) -> bool {
+        self.state.is_active()
+    }
+
     pub fn get_stats(&self) -> super::recording_state::RecordingStats { self.state.get_stats() }
-    pub fn get_recording_duration(&self) -> Option<f64> { self.state.get_recording_duration() }
-    pub fn get_active_recording_duration(&self) -> Option<f64> { self.state.get_active_recording_duration() }
+    pub fn get_recording_duration(&self) -> Option<f64> {
+        self.state.get_recording_duration()
+    }
+
+    pub fn get_active_recording_duration(&self) -> Option<f64> {
+        self.state.get_active_recording_duration()
+    }
     pub fn get_total_pause_duration(&self) -> f64 { self.state.get_total_pause_duration() }
     pub fn get_current_pause_duration(&self) -> Option<f64> { self.state.get_current_pause_duration() }
-    pub fn active_stream_count(&self) -> usize { self.stream_manager.active_stream_count() }
-    pub fn set_error_callback<F: Fn(&super::recording_state::AudioError) + Send + Sync + 'static>(&self, callback: F) {
+
+    pub fn active_stream_count(&self) -> usize {
+        self.stream_manager.active_stream_count()
+    }
+
+    /// Set error callback for handling errors
+    pub fn set_error_callback<F>(&self, callback: F)
+    where
+        F: Fn(&super::recording_state::AudioError) + Send + Sync + 'static,
+    {
         self.state.set_error_callback(callback);
     }
 
@@ -384,7 +408,6 @@ impl RecordingManager {
         self.state.has_fatal_error()
     }
 
-    /// Set the meeting name for this recording session
     pub fn set_meeting_name(&mut self, name: Option<String>) {
         self.recording_saver.set_meeting_name(name);
     }
