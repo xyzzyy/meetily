@@ -123,13 +123,6 @@ Types:
 - State the commands, platform, and observed results in the PR, along with checks you could not run. Do not claim a build, test, or hardware check passed without running it.
 - Documentation-only changes do not need application tests; check their links and any changed instructions or configuration.
 
-## Documentation
-
-- Update documentation for new features
-- Keep README up to date
-- Document API changes
-- Add comments for complex code
-
 ## Review Process
 
 1. PRs require at least one review
