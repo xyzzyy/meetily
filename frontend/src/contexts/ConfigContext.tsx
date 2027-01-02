@@ -1,5 +1,5 @@
 'use client';
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, ReactNode, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, ReactNode, useRef, Dispatch, SetStateAction } from 'react';
 import { TranscriptModelProps } from '@/components/TranscriptSettings';
 import { SelectedDevices } from '@/components/DeviceSelection';
 import { configService, ModelConfig } from '@/services/configService';
@@ -61,6 +61,9 @@ interface ConfigContextType {
   providerApiKeys: { claude: string | null; groq: string | null; openai: string | null; openrouter: string | null };
   updateProviderApiKey: (provider: string, apiKey: string | null) => void;
   getProviderApiKeyChange: (provider: string) => { version: number; value: string | null };
+  // Providers whose saved key was removed. Hide their models until the user picks one.
+  removedKeyProviders: Set<string>;
+  setRemovedKeyProviders: Dispatch<SetStateAction<Set<string>>>;
   notificationSettings: NotificationSettings | null;
   storageLocations: StorageLocations | null;
   isLoadingPreferences: boolean;
@@ -97,6 +100,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const [providerApiKeys, setProviderApiKeys] = useState<{
     claude: string | null; groq: string | null; openai: string | null; openrouter: string | null;
   }>({ claude: null, groq: null, openai: null, openrouter: null });
+  const [removedKeyProviders, setRemovedKeyProviders] = useState<Set<string>>(() => new Set());
   const providerApiKeyChangesRef = useRef<Record<string, { version: number; value: string | null }>>({});
 
   const [selectedDevices, setSelectedDevices] = useState<SelectedDevices>({ micDevice: null, systemDevice: null });
@@ -327,6 +331,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const value: ConfigContextType = useMemo(() => ({
     modelConfig, setModelConfig, isModelConfigLoading, isModelSettingsBusy, runModelSettingsOperation,
     isAutoSummary, toggleIsAutoSummary, providerApiKeys, updateProviderApiKey, getProviderApiKeyChange,
+    removedKeyProviders, setRemovedKeyProviders,
     transcriptModelConfig, setTranscriptModelConfig, selectedDevices, setSelectedDevices,
     selectedLanguage, setSelectedLanguage: handleSetSelectedLanguage,
     showConfidenceIndicator, toggleConfidenceIndicator, betaFeatures, toggleBetaFeature,
@@ -336,7 +341,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   }), [
     modelConfig, isModelConfigLoading, isModelSettingsBusy, runModelSettingsOperation,
     isAutoSummary, toggleIsAutoSummary, providerApiKeys, updateProviderApiKey, getProviderApiKeyChange,
-    transcriptModelConfig, selectedDevices, selectedLanguage, handleSetSelectedLanguage,
+    removedKeyProviders, transcriptModelConfig, selectedDevices, selectedLanguage, handleSetSelectedLanguage,
     showConfidenceIndicator, toggleConfidenceIndicator, betaFeatures, toggleBetaFeature,
     diarizationSettings, isLoadingDiarizationSettings, updateDiarizationSettings,
     notificationSettings, storageLocations,

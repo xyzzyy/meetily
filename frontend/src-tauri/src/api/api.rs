@@ -152,47 +152,7 @@ pub struct PaginatedTranscriptsResponse {
     pub has_more: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveMeetingTitleRequest {
-    pub meeting_id: String,
-    pub title: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveMeetingSummaryRequest {
-    pub meeting_id: String,
-    pub summary: serde_json::Value,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SaveTranscriptRequest {
-    pub meeting_title: String,
-    pub transcripts: Vec<TranscriptSegment>,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct TranscriptSegment {
-    pub id: String,
-    pub text: String,
-    pub timestamp: String,
-    // NEW: Recording-relative timestamps for playback synchronization
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_start_time: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_end_time: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration: Option<f64>,
-    pub speaker_id: Option<String>,
-    pub speaker_label: Option<String>,
-    pub speaker_profile_id: Option<String>,
-    pub speaker_source: Option<String>,
-    pub speaker_color: Option<String>,
-    pub is_overlap: Option<bool>,
-    pub candidate_speaker_ids: Option<Vec<String>>,
-    pub diarization_status: Option<String>,
-    pub diarization_method: Option<String>,
-    pub diarization_confidence: Option<f64>,
-}
+pub type TranscriptSegment = MeetingTranscript;
 
 impl From<RecordedSegment> for TranscriptSegment {
     fn from(segment: RecordedSegment) -> Self {

@@ -49,6 +49,12 @@ interface CustomOpenAIForm {
   topP: string;
 }
 
+interface AccountModelListResponse {
+  models: { id: string }[];
+  is_fallback: boolean;
+}
+
+// Providers in this map list the models of one account. The list depends on the API key.
 const modelCommands = new Map([
   ['openai', 'get_openai_models'],
   ['claude', 'get_anthropic_models'],
@@ -126,14 +132,21 @@ export function ModelSettingsModal({
   const setModelConfig = configContext?.setModelConfig || propsSetModelConfig;
   const providerApiKeys = configContext?.providerApiKeys;
   const updateProviderApiKey = configContext?.updateProviderApiKey;
+  // The context keeps this when the dialog closes.
+  const { removedKeyProviders, setRemovedKeyProviders } = configContext;
   const modelProviderRef = useRef(modelConfig.provider);
   modelProviderRef.current = modelConfig.provider;
 
   const [models, setModels] = useState<OllamaModel[]>([]);
   const [error, setError] = useState('');
-  const [apiKey, setApiKey] = useState<string | null>(modelConfig.apiKey || null);
+  // The model settings can still hold the previous provider's key, so use the saved key.
+  const [apiKey, setApiKey] = useState<string | null>(() => (
+    providerApiKeys && modelConfig.provider in providerApiKeys
+      ? providerApiKeys[modelConfig.provider as keyof typeof providerApiKeys]
+      : modelConfig.apiKey
+  ) || null);
   const [showApiKey, setShowApiKey] = useState(false);
-  const [isApiKeyLocked, setIsApiKeyLocked] = useState(!!modelConfig.apiKey?.trim());
+  const [isApiKeyLocked, setIsApiKeyLocked] = useState(() => !!apiKey?.trim());
   const [isRemovingApiKey, setIsRemovingApiKey] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [isLoadingInitialModelConfig, setIsLoadingInitialModelConfig] = useState(!skipInitialFetch);
@@ -142,7 +155,10 @@ export function ModelSettingsModal({
   const [openRouterModels, setOpenRouterModels] = useState<string[]>([]);
   const [isLoadingOpenRouter, setIsLoadingOpenRouter] = useState(false);
   const [builtinAiModels, setBuiltinAiModels] = useState<string[]>([]);
-  const [cloudModels, setCloudModels] = useState<Record<string, string[]>>({});
+  // Completed OpenAI, Claude, and Groq lookups, each with its key and fallback status
+  const [accountModels, setAccountModels] = useState<
+    Record<string, { apiKey: string; ids: string[]; isFallback: boolean }>
+  >({});
   const [loadingProvider, setLoadingProvider] = useState<string | null>(null);
   const [modelComboboxOpen, setModelComboboxOpen] = useState(false);
 
@@ -218,11 +234,18 @@ export function ModelSettingsModal({
     if (!apiKey?.trim()) setIsApiKeyLocked(false);
   }, [apiKey]);
 
+  // Use a fetched list only for the key that returned it.
+  const accountModelIds = (provider: 'openai' | 'claude' | 'groq') => {
+    const key = provider === modelConfig.provider ? apiKey : providerApiKeys?.[provider];
+    const list = accountModels[provider];
+    return list && list.apiKey === key && list.ids.length > 0 ? list.ids : FALLBACK_MODELS[provider];
+  };
+
   const modelOptions: Record<string, string[]> = {
     ollama: models.map(m => m.name),
-    claude: cloudModels.claude?.length ? cloudModels.claude : FALLBACK_MODELS.claude,
-    groq: cloudModels.groq?.length ? cloudModels.groq : FALLBACK_MODELS.groq,
-    openai: cloudModels.openai?.length ? cloudModels.openai : FALLBACK_MODELS.openai,
+    claude: accountModelIds('claude'),
+    groq: accountModelIds('groq'),
+    openai: accountModelIds('openai'),
     openrouter: openRouterModels,
     'builtin-ai': builtinAiModels,
     'custom-openai': custom.model ? [custom.model] : [],
@@ -235,10 +258,32 @@ export function ModelSettingsModal({
   const isSettingsBusy = configContext.isModelSettingsBusy;
   const selectedModel = (modelConfig.provider === 'custom-openai' ? custom.model : modelConfig.model ?? '').trim();
 
+  // Wait for account discovery to finish before saving. When it returns a real list,
+  // accept only models in that list; when it falls back or finishes without one, allow saving.
+  const currentAccountList = modelCommands.has(modelConfig.provider) ? accountModels[modelConfig.provider] : undefined;
+  const hasCurrentAccountList = !!currentAccountList && currentAccountList.apiKey === apiKey;
+  const isAccountDiscoveryPending = modelCommands.has(modelConfig.provider)
+    && !!apiKey?.trim()
+    && (loadingProvider === modelConfig.provider || !hasCurrentAccountList);
+  const liveAccountIds = hasCurrentAccountList
+    && !currentAccountList.isFallback
+    && currentAccountList.ids.length > 0
+    ? currentAccountList.ids
+    : null;
+  const isModelUnlisted = !!liveAccountIds && !liveAccountIds.includes(selectedModel);
+  const isMissingApiKey = requiresApiKey && (!apiKey || (typeof apiKey === 'string' && !apiKey.trim()));
+  const hideRemovedKeyModel = removedKeyProviders.has(modelConfig.provider)
+    && (isMissingApiKey || (modelCommands.has(modelConfig.provider) && !liveAccountIds?.includes(selectedModel)));
+  const showSelectedModel =
+    !isAccountDiscoveryPending &&
+    !isModelUnlisted &&
+    !hideRemovedKeyModel;
+
   const isDoneDisabled =
     isSettingsBusy ||
     !selectedModel ||
-    (requiresApiKey && (!apiKey || (typeof apiKey === 'string' && !apiKey.trim()))) ||
+    !showSelectedModel ||
+    isMissingApiKey ||
     (modelConfig.provider === 'ollama' && ollamaEndpointChanged) ||
     isCustomOpenAIInvalid;
 
@@ -388,26 +433,37 @@ export function ModelSettingsModal({
     }
     let active = true;
     setLoadingProvider(provider);
-    invoke<{ id: string }[]>(command, { apiKey })
-      .then(list => list.map(m => m.id))
-      .catch(() => [])
-      .then(ids => {
-        if (!active) return;
-        setCloudModels(prev => ({ ...prev, [provider]: ids }));
-        setLoadingProvider(null);
-      });
+    invoke<AccountModelListResponse>(command, { apiKey })
+      .then(response => {
+        const ids = response.models.map(m => m.id);
+        if (active) {
+          setAccountModels(prev => ({
+            ...prev,
+            [provider]: { apiKey, ids, isFallback: response.is_fallback },
+          }));
+        }
+      })
+      // modelOptions uses the fallback list.
+      .catch(err => {
+        console.error(`Error loading ${provider} models:`, err);
+        if (active) setAccountModels(prev => ({ ...prev, [provider]: { apiKey, ids: [], isFallback: true } }));
+      })
+      .finally(() => { if (active) setLoadingProvider(null); });
     return () => { active = false; };
   }, [modelConfig.provider, apiKey]);
 
   useEffect(() => {
     const providerModels = modelOptions[modelConfig.provider];
     if (!providerModels?.length || (modelConfig.model && providerModels.includes(modelConfig.model))) return;
+    if (modelConfig.model && modelCommands.has(modelConfig.provider) && (!hasCurrentAccountList || currentAccountList.isFallback)) {
+      return;
+    }
     const map = JSON.parse(localStorage.getItem('providerModelMap') || '{}');
     const cachedModel = map[modelConfig.provider];
     if (cachedModel && providerModels.includes(cachedModel)) {
       setModelConfig((prev: ModelConfig) => ({ ...prev, model: cachedModel }));
     }
-  }, [models, openRouterModels, builtinAiModels, cloudModels, modelConfig.provider]);
+  }, [models, openRouterModels, builtinAiModels, accountModels, modelConfig.provider]);
 
   useEffect(() => {
     for (const modelName of previousDownloadingRef.current) {
@@ -434,6 +490,15 @@ export function ModelSettingsModal({
     }
   };
 
+  const clearRemovedKeyHide = (provider: string) => {
+    setRemovedKeyProviders(prev => {
+      if (!prev.has(provider)) return prev;
+      const next = new Set(prev);
+      next.delete(provider);
+      return next;
+    });
+  };
+
   const handleRemoveApiKey = async () => {
     if (!requiresApiKey || !storedApiKey?.trim() || isLoadingInitialModelConfig) return;
     const provider = modelConfig.provider;
@@ -446,6 +511,7 @@ export function ModelSettingsModal({
         );
         if (!accepted) return;
         await invoke('api_delete_api_key', { provider });
+        setRemovedKeyProviders(prev => new Set(prev).add(provider));
         updateProviderApiKey?.(provider, null);
         const clearKey = (cur: ModelConfig): ModelConfig => (cur.provider === provider ? { ...cur, apiKey: null } : cur);
         setModelConfig(clearKey);
@@ -507,6 +573,7 @@ export function ModelSettingsModal({
           updateProviderApiKey(updatedConfig.provider, updatedConfig.apiKey);
         }
         await onSave(updatedConfig);
+        if (updatedConfig.apiKey && !isCustom) clearRemovedKeyHide(updatedConfig.provider);
       } catch (err) {
         console.error('Failed to save model settings:', err);
         toast.error('Failed to save model settings');
@@ -626,7 +693,7 @@ export function ModelSettingsModal({
               <Popover open={modelComboboxOpen} onOpenChange={setModelComboboxOpen} modal={true}>
                 <PopoverTrigger asChild>
                   <Button variant="outline" role="combobox" aria-expanded={modelComboboxOpen} className="flex-1 max-w-[200px] justify-between font-normal">
-                    <span className="truncate">{modelConfig.model || 'Select model...'}</span>
+                    <span className="truncate">{(showSelectedModel && modelConfig.model) || 'Select model...'}</span>
                     <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
                   </Button>
                 </PopoverTrigger>
@@ -634,7 +701,7 @@ export function ModelSettingsModal({
                   <Command>
                     <CommandInput placeholder="Search models..." />
                     <CommandList className="max-h-[300px]">
-                      {(modelConfig.provider === 'openrouter' && isLoadingOpenRouter) || loadingProvider === modelConfig.provider ? (
+                      {(modelConfig.provider === 'openrouter' && isLoadingOpenRouter) || isAccountDiscoveryPending ? (
                         <div className="py-6 text-center text-sm text-muted-foreground">
                           <RefreshCw className="mx-auto h-4 w-4 animate-spin mb-2" />
                           Loading models...
@@ -648,11 +715,12 @@ export function ModelSettingsModal({
                                 key={model}
                                 value={model}
                                 onSelect={val => {
+                                  clearRemovedKeyHide(modelConfig.provider);
                                   setModelConfig((prev: ModelConfig) => ({ ...prev, model: val }));
                                   setModelComboboxOpen(false);
                                 }}
                               >
-                                <Check className={cn('mr-2 h-4 w-4', modelConfig.model === model ? 'opacity-100' : 'opacity-0')} />
+                                <Check className={cn('mr-2 h-4 w-4', showSelectedModel && modelConfig.model === model ? 'opacity-100' : 'opacity-0')} />
                                 <span className="truncate">{model}</span>
                               </CommandItem>
                             ))}
