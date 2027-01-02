@@ -102,6 +102,7 @@ pub async fn funasr_load_model<R: Runtime>(
 }
 
 #[tauri::command]
+/// Stops the recording engine's helper. True means a model was loaded.
 pub async fn funasr_unload_model() -> Result<bool, String> {
     Ok(engine()?.unload_model().await)
 }
@@ -173,8 +174,6 @@ pub async fn funasr_download_model<R: Runtime>(
                     "progress": progress.percent,
                     "downloaded_bytes": progress.downloaded_bytes,
                     "total_bytes": progress.total_bytes,
-                    "downloaded_mb": progress.downloaded_mb,
-                    "total_mb": progress.total_mb,
                     "speed_mbps": progress.speed_mbps,
                     "status": "downloading"
                 }),
