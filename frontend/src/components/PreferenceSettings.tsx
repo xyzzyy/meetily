@@ -96,7 +96,6 @@ export function PreferenceSettings() {
     }
   };
 
-  // Show loading only if we're actually loading and don't have cached data
   if (isLoadingPreferences && !notificationSettings && !storageLocations) {
     return <div className="max-w-2xl mx-auto p-6">Loading Preferences...</div>
   }
@@ -112,7 +111,6 @@ export function PreferenceSettings() {
   return (
     <div className="space-y-6">
       <ThemeSettings />
-      {/* Notifications Section */}
       <div className="bg-white dark:bg-ink-900 rounded-lg border border-gray-200 dark:border-ink-800 p-6 shadow-sm">
         <div className="flex items-center justify-between">
           <div>
@@ -123,7 +121,6 @@ export function PreferenceSettings() {
         </div>
       </div>
 
-      {/* Data Storage Locations Section */}
       <div className="bg-white dark:bg-ink-900 rounded-lg border border-gray-200 dark:border-ink-800 p-6 shadow-sm">
         <h3 className="text-lg font-semibold text-gray-900 dark:text-ink-100 mb-4">Data Storage Locations</h3>
         <p className="text-sm text-gray-600 dark:text-ink-300 mb-6">
@@ -161,7 +158,6 @@ export function PreferenceSettings() {
             </button>
           </div> */}
 
-          {/* Recordings Location */}
           <div className="p-4 border rounded-lg bg-gray-50 dark:bg-ink-800/50">
             <div className="font-medium mb-2">Meeting Recordings</div>
             <div className="text-sm text-gray-600 dark:text-ink-300 mb-3 break-all font-mono text-xs">
