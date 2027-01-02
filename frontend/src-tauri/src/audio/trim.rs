@@ -23,8 +23,45 @@ const STAGING: &str = ".trim-staged";
 /// Hash of the original audio, kept with the staged audio for recovery.
 const ORIGINAL_HASH: &str = "original.sha256";
 static PENDING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Meetings whose trim has started to replace the saved recording.
+static REPLACING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static SUMMARY_LOCKS: LazyLock<Mutex<HashMap<String, Weak<RwLock<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct Replacing(String);
+
+impl Drop for Replacing {
+    fn drop(&mut self) {
+        REPLACING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Commit to replacing the saved recording unless cancellation already won.
+fn begin_replacement(meeting_id: &str, cancelled: &AtomicBool) -> Result<Replacing> {
+    let mut replacing = REPLACING
+        .lock()
+        .map_err(|_| anyhow!("Could not check the trim"))?;
+    if cancelled.load(Ordering::SeqCst) {
+        bail!("Trim cancelled. The saved recording was kept.");
+    }
+    replacing.insert(meeting_id.to_string());
+    Ok(Replacing(meeting_id.to_string()))
+}
+
+/// Cancel a trim unless it has started to replace the saved recording.
+pub(crate) fn request_cancel(meeting_id: &str, cancelled: &AtomicBool) -> Result<(), String> {
+    let replacing = REPLACING
+        .lock()
+        .map_err(|_| "Could not check the trim".to_string())?;
+    if replacing.contains(meeting_id) {
+        return Err("The trim has started to replace the recording and cannot be cancelled.".into());
+    }
+    cancelled.store(true, Ordering::SeqCst);
+    Ok(())
+}
 
 fn summary_lock(meeting_id: &str) -> Result<Arc<RwLock<()>>, String> {
     check_ready(meeting_id)?;
@@ -600,9 +637,7 @@ where
     if text.segments.is_empty() {
         bail!("No transcript text was found.");
     }
-    if cancelled.load(Ordering::SeqCst) {
-        bail!("Trim cancelled. The saved recording was kept.");
-    }
+    let _replacing = begin_replacement(meeting_id, cancelled)?;
     let intent = TrimIntent {
         meeting_id: meeting_id.into(),
         folder_path: folder.to_string_lossy().into_owned(),
@@ -1322,6 +1357,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pending, 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_rejected_after_the_replacement_starts() {
+        let fixture = Fixture::new().await;
+        fixture.audio();
+        let cancelled: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        // Hold the feature write lock so the trim waits after it commits to replacing.
+        let mut blocker = fixture.feature.acquire().await.unwrap();
+        sqlx::raw_sql("BEGIN IMMEDIATE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let core = fixture.core.clone();
+        let feature = fixture.feature.clone();
+        let id = fixture.id.clone();
+        let task = tokio::spawn(async move {
+            trim_recording(&core, &feature, &id, MIDDLE, cancelled, |_| async {
+                Ok(new_text())
+            })
+            .await
+        });
+        let mut started = false;
+        for _ in 0..100 {
+            if REPLACING
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&fixture.id)
+            {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(started, "the trim must start its replacement");
+        let error = request_cancel(&fixture.id, cancelled).unwrap_err();
+        assert!(error.contains("cannot be cancelled"));
+        assert!(!cancelled.load(Ordering::SeqCst));
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        drop(blocker);
+        task.await.unwrap().unwrap();
+        fixture.assert_cleared().await;
     }
 
     #[tokio::test]

@@ -134,8 +134,9 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
           const { meeting_id: meetingId, warning, trimmed } = event.payload;
           const cancelled = finishCancelled(meetingId);
           setRun(current => current?.meetingId === meetingId ? null : current);
-          if (cancelled || popupShows(meetingId)) return;
+          if (popupShows(meetingId)) return;
           if (trimmed) {
+            // A completed trim replaced the recording, so report its real result.
             // A trim has no result to review or undo, so View only shows the meeting.
             toast.success('Trim finished', {
               ...reachableNotice,
@@ -144,18 +145,17 @@ export function EnhancementRunProvider({ children }: { children: ReactNode }) {
             });
             return;
           }
+          if (cancelled) return;
           toast.success('Enhancement finished', {
             ...reachableNotice,
             description: warning || 'The enhanced transcript was applied. Undo is available.',
             action: { label: 'View', onClick: () => viewMeetingRef.current(meetingId) },
           });
         }),
-        listen<{ meeting_id: string; error: string; cancelled?: boolean; trimmed?: boolean }>('retranscription-error', event => {
-          const { meeting_id: meetingId, error, cancelled, trimmed } = event.payload;
+        listen<{ meeting_id: string; error: string; cancelled?: boolean }>('retranscription-error', event => {
+          const { meeting_id: meetingId, error, cancelled } = event.payload;
           if (finishCancelled(meetingId) || cancelled === true) {
             setRun(current => current?.meetingId === meetingId ? null : current);
-            // A cancel during the replacement can leave a saved trim, so say what happened.
-            if (trimmed) toast.info('Transcription cancelled', { ...reachableNotice, description: error });
             return;
           }
           // An open popup shows the error itself, so only a minimized run keeps it.

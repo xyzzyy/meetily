@@ -283,7 +283,8 @@ export function RetranscribeDialog({
   };
 
   const handleCancel = async () => {
-    if (isProcessing && await cancelEnhancement()) {
+    if (isProcessing) {
+      if (!(await cancelEnhancement())) return;
       toast.info('Retranscription cancelled');
     }
     onOpenChange(false);

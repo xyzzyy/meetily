@@ -132,12 +132,24 @@ test('a finished trim offers no result to review', async () => {
   expect(ctx.dialog).toBeNull();
 });
 
-test('a cancel during the replacement still reports a saved trim', async () => {
-  const message = 'The trim is saved but could not finish. Restart Meetily Branch to finish it';
+test('a rejected cancel during a replacement keeps the trim running until it finishes', async () => {
+  invoke.mockImplementationOnce(async () => {
+    throw new Error('The trim has started to replace the recording and cannot be cancelled.');
+  });
   await act(async () => ctx.markStarted('meeting'));
-  await act(async () => { await ctx.cancelEnhancement(); });
-  await send('retranscription-error', { meeting_id: 'meeting', error: message, cancelled: true, trimmed: true });
+  await act(async () => { expect(await ctx.cancelEnhancement()).toBe(false); });
+  expect(ctx.run?.status).toBe('running');
+  await send('retranscription-complete', { meeting_id: 'meeting', warning: null, trimmed: true });
   expect(ctx.run).toBeNull();
   expect(error).not.toHaveBeenCalled();
-  expect(info.mock.calls[0][1].description).toBe(message);
+  expect(success.mock.calls[0][0]).toBe('Trim finished');
+});
+
+test('a completed trim reports success even if a cancel was requested', async () => {
+  await act(async () => ctx.markStarted('meeting'));
+  await act(async () => { expect(await ctx.cancelEnhancement()).toBe(true); });
+  await send('retranscription-complete', { meeting_id: 'meeting', warning: null, trimmed: true });
+  expect(ctx.run).toBeNull();
+  expect(error).not.toHaveBeenCalled();
+  expect(success.mock.calls[0][0]).toBe('Trim finished');
 });

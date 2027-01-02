@@ -1443,11 +1443,12 @@ fn emit_speaker_refresh<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) {
 
 #[tauri::command]
 pub async fn cancel_retranscription_command() -> Result<(), String> {
-    if !is_retranscription_in_progress() {
-        return Err("No retranscription in progress".to_string());
-    }
-    cancel_retranscription();
-    Ok(())
+    let meeting_id = RETRANSCRIPTION_MEETING
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .ok_or_else(|| "No retranscription in progress".to_string())?;
+    super::trim::request_cancel(&meeting_id, &RETRANSCRIPTION_CANCELLED)
 }
 
 #[tauri::command]
