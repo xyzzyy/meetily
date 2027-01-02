@@ -12,8 +12,15 @@ let registrationPending = false;
 let review: any = null;
 let reviewError: string | null = null;
 let reviewGate: Promise<void> | null = null;
+let cancelGate: Promise<void> | null = null;
+let cancelError: string | null = null;
 let selectedModel: any = undefined;
 const invoke = mock(async (command: string): Promise<any> => {
+  if (command === 'cancel_retranscription_command') {
+    if (cancelGate) await cancelGate;
+    if (cancelError) throw new Error(cancelError);
+    return undefined;
+  }
   if (command !== 'get_enhancement_review') return undefined;
   if (reviewGate) await reviewGate;
   if (reviewError) throw new Error(reviewError);
@@ -38,7 +45,7 @@ mock.module('../../src/components/ui/dialog', () => ({
   DialogHeader: plain('div'), DialogTitle: plain('h2'),
 }));
 mock.module('../../src/components/ui/button', () => ({
-  Button: ({ children, disabled }: any) => React.createElement('button', { disabled }, children),
+  Button: ({ children, disabled, onClick }: any) => React.createElement('button', { disabled, onClick }, children),
 }));
 mock.module('../../src/components/ui/switch', () => ({ Switch: () => null }));
 mock.module('../../src/components/TranscriptionOptionsFields', () => ({
@@ -72,7 +79,7 @@ const reopenAsItEnds = async () => {
 };
 
 beforeEach(async () => {
-  handlers.clear(); success.mockClear(); error.mockClear(); review = null; reviewError = null; reviewGate = null; selectedModel = undefined; registrationPending = false;
+  handlers.clear(); success.mockClear(); error.mockClear(); review = null; reviewError = null; reviewGate = null; cancelGate = null; cancelError = null; selectedModel = undefined; registrationPending = false;
   (globalThis as any).window = { location: { pathname: '/settings', search: '' }, localStorage: { getItem: () => null } };
   await act(async () => { renderer = create(<EnhancementRunProvider><Probe /><EnhancementDialog /></EnhancementRunProvider>); });
 });
@@ -157,4 +164,27 @@ test('reopening mid-run clears review loading so Start works after cancellation'
     button.children.includes('Start enhancement'));
   expect(startButton).toBeDefined();
   expect(startButton!.props.disabled).toBe(false);
+});
+
+test('a rejected cancel keeps the popup open when a failure arrives in flight', async () => {
+  let releaseCancel!: () => void;
+  cancelGate = new Promise<void>(resolve => { releaseCancel = resolve; });
+  cancelError = 'No retranscription in progress';
+
+  await act(async () => { ctx.openEnhancement('meeting', '/audio'); ctx.markStarted('meeting'); });
+  const cancelButton = renderer.root.findAllByType('button').find(button =>
+    button.children.includes('Cancel'));
+  expect(cancelButton).toBeDefined();
+
+  let cancelCall!: Promise<void>;
+  await act(async () => { cancelCall = cancelButton!.props.onClick(); });
+  await send('retranscription-error', { meeting_id: 'meeting', error: 'Model crashed', cancelled: false });
+  await act(async () => {
+    releaseCancel();
+    await cancelCall;
+  });
+
+  expect(ctx.dialog?.open).toBe(true);
+  expect(text()).toContain('Model crashed');
+  expect(error).not.toHaveBeenCalled();
 });
