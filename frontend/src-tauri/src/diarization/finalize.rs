@@ -294,17 +294,7 @@ pub async fn run<R: Runtime>(
     let folder =
         PathBuf::from(folder_path.ok_or_else(|| anyhow!("This meeting has no retained audio"))?);
     let (sources, quality_flags) = discover_sources(&folder)?;
-    let live_transcripts = load_transcripts(core_pool, &request.meeting_id).await?;
-    let live_ids = live_transcripts
-        .iter()
-        .map(|row| row.id.clone())
-        .collect::<Vec<_>>();
-    let live_speakers =
-        crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-            feature_pool,
-            &live_ids,
-        )
-        .await?;
+    let (live_transcripts, live_speakers) = load_live_rows(&state, &request.meeting_id).await?;
     let live_backup = load_core_backup(core_pool, &request.meeting_id).await?;
     let backup = serde_json::to_string(&live_backup)?;
     let run_id = format!("diarization-run-{}", Uuid::new_v4());
@@ -503,17 +493,7 @@ pub(crate) async fn prepare_enhancement<R: Runtime>(
 ) -> Result<EnhancementSpeakerAnalysis> {
     check_cancelled_flag(cancelled)?;
     let state = app.state::<AppState>();
-    let old_rows = load_transcripts(state.db_manager.pool(), meeting_id).await?;
-    let ids = old_rows
-        .iter()
-        .map(|row| row.id.clone())
-        .collect::<Vec<_>>();
-    let old_speakers =
-        crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-            state.speaker_store.pool(),
-            &ids,
-        )
-        .await?;
+    let (_, old_speakers) = load_live_rows(&state, meeting_id).await?;
     let (sources, quality_flags) = discover_sources(folder)?;
     let directory = folder.join(".diarization");
     std::fs::create_dir_all(&directory)?;
@@ -565,17 +545,7 @@ pub(crate) async fn prepare_enhancement_from_turns<R: Runtime>(
         return Err(anyhow!("Speaker analysis failed: no speech found"));
     }
     let state = app.state::<AppState>();
-    let old_rows = load_transcripts(state.db_manager.pool(), meeting_id).await?;
-    let ids = old_rows
-        .iter()
-        .map(|row| row.id.clone())
-        .collect::<Vec<_>>();
-    let old_speakers =
-        crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
-            state.speaker_store.pool(),
-            &ids,
-        )
-        .await?;
+    let (_, old_speakers) = load_live_rows(&state, meeting_id).await?;
     let sources = vec![SidecarSource {
         kind: "mixed".to_string(),
         path: find_meeting_audio(folder)?.to_string_lossy().into_owned(),
@@ -1704,6 +1674,25 @@ async fn load_core_backup(
     .bind(meeting_id)
     .fetch_all(pool)
     .await?)
+}
+
+/// A meeting's transcript rows and what is known about their speakers.
+async fn load_live_rows(
+    state: &AppState,
+    meeting_id: &str,
+) -> Result<(
+    Vec<Transcript>,
+    Vec<crate::database::repositories::diarization::TranscriptSpeakerMetadata>,
+)> {
+    let rows = load_transcripts(state.db_manager.pool(), meeting_id).await?;
+    let ids = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+    let speakers =
+        crate::database::repositories::diarization::DiarizationRepository::get_transcript_metadata(
+            state.speaker_store.pool(),
+            &ids,
+        )
+        .await?;
+    Ok((rows, speakers))
 }
 
 #[allow(clippy::too_many_arguments)]
