@@ -117,6 +117,12 @@ impl DatabaseManager {
         import_legacy_database_into(&dir, Path::new(legacy_db_path)).await
     }
 
+    /// Remove the database files created by a failed import so the user can retry.
+    pub(crate) fn discard_imported_database(app_handle: &tauri::AppHandle) -> Result<()> {
+        let dir = Self::app_directory(app_handle)?;
+        remove_database_files(&dir.join("meeting_minutes.sqlite"))
+    }
+
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
@@ -170,12 +176,27 @@ async fn import_legacy_database_into(dir: &Path, source: &Path) -> Result<Databa
         Ok(manager) => Ok(manager),
         Err(error) => {
             // Remove the file this call created so a retry is not blocked.
-            for suffix in ["", "-wal", "-shm", "-journal"] {
-                let _ = fs::remove_file(recovery::companion(&database, suffix));
+            if let Err(cleanup) = remove_database_files(&database) {
+                log::warn!(
+                    "Could not remove the database from a failed import at {}: {}",
+                    database.display(),
+                    cleanup
+                );
             }
             Err(error)
         }
     }
+}
+
+fn remove_database_files(database: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        match fs::remove_file(recovery::companion(database, suffix)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(sqlx::Error::Io(error)),
+        }
+    }
+    Ok(())
 }
 
 /// Copy `source` to `staged` through SQLite, skipping the copy when both paths

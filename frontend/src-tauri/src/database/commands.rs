@@ -118,9 +118,25 @@ fn user_message(context: &str, error: sqlx::Error) -> String {
     }
 }
 
+static DATABASE_INITIALIZATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const DATABASE_ALREADY_INITIALIZED: &str = "The database is already initialized.";
+
+fn database_state_installed<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    app.try_state::<AppState>().is_some()
+}
+
+fn ensure_database_not_installed<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<(), String> {
+    if database_state_installed(app) {
+        return Err(DATABASE_ALREADY_INITIALIZED.to_string());
+    }
+    Ok(())
+}
+
 async fn install_state(
     app: &AppHandle,
-    db_manager: DatabaseManager,
+    db_manager: &DatabaseManager,
     context: &str,
 ) -> Result<(), String> {
     let speaker_store = SpeakerFeatureStore::new_from_app_handle(app)
@@ -133,10 +149,10 @@ async fn install_state(
     .await
     .map_err(|e| format!("{context}: {e}"))?;
     if !app.manage(AppState {
-        db_manager,
+        db_manager: db_manager.clone(),
         speaker_store,
     }) {
-        return Err("The database is already initialized.".to_string());
+        return Err(DATABASE_ALREADY_INITIALIZED.to_string());
     }
     Ok(())
 }
@@ -147,13 +163,26 @@ pub async fn import_and_initialize_database(
     app: AppHandle,
     legacy_db_path: String,
 ) -> Result<(), String> {
-    if app.try_state::<AppState>().is_some() {
-        return Err("The database is already initialized.".to_string());
-    }
+    let _guard = DATABASE_INITIALIZATION.lock().await;
+    ensure_database_not_installed(&app)?;
     let db_manager = DatabaseManager::import_legacy_database(&app, &legacy_db_path)
         .await
         .map_err(|e| user_message("Failed to import database", e))?;
-    install_state(&app, db_manager, "Could not recover imported speaker data").await?;
+    if let Err(error) = install_state(
+        &app,
+        &db_manager,
+        "Could not recover imported speaker data",
+    )
+    .await
+    {
+        db_manager.pool().close().await;
+        if !database_state_installed(&app) {
+            if let Err(cleanup) = DatabaseManager::discard_imported_database(&app) {
+                log::warn!("Could not remove the failed import: {cleanup}");
+            }
+        }
+        return Err(error);
+    }
     app.emit("database-initialized", ())
         .map_err(|e| format!("Failed to emit database-initialized event: {e}"))
 }
@@ -166,7 +195,7 @@ pub async fn initialize_fresh_database(app: AppHandle) -> Result<(), String> {
         .map_err(|e| user_message("Failed to initialize database", e))?;
     install_state(
         &app,
-        db_manager.clone(),
+        &db_manager,
         "Could not recover speaker data during initialization",
     )
     .await?;
@@ -213,4 +242,35 @@ pub async fn open_database_folder(app: AppHandle) -> Result<(), String> {
     crate::utils::open_folder_in_file_manager(&app_data_dir, true)?;
     info!("Opened database folder: {}", app_data_dir.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn initialization_is_rejected_when_database_state_is_already_installed() {
+        let app = tauri::test::mock_app();
+        assert!(ensure_database_not_installed(app.handle()).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("meeting_minutes.sqlite");
+        let missing = dir.path().join("missing.db");
+        let db_manager = DatabaseManager::new(
+            &database.to_string_lossy(),
+            &missing.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let speaker_store = SpeakerFeatureStore::new(&dir.path().join("speaker_recognition.sqlite"))
+            .await
+            .unwrap();
+        app.manage(AppState {
+            db_manager,
+            speaker_store,
+        });
+        assert_eq!(
+            ensure_database_not_installed(app.handle()).unwrap_err(),
+            DATABASE_ALREADY_INITIALIZED
+        );
+    }
 }
