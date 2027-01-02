@@ -85,6 +85,10 @@ impl DecodedAudio {
                     WHISPER_SAMPLE_RATE
                 );
                 chunked_resample_with_progress(&mono_samples, self.sample_rate, WHISPER_SAMPLE_RATE, progress_callback)
+                    .unwrap_or_else(|e| {
+                        error!("Resampling from {}Hz failed: {}", self.sample_rate, e);
+                        Vec::new()
+                    })
             } else {
                 info!(
                     "Resampling {} samples from {}Hz to {}Hz",
@@ -108,99 +112,56 @@ impl DecodedAudio {
     }
 }
 
-/// Resample large audio files in fixed-size chunks through the sinc resampler.
+/// Resample large audio files in parallel 60-second chunks via [`rayon`].
 ///
-/// Processes `input` in 60-second chunks using the high-quality sinc resampler
-/// from [`resample_audio`], concatenating the results. This avoids the memory
-/// spike of resampling the entire file at once while preserving anti-aliasing
-/// quality that is critical for downstream VAD accuracy.
-///
-/// Chunked resampling with optional progress callback.
-///
-/// Resamples `input` in parallel 60-second chunks via [`rayon`], then merges
-/// the results sequentially with a 100ms cross-fade to eliminate discontinuities
-/// at chunk boundaries. Each chunk's [`resample`] call is independent and
-/// CPU-bound, making this ideal for data parallelism.
-///
-/// Falls back to [`resample_audio`] (single-pass sinc) if any chunk fails.
+/// This avoids the memory spike of resampling the entire file at once while
+/// preserving the anti-aliasing quality that VAD accuracy needs. The chunks
+/// overlap by 100ms and are merged in order with a cross-fade to eliminate
+/// discontinuities at the boundaries.
 fn chunked_resample_with_progress(
     input: &[f32],
     from_rate: u32,
     to_rate: u32,
     progress_callback: Option<ProgressCallback>,
-) -> Vec<f32> {
+) -> Result<Vec<f32>> {
     if input.is_empty() || from_rate == to_rate {
-        return input.to_vec();
+        return Ok(input.to_vec());
     }
 
-    // 60 seconds of audio at the source sample rate per chunk
-    let chunk_samples = from_rate as usize * 60;
-    // 100ms overlap in the input domain to cross-fade between chunks
+    const CHUNK_SECONDS: usize = 60;
+    let chunk_samples = from_rate as usize * CHUNK_SECONDS;
     let overlap_input = from_rate as usize / 10;
-    let ratio = to_rate as f64 / from_rate as f64;
-    let overlap_output = (overlap_input as f64 * ratio) as usize;
-    let estimated_output = (input.len() as f64 * ratio) as usize + 1024;
+    let estimated_output = (input.len() as f64 * to_rate as f64 / from_rate as f64) as usize + 1024;
 
-    // Build overlapping chunk boundaries
-    let mut chunk_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut start = 0usize;
-    while start < input.len() {
-        let end = (start + chunk_samples + overlap_input).min(input.len());
-        chunk_ranges.push((start, end));
-        start += chunk_samples;
-    }
-
-    let total_chunks = chunk_ranges.len();
+    let chunk_starts: Vec<usize> = (0..input.len()).step_by(chunk_samples).collect();
+    let total_chunks = chunk_starts.len();
     info!(
         "Parallel chunked sinc resampling: {} chunks of ~60s each with 100ms cross-fade ({} total samples)",
         total_chunks,
         input.len()
     );
 
-    // Resample all chunks in parallel — each is independent and CPU-bound
-    let resampled_chunks: Vec<Result<Vec<f32>>> = chunk_ranges
+    let resampled_chunks: Vec<Result<Vec<f32>>> = chunk_starts
         .par_iter()
-        .map(|&(chunk_start, chunk_end)| {
-            let chunk = &input[chunk_start..chunk_end];
-            resample(chunk, from_rate, to_rate)
+        .map(|&start| {
+            let end = (start + chunk_samples + overlap_input).min(input.len());
+            resample(&input[start..end], from_rate, to_rate)
         })
         .collect();
 
-    // Merge sequentially with cross-fade (order-dependent, must be serial)
-    let mut output = Vec::with_capacity(estimated_output);
+    let mut output: Vec<f32> = Vec::with_capacity(estimated_output);
     for (chunk_idx, result) in resampled_chunks.into_iter().enumerate() {
-        match result {
-            Ok(resampled) => {
-                if chunk_idx == 0 {
-                    output.extend_from_slice(&resampled);
-                } else {
-                    // Cross-fade the overlap region with the tail of the previous output
-                    let fade_len = overlap_output.min(resampled.len()).min(output.len());
-                    if fade_len > 0 {
-                        let out_start = output.len() - fade_len;
-                        for i in 0..fade_len {
-                            let t = i as f32 / fade_len as f32;
-                            output[out_start + i] =
-                                output[out_start + i] * (1.0 - t) + resampled[i] * t;
-                        }
-                        if fade_len < resampled.len() {
-                            output.extend_from_slice(&resampled[fade_len..]);
-                        }
-                    } else {
-                        output.extend_from_slice(&resampled);
-                    }
-                }
-            }
-            Err(e) => {
-                warn!(
-                    "Resampling failed on chunk {}/{}: {}, falling back to single-pass sinc resampler",
-                    chunk_idx + 1,
-                    total_chunks,
-                    e
-                );
-                return resample_audio(input, from_rate, to_rate);
-            }
+        let resampled = result?;
+
+        // Place each chunk at its own time, so that nothing can accumulate over a
+        // long file. A whole number of seconds is a whole number of samples at any rate.
+        let out_start = chunk_idx * CHUNK_SECONDS * to_rate as usize;
+        let fade_len = output.len().saturating_sub(out_start).min(resampled.len());
+        for i in 0..fade_len {
+            let t = i as f32 / fade_len as f32;
+            output[out_start + i] = output[out_start + i] * (1.0 - t) + resampled[i] * t;
         }
+        output.extend_from_slice(&resampled[fade_len..]);
 
         if let Some(callback) = &progress_callback {
             let progress_pct = ((chunk_idx + 1) as f64 / total_chunks as f64) * 100.0;
@@ -224,7 +185,7 @@ fn chunked_resample_with_progress(
         input.len(),
         output.len()
     );
-    output
+    Ok(output)
 }
 
 /// Normalize audio samples to the valid range (-1.0 to 1.0)
@@ -732,7 +693,7 @@ mod tests {
     #[test]
     fn test_chunked_resample_same_rate() {
         let input = vec![0.1, 0.2, 0.3, 0.4, 0.5];
-        let result = chunked_resample_with_progress(&input, 16000, 16000, None);
+        let result = chunked_resample_with_progress(&input, 16000, 16000, None).unwrap();
         assert_eq!(result.len(), input.len());
         for (i, &sample) in result.iter().enumerate() {
             assert!((sample - input[i]).abs() < 0.001);
@@ -742,7 +703,7 @@ mod tests {
     #[test]
     fn test_chunked_resample_empty_input() {
         let input: Vec<f32> = vec![];
-        let result = chunked_resample_with_progress(&input, 48000, 16000, None);
+        let result = chunked_resample_with_progress(&input, 48000, 16000, None).unwrap();
         assert!(result.is_empty());
     }
 
@@ -750,7 +711,7 @@ mod tests {
     fn test_chunked_resample_downsamples_correctly() {
         // 48kHz to 16kHz = 3x downsampling with a 2-second signal
         let input: Vec<f32> = (0..96000).map(|i| (i as f32 / 96000.0)).collect();
-        let result = chunked_resample_with_progress(&input, 48000, 16000, None);
+        let result = chunked_resample_with_progress(&input, 48000, 16000, None).unwrap();
 
         // Output should be approximately 1/3 the length
         let expected_len = 96000.0 * (16000.0 / 48000.0);
@@ -768,7 +729,7 @@ mod tests {
         let input: Vec<f32> = (0..44100)
             .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44100.0).sin())
             .collect();
-        let result = chunked_resample_with_progress(&input, 44100, 16000, None);
+        let result = chunked_resample_with_progress(&input, 44100, 16000, None).unwrap();
 
         for sample in &result {
             assert!(
@@ -787,7 +748,7 @@ mod tests {
             .collect();
 
         let single_pass = resample_audio(&input, 48000, 16000);
-        let chunked = chunked_resample_with_progress(&input, 48000, 16000, None);
+        let chunked = chunked_resample_with_progress(&input, 48000, 16000, None).unwrap();
 
         // Lengths should be very close
         let len_diff = (single_pass.len() as i64 - chunked.len() as i64).unsigned_abs();
@@ -811,6 +772,34 @@ mod tests {
             "Max sample difference too large: {}",
             max_diff
         );
+    }
+
+    #[test]
+    fn chunked_resample_keeps_time_across_chunk_boundaries() {
+        // 150 seconds makes three chunks. The low rates keep the test fast.
+        const FROM: u32 = 8000;
+        const TO: u32 = 4000;
+        let tone = |time: f64| ((2.0 * std::f64::consts::PI * 100.0 * time).sin() * 0.5) as f32;
+        let input: Vec<f32> = (0..FROM * 150).map(|i| tone(i as f64 / FROM as f64)).collect();
+
+        let output = chunked_resample_with_progress(&input, FROM, TO, None).unwrap();
+
+        // The resampler drops its filter delay at the end of the last chunk.
+        assert!(
+            (output.len() as i64 - TO as i64 * 150).unsigned_abs() < 200,
+            "unexpected output length: {}",
+            output.len()
+        );
+        // The first output sample is one output period into the input, less one input
+        // sample. Skip the 100ms at each end, where the filter meets the file's edges.
+        let edge = TO as usize / 10;
+        for (i, sample) in output.iter().enumerate().skip(edge).take(output.len() - 2 * edge) {
+            let expected = tone((i + 1) as f64 / TO as f64 - 1.0 / FROM as f64);
+            assert!(
+                (sample - expected).abs() < 0.001,
+                "sample {i}: expected {expected}, got {sample}"
+            );
+        }
     }
 
     #[test]
