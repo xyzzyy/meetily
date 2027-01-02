@@ -880,11 +880,8 @@ pub fn run() {
                         // Clean up database connection and checkpoint WAL
                         if let Some(app_state) = _app_handle.try_state::<state::AppState>() {
                             log::info!("Starting database cleanup...");
-                            if let Err(e) = app_state.db_manager.cleanup().await {
-                                log::error!("Failed to cleanup database: {}", e);
-                            } else {
-                                log::info!("Database cleanup completed successfully");
-                            }
+                            app_state.db_manager.cleanup().await;
+                            log::info!("Database cleanup completed successfully");
                         } else {
                             log::warn!(
                                 "AppState not available for database cleanup (likely first launch)"
