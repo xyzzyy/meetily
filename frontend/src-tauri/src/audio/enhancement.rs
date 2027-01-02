@@ -476,32 +476,10 @@ pub(crate) fn recognition_inputs(
     // Quiet speech missed on both inputs still gets a recognition pass. Do not
     // copy all baseline regions onto both tracks: this would decode silence.
     let mixed = audio.mixed.to_whisper_format();
-    let mut missed = Vec::new();
-    for row in known_speech {
-        let (Some(start), Some(end)) = (row.audio_start_time, row.audio_end_time) else {
-            continue;
-        };
-        if !start.is_finite()
-            || !end.is_finite()
-            || start < 0.0
-            || end <= start
-            || !row.transcript.chars().any(char::is_alphanumeric)
-            || uncovered_ms(start * 1000.0, end * 1000.0, speech_ranges.iter().copied())
-                < MIN_RECOVERY_MS
-        {
-            continue;
-        }
-        let from = ((start - 1.0).max(0.0) * 16000.0).round() as usize;
-        let to = (((end + 1.0) * 16000.0).round() as usize).min(mixed.len());
-        if let Some(samples) = mixed.get(from..to).filter(|samples| !samples.is_empty()) {
-            missed.push(super::vad::SpeechSegment {
-                samples: samples.to_vec(),
-                start_timestamp_ms: from as f64 / 16.0,
-                end_timestamp_ms: to as f64 / 16.0,
-                confidence: 0.0,
-            });
-        }
-    }
+    let missed: Vec<_> = known_speech
+        .iter()
+        .filter_map(|row| missed_row_audio(row, speech_ranges.iter().copied(), &mixed))
+        .collect();
     // The recovery padding and joined context can reach track speech. The mix
     // contains both tracks, so decode only the audio no track speech covers.
     let input_ranges: Vec<_> = inputs
@@ -546,7 +524,12 @@ pub(crate) fn recognition_inputs(
 /// pauses between inputs; decoding them alone invites invented text.
 const MIN_RECOVERY_MS: f64 = 500.0;
 
-fn uncovered_ms(start_ms: f64, end_ms: f64, spans: impl IntoIterator<Item = (f64, f64)>) -> f64 {
+/// The parts of a time range that no span in `spans` covers.
+fn free_ranges(
+    start_ms: f64,
+    end_ms: f64,
+    spans: impl IntoIterator<Item = (f64, f64)>,
+) -> Vec<(f64, f64)> {
     let mut covered: Vec<_> = spans
         .into_iter()
         .map(|(a, b)| (a.max(start_ms), b.min(end_ms)))
@@ -554,12 +537,53 @@ fn uncovered_ms(start_ms: f64, end_ms: f64, spans: impl IntoIterator<Item = (f64
         .collect();
     covered.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut cursor = start_ms;
-    let mut free = 0.0;
+    let mut free = Vec::new();
     for (a, b) in covered {
-        free += (a - cursor).max(0.0);
+        if a > cursor {
+            free.push((cursor, a));
+        }
         cursor = cursor.max(b);
     }
-    free + (end_ms - cursor).max(0.0)
+    if cursor < end_ms {
+        free.push((cursor, end_ms));
+    }
+    free
+}
+
+fn uncovered_ms(start_ms: f64, end_ms: f64, spans: impl IntoIterator<Item = (f64, f64)>) -> f64 {
+    free_ranges(start_ms, end_ms, spans)
+        .iter()
+        .map(|(a, b)| b - a)
+        .sum()
+}
+
+/// The audio around a live row whose speech `covered` does not hold. A live
+/// transcription is evidence that the region needs another recognition pass,
+/// even if saved-audio VAD did not detect it.
+fn missed_row_audio(
+    row: &Transcript,
+    covered: impl IntoIterator<Item = (f64, f64)>,
+    audio: &[f32],
+) -> Option<super::vad::SpeechSegment> {
+    let (start, end) = (row.audio_start_time?, row.audio_end_time?);
+    if !start.is_finite()
+        || !end.is_finite()
+        || start < 0.0
+        || end <= start
+        || !row.transcript.chars().any(char::is_alphanumeric)
+        || uncovered_ms(start * 1000.0, end * 1000.0, covered) < MIN_RECOVERY_MS
+    {
+        return None;
+    }
+    let from = ((start - 1.0).max(0.0) * 16000.0).round() as usize;
+    let to = (((end + 1.0) * 16000.0).round() as usize).min(audio.len());
+    let samples = audio.get(from..to).filter(|samples| !samples.is_empty())?;
+    Some(super::vad::SpeechSegment {
+        samples: samples.to_vec(),
+        start_timestamp_ms: from as f64 / 16.0,
+        end_timestamp_ms: to as f64 / 16.0,
+        confidence: 0.0,
+    })
 }
 
 /// Decide whether to decode a recovered piece that lies inside the joined
@@ -599,37 +623,23 @@ fn outside_inputs(
     taken: &[(f64, f64)],
     audio: &[f32],
 ) -> Vec<super::vad::SpeechSegment> {
-    let mut covered: Vec<_> = taken
-        .iter()
-        .copied()
-        .filter(|(start, end)| {
-            *end > segment.start_timestamp_ms && *start < segment.end_timestamp_ms
+    free_ranges(
+        segment.start_timestamp_ms,
+        segment.end_timestamp_ms,
+        taken.iter().copied(),
+    )
+    .into_iter()
+    .filter_map(|(start, end)| {
+        let from = (start * 16.0).round() as usize;
+        let to = ((end * 16.0).round() as usize).min(audio.len());
+        (from < to).then(|| super::vad::SpeechSegment {
+            samples: audio[from..to].to_vec(),
+            start_timestamp_ms: start,
+            end_timestamp_ms: end,
+            confidence: segment.confidence,
         })
-        .collect();
-    covered.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut free = Vec::new();
-    let mut cursor = segment.start_timestamp_ms;
-    for (start, end) in covered {
-        if start > cursor {
-            free.push((cursor, start));
-        }
-        cursor = cursor.max(end);
-    }
-    if cursor < segment.end_timestamp_ms {
-        free.push((cursor, segment.end_timestamp_ms));
-    }
-    free.into_iter()
-        .filter_map(|(start, end)| {
-            let from = (start * 16.0).round() as usize;
-            let to = ((end * 16.0).round() as usize).min(audio.len());
-            (from < to).then(|| super::vad::SpeechSegment {
-                samples: audio[from..to].to_vec(),
-                start_timestamp_ms: start,
-                end_timestamp_ms: end,
-                confidence: segment.confidence,
-            })
-        })
-        .collect()
+    })
+    .collect()
 }
 
 /// Use the full-quality batch conversion for every engine. Capture-rate audio
@@ -669,40 +679,13 @@ fn detected_speech(
     let converted = decoded.to_whisper_format();
     let mut spans = super::vad::batch_speech_segments(&converted, pause_ms, &mut progress)?;
     for row in known_speech {
-        let (Some(start), Some(end)) = (row.audio_start_time, row.audio_end_time) else {
-            continue;
-        };
-        if !start.is_finite()
-            || !end.is_finite()
-            || start < 0.0
-            || end <= start
-            || !row.transcript.chars().any(char::is_alphanumeric)
-        {
-            continue;
-        }
-        // Recovered audio overlapping a span merges with it below.
-        if uncovered_ms(
-            start * 1000.0,
-            end * 1000.0,
-            spans
-                .iter()
-                .map(|span| (span.start_timestamp_ms, span.end_timestamp_ms)),
-        ) < MIN_RECOVERY_MS
-        {
-            continue;
-        }
-        // A live transcription is evidence that this region needs another
-        // recognition pass, even if saved-audio VAD did not detect it.
-        let from = ((start - 1.0).max(0.0) * 16000.0).round() as usize;
-        let to = (((end + 1.0) * 16000.0).round() as usize).min(converted.len());
-        if let Some(samples) = converted.get(from..to).filter(|s| !s.is_empty()) {
-            spans.push(super::vad::SpeechSegment {
-                samples: samples.to_vec(),
-                start_timestamp_ms: from as f64 / 16.0,
-                end_timestamp_ms: to as f64 / 16.0,
-                confidence: 0.0,
-            });
-        }
+        // Spans recovered for earlier rows count as covered. Recovered audio
+        // overlapping a span merges with it below.
+        let covered = spans
+            .iter()
+            .map(|span| (span.start_timestamp_ms, span.end_timestamp_ms));
+        let missed = missed_row_audio(row, covered, &converted);
+        spans.extend(missed);
     }
     spans.sort_by(|a, b| a.start_timestamp_ms.total_cmp(&b.start_timestamp_ms));
     let mut distinct: Vec<super::vad::SpeechSegment> = Vec::new();
@@ -1068,6 +1051,18 @@ pub(crate) async fn reconcile_publications(core: &SqlitePool, feature: &SqlitePo
     Ok(())
 }
 
+/// Insert complete transcript rows from a saved core backup.
+async fn insert_core_rows(connection: &mut SqliteConnection, rows: &str) -> Result<()> {
+    sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, summary, action_items, key_points,
+            audio_start_time, audio_end_time, duration, speaker)
+        SELECT json_extract(value, '$.id'), json_extract(value, '$.meeting_id'), json_extract(value, '$.transcript'),
+            json_extract(value, '$.timestamp'), json_extract(value, '$.summary'), json_extract(value, '$.action_items'),
+            json_extract(value, '$.key_points'), json_extract(value, '$.audio_start_time'), json_extract(value, '$.audio_end_time'),
+            json_extract(value, '$.duration'), json_extract(value, '$.speaker') FROM json_each(?)")
+        .bind(rows).execute(connection).await?;
+    Ok(())
+}
+
 async fn restore_core(core: &SqlitePool, publication: &Publication) -> Result<()> {
     let mut connection = durable_connection(core).await?;
     let mut tx = connection.begin().await?;
@@ -1084,13 +1079,7 @@ async fn restore_core(core: &SqlitePool, publication: &Publication) -> Result<()
         .bind(&publication.meeting_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, summary, action_items, key_points,
-            audio_start_time, audio_end_time, duration, speaker)
-        SELECT json_extract(value, '$.id'), json_extract(value, '$.meeting_id'), json_extract(value, '$.transcript'),
-            json_extract(value, '$.timestamp'), json_extract(value, '$.summary'), json_extract(value, '$.action_items'),
-            json_extract(value, '$.key_points'), json_extract(value, '$.audio_start_time'), json_extract(value, '$.audio_end_time'),
-            json_extract(value, '$.duration'), json_extract(value, '$.speaker') FROM json_each(?)")
-        .bind(&publication.core_backup).execute(&mut *tx).await?;
+    insert_core_rows(&mut tx, &publication.core_backup).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -1224,12 +1213,8 @@ async fn publish_change(
         write_speakers(&mut feature_tx, meeting_id, change.as_ref(), &publication.original_rows, &publication.proposed_rows).await?;
         sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
             .bind(meeting_id).execute(&mut *core_tx).await?;
-        if let Some(SpeakerChange::Undo{restore_core,..})=&change {
-            sqlx::query("INSERT INTO transcripts (id,meeting_id,transcript,timestamp,summary,action_items,key_points,audio_start_time,audio_end_time,duration,speaker)
-                SELECT json_extract(value,'$.id'),json_extract(value,'$.meeting_id'),json_extract(value,'$.transcript'),json_extract(value,'$.timestamp'),
-                json_extract(value,'$.summary'),json_extract(value,'$.action_items'),json_extract(value,'$.key_points'),json_extract(value,'$.audio_start_time'),
-                json_extract(value,'$.audio_end_time'),json_extract(value,'$.duration'),json_extract(value,'$.speaker') FROM json_each(?)")
-                .bind(restore_core).execute(&mut *core_tx).await?;
+        if let Some(SpeakerChange::Undo { restore_core, .. }) = &change {
+            insert_core_rows(&mut core_tx, restore_core).await?;
         } else {
         for segment in segments {
             sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
