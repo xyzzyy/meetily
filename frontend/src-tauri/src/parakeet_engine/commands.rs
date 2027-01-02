@@ -106,43 +106,11 @@ pub async fn parakeet_has_available_models() -> Result<bool, String> {
     Ok(models.iter().any(|m| matches!(m.status, ModelStatus::Available)))
 }
 
-async fn ensure_parakeet_model_ready(preferred_model: Option<String>) -> Result<String, String> {
-    let engine = engine()?;
-    if engine.is_model_loaded().await {
-        if let Some(current) = engine.get_current_model().await {
-            return Ok(current);
-        }
-    }
-    let models = engine
-        .discover_models()
+async fn ensure_parakeet_model_ready(configured: Option<String>) -> Result<String, String> {
+    engine()?
+        .load_configured_model(configured.as_deref())
         .await
-        .map_err(|e| format!("Failed to discover Parakeet models: {}", e))?;
-    let available: Vec<_> = models
-        .iter()
-        .filter(|m| matches!(m.status, ModelStatus::Available))
-        .collect();
-    if available.is_empty() {
-        return Err(
-            "No Parakeet models are available. Please download a model to enable fast transcription."
-                .to_string(),
-        );
-    }
-    let model_name = preferred_model
-        .filter(|pref| available.iter().any(|m| m.name == *pref))
-        .unwrap_or_else(|| {
-            available
-                .iter()
-                .find(|m| m.quantization == QuantizationType::Int8)
-                .or_else(|| available.first())
-                .unwrap()
-                .name
-                .clone()
-        });
-    engine
-        .load_model(&model_name)
-        .await
-        .map_err(|e| format!("Failed to load Parakeet model {}: {}", model_name, e))?;
-    Ok(model_name)
+        .map_err(|e| e.to_string())
 }
 
 #[command]
