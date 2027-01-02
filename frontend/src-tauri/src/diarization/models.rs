@@ -1,22 +1,15 @@
-// diarization/models.rs
-//
 // Model location and download for speaker identification.
-// Mirrors the parakeet_engine download pattern: stream from a stable URL
-// into <app_data>/models/diarization/, .tmp + rename for atomicity,
+// Downloads are resumable and go into <app_data>/models/diarization/, with
 // progress emitted as Tauri events.
 
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use std::sync::{atomic::AtomicBool, Mutex, OnceLock};
+use std::sync::{atomic::AtomicBool, Mutex};
 use std::time::SystemTime;
 use tauri::{AppHandle, Emitter, Runtime};
 
 type VerifiedModelStamp = (PathBuf, u64, Option<SystemTime>);
-static VERIFIED_MODEL_CACHE: OnceLock<Mutex<Option<VerifiedModelStamp>>> = OnceLock::new();
-
-fn verified_model_cache() -> &'static Mutex<Option<VerifiedModelStamp>> {
-    VERIFIED_MODEL_CACHE.get_or_init(|| Mutex::new(None))
-}
+static VERIFIED_MODEL_CACHE: Mutex<Option<VerifiedModelStamp>> = Mutex::new(None);
 
 /// WeSpeaker CAM++ speaker-embedding model (Apache-2.0, exported to ONNX by
 /// the sherpa-onnx project). ~28 MB. Input: fbank [1, T, 80]; output: [1, 512].
@@ -70,7 +63,7 @@ pub fn validate_model_file(path: &std::path::Path) -> Result<(), String> {
         size => return Err(format!("Unexpected speaker model size ({size} bytes)")),
     };
     let modified = metadata.modified().ok();
-    if let Ok(guard) = verified_model_cache().lock() {
+    if let Ok(guard) = VERIFIED_MODEL_CACHE.lock() {
         if let Some((cached_path, cached_len, cached_modified)) = guard.as_ref() {
             if cached_path == path && *cached_len == len && *cached_modified == modified {
                 return Ok(());
@@ -86,7 +79,7 @@ pub fn validate_model_file(path: &std::path::Path) -> Result<(), String> {
     if digest != expected_hash {
         return Err("Diarization model checksum mismatch".to_string());
     }
-    if let Ok(mut guard) = verified_model_cache().lock() {
+    if let Ok(mut guard) = VERIFIED_MODEL_CACHE.lock() {
         *guard = Some((path.to_path_buf(), len, modified));
     }
     Ok(())
