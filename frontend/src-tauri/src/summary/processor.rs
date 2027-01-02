@@ -139,9 +139,13 @@ fn english_markdown_after_normalization_result(
     cancellation_token: Option<&CancellationToken>,
 ) -> Result<(CleanedLlmMarkdown, bool), String> {
     match normalization_result {
-        Ok(cleaned) if !cleaned.markdown.is_empty() => Ok((cleaned, false)),
+        Ok(cleaned)
+            if !cleaned.markdown.is_empty() && !contains_reasoning_marker(&cleaned.markdown) =>
+        {
+            Ok((cleaned, false))
+        }
         Ok(cleaned) => {
-            warn!("English normalization returned no visible content; returning pass-1 markdown");
+            warn!("English normalization returned no usable content; returning pass-1 markdown");
             Ok((
                 CleanedLlmMarkdown {
                     markdown: original_markdown.to_string(),
@@ -710,6 +714,28 @@ mod tests {
             Some(&cancellation_token),
         )
         .is_err());
+    }
+
+    #[test]
+    fn normalization_fallback_rejects_unterminated_reasoning_marker() {
+        assert_eq!(
+            english_markdown_after_normalization_result(
+                "# Original",
+                Ok(CleanedLlmMarkdown {
+                    markdown: "Visible\n<think>private".to_string(),
+                    reasoning_stripped: true,
+                }),
+                None,
+            )
+            .unwrap(),
+            (
+                CleanedLlmMarkdown {
+                    markdown: "# Original".to_string(),
+                    reasoning_stripped: true,
+                },
+                true,
+            )
+        );
     }
 
     #[test]
