@@ -46,12 +46,8 @@ pub struct DiarizationModelStatus {
     pub installed_models: Vec<SpeakerModel>,
     pub downloading: bool,
     pub embedding_installed: bool,
-    pub offline_installed: bool,
     /// Whether post-call refinement can run on this machine.
     pub refinement_supported: bool,
-    pub filename: String,
-    pub version: String,
-    pub size_bytes: u64,
 }
 
 #[tauri::command]
@@ -79,11 +75,7 @@ pub async fn get_diarization_model_status<R: Runtime>(
         // only where post-call refinement can run.
         installed: embedding_installed && (offline_installed || !refinement_supported),
         embedding_installed,
-        offline_installed,
         refinement_supported,
-        filename: crate::diarization::models::EMBEDDING_MODEL_FILENAME.to_string(),
-        version: crate::diarization::models::EMBEDDING_MODEL_VERSION.to_string(),
-        size_bytes: crate::diarization::models::EMBEDDING_MODEL_SIZE,
     })
 }
 
@@ -158,9 +150,6 @@ pub struct MeetingDiarizationStatusDto {
     pub progress: i64,
     pub method: Option<String>,
     pub failure_reason: Option<String>,
-    pub quality_flags: Option<String>,
-    pub assigned_coverage: Option<f64>,
-    pub transcription_success_rate: Option<f64>,
 }
 
 #[tauri::command]
@@ -169,8 +158,7 @@ pub async fn get_meeting_diarization_status(
     meeting_id: String,
 ) -> Result<Option<MeetingDiarizationStatusDto>, String> {
     sqlx::query_as::<_, MeetingDiarizationStatusDto>(
-        "SELECT meeting_id, current_status, progress, method, failure_reason,
-                quality_flags, assigned_coverage, transcription_success_rate
+        "SELECT meeting_id, current_status, progress, method, failure_reason
          FROM meeting_diarization_status WHERE meeting_id = ?",
     )
     .bind(meeting_id)
@@ -471,8 +459,6 @@ pub async fn reassign_transcripts(
 pub struct SpeakerProfileDto {
     pub id: String,
     pub name: String,
-    pub model_version: String,
-    pub sample_count: i64,
     pub speech_seconds: f64,
     /// How many meeting speakers make up this voice.
     pub recording_count: i64,
@@ -500,8 +486,6 @@ pub async fn list_speaker_profiles(
             recording_count: counts.get(&profile.id).copied().unwrap_or(0),
             id: profile.id,
             name: profile.name,
-            model_version: profile.model_version,
-            sample_count: profile.sample_count,
             speech_seconds: profile.speech_seconds,
         })
         .collect())
