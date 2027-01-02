@@ -246,6 +246,35 @@ impl WhisperEngine {
         Ok(models)
     }
     
+    /// Load the configured model, or the first available one if none is
+    /// configured. A missing configured model is an error: another model must
+    /// not replace the one the user selected.
+    pub async fn load_configured_model(&self, configured: Option<&str>) -> Result<String> {
+        if let Some(loaded) = self.get_current_model().await {
+            if configured.map_or(true, |name| name == loaded) {
+                return Ok(loaded);
+            }
+        }
+
+        let models = self.discover_models().await?;
+        let model_name = match configured {
+            Some(name) => name.to_string(),
+            None => models
+                .into_iter()
+                .find(|model| matches!(model.status, ModelStatus::Available))
+                .map(|model| model.name)
+                .ok_or_else(|| {
+                    anyhow!("No Whisper models are available. Please download a model to enable transcription.")
+                })?,
+        };
+        // A different model can still be loaded.
+        self.unload_model().await;
+        self.load_model(&model_name).await.map_err(|error| {
+            anyhow!("Could not load Whisper model '{model_name}': {error}. Check this model in Settings or select another one.")
+        })?;
+        Ok(model_name)
+    }
+
     pub async fn load_model(&self, model_name: &str) -> Result<()> {
         let models = self.available_models.read().await;
         let model_info = models.get(model_name)
@@ -1030,6 +1059,22 @@ mod tests {
             .iter()
             .find(|model| model.name == "tiny")
             .expect("tiny should be present in the Whisper model catalog")
+    }
+
+    #[tokio::test]
+    async fn a_loaded_model_is_reused_only_if_it_is_the_configured_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = WhisperEngine::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap();
+        *engine.current_model.write().await = Some("base".to_string());
+
+        assert_eq!(engine.load_configured_model(Some("base")).await.unwrap(), "base");
+        assert_eq!(engine.load_configured_model(None).await.unwrap(), "base");
+        let error = engine
+            .load_configured_model(Some("tiny"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("tiny") && error.contains("not downloaded"), "{error}");
     }
 
     #[tokio::test]
