@@ -213,7 +213,11 @@ impl ModelManager {
     }
 
     pub async fn list_models(&self) -> Vec<ModelInfo> {
-        lock(&self.available_models).values().cloned().collect()
+        let models = lock(&self.available_models);
+        get_available_models()
+            .iter()
+            .filter_map(|model| models.get(&model.name).cloned())
+            .collect()
     }
 
     pub async fn get_model_info(&self, model_name: &str) -> Option<ModelInfo> {
@@ -713,5 +717,24 @@ mod tests {
         assert!(!info.has_partial_download);
         assert!(manager.delete_model(MODEL).await.is_err());
         assert!(shared_model.exists());
+    }
+
+    #[tokio::test]
+    async fn models_are_listed_best_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ModelManager::new(dir.path().to_path_buf(), None);
+        manager.init().await.unwrap();
+        let listed: Vec<String> = manager
+            .list_models()
+            .await
+            .into_iter()
+            .map(|model| model.name)
+            .collect();
+        assert_eq!(listed, vec!["qwen3.5:4b", "qwen3.5:2b", "gemma3:4b", "gemma3:1b"]);
+        let registered: Vec<String> = get_available_models()
+            .into_iter()
+            .map(|model| model.name)
+            .collect();
+        assert_eq!(listed, registered);
     }
 }
