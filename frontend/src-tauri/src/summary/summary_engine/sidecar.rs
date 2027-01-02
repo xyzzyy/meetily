@@ -219,17 +219,23 @@ impl SidecarManager {
         let _lifecycle = self.lifecycle_lock.lock().await;
 
         // Check if already running with correct model
-        {
+        let same_model = {
             let current_model = self.current_model_path.read().await;
-            if current_model.as_ref() == Some(&model_path) && self.is_healthy() {
-                log::debug!("Sidecar already running with correct model");
-                self.update_activity().await;
-                return Ok(());
-            }
+            current_model.as_ref() == Some(&model_path)
+        };
+        if same_model && self.is_healthy() && self.is_process_alive().await {
+            log::debug!("Sidecar already running with correct model");
+            self.update_activity().await;
+            return Ok(());
         }
 
         // Need to spawn or restart
         self.spawn(model_path).await
+    }
+
+    async fn is_process_alive(&self) -> bool {
+        let mut child = self.child_process.lock().await;
+        matches!(child.as_mut().map(|child| child.try_wait()), Some(Ok(None)))
     }
 
     /// Spawn the sidecar process. The caller holds `lifecycle_lock`.
@@ -675,5 +681,27 @@ mod tests {
         assert_eq!(response.unwrap(), "ok");
         assert!(manager.is_healthy(), "the old shutdown must not clear the new process");
         manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_crashed_helper_is_replaced_on_the_next_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let helper = directory.path().join("crash-helper");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\nwhile read -r line; do\n  case \"$line\" in\n    crash) exit 1 ;;\n    *) echo ok ;;\n  esac\ndone\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = Arc::new(SidecarManager::new_with_helper(helper, 300));
+        let model = directory.path().join("model");
+        manager.ensure_running(model.clone()).await.unwrap();
+
+        assert!(manager.send_request("crash".into(), Duration::from_secs(20)).await.is_err());
+        manager.ensure_running(model).await.unwrap();
+        let response = manager.send_request("hello".into(), Duration::from_secs(20)).await;
+
+        manager.shutdown().await.unwrap();
+        assert_eq!(response.unwrap(), "ok");
     }
 }
