@@ -20,13 +20,11 @@ pub struct SpeechSegment {
 /// Thresholds, padding, and minimum speech length shared by the live
 /// processor and the batch detector.
 fn processor_config(redemption_time_ms: u32) -> VadConfig {
-    // Use STRICT settings to prevent silence from reaching Whisper
     let mut config = VadConfig::default();
     config.sample_rate = VAD_SAMPLE_RATE as usize;
 
-    // CONTINUOUS SPEECH FIX: Tuned for capturing complete 5+ second utterances
-    // Previous: 0.55/0.40 with 400ms redemption was fragmenting speech into 40ms segments
-    // New: More lenient thresholds + longer redemption for continuous speech
+    // Higher thresholds (0.55/0.40 with a 400ms redemption) split continuous speech
+    // into 40ms segments.
     config.positive_speech_threshold = 0.50;  // Silero default - good for continuous speech
     config.negative_speech_threshold = 0.35;  // Silero default - allows natural pauses
 
@@ -39,10 +37,8 @@ fn processor_config(redemption_time_ms: u32) -> VadConfig {
     config.pre_speech_pad = Duration::from_millis(300);   // Pre-speech padding for context
     config.post_speech_pad = Duration::from_millis(400);  // Increased: more context at end
 
-    // CRITICAL FIX: Increased min_speech_time to prevent tiny 40ms fragments
-    // Previous: 100ms allowed too-short segments that Whisper rejects
-    // New: 250ms ensures segments are substantial enough for Whisper (>100ms requirement)
-    config.min_speech_time = Duration::from_millis(250);  // Prevent tiny fragments
+    // Whisper rejects segments that are not longer than 100ms.
+    config.min_speech_time = Duration::from_millis(250);
     config
 }
 
