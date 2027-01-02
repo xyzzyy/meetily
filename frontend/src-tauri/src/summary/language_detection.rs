@@ -3,8 +3,6 @@ use std::collections::HashMap;
 use serde::Serialize;
 use whatlang::{detect, Lang};
 
-use super::processor::language_name_from_code;
-
 const MIN_MEANINGFUL_CHARS: usize = 20;
 const MIN_RELIABLE_CONFIDENCE: f64 = 0.25;
 
@@ -26,8 +24,8 @@ pub struct SummaryLanguageDetection {
 
 pub(crate) fn detect_summary_language(transcript_texts: &[String]) -> SummaryLanguageDetection {
     let mut weights: HashMap<&'static str, usize> = HashMap::new();
-    use SummaryLanguageDetectionReason::*;
-    let mut reason = Empty;
+    let mut saw_meaningful_text = false;
+    let mut saw_low_confidence = false;
 
     for text in transcript_texts {
         let cleaned = text.trim();
@@ -35,18 +33,19 @@ pub(crate) fn detect_summary_language(transcript_texts: &[String]) -> SummaryLan
         if meaningful_chars < MIN_MEANINGFUL_CHARS {
             continue;
         }
-        let Some(info) = detect(cleaned)
-            .filter(|info| info.is_reliable() || info.confidence() >= MIN_RELIABLE_CONFIDENCE)
-        else {
-            reason = LowConfidence;
+        saw_meaningful_text = true;
+
+        let Some(info) = detect(cleaned) else {
+            saw_low_confidence = true;
             continue;
         };
-        let Some(code) = summary_code_from_whatlang(info.lang())
-            .filter(|code| language_name_from_code(code).is_some())
-        else {
-            if reason == Empty {
-                reason = Unsupported;
-            }
+
+        if !info.is_reliable() && info.confidence() < MIN_RELIABLE_CONFIDENCE {
+            saw_low_confidence = true;
+            continue;
+        }
+
+        let Some(code) = summary_code_from_whatlang(info.lang()) else {
             continue;
         };
 
@@ -56,23 +55,42 @@ pub(crate) fn detect_summary_language(transcript_texts: &[String]) -> SummaryLan
     if weights.is_empty() {
         return SummaryLanguageDetection {
             language: None,
-            reason,
+            reason: if !saw_meaningful_text {
+                SummaryLanguageDetectionReason::Empty
+            } else if saw_low_confidence {
+                SummaryLanguageDetectionReason::LowConfidence
+            } else {
+                SummaryLanguageDetectionReason::Unsupported
+            },
         };
     }
+
     summarize_weighted_detection(weights)
 }
 
-fn summarize_weighted_detection(weights: HashMap<&'static str, usize>) -> SummaryLanguageDetection {
-    let mut best = None;
+fn summarize_weighted_detection(
+    weights: HashMap<&'static str, usize>,
+) -> SummaryLanguageDetection {
+    let mut best: Option<(&'static str, usize)> = None;
     let mut tied = false;
+
     for (code, weight) in weights {
-        if best.is_none_or(|(_, max)| weight > max) {
-            best = Some((code, weight));
-            tied = false;
-        } else if best.is_some_and(|(_, max)| weight == max) {
-            tied = true;
+        match best {
+            None => {
+                best = Some((code, weight));
+                tied = false;
+            }
+            Some((_, best_weight)) if weight > best_weight => {
+                best = Some((code, weight));
+                tied = false;
+            }
+            Some((_, best_weight)) if weight == best_weight => {
+                tied = true;
+            }
+            _ => {}
         }
     }
+
     if tied {
         SummaryLanguageDetection {
             language: None,
@@ -80,7 +98,7 @@ fn summarize_weighted_detection(weights: HashMap<&'static str, usize>) -> Summar
         }
     } else {
         SummaryLanguageDetection {
-            language: best.map(|(code, _)| code.to_owned()),
+            language: best.map(|(code, _)| code.to_string()),
             reason: SummaryLanguageDetectionReason::Detected,
         }
     }
@@ -128,6 +146,7 @@ fn summary_code_from_whatlang(lang: Lang) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::summary::processor::language_name_from_code;
 
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| s.to_string()).collect()
